@@ -2330,15 +2330,22 @@ impl ServerStateInner {
             else {
                 return false;
             };
-            let price=if plan.codex_tool_billing {
-                snapshot.models.get(snapshot.exact_aliases.get(&model).unwrap_or(&model)).map(|price| &**price)
-            }else{snapshot.model(&model).ok()};
-            snapshot.schema_version == 2 && price.is_some_and(|price| {
-                price.supports_tier(tier)
-                    && crate::domain::usage::value_pricing::price_resources(&price.resources,&plan.quantities).is_ok()
-                    && plan.codex_tools.as_ref().and_then(|t|t.verified_binding.as_ref()).is_none_or(|binding|
-                        plan.quantities.keys().all(|key|price.resources.get(&crate::domain::usage::value_pricing::codex_tools::verification_key(binding,key)).is_some_and(|v|v=="0")))
-            })
+            use crate::domain::usage::value_pricing::{codex_tools, price_resources};
+            let price = if plan.codex_tool_billing {
+                snapshot
+                    .models
+                    .get(snapshot.exact_aliases.get(&model).unwrap_or(&model))
+                    .map(|price| &**price)
+            } else {
+                snapshot.model(&model).ok()
+            };
+            snapshot.schema_version == 2
+                && price.is_some_and(|price| {
+                    price.supports_tier(tier)
+                        && price_resources(&price.resources, &plan.quantities).is_ok()
+                        && (!plan.codex_tool_billing
+                            || codex_tools::verified_plan(&price.resources, &plan))
+                })
         })
         .await
         .unwrap_or(false)

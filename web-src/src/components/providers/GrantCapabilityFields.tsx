@@ -75,11 +75,22 @@ export function GrantCapabilityFields({ shareId, revision, email, operations, re
                 onCheckedChange={enabled => onChange(enabled ? [...operations, row.operation] : operations.filter(op => op !== row.operation))} />
             </div>
             {quota === "usd" && row.codexBilling?.map(entry => <div key={entry.binding + entry.app} className="break-all text-xs text-muted-foreground">
-              <p>{entry.app} · {t(`share.grantMedia.billing.${entry.status}`)} {entry.routes.join(", ")}</p>
-              {entry.imagePrices?.map(check => <p key={check.surface + check.variant}>
-                {check.surface === "images" ? t("codexOauth.imageTransportImages") : check.surface === "images-bridge" ? t("codexOauth.imageTransportResponses") : t("codexOauth.chatImages") + " " + check.surface.toUpperCase()} · {check.model} · {check.variant} · {t(`share.grantMedia.billing.${check.status}`)}
-              </p>)}
-              {entry.status !== "container" && <details><summary className="cursor-pointer">{t("share.grantMedia.billing.binding")}</summary><code>{entry.binding}</code></details>}
+              <p>{entry.app} · {entry.status === "ready" && entry.boundedDefaults
+                ? t("share.grantMedia.billing.bounded")
+                : entry.status === "price" && entry.storeScope
+                  ? t("share.grantMedia.billing.index")
+                  : t(`share.grantMedia.billing.${entry.status}`)}</p>
+              {entry.status !== "container" && <details>
+                <summary className="cursor-pointer">{t("share.grantMedia.billing.details")}</summary>
+                <div className="mt-1 max-h-52 space-y-1 overflow-auto">
+                  {entry.routes.length > 0 && <p>{entry.routes.join(", ")}</p>}
+                  {entry.imagePrices?.map(check => <p key={check.surface + check.variant}>
+                    {check.surface === "images" ? t("codexOauth.imageTransportImages") : check.surface === "images-bridge" ? t("codexOauth.imageTransportResponses") : t("codexOauth.chatImages") + " " + check.surface.toUpperCase()} · {check.model} · {check.variant} · {t(`share.grantMedia.billing.${check.status}`)}
+                  </p>)}
+                  {entry.storeScope && <p>{t("share.grantMedia.billing.scope")} <code className="select-all">{entry.storeScope}</code></p>}
+                  <p>{t("share.grantMedia.billing.binding")} <code className="select-all">{entry.binding}</code></p>
+                </div>
+              </details>}
             </div>)}
             {checked && row.needsReconfirm && !unavailable && !reconfirm.includes(row.operation) && (
               <button type="button" className="text-xs underline" disabled={disabled} onClick={() => onReconfirm(row.operation)}>

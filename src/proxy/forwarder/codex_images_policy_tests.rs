@@ -973,7 +973,12 @@ fn install_codex_hosted_image_tariff(
             ("reference/high/plain", "19992000000"),
         ] {
             let key = format!("image.output/codex-v1/{surface}/gpt-image-2/{suffix}");
-            resources.insert(verification_key(&binding, &key), "0".into());
+            let marker = if suffix.starts_with("reference") {
+                verification_key(&binding, &key)
+            } else {
+                key.replace("/codex-v1/", "/codex-bounded-v1/")
+            };
+            resources.insert(marker, "0".into());
             resources.insert(key, price.into());
         }
     }

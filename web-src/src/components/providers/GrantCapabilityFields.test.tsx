@@ -42,11 +42,11 @@ it("reads the shared v14 grant preview and rejects a different subject", () => {
   expect(contract.reviewRequest.grantCapabilityEdits["bob@example.com"].operations).toEqual([]);
 });
 
-function Fixture({ initial = [] }: { initial?: ShareOperation[] }) {
+function Fixture({ initial = [], usd = false }: { initial?: ShareOperation[]; usd?: boolean }) {
   const [operations, setOperations] = useState(initial);
   const [reconfirm, setReconfirm] = useState<ShareOperation[]>([]);
   return <GrantCapabilityFields shareId="share" revision={7} email="alice@example.com" operations={operations} reconfirm={reconfirm}
-    quota="tokens" onChange={setOperations} onReconfirm={operation => setReconfirm([operation])} />;
+    quota={usd ? "usd" : "tokens"} onChange={setOperations} onReconfirm={operation => setReconfirm([operation])} />;
 }
 
 async function render(initial?: ShareOperation[]) {
@@ -94,4 +94,30 @@ it("allows removing saved permissions when the candidate lookup is unreachable",
   await act(async () => button.click());
   expect(container.querySelector('button[role="switch"]')).toBeNull();
   expect(container.textContent).toContain("Available operations could not be confirmed.");
+});
+
+it("keeps priced grants opt-in and explains unavailable USD file and container access", async () => {
+  const entry = { app: "codex", binding: "a".repeat(64), routes: [] };
+  const row = { available: true, selected: false, needsReconfirm: false };
+  const data = reply([
+    { ...row, operation: search, usdAvailable: true, codexBilling: [{ ...entry, status: "ready", boundedDefaults: true }] },
+    { ...row, operation: "tool.file_search", usdAvailable: false, codexBilling: [{ ...entry, status: "price", storeScope: "c".repeat(32) }] },
+    { ...row, operation: "tool.code_execution", usdAvailable: false, codexBilling: [{ ...entry, status: "container" }] },
+  ]);
+  const input = { expectedConfigRevision: 7, subject: data.subject, grantCapabilityEdits: {} };
+  mock.preview.mockResolvedValue(parseGrantPreview(data, "share", input));
+  await act(async () => root.render(<Fixture usd />));
+  await act(async () => vi.advanceTimersByTimeAsync(200));
+  const switches = [...container.querySelectorAll<HTMLButtonElement>('button[role="switch"]')];
+  expect(switches.map(s => s.disabled)).toEqual([false, true, true]);
+  expect(switches[0].getAttribute("aria-checked")).toBe("false");
+  await act(async () => switches[0].click());
+  expect(switches[0].getAttribute("aria-checked")).toBe("true");
+  expect(container.textContent).toContain("Default rates verified");
+  expect(container.textContent).toContain("authorize an existing index");
+  expect(container.textContent).toContain("container billing period");
+  expect(container.querySelector("details")?.open).toBe(false);
+  expect(container.textContent).toContain("c".repeat(32));
+  data.rows[1].codexBilling![0].storeScope = "bad";
+  expect(() => parseGrantPreview(data, "share", input)).toThrow();
 });

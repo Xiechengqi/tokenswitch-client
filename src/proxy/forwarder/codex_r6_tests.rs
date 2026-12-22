@@ -1508,13 +1508,20 @@ async fn install_hosted_search_fixture(
             format!("tool.web_search/codex-v1/{surface}/web_search"),
         ),
     };
+    // A scoped index needs an explicit verification. Web search exercises
+    // the signed Router defaults, including WS to HTTP fallback.
+    let marker = if store.is_some() {
+        codex_tools::verification_key(&binding, &price)
+    } else {
+        format!("tool.web_search/codex-bounded-v1/{surface}/web_search")
+    };
     let tariff: PricingSnapshot = serde_json::from_value(json!({
         "schemaVersion":2, "tariffPolicyId":"api-equivalent-v2", "currency":"USD", "exactAliases":{},
         "models":{(model):{
             "contextInputBasis":"rawInput", "longContextThreshold":null, "longContextInclusive":false,
             "rates":{"standard/base":{"input":"1000000", "output":"1000000", "cacheRead":null,
                 "cacheWrite5m":null, "cacheWrite1h":null, "cacheWritePolicy":"unavailable"}},
-            "resources":{(price.clone()):"10000000000", (codex_tools::verification_key(&binding,&price)):"0"}
+            "resources":{(price.clone()):"10000000000", (marker):"0"}
         }}
     })).unwrap();
     let revision = tariff.revision().unwrap();
@@ -1526,7 +1533,9 @@ async fn install_hosted_search_fixture(
     let grant = share.user_grants.get_mut(&scope.email).unwrap();
     grant.policy.value_quota = Some(
         serde_json::from_value(
-            json!({"limitUsdMicros":"10000", "tariffPolicyId":"api-equivalent-v2"}),
+            // Existing personal grants can still store v1. Hosted requests
+            // must price from the active v2 tariff without rewriting the grant.
+            json!({"limitUsdMicros":"10000", "tariffPolicyId": if surface == "ws" { "api-equivalent-v1" } else { "api-equivalent-v2" }}),
         )
         .unwrap(),
     );
@@ -1598,6 +1607,7 @@ async fn codex_search_grant_preview_requires_the_actual_outbound_tariff() {
     };
     let actual = preview().await;
     assert_eq!(actual["usdAvailable"], true, "{actual}");
+    assert_eq!(actual["codexBilling"][0]["boundedDefaults"], true);
     let binding = actual["codexBilling"][0]["binding"].as_str().unwrap();
     // A verified legacy price alone cannot fund the normalized web_search.
     let (_, current) = ledger::capability_snapshot(&state.config_dir, &scope)
@@ -1615,6 +1625,68 @@ async fn codex_search_grant_preview_requires_the_actual_outbound_tariff() {
     let old = preview().await;
     assert_eq!(old["usdAvailable"], false, "{old}");
     assert_eq!(old["codexBilling"][0]["status"], "price");
+
+    // A previously text-only personal Share picks up the Router defaults
+    // without rewriting its grant. The tariff itself grants no permissions.
+    let mut driver = changed.models.remove("gpt-5.4").unwrap();
+    driver.resources.clear();
+    for surface in ["http", "ws", "images-bridge"] {
+        for (path, rate) in [
+            ("1024x1024/medium", "200000000000"),
+            ("reference/high/plain", "100000000000"),
+        ] {
+            let key = format!("image.output/codex-v1/{surface}/gpt-image-2/{path}");
+            driver
+                .resources
+                .insert(key.replace("/codex-v1/", "/codex-bounded-v1/"), "0".into());
+            driver.resources.insert(key, rate.into());
+        }
+    }
+    driver.resources.insert(
+        "tool.web_search/codex-v1/http/web_search".into(),
+        "30000000000".into(),
+    );
+    driver.resources.insert(
+        "tool.web_search/codex-bounded-v1/http/web_search".into(),
+        "0".into(),
+    );
+    for model in ["gpt-5.4", "gpt-5.6-luna", "gpt-6.2-sol"] {
+        changed.models.insert(model.into(), driver.clone());
+    }
+    let revision = changed.revision().unwrap();
+    ledger::install_snapshot(&state.config_dir, &scope, &revision, &changed, 3).unwrap();
+    ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
+    let result = state
+        .preview_share_permissions(&fixture.share_id, input.clone())
+        .await
+        .unwrap();
+    let rows = result["rows"].as_array().unwrap();
+    let row = |op: &str| rows.iter().find(|r| r["operation"] == op).unwrap();
+    for op in ["image.generate", "image.edit", "tool.web_search"] {
+        let item = row(op);
+        assert_eq!(item["usdAvailable"], true, "{item}");
+        assert_eq!(item["codexBilling"][0]["boundedDefaults"], true);
+        if op.starts_with("image.") {
+            assert_eq!(item["selected"], false);
+            assert!(item["codexBilling"][0]["imagePrices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| !p["model"].as_str().unwrap().contains('@')));
+        }
+    }
+    let files = row("tool.file_search");
+    assert_eq!(files["usdAvailable"], false);
+    assert_eq!(
+        files["codexBilling"][0]["storeScope"],
+        crate::domain::usage::value_pricing::codex_tools::store_scope(
+            &fixture.share_id,
+            &scope.email
+        )
+    );
+    let code = row("tool.code_execution");
+    assert_eq!(code["usdAvailable"], false);
+    assert_eq!(code["codexBilling"][0]["status"], "container");
     assert!(fixture.observations.lock().unwrap().is_empty());
 }
 

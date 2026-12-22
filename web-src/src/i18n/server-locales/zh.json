@@ -1931,7 +1931,11 @@
       "billing": {
         "ready": "已核实的入口",
         "upgrade": "需升级工具计费协议",
-        "container": "无法核实容器标识、计费时段和回收",
+        "container": "无法核实容器计费时段，美元限额下不支持代码执行。",
+        "bounded": "默认价格已核实，仅限已定价的模型和规格。",
+        "index": "请 Router 管理员为该用户绑定已有索引并设置搜索价格。",
+        "scope": "Share 与用户范围标识",
+        "details": "查看明细",
         "price": "缺少该工具的精确价格",
         "verification": "尚未核实该入口的执行上限",
         "binding": "Codex 计费绑定标识"

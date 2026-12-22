@@ -1865,16 +1865,10 @@ fn admit_versioned_in_tx(
                     Some(plan),
                 )
             })?;
-        let binding = plan
-            .codex_tools
-            .as_ref()
-            .and_then(|t| t.verified_binding.as_deref())
-            .context("CAPABILITY_REQUEST_INVALID: missing Codex tool binding")?;
-        for key in plan.quantities.keys() {
-            let marker =
-                crate::domain::usage::value_pricing::codex_tools::verification_key(binding, key);
-            ensure!(model.resources.get(&marker).is_some_and(|v|v=="0"),"CAPABILITY_REQUEST_INVALID: the administrator has not verified the execution limit for {key} on this model and binding");
-        }
+        ensure!(
+            crate::domain::usage::value_pricing::codex_tools::verified_plan(&model.resources, plan),
+            "CAPABILITY_REQUEST_INVALID: Codex tool limits are not verified for this model and binding"
+        );
     }
     if let Some(model) = model {
         if let Some(plan) = &a.resource_plan {

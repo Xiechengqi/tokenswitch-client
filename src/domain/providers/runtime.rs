@@ -181,7 +181,7 @@ pub fn build_provider_model_probe(
     }
 }
 
-fn split_probe_model_modifier(model: &str) -> (String, Option<String>) {
+pub(crate) fn split_probe_model_modifier(model: &str) -> (String, Option<String>) {
     if let Some(position) = model.find('@').or_else(|| model.find('#')) {
         let wire_model = model[..position].trim();
         let modifier = model[position + 1..].trim();

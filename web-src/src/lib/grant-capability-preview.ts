@@ -2,16 +2,26 @@ import { OPERATION_LABELS, SHARE_OPERATIONS, type CapabilityConsent, type ShareO
 import type { ShareUserGrantMap, ShareUserPolicy } from "./api/share";
 import i18n from "@/i18n";
 
-export type CodexBilling = { app: string; binding: string; status: "ready" | "upgrade" | "container" | "price" | "verification"; routes: string[]; imagePrices?: {
-  surface: "images" | "images-bridge" | "http" | "ws";
-  model: string;
-  variant: string;
-  status: "price" | "verification" | "ready";
-}[] };
+export type CodexBilling = {
+  app: string;
+  binding: string;
+  status: "ready" | "upgrade" | "container" | "price" | "verification";
+  routes: string[];
+  boundedDefaults?: boolean;
+  storeScope?: string;
+  imagePrices?: {
+    surface: "images" | "images-bridge" | "http" | "ws";
+    model: string;
+    variant: string;
+    status: "price" | "verification" | "ready";
+  }[];
+};
 function validCodexBilling(rows: CodexBilling[] | undefined) {
   return rows === undefined || Array.isArray(rows) && rows.length <= 3 && rows.every(row =>
     row && typeof row.app === "string" && typeof row.binding === "string" && /^[a-f0-9]{64}$/.test(row.binding)
     && ["ready", "upgrade", "container", "price", "verification"].includes(row.status)
+    && (row.boundedDefaults === undefined || typeof row.boundedDefaults === "boolean")
+    && (row.storeScope === undefined || typeof row.storeScope === "string" && /^[a-f0-9]{32}$/.test(row.storeScope))
     && (row.imagePrices === undefined || Array.isArray(row.imagePrices) && row.imagePrices.length <= 16 && row.imagePrices.every(item =>
       item && ["images", "images-bridge", "http", "ws"].includes(item.surface)
       && typeof item.model === "string" && item.model.length <= 256

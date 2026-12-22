@@ -445,6 +445,99 @@ pub fn verification_key(binding: &str, key: &str) -> String {
     format!("{dimension}/codex-verified-v1/{digest}")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verification {
+    Manual,
+    Bounded,
+}
+
+/// Only these outbound shapes have a Client-enforced ceiling. A price, a base
+/// fallback, or a marker from a different transport is insufficient.
+pub(crate) fn verification(
+    rates: &BTreeMap<String, String>,
+    binding: &str,
+    key: &str,
+) -> Option<Verification> {
+    let rate = super::unsigned_decimal(rates.get(key)?).ok()?;
+    if rate == 0 || rate > i128::from(i64::MAX) || binding.is_empty() {
+        return None;
+    }
+    let marked = |k: &str| rates.get(k).is_some_and(|v| v == "0");
+    let (dimension, tail) = key.split_once("/codex-v1/")?;
+    let (surface, variant) = tail.split_once('/')?;
+    let bounded = match (dimension, surface) {
+        ("tool.web_search", "http" | "ws") => variant == OUTBOUND_WEB_SEARCH,
+        ("image.output", "http" | "ws" | "images" | "images-bridge") => {
+            variant.split_once('/').is_some_and(|(model, shape)| {
+                image_model(model)
+                    && matches!(
+                        shape,
+                        "1024x1024/medium"
+                            | "reference/high/plain"
+                            | "reference/high/mask"
+                            | "reference/low/plain"
+                            | "reference/low/mask"
+                    )
+            })
+        }
+        _ => false,
+    };
+    if bounded
+        && binding.len() == 64
+        && binding
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+        && marked(&format!("{dimension}/codex-bounded-v1/{tail}"))
+    {
+        Some(Verification::Bounded)
+    } else if marked(&verification_key(binding, key)) {
+        Some(Verification::Manual)
+    } else {
+        None
+    }
+}
+
+/// Admission and chat auto-injection both verify the frozen outbound plan.
+/// Scoped file-search prices always require a binding-specific attestation.
+pub(crate) fn verified_plan(rates: &BTreeMap<String, String>, plan: &ResourcePlan) -> bool {
+    let Some(tools) = &plan.codex_tools else {
+        return false;
+    };
+    let Some(binding) = tools.verified_binding.as_deref() else {
+        return false;
+    };
+    if !plan.codex_tool_billing || tools.blocked.is_some() || plan.quantities.is_empty() {
+        return false;
+    }
+    plan.quantities
+        .iter()
+        .all(|(key, &n)| match verification(rates, binding, key) {
+            None => false,
+            Some(Verification::Manual) => true,
+            Some(Verification::Bounded) => {
+                if tools.quantities != plan.quantities
+                    || key.split('/').nth(2) != Some(&tools.surface)
+                {
+                    return false;
+                }
+                if key.starts_with("tool.web_search/") {
+                    plan.quantities.len() == 1
+                        && (1..=MAX_CALLS).contains(&n)
+                        && tools.max_calls == Some(n)
+                } else {
+                    n == 1
+                        && (tools.surface == "images" || tools.max_calls == Some(1))
+                        && plan.quantities.len() <= 2
+                        && plan.quantities.contains_key(&format!(
+                            "image.output/codex-v1/{}/{}/1024x1024/medium",
+                            tools.surface,
+                            crate::domain::usage::image::SUBSCRIPTION_DEFAULT
+                        ))
+                }
+            }
+        })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImageResult {
@@ -729,6 +822,72 @@ mod tests {
     use super::*;
     use crate::domain::usage::value_pricing::ResourceUsageObserver;
     const PNG:&str="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn bounded_defaults_require_an_exact_signed_shape_and_enforced_limit() {
+        for (operation, surface, mut body) in [
+            (
+                InferenceOperation::ImageGeneration,
+                "images",
+                json!({"model":"gpt-image-2","size":"1024x1024","quality":"medium","n":1}),
+            ),
+            (
+                InferenceOperation::ImageEdit,
+                "images-bridge",
+                json!({"tools":[{"type":"image_generation","action":"edit"}],"input":[{"type":"input_image","image_url": PNG}]}),
+            ),
+            (
+                InferenceOperation::Responses,
+                "http",
+                json!({"tools":[{"type":"image_generation"}]}),
+            ),
+            (
+                InferenceOperation::Responses,
+                "ws",
+                json!({"tools":[{"type":"web_search"}],"max_tool_calls":999}),
+            ),
+        ] {
+            set_defaults(&mut body);
+            let mut plan = request_plan(&body, operation, surface);
+            plan.binding_fingerprint = Some("oauth".into());
+            activate(&mut plan, "share", "owner@example.test", "installation").unwrap();
+            let mut rates = BTreeMap::new();
+            for key in plan.quantities.keys() {
+                rates.insert(key.clone(), "30000000000".into());
+                rates.insert(key.replace("/codex-v1/", "/codex-bounded-v1/"), "0".into());
+            }
+            assert!(verified_plan(&rates, &plan), "{surface}");
+            let mut bad = plan.clone();
+            *bad.quantities.values_mut().next().unwrap() += 1;
+            assert!(!verified_plan(&rates, &bad));
+            let mut bad = plan.clone();
+            bad.codex_tools.as_mut().unwrap().surface = "other".into();
+            assert!(!verified_plan(&rates, &bad));
+            let key = plan.quantities.keys().next().unwrap();
+            let marker = key.replace("/codex-v1/", "/codex-bounded-v1/");
+            rates.insert(marker.clone(), "1".into());
+            assert!(!verified_plan(&rates, &plan));
+            rates.remove(&marker);
+            assert!(!verified_plan(&rates, &plan));
+            rates.insert(marker, "0".into());
+            rates.insert(key.clone(), "0".into());
+            assert!(!verified_plan(&rates, &plan));
+        }
+        for key in [
+            "tool.file_search/codex-v1/http/scope/store",
+            "tool.code_execution/codex-v1/http/container",
+            "image.output/codex-v1/ws/gpt-image-2/1024x1024/high",
+            "image.output/codex-v1/http/gpt-image-2/2048x2048/medium",
+            "tool.web_search/codex-v1/images/web_search",
+            "tool.web_search/codex-v1/http/web_search_preview",
+        ] {
+            let rates = BTreeMap::from([
+                (key.into(), "10".into()),
+                (key.replace("/codex-v1/", "/codex-bounded-v1/"), "0".into()),
+            ]);
+            assert!(verification(&rates, &"a".repeat(64), key).is_none());
+        }
+    }
 
     #[test]
     fn codex_image_usage_receipts_separate_generation_from_declaration() {

@@ -1931,7 +1931,11 @@
       "billing": {
         "ready": "Verified entry points",
         "upgrade": "Tool billing protocol upgrade required",
-        "container": "Container identity, billing intervals and release are unavailable",
+        "container": "USD limits cannot cover code execution because the container billing period is unknown.",
+        "bounded": "Default rates verified for supported models and request limits.",
+        "index": "Ask the Router administrator to price and authorize an existing index for this user.",
+        "scope": "Share and user scope ID",
+        "details": "Details",
         "price": "An exact tool price is missing",
         "verification": "The execution limit has not been verified",
         "binding": "Codex billing binding ID"

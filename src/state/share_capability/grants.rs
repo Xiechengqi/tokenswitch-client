@@ -42,6 +42,10 @@ struct CodexBillingCoverage {
     binding: String,
     status: &'static str,
     routes: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bounded_defaults: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store_scope: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     image_prices: Vec<ImageRoutePrice>,
 }
@@ -56,22 +60,15 @@ struct ImageRoutePrice {
 }
 
 fn image_price_checks(
-    runtime: &crate::domain::providers::runtime::ProviderRuntimePlan,
+    websocket: bool,
+    policy: &crate::domain::usage::image::CodexImagePolicy,
+    chat_model: &str,
     op: ShareOperation,
     binding: &str,
     snapshot: Option<&PricingSnapshot>,
 ) -> Vec<ImageRoutePrice> {
-    use crate::domain::providers::runtime::RuntimeModelPolicy;
     use crate::domain::usage::{
-        image::{CodexImagePolicy, SUBSCRIPTION_DEFAULT},
-        value_pricing::codex_tools::verification_key,
-    };
-    let Some(policy) = CodexImagePolicy::from_plan(runtime) else {
-        return vec![];
-    };
-    let chat_model = match &runtime.model_policy {
-        RuntimeModelPolicy::Single { upstream_model } => upstream_model.as_str(),
-        _ => runtime.test_model.as_deref().unwrap_or("gpt-6.2-sol"),
+        image::SUBSCRIPTION_DEFAULT, value_pricing::codex_tools::verification,
     };
     let mut checks = Vec::new();
     let variants: &[&str] = if op == ShareOperation::ImageEdit {
@@ -87,15 +84,7 @@ fn image_price_checks(
             policy.api == "images-bridge",
         ),
         ("http", chat_model, policy.chat != "disabled"),
-        (
-            "ws",
-            chat_model,
-            policy.chat != "disabled"
-                && runtime
-                    .driver_options
-                    .get("codexWebsocketEnabled")
-                    .is_none_or(|v| v == true),
-        ),
+        ("ws", chat_model, policy.chat != "disabled" && websocket),
     ] {
         if !enabled {
             continue;
@@ -117,11 +106,10 @@ fn image_price_checks(
                             .iter()
                             .all(|k| m.resources.get(k).is_some_and(|v| v != "0")) =>
                 {
-                    if keys.iter().all(|k| {
-                        m.resources
-                            .get(&verification_key(binding, k))
-                            .is_some_and(|v| v == "0")
-                    }) {
+                    if keys
+                        .iter()
+                        .all(|k| verification(&m.resources, binding, k).is_some())
+                    {
                         "ready"
                     } else {
                         "verification"
@@ -149,12 +137,14 @@ fn codex_billing_coverage(
     snapshot: Option<&PricingSnapshot>,
     negotiated: bool,
 ) -> CodexBillingCoverage {
-    use crate::domain::usage::value_pricing::codex_tools::verification_key;
+    use crate::domain::usage::value_pricing::codex_tools::{verification, Verification};
     let mut result = CodexBillingCoverage {
         app: app_name(app),
         binding,
         status: "price",
         routes: Vec::new(),
+        bounded_defaults: false,
+        store_scope: (op == ShareOperation::FileSearch).then(|| store_scope.to_string()),
         image_prices: Vec::new(),
     };
     if !negotiated {
@@ -169,35 +159,68 @@ fn codex_billing_coverage(
         op,
         ShareOperation::ImageEdit | ShareOperation::ImageGenerate
     );
-    if is_image {
-        result.image_prices = image_price_checks(runtime, op, &result.binding, snapshot);
-    }
-    let Some(snapshot) = snapshot else {
+    use crate::domain::providers::{
+        model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL,
+        runtime::{split_probe_model_modifier, RuntimeModelPolicy},
+    };
+    use crate::domain::usage::{
+        image::CodexImagePolicy,
+        value_pricing::codex_tools::{image_model, OUTBOUND_WEB_SEARCH},
+    };
+    let Some(policy) = CodexImagePolicy::from_plan(runtime) else {
         return result;
     };
-    use crate::domain::providers::{
-        model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL, runtime::RuntimeModelPolicy,
-    };
-    use crate::domain::usage::value_pricing::codex_tools::{image_model, OUTBOUND_WEB_SEARCH};
     let fixed = match &runtime.model_policy {
         RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.as_str()),
         _ => None,
     };
-    let native_images = runtime
+    let probe = split_probe_model_modifier(
+        runtime
+            .test_model
+            .as_deref()
+            .unwrap_or(DEFAULT_CODEX_IMAGE_RESPONSES_MODEL),
+    )
+    .0;
+    let chat_model = fixed.unwrap_or(&probe);
+    let websocket = runtime
         .driver_options
-        .get("codexImageTransport")
-        .is_some_and(|v| v == "images");
-    let image_driver = fixed
-        .or_else(|| {
-            runtime
-                .driver_options
-                .get("codexImageResponsesModel")
-                .and_then(Value::as_str)
-        })
-        .unwrap_or(DEFAULT_CODEX_IMAGE_RESPONSES_MODEL);
+        .get("codexWebsocketEnabled")
+        .is_none_or(|v| v == true);
+    if is_image {
+        result.image_prices = image_price_checks(
+            websocket,
+            &policy,
+            chat_model,
+            op,
+            &result.binding,
+            snapshot,
+        );
+    }
+    let Some(snapshot) = snapshot else {
+        return result;
+    };
+    let canonical = |model: &str| {
+        snapshot
+            .exact_aliases
+            .get(model)
+            .map_or_else(|| model.to_string(), Clone::clone)
+    };
+    let preferred = [
+        canonical(chat_model),
+        canonical(&policy.driver),
+        canonical(crate::domain::usage::image::SUBSCRIPTION_DEFAULT),
+    ];
+    // The wire list is capped at 32. Show active drivers and the configured
+    // probe before older catalog entries when the model is passed through.
+    let mut models: Vec<_> = snapshot
+        .models
+        .iter()
+        .filter(|(_, model)| !model.resources.is_empty())
+        .collect();
+    models.sort_by_key(|(name, _)| !preferred.contains(name));
     let prefix = format!("{}/codex-v1/", op.resource());
     let mut priced = false;
-    for (name, model) in &snapshot.models {
+    for (name, model) in models {
         for (key, rate) in &model.resources {
             let Some(tail) = key.strip_prefix(&prefix) else {
                 continue;
@@ -205,35 +228,16 @@ fn codex_billing_coverage(
             let Some((surface, variant)) = tail.split_once('/') else {
                 continue;
             };
-            let verified = |key: &str| {
-                model
-                    .resources
-                    .get(&verification_key(&result.binding, key))
-                    .is_some_and(|v| v == "0")
-            };
-            if is_image {
-                let active = match surface {
-                    "images" | "images-bridge" => {
-                        crate::domain::providers::share_operations::codex_images_api(runtime)
-                    }
-                    "http" | "ws" => {
-                        crate::domain::providers::share_operations::codex_chat_enabled(runtime)
-                            && (surface != "ws"
-                                || runtime
-                                    .driver_options
-                                    .get("codexWebsocketEnabled")
-                                    .is_none_or(|v| v == true))
-                    }
-                    _ => false,
-                };
-                if !active {
-                    continue;
-                }
+            if surface == "ws" && !websocket {
+                continue;
             }
+            let verified = |key: &str| verification(&model.resources, &result.binding, key);
             let execution_model = match surface {
-                "http" | "ws" => fixed,
-                "images" if is_image && native_images => variant.split('/').next(),
-                "images-bridge" if is_image && !native_images => Some(image_driver),
+                "http" | "ws" if !is_image || policy.chat != "disabled" => fixed,
+                "images" if is_image && policy.api == "images" => variant.split('/').next(),
+                "images-bridge" if is_image && policy.api == "images-bridge" => {
+                    Some(policy.driver.as_str())
+                }
                 _ => continue,
             };
             if rate == "0"
@@ -246,7 +250,9 @@ fn codex_billing_coverage(
             if surface != "images" && model.supported_tiers().next().is_none() {
                 continue;
             }
-            let mut covered = verified(key);
+            let coverage = verified(key);
+            let mut covered = coverage.is_some();
+            let mut bounded = coverage == Some(Verification::Bounded);
             match op {
                 ShareOperation::ImageEdit => {
                     let Some((image, input)) = variant.split_once("/reference/") else {
@@ -261,7 +267,9 @@ fn codex_billing_coverage(
                     if model.resources.get(&output).is_none_or(|r| r == "0") {
                         continue;
                     }
-                    covered &= verified(&output);
+                    let output_coverage = verified(&output);
+                    covered &= output_coverage.is_some();
+                    bounded |= output_coverage == Some(Verification::Bounded);
                 }
                 ShareOperation::ImageGenerate
                     if !variant
@@ -285,6 +293,7 @@ fn codex_billing_coverage(
                 _ => {}
             }
             priced = true;
+            result.bounded_defaults |= covered && bounded;
             if covered && result.routes.len() < 32 {
                 let route = format!("{name} · {surface}");
                 if !result.routes.contains(&route) {
