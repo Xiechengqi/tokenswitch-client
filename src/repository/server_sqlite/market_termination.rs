@@ -400,7 +400,15 @@ pub(super) fn available_in(
                 ready = false;
             }
             if ready {
-                ready=!c.query_row("SELECT EXISTS(SELECT 1 FROM value_quota_attempts WHERE request_id=?1 AND metering_status NOT IN ('observed','conservative'))",[&request],|r|r.get::<_,bool>(0))?;
+                let has_unsettled_attempts: bool = c.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM value_quota_attempts
+                        WHERE request_id = ?1 AND metering_status NOT IN ('observed', 'conservative')
+                    )",
+                    [&request],
+                    |row| row.get(0),
+                )?;
+                ready = !has_unsettled_attempts;
             }
             prices.get(&request).copied().unwrap_or_default()
         } else {
