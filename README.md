@@ -67,6 +67,12 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 完整矩阵见 [Provider coverage](docs/provider/coverage.md) 和 [回归矩阵](docs/provider/regression-matrix.md)。
 
+## Agent 兼容性实测
+
+[![TokenSwitch Validator 供应商与 Agent 客户端兼容性实测矩阵](https://validator.tokenswitch.org/embed/matrix.svg?theme=auto)](https://validator.tokenswitch.org/)
+
+[查看最新测试结果](https://validator.tokenswitch.org/) · 图中结果对应实测环境、模型和客户端版本。下表汇总项目已审核的兼容性记录。
+
 <!-- BEGIN GENERATED AGENT COMPATIBILITY -->
 
 ## 供应商与 Agent 客户端兼容性
