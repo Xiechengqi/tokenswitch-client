@@ -2196,7 +2196,7 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
         codex_hosted_image_share("bridge-ws", endpoint, HostedImageAccess::AutoInject).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
-    let app = crate::test_support::fixture_app_router(&state);
+    let app = fixture_app_router(&state);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut req = url.into_client_request().unwrap();
     req.headers_mut().extend(signed_share_request(
