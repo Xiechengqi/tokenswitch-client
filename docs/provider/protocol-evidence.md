@@ -4585,6 +4585,14 @@ Client 复用独立的账号策略与操作记录。仅在任务已达成、前�
 - Client 领取与签署只走 `https://copilot.tencent.com`。手动同步未达标的首次任务时，用同一中国站个人账号对照 `https://www.workbuddy.cn/v2/activity/growth/tasks`，只保存首次任务的枚举状态，不从官网对照结果推导写入资格。禁止重定向和跨域写入重试。
 - 对照 `wbkit@3cc1488`、`workbuddy2api-hub@3b7505e`、`WorkBuddy-Daily@c14303d` 时，保留已有实例检查和只读回查思路。模拟上报、代签、按预告发放积分及通用领奖回退均未引入。验证范围为本地模拟与静态证据。真实新账号任务达标、跨源状态一致性、协议版本与授权、首次领取及到账均为 `live_pending`。
 
+## 2026-12-22 WorkBuddy 中国站 single 新手任务接取
+
+用户反馈的“领取一只 Buddy”处于未接取阶段，显示预告 300 credits、8 能量和 Buddy × 1。再次只读核对[官方成长计划](https://www.workbuddy.cn/profile/growth-center)公开版本 `7a20b85555a5a523da7eecb58b1cbb293b2896d5`。在 `AllTasksPage-DNzuF6C5.js` 中，首次任务未接取且类型非 `auto`、非 `beginner` 时先接取，之后引导真实使用。只有 `completed` 才进入协议确认和首领流程。Client 仅对已核对的 `single` 类型开放接取。其他类型不据此扩展写权限。
+
+官网 `GrowthI18nProvider-Fm3V26kY.js` 使用相对路径 `/activity/growth/tasks/accept`。Client 采用已有的国内成长通道 `POST https://copilot.tencent.com/v2/activity/growth/tasks/accept`，请求体为 `{"task_codes":["first_buddy"]}`。该通道和逐项回执格式另见只读参考 `wbkit@ac29d74f18dc75d944e23ccfa8e42f0e9ef30048` 的 `lib/engine/tasks.mjs` 与 `lib/growth.mjs`。参考代码只证明接取协议，未证明每个账号的首次任务都有接取资格。没有跨站写入、版本回退、模拟对话或自动签署。
+
+接取由本人手动确认或已保存的 `autoAdopt` 策略授权。与首领分开记录操作，接取结果只按官方任务进度或实际拥有状态核对。任务实例编号可在接取后才出现。结果不明时仅回查，明确拒绝后当日暂停。后续领奖仅走原有 `/activity/growth/buddy/first`，保留本人协议和资格核验。证据来自公开静态代码及本地模拟测试。真实接取、对话达标、授权和到账仍为 `live_pending`。
+
 ## 2026-12-22 Buddy 账号模型目录、只读对照与 Share 刷新
 
 本节更新此前关于目录展示、全部未审核和新模型兼容清单的说明。已核对 [覆盖表](coverage.md) 和 [模型规则](codebuddy-oauth.md#账号模型发现与调用准入)。本轮没有部署或访问真实订阅账号。

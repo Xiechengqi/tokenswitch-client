@@ -15,6 +15,7 @@ type Choice = { action: Action; target: string; requiresAgreement?: boolean };
 const firstBuddyTerms = "first-buddy-cn-7a20b855";
 const growthCenter = "https://www.workbuddy.cn/profile/growth-center";
 type AdoptionStatus = "unknown" | "taskRequired" | "confirmationRequired" | "agreementRequired" | "eligibilityRequired"
+  | "acceptanceRequired" | "acceptancePending" | "acceptanceRejected"
   | "agreementUnknown" | "instanceMissing" | "canAttempt" | "ready" | "pending" | "rejected" | "adopted";
 type Policy = {
   daily: boolean; accept: string[]; claim: string[]; eventTasks: string[];
@@ -185,7 +186,9 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
               {task.rewardEnergy != null && <span>{tr("energy")} {task.rewardEnergy}</span>}
               {task.rewardBuddy && <span className="inline-flex items-center gap-1"><Cat className="size-3.5" aria-hidden /> Buddy × 1</span>}
             </div>}
+          {adoptionControl()}
           {firstHint()}
+          {firstTaskActions && actions("tasks")}
         </div>
       ) : (
         <div key={task.code} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2 first:pt-0 last:pb-0">
@@ -215,6 +218,7 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
   );
 
   const actionLabel = ({ action, target, requiresAgreement }: Choice) => {
+    if (action === "accept" && target === "first_buddy") return tr("firstAccept");
     if (action === "adopt" && requiresAgreement) return tr("reviewAndClaim");
     if (action === "draw") return tr("drawOnce");
     if (action === "adopt" || action === "collect") return title(action);
@@ -306,6 +310,9 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
       case "adopted": return s.inactiveBuddy ? tr("buddyInactive") : s.at && s.buddy && s.travel ? <>{tr("adopted")} · {tr(s.travel)}</> : tr("adopted");
       case "pending": return tr("adoptionPending");
       case "rejected": return tr("adoptionRejected");
+      case "acceptanceRequired": return tr(view.policy.autoAdopt ? "firstAcceptScheduled" : "firstAcceptRequired");
+      case "acceptancePending": return tr("firstAcceptPending");
+      case "acceptanceRejected": return tr("firstAcceptRejected");
       case "taskRequired": return tr("adoptionTask");
       case "agreementUnknown": return tr("agreementUnknown");
       case "instanceMissing": return tr("instanceMissing");
@@ -318,6 +325,17 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
     }
   };
   const first = s.tasks.find((task) => task.code === "first_buddy");
+  const firstTaskActions = !!first && !!view.agreementVersion && adoption !== "adopted";
+  // Both cards edit the same account policy, including an unsaved change.
+  const adoptionControl = () => adoptionSupported && adoption !== "adopted" && (
+    <div className="space-y-1">
+      <ActivitySwitch label={tr("autoAdopt")} checked={!!policy.autoAdopt}
+        disabled={locked || (adoption === "pending" && !view.policy.autoAdopt)}
+        onChange={(autoAdopt) => change({ autoAdopt, ...(!autoAdopt && legacyConfirmation && { adoptionAgreementConfirmed: false }) })} />
+      <p className="text-muted-foreground">{tr(adoption === "pending" ? "adoptionPendingHint"
+        : adoption === "acceptancePending" ? "firstAcceptPendingHint" : "autoAdoptHint")}</p>
+    </div>
+  );
   const firstHint = () => {
     const knownTerms = view.agreementVersion === firstBuddyTerms;
     const canSign = knownTerms && view.choices.some((c) => c.requiresAgreement);
@@ -325,20 +343,23 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
       && (adoption === "ready" || adoption === "canAttempt" || (adoption === "agreementRequired" && s.agreementChecked));
     const webStatus = s.webTaskState;
     const mismatch = webStatus && webStatus !== first?.state && !["unknown", "unavailable"].includes(webStatus);
-    const needsAccept = first?.state === "not_accepted" && first.taskType === "single";
-    const hint = refreshNeeded ? "firstRefresh"
-      : adoption === "taskRequired" ? (needsAccept ? "firstSingle" : "firstUse")
+    const staleAccept = adoption === "acceptanceRequired" && !view.policy.autoAdopt &&
+      !view.choices.some((c) => c.action === "accept" && c.target === "first_buddy");
+    const hint = refreshNeeded || staleAccept ? "firstRefresh"
+      : adoption === "taskRequired" ? "firstUse"
+      : adoption === "acceptanceRejected" ? "firstAcceptRetry"
       : adoption === "agreementRequired" ? (canSign ? "firstCheck" : "adoptionAgreementHint")
       : adoption === "agreementUnknown" || adoption === "instanceMissing" || s.inactiveBuddy ? "firstVerify"
       : undefined;
     if (!hint && !mismatch) return null;
+    const showWebsite = mismatch || hint === "firstVerify" || hint === "adoptionAgreementHint" || hint === "firstAcceptRetry";
     return (
       <div className="space-y-1 text-muted-foreground">
         {mismatch && <p className="text-amber-800 dark:text-amber-300">
           {t("buddyOps.firstMismatch", { status: tr(webStatus) })}
         </p>}
         {hint && <p>{tr(hint)}</p>}
-        {!refreshNeeded && (!canSign || mismatch) && <a className="inline-block text-primary underline underline-offset-2"
+        {showWebsite && <a className="inline-block text-primary underline underline-offset-2"
           href={growthCenter} target="_blank" rel="noopener noreferrer">{tr("officialGrowth")}</a>}
       </div>
     );
@@ -374,18 +395,16 @@ function AccountActivities({ account }: { account: ManagedAuthAccount }) {
         summary={!hasTasks ? unknown : <>
           {t("buddyOps.taskCount", { amount: s.tasks.length })} · {tr("energy")} {s.energy ?? "—"}
         </>}>
+        {!first && view.agreementVersion && adoptionControl()}
         {s.tasks.length ? tasks(s.tasks) : <p className="text-muted-foreground">{tr("syncHint")}</p>}
-        {actions("tasks")}
+        {!firstTaskActions && actions("tasks")}
       </ActivityCard>
 
       <ActivityCard {...card("travel")} title={tr("travel")} icon={Cat} iconClass="bg-amber-500/10 text-amber-700 dark:text-amber-400"
         summary={tripSummary()}>
         {adoptionSupported && adoption !== "adopted" && (
           <div className="space-y-1 border-b border-border pb-3">
-            <ActivitySwitch label={tr("autoAdopt")} checked={!!policy.autoAdopt}
-              disabled={locked || (adoption === "pending" && !view.policy.autoAdopt)}
-              onChange={(autoAdopt) => change({ autoAdopt, ...(!autoAdopt && legacyConfirmation && { adoptionAgreementConfirmed: false }) })} />
-            <p className="text-muted-foreground">{tr(adoption === "pending" ? "adoptionPendingHint" : "autoAdoptHint")}</p>
+            {adoptionControl()}
             {firstHint()}
             {legacyConfirmation && adoption !== "pending" && (adoption === "confirmationRequired" || view.policy.adoptionAgreementConfirmed) && (
               <div className="mt-2 space-y-1 rounded-md bg-muted/60 p-2.5">

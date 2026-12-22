@@ -1235,6 +1235,11 @@ assert(intl.defaultEnabled === false && intl.site === "intl" && intl.origin === 
   intl.submit === "/v2/billing/meter/daily-checkin" && intl.requiresExplicitUnchecked === true &&
   intl.automaticRequires === "verified_site_timezone_and_explicit_policy", "WorkBuddy Intl site policy changed");
 const streak = activities.streakDefaults;
+const firstAcceptance = activities.actions[0].taskAcceptance;
+assert(firstAcceptance?.type === "single" && firstAcceptance.state === "not_accepted" &&
+  firstAcceptance.action === "accept" && firstAcceptance.readbackRequired === true &&
+  firstAcceptance.post === "https://copilot.tencent.com/v2/activity/growth/tasks/accept" &&
+  firstAcceptance.genericClaim === false, "WorkBuddy first task acceptance boundary changed");
 assert(streak?.daily === true && streak.makeup === true && streak.tiers.join(",") === "7d,14d,28d" &&
   streak.preserveExplicitPolicy === true && streak.pauseOnRestore === true, "WorkBuddy streak defaults changed");
 assert(activities.site === "cn" && activities.timezone === "Asia/Shanghai" &&

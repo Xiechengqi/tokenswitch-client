@@ -68,6 +68,8 @@
         "defaultEnabled": false,
         "status": "adoptionStatus",
         "priorOfficialConsentRequired": true,
+        "controls": ["tasks", "travel"],
+        "singleTaskAcceptance": "manual_or_autoAdopt",
         "taskState": "completed",
         "missingConsentStatus": "block",
         "personalConfirmation": "first-buddy-cn-7a20b855",

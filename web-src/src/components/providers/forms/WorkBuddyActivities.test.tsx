@@ -98,6 +98,78 @@ const agreementView = {
   policy: { ...adoptionFixture.policy, autoAdopt: true, adoptionAgreementConfirmed: false },
 };
 
+const acceptFirst = { action: "accept", target: "first_buddy" };
+const singleView = {
+  ...adoptionFixture, agreementVersion, adoptionStatus: "acceptanceRequired", choices: [acceptFirst],
+  snapshot: { ...adoptionFixture.snapshot,
+    tasks: [{ ...adoptionFixture.snapshot.tasks[0], taskType: "single", state: "not_accepted",
+      current: 0, target: 1, credit: 300, rewardEnergy: 8, rewardBuddy: true }] },
+};
+
+it("lets a single first task enable automatic acceptance and claiming from Growth without a website detour", async () => {
+  await mount(singleView);
+  await click(card("tasks"));
+  expect(container.textContent).toContain(tr("firstAcceptRequired"));
+  expect(container.textContent).toContain(tr("autoAdopt"));
+  expect(container.textContent).toContain("300 credits");
+  expect(container.querySelector("a")).toBeNull();
+  expect(button(tr("firstAccept"))?.disabled).toBe(false);
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  await click(adoptionSwitch());
+  expect(button(tr("firstAccept"))?.disabled).toBe(true);
+  await click(card("travel"));
+  expect(Array.from(container.querySelectorAll('[role="switch"]')).slice(0, 2)
+    .map(el => el.getAttribute("aria-checked"))).toEqual(["true", "true"]);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  const policy = { ...singleView.policy, autoAdopt: true };
+  invoke.mockResolvedValue({ ...singleView, revision: 4, policy });
+  await click(button(tr("save"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_set_activity_policy", { ...scope, revision: 3, policy });
+  expect(container.textContent).toContain(tr("firstAcceptScheduled"));
+  for (const [status, label] of [["acceptancePending", "firstAcceptPending"], ["acceptanceRejected", "firstAcceptRejected"]]) {
+    await act(async () => { client.setQueryData(["workbuddy-activities", scope],
+      { ...singleView, revision: 4, policy, choices: [], adoptionStatus: status }); });
+    await settle();
+    expect(container.textContent).toContain(tr(label));
+    expect(button(tr("firstAccept"))).toBeUndefined();
+    expect(button(tr("reviewAndClaim"))).toBeUndefined();
+  }
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("only submits the offered first-task acceptance after manual confirmation", async () => {
+  await mount(singleView);
+  await click(card("tasks"));
+  await click(button(tr("firstAccept"))!);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+  await click(button(tr("confirm"))!);
+  expect(invoke).toHaveBeenLastCalledWith("auth_run_activity", {
+    ...scope, operationId: expect.any(String), version: 7, revision: 3, choice: acceptFirst,
+  });
+});
+
+it("keeps first Buddy automation reachable after a partial background read with no tasks", async () => {
+  await mount({ ...singleView, choices: [], adoptionStatus: "unknown",
+    snapshot: { ...singleView.snapshot, tasks: [], missing: ["tasks"] } });
+  await click(card("tasks"));
+  expect(adoptionSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(container.textContent).toContain(tr("autoAdopt"));
+  expect(button(tr("firstAccept"))).toBeUndefined();
+});
+
+it("shows the real conversation step after acceptance without sending the user back to accept it", async () => {
+  await mount({ ...singleView, choices: [], adoptionStatus: "taskRequired",
+    policy: { ...singleView.policy, autoAdopt: true },
+    snapshot: { ...singleView.snapshot, tasks: [{ ...singleView.snapshot.tasks[0], state: "accepted" }] } });
+  await click(card("tasks"));
+  expect(container.textContent).toContain(tr("firstUse"));
+  expect(container.querySelector("a")).toBeNull();
+  expect(button(tr("firstAccept"))).toBeUndefined();
+  expect(button(tr("adoptNow"))).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
 it("shows actual beginner progress, rewards and a read-only website discrepancy instead of ordinary acceptance", async () => {
   await mount({ ...agreementView, adoptionStatus: "taskRequired", choices: [],
     snapshot: { ...agreementView.snapshot, webTaskState: "completed",

@@ -176,6 +176,14 @@
         "manualOnly": false,
         "automaticPolicy": "autoAdopt",
         "task": "first_buddy",
+        "taskAcceptance": {
+          "type": "single",
+          "state": "not_accepted",
+          "action": "accept",
+          "post": "https://copilot.tencent.com/v2/activity/growth/tasks/accept",
+          "readbackRequired": true,
+          "genericClaim": false
+        },
         "allowedTaskStates": ["completed"],
         "missingConsentStatus": "block",
         "agreementPath": "/activity/growth/buddy/agreement",

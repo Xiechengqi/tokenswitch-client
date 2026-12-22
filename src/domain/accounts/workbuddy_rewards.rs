@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 // Identifies the first-reward terms shown in the confirmation UI. A policy
 // update or a choice echoed without the separate confirmation cannot sign.
 pub(crate) const FIRST_BUDDY_TERMS: &str = "first-buddy-cn-7a20b855";
+pub(crate) const FIRST_BUDDY_TASK: &str = "first_buddy";
 pub(crate) const STREAK_TIERS: [&str; 3] = ["7d", "14d", "28d"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +255,9 @@ pub(crate) struct Activities {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum AdoptionStatus {
     Unknown,
+    AcceptanceRequired,
+    AcceptancePending,
+    AcceptanceRejected,
     TaskRequired,
     AgreementUnknown,
     InstanceMissing,
@@ -288,7 +292,7 @@ impl Snapshot {
     }
 
     pub fn first_task(&self) -> Option<&Task> {
-        self.tasks.iter().find(|t| t.code == "first_buddy")
+        self.tasks.iter().find(|t| t.code == FIRST_BUDDY_TASK)
     }
 
     fn adoption_status(&self) -> AdoptionStatus {
@@ -301,16 +305,25 @@ impl Snapshot {
         let Some(task) = self.first_task() else {
             return Unknown;
         };
+        // The single variant needs an explicit acceptance before real use
+        // can count. Auto and beginner tasks never take this write path.
+        let can_apply = self.can_adopt != Some(false)
+            && self.available(task)
+            && task.reward_buddy != Some(false);
         match task.state.as_str() {
+            "not_accepted" if task.task_type == "single" => {
+                return if can_apply {
+                    AcceptanceRequired
+                } else {
+                    EligibilityRequired
+                };
+            }
             "not_accepted" | "accepted" | "in_progress" => return TaskRequired,
             "claimed" => return InstanceMissing,
             "completed" => {}
             _ => return Unknown,
         }
-        if self.can_adopt == Some(false)
-            || !self.available(task)
-            || task.reward_buddy == Some(false)
-        {
+        if !can_apply {
             return EligibilityRequired;
         }
         match self.agreement_accepted {
@@ -336,10 +349,12 @@ impl Snapshot {
                     && adoption == AdoptionStatus::AgreementRequired,
             })
         };
-        if matches!(adoption, AdoptionStatus::Ready | AdoptionStatus::CanAttempt)
+        if adoption == AdoptionStatus::AcceptanceRequired {
+            add(Accept, FIRST_BUDDY_TASK);
+        } else if matches!(adoption, AdoptionStatus::Ready | AdoptionStatus::CanAttempt)
             || (adoption == AdoptionStatus::AgreementRequired && self.agreement_checked)
         {
-            add(Adopt, "first_buddy");
+            add(Adopt, FIRST_BUDDY_TASK);
         }
         let waiting_for_buddy =
             self.buddy != Some(true) && self.tasks.iter().any(|p| p.code == "first_buddy");
@@ -446,7 +461,8 @@ impl Activities {
         if self.adopted() {
             return AdoptionStatus::Adopted;
         }
-        if self.snapshot.adoption_status() == AdoptionStatus::InstanceMissing {
+        let status = self.snapshot.adoption_status();
+        if status == AdoptionStatus::InstanceMissing {
             return AdoptionStatus::InstanceMissing;
         }
         if let Some(op) = self
@@ -465,7 +481,27 @@ impl Activities {
                 return AdoptionStatus::Rejected;
             }
         }
-        self.snapshot.adoption_status()
+        // The first task is once per principal. Its instance ID can appear
+        // only after acceptance, so a changed ID must not authorize a replay.
+        if let Some(op) = self
+            .history
+            .iter()
+            .rev()
+            .find(|op| op.action == Action::Accept && op.target == FIRST_BUDDY_TASK)
+        {
+            if op.outcome == Outcome::Pending {
+                return AdoptionStatus::AcceptancePending;
+            }
+            if status == AdoptionStatus::AcceptanceRequired {
+                if op.outcome != Outcome::Rejected {
+                    return AdoptionStatus::AcceptancePending;
+                }
+                if local_day(op.at) == local_day(now) {
+                    return AdoptionStatus::AcceptanceRejected;
+                }
+            }
+        }
+        status
     }
 
     fn spent(&self, action: Action) -> u32 {
@@ -492,6 +528,9 @@ impl Activities {
             .filter(|c| {
                 if c.action == Action::Adopt && self.adopted() {
                     return false;
+                }
+                if c.action == Action::Accept && c.target == FIRST_BUDDY_TASK {
+                    return self.adoption_status(now) == AdoptionStatus::AcceptanceRequired;
                 }
                 let scope = s.scope(c);
                 !self.history.iter().any(|op| {
@@ -540,6 +579,7 @@ impl Activities {
         let s = &self.snapshot;
         self.choices(now).into_iter().find(|c| match c.action {
             Action::Adopt => p.auto_adopt && !c.requires_agreement,
+            Action::Accept if c.target == FIRST_BUDDY_TASK => p.auto_adopt,
             Action::Accept => p.accept.contains(&c.target),
             Action::Claim => p.claim.contains(&c.target),
             Action::Depart => {
@@ -640,6 +680,15 @@ impl Activities {
                 continue;
             }
             let matched = match op.action {
+                Action::Accept if op.target == FIRST_BUDDY_TASK => {
+                    s.buddy == Some(true)
+                        || s.first_task().is_some_and(|t| {
+                            matches!(
+                                t.state.as_str(),
+                                "accepted" | "in_progress" | "completed" | "claimed"
+                            )
+                        })
+                }
                 Action::Accept | Action::Claim | Action::EventClaim => {
                     let event = op.action == Action::EventClaim;
                     let list = if event { &s.event_tasks } else { &s.tasks };

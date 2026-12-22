@@ -51,6 +51,7 @@ if (activities?.scope !== "workbuddy_oauth_cn_personal" || activities.requiresAc
     activities.adminOnly !== true || activities.readMode !== "cache_only" || activities.routerActions !== false ||
     activities.unknownRecovery !== "status_only" || adoption?.policy !== "autoAdopt" ||
     adoption.defaultEnabled !== false || adoption.status !== "adoptionStatus" ||
+    adoption.controls?.join(",") !== "tasks,travel" || adoption.singleTaskAcceptance !== "manual_or_autoAdopt" ||
     adoption.taskState !== "completed" || adoption.missingConsentStatus !== "block" ||
     adoption.personalConfirmation !== "first-buddy-cn-7a20b855" || adoption.manualConsentOnly !== true ||
     adoption.confirmationDefault !== false || adoption.missingEligibility !== "canAttempt" ||

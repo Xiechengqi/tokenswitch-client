@@ -301,18 +301,18 @@ impl ServerStateInner {
             _ => ReadSet::default(),
         };
         if let ActivityCommand::Perform { choice, .. } = &command {
-            read.include(choice.action);
+            read.include(choice.action, &choice.target);
         }
         for o in before
             .history
             .iter()
             .filter(|o| o.outcome == Outcome::Pending)
         {
-            read.include(o.action);
+            read.include(o.action, &o.target);
         }
         if before.refresh_due {
             if let Some(o) = before.history.last() {
-                read.include(o.action);
+                read.include(o.action, &o.target);
             }
         }
         let mut attempt = 0;
@@ -395,6 +395,16 @@ impl ServerStateInner {
                     ActivityCommand::Tick if bound => r
                         .automatic(now)
                         .map(|c| (c, uuid::Uuid::new_v4().to_string())),
+                    // A manual sync only observes. Don't postpone an enabled,
+                    // actionable first task for another 30-minute interval.
+                    ActivityCommand::Refresh(_) if bound && r.policy.auto_adopt => {
+                        if r.automatic(now)
+                            .is_some_and(|c| c.target == FIRST_BUDDY_TASK)
+                        {
+                            r.next_at = now;
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 let reservation = if let Some((choice, id)) = op {
@@ -495,8 +505,11 @@ impl ServerStateInner {
                     .find(|v| v.id == op.id)
                     .ok_or(CheckinControlError::Conflict)?;
                 match result {
-                    // Even a successful POST is not proof that the account has a
-                    // buddy. Keep the reservation until a read confirms it.
+                    // Both first-task transitions require authoritative readback.
+                    // Accepting the task never grants the advertised reward.
+                    Ok(_) if op.action == Action::Accept && op.target == FIRST_BUDDY_TASK => {
+                        entry.reason = "pending".into();
+                    }
                     Ok(award) if op.action == Action::Adopt => {
                         entry.reason = "pending".into();
                         entry.award = Some(award);

@@ -175,9 +175,10 @@ pub(crate) struct ReadSet {
     pub event: bool,
 }
 impl ReadSet {
-    pub fn include(&mut self, a: Action) {
+    pub fn include(&mut self, a: Action, target: &str) {
         match a {
             Action::Adopt => self.adoption = true,
+            Action::Accept if target == FIRST_BUDDY_TASK => self.adoption = true,
             Action::Accept | Action::Claim => self.tasks = true,
             Action::Collect | Action::Depart => self.travel = true,
             Action::Redeem | Action::Makeup => self.streak = true,
@@ -466,6 +467,7 @@ impl<'a> Client<'a> {
                 (BUDDY_FIRST_PATH.into(), json!({}))
             }
             Adopt => return Err(fail("invalid_target")),
+            Claim if t == FIRST_BUDDY_TASK => return Err(fail("invalid_target")),
             Accept => (
                 "/v2/activity/growth/tasks/accept".into(),
                 json!({"task_codes":[t]}),
@@ -536,13 +538,18 @@ fn parse_receipt(op: &Operation, v: &Value) -> Result<Award, Failure> {
         let items = v["results"]
             .as_array()
             .ok_or_else(|| fail("missing_result"))?;
-        if items.len() != 1
-            || items[0]["task_code"] != t.as_str()
-            || !matches!(
-                items[0]["status"].as_str(),
-                Some("accepted" | "already_accepted")
-            )
-        {
+        if items.len() != 1 || items[0]["task_code"] != t.as_str() {
+            return Err(fail("missing_result"));
+        }
+        let status = items[0]["status"].as_str();
+        if t == FIRST_BUDDY_TASK && status == Some("error") {
+            return Err(Failure {
+                reason: "rejected",
+                uncertain: false,
+                delay: 0,
+            });
+        }
+        if !matches!(status, Some("accepted" | "already_accepted")) {
             return Err(fail("missing_result"));
         }
     }
@@ -1174,6 +1181,101 @@ mod tests {
             Some(&json!({"has_buddy":false,"can_adopt":true}))
         ));
         assert!(s.choices().is_empty());
+    }
+
+    #[test]
+    fn first_buddy_acceptance_is_single_only_and_never_bypasses_eligibility() {
+        let now = 1_800_000_000_000;
+        let task = json!({
+            "task_code":"first_buddy", "task_type":"single", "accept_status":"not_accepted",
+            "reward_buddy":true, "reward_credit":300
+        });
+        let mut a = Activities::default();
+        let mut snapshot = Snapshot {
+            at: now,
+            buddy: Some(false),
+            ..Default::default()
+        };
+        assert!(project(&mut snapshot, "tasks", &json!({"tasks":[task]})));
+        a.observe(snapshot.clone());
+        assert_eq!(a.adoption_status(now), AdoptionStatus::AcceptanceRequired);
+        assert!(a.automatic(now).is_none());
+        a.policy.auto_adopt = true;
+        let accept = a.automatic(now).unwrap();
+        assert_eq!(accept.action, Action::Accept);
+        assert!(!accept.requires_agreement);
+        assert!(a.automatic(now + 300_001).is_none());
+        for change in [
+            json!({"task_type":"auto"}),
+            json!({"task_type":"beginner"}),
+            json!({"task_type":"unreviewed"}),
+            json!({"task_type":null}),
+            json!({"locked":true}),
+            json!({"has_reward":false}),
+            json!({"reward_buddy":false}),
+            json!({"requires_payment":true}),
+            json!({"requires_captcha":true}),
+            json!({"requires_consent":true}),
+            json!({"prerequisites":["chat_5"]}),
+            json!({"prerequisite_met":false}),
+            json!({"accept_status":"accepted"}),
+            json!({"accept_status":"in_progress"}),
+            json!({"accept_status":"claimed"}),
+            json!({"accept_status":"unknown"}),
+        ] {
+            let mut changed = task.clone();
+            changed
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let mut s = snapshot.clone();
+            assert!(project(&mut s, "tasks", &json!({"tasks":[changed]})));
+            assert!(s.choices().is_empty(), "{changed}");
+        }
+        for buddy in [
+            json!({}),
+            json!({"buddy":{"id":1}}),
+            json!({"buddy":null,"can_adopt":false}),
+            json!({"buddy":null,"fee":1}),
+            json!({"buddy":null,"requires_captcha":true}),
+        ] {
+            let mut s = snapshot.clone();
+            project(&mut s, "buddy", &buddy);
+            assert!(s.choices().is_empty(), "{buddy}");
+        }
+        let op = a.reserve(accept, "op".into(), true, now).unwrap();
+        for status in ["accepted", "already_accepted"] {
+            assert!(parse_receipt(
+                &op,
+                &json!({"results":[{"task_code":"first_buddy","status":status}]})
+            )
+            .is_ok());
+        }
+        assert!(
+            parse_receipt(
+                &op,
+                &json!({"results":[{"task_code":"other","status":"error"}]})
+            )
+            .unwrap_err()
+            .uncertain
+        );
+        assert!(
+            !parse_receipt(
+                &op,
+                &json!({"results":[{"task_code":"first_buddy","status":"error"}]})
+            )
+            .unwrap_err()
+            .uncertain
+        );
+        a.history[0].outcome = Outcome::Rejected;
+        assert_eq!(a.adoption_status(now), AdoptionStatus::AcceptanceRejected);
+        assert!(a.choices(now).is_empty());
+        let tomorrow = now + 86_400_000;
+        snapshot.at = tomorrow;
+        a.observe(snapshot.clone());
+        assert_eq!(a.automatic(tomorrow).unwrap().action, Action::Accept);
+        a.adopted = true;
+        assert!(a.choices(tomorrow).is_empty());
     }
 
     #[test]
