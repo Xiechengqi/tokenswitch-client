@@ -14,6 +14,7 @@ import {
   type ProviderModelPolicy,
 } from "@/server/providerRegistry";
 import { APP_LABELS, AppLogo } from "./bundleApps";
+import { DetailPopover } from "./DetailPopover";
 import { BuddyReasoningNotice } from "./BuddyModelSelector";
 import {
   effectiveSurfacePolicy,
@@ -59,6 +60,7 @@ type Props = {
   onExpandApp: (app: CoreProviderApp | null) => void;
   onRevealApp?: (app: CoreProviderApp) => void;
   renderSurface?: (surface: BundleSurfaceEditorDraft) => ReactNode;
+  renderDetails?: (surface: BundleSurfaceEditorDraft) => ReactNode;
   renderStatus?: (app: CoreProviderApp) => ReactNode;
   onProviderToggle?: (surface: BundleSurfaceEditorDraft, enabled: boolean) => void;
   shareApps?: ShareInterfaceState;
@@ -162,7 +164,11 @@ function ModelFields({
             />
           )
         ) : (
-          <BuddyReasoningNotice catalog={catalogs.buddyCatalog} />
+          catalogs.buddyCatalog?.supported && (
+            <DetailPopover label={t("providerBundle.modelDetails")}>
+              <BuddyReasoningNotice catalog={catalogs.buddyCatalog} />
+            </DetailPopover>
+          )
         )}
       </div>
       {policy.modelPolicy === "passthrough" && (
@@ -190,6 +196,7 @@ export function BundleModelPolicyFields({
   onExpandApp,
   onRevealApp,
   renderSurface,
+  renderDetails,
   renderStatus,
   onProviderToggle,
   shareApps,
@@ -273,7 +280,8 @@ export function BundleModelPolicyFields({
     const binding = shareApps?.[app];
     const canCollapse = multi || !!renderSurface;
     const expanded = expandedApp === app || !canCollapse;
-    const hasDetail = !!renderSurface || !followsShared;
+    const fields = renderSurface?.(surface);
+    const hasDetail = !!fields || !followsShared;
     const summary = [
       allowed.length === 1 && t("providerBundle.modelProfileFixed"),
       policySummary(effective, t),
@@ -307,8 +315,9 @@ export function BundleModelPolicyFields({
               {name}
             </button>
           ) : (
-            <span className="inline-flex items-center gap-2 py-2 text-sm font-medium">{name}</span>
+            <span id={"bundle-app-" + app} tabIndex={-1} className="inline-flex items-center gap-2 py-2 text-sm font-medium">{name}</span>
           )}
+          {renderDetails?.(surface)}
           {followsShared ? (
             <button
               type="button"
@@ -367,7 +376,7 @@ export function BundleModelPolicyFields({
                   onChange={(patch) => updateSurface(app, patch)}
                 />
               ))}
-            {renderSurface?.(surface)}
+            {fields}
           </div>
         )}
       </div>

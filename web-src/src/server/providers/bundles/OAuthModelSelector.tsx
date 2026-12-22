@@ -77,10 +77,9 @@ export function OAuthUpstreamModelInput({ catalog, ...input }: ModelInputProps &
   const builtInVersion = suggestions.length && suggestionCatalog
     ? `Claude Code ${suggestionCatalog.claudeCodeVersion} · ${new Date(suggestionCatalog.fetchedAtMs).toLocaleDateString()}`
     : null;
-  return <EditableModelInput {...input} ready={control.ready} isFetching={control.isFetching} refresh={control.refresh}
-    labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
-    options={options}>
-    {!input.disabled && <div role="status" className="text-xs text-muted-foreground">
+  const healthy = control.ready && !control.isFetching && !control.error && data?.status === "ready" && rows.length > 0;
+  const status = !input.disabled && (
+    <div role="status" className="text-xs text-muted-foreground">
       {!control.ready ? t("buddyModels.selectAccount") : control.isFetching ? t("buddyModels.loading")
         : control.error ? t("oauthModelMenu.unavailable") : data ? <>
           {t(data.status === "ready" && !rows.length ? "oauthModelMenu.noCandidate" : `oauthModelMenu.${data.status}`)}
@@ -89,7 +88,12 @@ export function OAuthUpstreamModelInput({ catalog, ...input }: ModelInputProps &
             ? <> · {builtInVersion}</>
             : <span className="block">{t("oauthModelMenu.builtin")} · {builtInVersion}</span>)}
         </> : null}
-      {missing ? <span className="block">{t("oauthModelMenu.keepCurrent")}</span> : null}
-    </div>}
+    </div>
+  );
+  return <EditableModelInput {...input} ready={control.ready} isFetching={control.isFetching} refresh={control.refresh}
+    labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
+    details={healthy && status} options={options}>
+    {!healthy && status}
+    {!input.disabled && missing && <p role="status" className="text-xs text-amber-700">{t("oauthModelMenu.keepCurrent")}</p>}
   </EditableModelInput>;
 }

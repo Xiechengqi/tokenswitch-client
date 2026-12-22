@@ -66,8 +66,9 @@ export function DevinModelInput({ catalog, ...input }: ModelInputProps & {
     : data?.fetchedAtMs != null ? t("devinOauth.models.updated", { time: new Date(data.fetchedAtMs).toLocaleTimeString() })
     : undefined;
 
+  const healthy = catalog.ready && !catalog.isFetching && !catalog.error && !data?.stale && models.length > 0;
   return (
-    <EditableModelInput {...input} ready={catalog.ready} isFetching={catalog.isFetching} refresh={catalog.refresh}
+    <EditableModelInput details={healthy ? status : undefined} {...input} ready={catalog.ready} isFetching={catalog.isFetching} refresh={catalog.refresh}
       labels={{
         choose: t("devinOauth.models.choose"), search: t("devinOauth.models.search"),
         refresh: t("devinOauth.models.refresh"), noMatch: t("devinOauth.models.noMatch"),
@@ -76,7 +77,7 @@ export function DevinModelInput({ catalog, ...input }: ModelInputProps & {
         id,
         name: effort ? `${displayName} · ${effort}` : displayName,
       }))}>
-      {status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
+      {!healthy && status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
     </EditableModelInput>
   );
 }

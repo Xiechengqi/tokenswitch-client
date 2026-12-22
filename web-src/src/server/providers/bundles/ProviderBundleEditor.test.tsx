@@ -430,6 +430,38 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("keeps the saved runtime out of the editable fields and copies it without changing the draft", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    setRuntime(bundle.surfaces.codex!, bundle.id);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-surfaces");
+      const info = view.container.querySelector<HTMLButtonElement>(
+        `button[aria-label="Codex API · ${i18n.t("providerBundle.savedRuntime")}"]`,
+      )!;
+      expect(info.getAttribute("aria-expanded")).toBe("false");
+      expect(view.container.querySelector("#bundle-app-codex")?.tagName).toBe("BUTTON");
+      await act(async () => info.click());
+      const panel = document.querySelector<HTMLElement>("[data-policy-detail]")!;
+      expect(panel.textContent).toContain("http.openai_responses");
+      expect(panel.textContent).not.toContain("AWS Region");
+      await act(async () => panel.querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+      const json = JSON.stringify(bundle.surfaces.codex!.runtime, null, 2);
+      expect(panel.querySelector("pre")?.textContent).toBe(json);
+      await act(async () => panel.querySelector<HTMLButtonElement>('button[title]')!.click());
+      expect(writeText).toHaveBeenCalledWith(json);
+      expect(saveButton().disabled).toBe(true);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      await view.close();
+    }
+  });
+
   it("treats catalog search and empty filter modes as transient, then pastes exact IDs atomically", async () => {
     const view = editorFixture(),
       bundle = fixture();
@@ -1059,6 +1091,10 @@ describe("Provider Bundle editor save stages", () => {
         </QueryClientProvider>));
         await openPanel(container, "#bundle-card-connection");
         expect(container.textContent).toContain("旧账号昵称");
+        await openPanel(container, "#bundle-card-surfaces");
+        expect(container.querySelector("#bundle-app-claude")?.hasAttribute("aria-expanded")).toBe(false);
+        expect(container.querySelector("#surface-claude-enabled")).not.toBeNull();
+        expect(container.querySelector("#bundle-app-codex")?.hasAttribute("aria-expanded")).toBe(false);
         expect(container.textContent!.includes("CodeBuddy个人体验版")).toBe(product === "codebuddy_oauth");
         await openPanel(container, "#bundle-card-diagnostics");
         const model = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;

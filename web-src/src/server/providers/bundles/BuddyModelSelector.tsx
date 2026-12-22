@@ -141,7 +141,26 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
   ];
   const missing = catalog.data && !catalog.error && !catalog.data.stale && selected
     && selected !== "auto" && !models.some((model) => model.id === selected);
-  return <EditableModelInput {...input} ready={catalog.ready} isFetching={catalog.isFetching} refresh={catalog.refresh}
+  const model = models.find((item) => item.id === selected);
+  const blocked = model && !isSelectableBuddyModel(model);
+  const details = <>
+    <BuddyPrice price={catalog.data?.stale || catalog.error ? undefined : catalog.data?.pricing?.[selected]} />
+    {selected === "auto" ? <p>{t("buddyModels.reasoningAuto")}</p>
+      : model && !blocked && <BuddyReasoningDefault model={model} stale={catalog.data?.stale} />}
+    <BuddyReasoningNotice catalog={catalog} />
+    <p>{t("buddyModels.autoHint")}</p>
+    {catalog.data && !catalog.error && <div className="border-t pt-2">
+      {!catalog.data.stale && t("buddyModels.updated", { time: new Date(catalog.data.fetchedAtMs).toLocaleString() })}
+      {catalog.changes && <p>{t("buddyModels.changes", {
+        added: catalog.changes.added, removed: catalog.changes.removed, changed: catalog.changes.changed,
+      })}</p>}
+      {excluded && Object.values(excluded).some((n) => n > 0) && <p>
+        {t("buddyModels.excluded", { disabled: excluded.upstream_disabled,
+          identity: excluded.not_enabled_for_generation_identity, unreviewed: excluded.not_reviewed_by_server })}
+      </p>}
+    </div>}
+  </>;
+  return <EditableModelInput {...input} details={details} ready={catalog.ready} isFetching={catalog.isFetching} refresh={catalog.refresh}
     labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
     options={options.map((model) => ({
       id: model.id, name: model.displayName || model.id,
@@ -155,26 +174,15 @@ export function BuddyUpstreamModelInput({ catalog, ...input }: ModelInputProps &
         <BuddyReasoningDefault model={model} stale={catalog.data?.stale} />
       </> : null,
     }))}>
-    <p className="text-xs text-muted-foreground">{t("buddyModels.autoHint")}</p>
-    <BuddyReasoningNotice catalog={catalog} />
-    <BuddyPrice price={catalog.data?.stale ? undefined : catalog.data?.pricing?.[selected]} />
-    {selected === "auto" ? <p className="text-xs text-muted-foreground">{t("buddyModels.reasoningAuto")}</p>
-      : <BuddyReasoningDefault model={models.find((model) => model.id === selected)} stale={catalog.data?.stale} />}
-    <div role="status" className="text-xs text-muted-foreground">
+    {blocked && <BuddyReasoningDefault model={model} />}
+    <div role="status" className="text-xs text-muted-foreground empty:hidden">
       {!catalog.ready ? t("buddyModels.selectAccount") : catalog.isFetching ? t("buddyModels.loading")
         : requiresProviderReauthorization(catalog.error) ? t("buddyAuth.required")
         : catalog.error ? t("buddyModels.failed", { message: catalog.error.message })
         : catalog.data ? <>
-          {t(catalog.data.stale ? "buddyModels.stale" : "buddyModels.updated", {
+          {catalog.data.stale && t("buddyModels.stale", {
             time: new Date(catalog.data.fetchedAtMs).toLocaleString(),
           })}
-          {catalog.changes && <span className="block">{t("buddyModels.changes", {
-            added: catalog.changes.added, removed: catalog.changes.removed, changed: catalog.changes.changed,
-          })}</span>}
-          {excluded && Object.values(excluded).some((n) => n > 0) && <span className="block">
-            {t("buddyModels.excluded", { disabled: excluded.upstream_disabled,
-              identity: excluded.not_enabled_for_generation_identity, unreviewed: excluded.not_reviewed_by_server })}
-          </span>}
           {!canAutoSelect ? <span className="block text-amber-700">{t(models.length ? "buddyModels.noEligible" : "buddyModels.empty")}</span> : null}
         </> : null}
     </div>

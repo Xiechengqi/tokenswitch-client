@@ -54,7 +54,31 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
   const selectedEfforts = !catalog.data?.stale && !catalog.error
     ? selected?.effectiveCapabilities?.reasoningEfforts ?? [] : [];
   const reason = (key: NonNullable<typeof selected>["unavailableReason"]) => key ? t(`zenModels.reason.${key}`) : "";
-  return <EditableModelInput {...input} ready isFetching={catalog.isFetching} refresh={catalog.refresh}
+  const details = <>
+    <p className="text-xs text-muted-foreground">{t("zenModels.hint")}</p>
+    {catalog.data && !catalog.data.stale && !catalog.error && <p>
+      {t("zenModels.updated", { time: new Date(catalog.data.fetchedAtMs).toLocaleString() })}
+    </p>}
+    {selected?.selectable ? <div className="space-y-1 text-xs text-muted-foreground">
+      {selected.protocol ? <p>{t("zenModels.protocol", { protocol: selected.protocol })}</p> : null}
+      {images && selected.capabilities?.inputModalities.includes("image")
+        ? <p>{t("zenModels.images")}</p> : null}
+      {observations ? <div>
+        <p>{t("zenModels.observations")} · {observations.version}</p>
+        <p>{t("zenModels.observationScope")}</p>
+        {current.length === 0 ? <p>{t("zenModels.unverified")}</p> : null}
+        {current.map((entry) => <p key={[entry.operation, entry.source].join("-")}>
+          {t(`zenModels.${entry.operation}`)} · {t(`zenModels.${entry.source}`)} · {new Date(entry.atMs).toLocaleString()}
+          {entry.firstTokenMs != null ? ` · ${t("zenModels.firstToken", { ms: entry.firstTokenMs })}` : null}
+        </p>)}
+      </div> : null}
+      {selected.maxOutputTokens ? <p>{t("zenModels.output", { count: selected.maxOutputTokens })}</p> : null}
+      {selectedEfforts.length > 0 ? <p>{t("zenModels.efforts", { values: selectedEfforts.join(", ") })}</p> : null}
+      {!catalog.data?.stale && !catalog.error && selected.effectiveCapabilities?.structuredOutput
+        ? <p>{t("zenModels.structured")}</p> : null}
+    </div> : null}
+  </>;
+  return <EditableModelInput {...input} details={details} ready isFetching={catalog.isFetching} refresh={catalog.refresh}
     labels={{ choose: t("zenModels.choose"), search: t("zenModels.search"), refresh: t("zenModels.refresh"), noMatch: t("zenModels.noMatch") }}
     controls={<label className="flex cursor-pointer items-center gap-2 text-xs">
       <input type="checkbox" checked={showAll} onChange={(event) => setShowAll(event.target.checked)} />{t("zenModels.showAll")}
@@ -69,18 +93,15 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
         {m.pricingSource === "legacy_id" ? <span className="block">{t("zenModels.legacy")}</span> : null}
       </span>,
     }))}>
-    <p className="text-xs text-muted-foreground">{t("zenModels.hint")}</p>
-    <div role="status" className="text-xs text-muted-foreground">
+    <div role="status" className="text-xs text-muted-foreground empty:hidden">
       {catalog.isFetching ? t("zenModels.loading") : catalog.error ? t("zenModels.failed") : null}
-      {catalog.data ? <span className="block">{t(catalog.data.stale || catalog.error ? "zenModels.stale" : "zenModels.updated", {
+      {catalog.data && (catalog.data.stale || catalog.error) ? <span className="block">{t("zenModels.stale", {
         time: new Date(catalog.data.fetchedAtMs).toLocaleString(),
       })}</span> : null}
       {catalog.data && !catalog.isFetching && !models.some((m) => m.selectable) ? <span className="block">{t("zenModels.empty")}</span> : null}
     </div>
-    {selected?.selectable ? <div className="space-y-1 text-xs text-muted-foreground">
-      {selected.protocol ? <p>{t("zenModels.protocol", { protocol: selected.protocol })}</p> : null}
-      {selected.capabilities?.inputModalities.includes("image")
-        ? <p>{t(images ? "zenModels.images" : "zenModels.imagesPending")}</p> : null}
+    {selected?.selectable ? <div className="space-y-1 text-xs text-muted-foreground empty:hidden">
+      {!images && selected.capabilities?.inputModalities.includes("image") && <p>{t("zenModels.imagesPending")}</p>}
       {observations?.cooldowns.filter((entry) => entry.untilMs > now).map((entry) =>
         <p key={entry.scope} className="text-amber-700">{t(`zenModels.${entry.scope}`, {
           time: new Date(entry.untilMs).toLocaleString(),
@@ -89,19 +110,6 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
           : entry.cause === "upstream_access_rejected" ? "zenModels.cooldownAccess"
           : "zenModels.cooldownUnknown")}</p>
       )}
-      {observations ? <div>
-        <p>{t("zenModels.observations")} · {observations.version}</p>
-        <p>{t("zenModels.observationScope")}</p>
-        {current.length === 0 ? <p>{t("zenModels.unverified")}</p> : null}
-        {current.map((entry) => <p key={[entry.operation, entry.source].join("-")}>
-          {t(`zenModels.${entry.operation}`)} · {t(`zenModels.${entry.source}`)} · {new Date(entry.atMs).toLocaleString()}
-          {entry.firstTokenMs != null ? ` · ${t("zenModels.firstToken", { ms: entry.firstTokenMs })}` : null}
-        </p>)}
-      </div> : null}
-      {selected.maxOutputTokens ? <p>{t("zenModels.output", { count: selected.maxOutputTokens })}</p> : null}
-      {selectedEfforts.length > 0 ? <p>{t("zenModels.efforts", { values: selectedEfforts.join(", ") })}</p> : null}
-      {!catalog.data?.stale && !catalog.error && selected.effectiveCapabilities?.structuredOutput
-        ? <p>{t("zenModels.structured")}</p> : null}
       {selected.capabilities?.tools === false ? <p>{t("zenModels.noTools")}</p> : null}
     </div> : null}
     {missing ? <p className="text-xs text-amber-700">{t("zenModels.missing")}</p> : null}

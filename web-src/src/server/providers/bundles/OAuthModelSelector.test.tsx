@@ -1,3 +1,4 @@
+import { openModelDetails } from "./modelDetails.test-helper";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -118,7 +119,7 @@ it("ignores a late result after switching the bound account", async () => {
     await settle();
     expect(oldSignal?.aborted).toBe(true);
     expect(container.textContent).not.toContain(i18n.t("oauthModelMenu.auth_failed"));
-    expect(container.textContent).toContain(i18n.t("oauthModelMenu.ready"));
+    expect((await openModelDetails(container)).textContent).toContain(i18n.t("oauthModelMenu.ready"));
   } finally {
     await act(async () => root.unmount());
     client.clear();

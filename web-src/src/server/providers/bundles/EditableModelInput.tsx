@@ -1,4 +1,6 @@
 import { useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import { DetailPopover } from "./DetailPopover";
 import { ChevronDown, LoaderCircle, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,7 +26,7 @@ export interface ModelOption {
 }
 
 /** Discovery is advisory: only typing or an explicit selection changes the draft. */
-export function EditableModelInput({ options, ready, isFetching, refresh, labels, children, controls,
+export function EditableModelInput({ options, ready, isFetching, refresh, labels, children, controls, details,
   value, onValueChange, className, disabled, ...input }: ModelInputProps & {
   options: ModelOption[];
   ready: boolean;
@@ -32,8 +34,10 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
   refresh: () => Promise<unknown>;
   labels: { choose: string; search: string; refresh: string; noMatch: string };
   children?: ReactNode;
+  details?: ReactNode;
   controls?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const needle = search.trim().toLowerCase();
@@ -76,6 +80,10 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
       <Button type="button" variant="ghost" size="sm" disabled={disabled || !ready || isFetching} aria-label={labels.refresh} onClick={() => void refresh()}>
         <RefreshCw className="h-4 w-4" />
       </Button>
+      {details && (open ? <span className="h-8 w-8 shrink-0" /> : <DetailPopover label={t("providerBundle.modelDetails")}>
+        <div className="font-medium">{t("providerBundle.modelDetails")} · {value}</div>
+        {details}
+      </DetailPopover>)}
     </div>
     {children}
   </div>;

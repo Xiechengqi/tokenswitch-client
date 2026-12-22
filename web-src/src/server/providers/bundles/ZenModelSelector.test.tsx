@@ -1,3 +1,4 @@
+import { openModelDetails } from "./modelDetails.test-helper";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -232,8 +233,9 @@ it("shows capability details for an effort-suffixed model without changing the s
   mocks.fetch.mockResolvedValue(data);
   const view = await mount({ initial: "big-pickle(high)" });
   try {
-    expect(view.container.textContent).toContain(i18n.t("zenModels.efforts", { values: "low, high" }));
-    expect(view.container.textContent).toContain(i18n.t("zenModels.structured"));
+    const details = await openModelDetails(view.container);
+    expect(details.textContent).toContain(i18n.t("zenModels.efforts", { values: "low, high" }));
+    expect(details.textContent).toContain(i18n.t("zenModels.structured"));
     expect(view.container.textContent).not.toContain(i18n.t("zenModels.missing"));
     expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("big-pickle(high)");
   } finally { await view.close(); }
@@ -247,8 +249,8 @@ it("hides optional capability menus when a cached catalog is stale", async () =>
   mocks.fetch.mockResolvedValue(data);
   const view = await mount({ initial: "big-pickle" });
   try {
-    expect(view.container.textContent).not.toContain(i18n.t("zenModels.efforts", { values: "low, high" }));
-    expect(view.container.textContent).not.toContain(i18n.t("zenModels.structured"));
+    expect((await openModelDetails(view.container)).textContent).not.toContain(i18n.t("zenModels.efforts", { values: "low, high" }));
+    expect((await openModelDetails(view.container)).textContent).not.toContain(i18n.t("zenModels.structured"));
     expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("big-pickle");
   } finally { await view.close(); }
 });
@@ -272,7 +274,9 @@ it("shows fresh operation evidence and scoped cooldowns without promoting expire
   mocks.fetch.mockResolvedValue(data);
   const view = await mount({ initial: "big-pickle" });
   try {
-    const text = view.container.textContent;
+    expect(view.container.textContent).toContain(i18n.t("zenModels.cooldownGate"));
+    await openModelDetails(view.container);
+    const text = document.body.textContent;
     for (const key of ["observationScope", "cooldownGate", "tool_call", "probe", "traffic"]) {
       expect(text).toContain(i18n.t("zenModels." + key));
     }

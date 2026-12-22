@@ -1,7 +1,10 @@
 import { BundleCredentialField } from "./BundleCredentialField";
 import { PRIMARY_SECRET_SLOT } from "./bundleDraft";
-import type { ProviderBundleView } from "@/lib/api/providers";
+import type { ProviderBundleView, ProviderRuntimePlan } from "@/lib/api/providers";
 import { protocolLabel, authSchemeLabel, fieldErrorClass } from "./bundleFields";
+import { DetailPopover } from "./DetailPopover";
+import { APP_LABELS } from "./bundleApps";
+import { toast } from "sonner";
 import { Fragment } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -67,7 +70,6 @@ export function SurfaceEditor({
   onChange: (surface: BundleSurfaceEditorDraft) => void;
 }) {
   const { t } = useTranslation();
-  const runtimeJson = useProviderPanel(`runtimeJson.${surface.app}`);
   const advanced = useProviderPanel(`advanced.${surface.app}`);
   const moreOptions = useProviderPanel(`moreOptions.${surface.app}`);
   const profile = profileById(surface.profileId);
@@ -404,69 +406,96 @@ export function SurfaceEditor({
           </Collapsible>
         </div>
       ) : null}
+    </div>
+  );
+}
 
-      {surface.runtime ? (
-        <div className="space-y-2 rounded-md border bg-muted/20 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium">
-              {t("providerBundle.effectiveConfig", {
-                defaultValue: "有效运行配置",
-              })}
-            </span>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                aria-pressed={runtimeJson.open}
-                onClick={() => runtimeJson.setOpen(!runtimeJson.open)}
-              >
-                {runtimeJson.open ? t("providerBundle.runtimeTable", { defaultValue: "摘要" }) : "JSON"}
-              </Button>
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                className="h-7 w-7"
-                title={t("common.copy")}
-                aria-label={t("common.copy")}
-                onClick={() => void copyText(JSON.stringify(surface.runtime, null, 2))}
-              >
-                <Copy className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-          {runtimeJson.open ? (
-            <pre className="max-h-80 overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-relaxed">
-              {JSON.stringify(surface.runtime, null, 2)}
-            </pre>
-          ) : (
-            <dl className="grid gap-x-4 gap-y-1.5 text-xs sm:grid-cols-[minmax(0,7rem)_minmax(0,1fr)]">
-              {runtimeSummaryRows(surface.runtime).map((row) => (
-                <Fragment key={row.id}>
-                  <dt className="text-muted-foreground">{runtimeRowLabel(row.id, t)}</dt>
-                  <dd className="min-w-0 break-all font-mono">
-                    {row.value == null ? (
-                      <span className="font-sans text-muted-foreground">
-                        {row.id === "model"
-                          ? t("providerBundle.modelPassthrough")
-                          : t("providerBundle.runtimeUnset", {
-                              defaultValue: "默认",
-                            })}
-                      </span>
-                    ) : row.id === "protocol" ? (
-                      protocolLabel(row.value)
-                    ) : (
-                      row.value
-                    )}
-                  </dd>
-                </Fragment>
-              ))}
-            </dl>
-          )}
+export function SurfaceRuntimeDetails({ surface }: { surface: BundleSurfaceEditorDraft }) {
+  const { t } = useTranslation();
+  const runtime = surface.runtime;
+  if (!runtime) return null;
+  const label = APP_LABELS[surface.app] + " API · " + t("providerBundle.savedRuntime");
+  return (
+    <>
+      {runtime.configurationState !== "ready" && (
+        <span role="status" className="text-xs text-amber-700">
+          {t("providerBundle.runtimeState")} · {runtime.configurationState}
+        </span>
+      )}
+      <DetailPopover label={label}>
+        <RuntimeSummary runtime={runtime} app={surface.app} />
+      </DetailPopover>
+    </>
+  );
+}
+
+function RuntimeSummary({ runtime, app }: { runtime: ProviderRuntimePlan; app: BundleSurfaceEditorDraft["app"] }) {
+  const { t } = useTranslation();
+  const runtimeJson = useProviderPanel(`runtimeJson.${app}`);
+  const json = JSON.stringify(runtime, null, 2);
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium">
+          {profileById(runtime.profileId)?.label} · {t("providerBundle.savedRuntime")}
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-xs"
+            aria-pressed={runtimeJson.open}
+            onClick={() => runtimeJson.setOpen(!runtimeJson.open)}
+          >
+            {runtimeJson.open ? t("providerBundle.runtimeTable", { defaultValue: "摘要" }) : "JSON"}
+          </Button>
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="h-7 w-7"
+            title={t("common.copy")}
+            aria-label={t("common.copy")}
+            onClick={() => void copyText(json).then(
+              () => toast.success(t("connection.copied")),
+              () => toast.error(t("connection.copyFailed")),
+            )}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
         </div>
-      ) : null}
+      </div>
+      {runtimeJson.open ? (
+        <pre className="max-h-80 overflow-auto rounded-md border bg-background p-3 font-mono text-xs leading-relaxed">
+          {json}
+        </pre>
+      ) : (
+        <dl className="grid gap-x-4 gap-y-1.5 text-xs sm:grid-cols-[minmax(0,7rem)_minmax(0,1fr)]">
+          {runtimeSummaryRows(runtime)
+            .filter((row) => row.value != null || (row.id !== "headers" && row.id !== "region"))
+            .map((row) => (
+              <Fragment key={row.id}>
+                <dt className="text-muted-foreground">{runtimeRowLabel(row.id, t)}</dt>
+                <dd className="min-w-0 break-all font-mono">
+                  {row.value == null ? (
+                    <span className="font-sans text-muted-foreground">
+                      {row.id === "model"
+                        ? t("providerBundle.modelPassthrough")
+                        : t("providerBundle.runtimeUnset", {
+                            defaultValue: "默认",
+                          })}
+                    </span>
+                  ) : row.id === "protocol" ? (
+                    protocolLabel(row.value)
+                  ) : (
+                    row.value
+                  )}
+                </dd>
+              </Fragment>
+            ))}
+        </dl>
+      )}
     </div>
   );
 }

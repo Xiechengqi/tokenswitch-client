@@ -1,3 +1,4 @@
+import { openModelDetails } from "./modelDetails.test-helper";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, useState } from "react";
@@ -58,14 +59,14 @@ describe("Buddy model selection", () => {
     try {
       await view.render({ initial: "hy3" });
       expect(view.container.textContent).toContain(i18n.t("buddyModels.modelCooldown", { time: new Date(until).toLocaleString() }));
-      expect(view.container.textContent).toContain(i18n.t("buddyModels.excluded", { disabled: 1, identity: 2, unreviewed: 3 }));
+      expect((await openModelDetails(view.container)).textContent).toContain(i18n.t("buddyModels.excluded", { disabled: 1, identity: 2, unreviewed: 3 }));
       const refresh = view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.refresh")}"]`)!;
       await act(async () => { refresh.click(); });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
       const changes = i18n.t("buddyModels.changes", { added: 0, removed: 0, changed: 1 });
-      expect(view.container.textContent).toContain(changes);
+      expect((await openModelDetails(view.container)).textContent).toContain(changes);
       await view.render({ account: "b", initial: "hy3" });
-      expect(view.container.textContent).not.toContain(changes);
+      expect((await openModelDetails(view.container)).textContent).not.toContain(changes);
     } finally { await view.close(); }
   });
 
@@ -78,8 +79,10 @@ describe("Buddy model selection", () => {
     const view = await mount();
     try {
       await view.render({ product, initial: "hy3" });
-      expect(view.container.textContent).toContain(i18n.t("buddyModels.reasoningPolicy"));
-      expect(view.container.textContent).toContain(i18n.t("buddyModels.reasoningDefault", { effort: "max" }));
+      expect(document.querySelector("[data-policy-detail]")).toBeNull();
+      const details = await openModelDetails(view.container);
+      expect(details.textContent).toContain(i18n.t("buddyModels.reasoningPolicy"));
+      expect(details.textContent).toContain(i18n.t("buddyModels.reasoningDefault", { effort: "max" }));
       await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
       const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
       for (const [id, label] of [["text", "reasoningNone"], ["unknown", "reasoningUnknown"]]) {
@@ -99,6 +102,7 @@ describe("Buddy model selection", () => {
     const view = await mount();
     try {
       await view.render({ product });
+      expect((await openModelDetails(view.container)).textContent).toContain(i18n.t("buddyModels.autoHint"));
       await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
       const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
       for (const [id, label] of [["vision", "imageInput"], ["text", "textInput"], ["legacy", "unknownImageInput"]]) {
@@ -106,7 +110,6 @@ describe("Buddy model selection", () => {
         expect(option.textContent).toContain(i18n.t(`buddyModels.${label}`));
       }
       expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("auto");
-      expect(view.container.textContent).toContain(i18n.t("buddyModels.autoHint"));
     } finally { await view.close(); }
   });
 
@@ -239,8 +242,9 @@ it("renders a real zero rate and active promotion rules without reviving expired
   const view = await mount();
   try {
     await view.render({ initial: "hy3" });
-    expect(view.container.textContent).toContain("0× · Pro");
-    expect(view.container.textContent).toContain("23:00–08:00");
-    expect(view.container.textContent).not.toContain("Expired offer");
+    const details = await openModelDetails(view.container);
+    expect(details.textContent).toContain("0× · Pro");
+    expect(details.textContent).toContain("23:00–08:00");
+    expect(details.textContent).not.toContain("Expired offer");
   } finally { await view.close(); }
 });

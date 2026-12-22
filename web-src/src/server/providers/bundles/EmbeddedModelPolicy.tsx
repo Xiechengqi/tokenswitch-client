@@ -120,17 +120,22 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
     const element = container.current!;
     // Model catalog menus are portaled outside the fields. Leave room for their options.
     let menu: HTMLElement | null;
+    let detail: HTMLElement | null;
     const report = () => {
       const fieldsHeight = element.getBoundingClientRect().height;
       const menuHeight = menu ? menu.offsetHeight + 8 : 0;
+      // A single-interface form can be shorter than one readable line of help.
+      const minimum = detail ? 136 : 0;
       notify(target, {
         type: "state", layout: target.interfaces ? "interfaces" : undefined, dirty, valid,
-        height: Math.ceil(fieldsHeight + menuHeight),
+        height: Math.ceil(Math.max(minimum, fieldsHeight + menuHeight)),
       });
     };
     const sizes = new ResizeObserver(report);
     const observe = () => {
-      menu = document.querySelector("[data-radix-popper-content-wrapper]");
+      detail = document.querySelector("[data-policy-detail]");
+      menu = Array.from(document.querySelectorAll<HTMLElement>("[data-radix-popper-content-wrapper]"))
+        .find((wrapper) => !wrapper.querySelector("[data-policy-detail]")) ?? null;
       sizes.disconnect();
       sizes.observe(element);
       if (menu) sizes.observe(menu);

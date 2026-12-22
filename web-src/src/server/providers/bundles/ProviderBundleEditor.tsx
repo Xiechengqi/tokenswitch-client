@@ -8,7 +8,7 @@ import { BuddyReauthorization, CodeBuddyAccountOps, WorkBuddyAccountOps } from "
 import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
-import { SurfaceEditor } from "./SurfaceEditor";
+import { SurfaceEditor, SurfaceRuntimeDetails } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -46,6 +46,7 @@ import { useClientTunnelQuery, useManagedAccountsQuery, useSharesQuery } from "@
 import {
   driverForProfile,
   familyById,
+  customPolicyForProfile,
   profileById,
   type CoreProviderApp,
   type ProviderFamilySpec,
@@ -857,15 +858,20 @@ function ActiveProviderBundleEditor({
                 onMergeChange={setMergingPolicies}
                 renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
                 onProviderToggle={(surface, enabled) => updateSurface({ ...surface, enabled })}
-                renderSurface={(surface) => (
-                  <SurfaceEditor
-                    saved={savedBundle}
-                    error={validation ? validationMessage(validation) : undefined}
-                    surface={surface}
-                    validation={validation}
-                    onChange={updateSurface}
-                  />
-                )}
+                renderDetails={(surface) => surface.runtime && <SurfaceRuntimeDetails surface={surface} />}
+                renderSurface={(surface) => {
+                  const profile = profileById(surface.profileId);
+                  if (profile?.formComposition !== "custom" || !customPolicyForProfile(profile)) return null;
+                  return (
+                    <SurfaceEditor
+                      saved={savedBundle}
+                      error={validation ? validationMessage(validation) : undefined}
+                      surface={surface}
+                      validation={validation}
+                      onChange={updateSurface}
+                    />
+                  );
+                }}
               />
             </ConfigCard>
 
