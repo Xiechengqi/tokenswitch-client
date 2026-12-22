@@ -606,7 +606,7 @@ fn buddy_model_menu(
     provider: ProviderType,
     catalog: &crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog,
 ) -> ModelMenuCatalog {
-    let rows = buddy_catalog_models(provider, catalog)
+    let mut rows: Vec<_> = buddy_catalog_models(provider, catalog)
         .into_iter()
         .map(|row| {
             let selectable = row
@@ -621,6 +621,20 @@ fn buddy_model_menu(
             item
         })
         .collect();
+    if let Some(excluded) = catalog
+        .discovery
+        .as_ref()
+        .and_then(|d| d["rows"].as_array())
+    {
+        rows.extend(excluded.iter().filter_map(|row| {
+            let mut item = ModelMenuItem::new(
+                row["id"].as_str()?.to_owned(),
+                row["displayName"].as_str().map(str::to_owned),
+            );
+            item.note = Some("not_selectable");
+            Some(item)
+        }));
+    }
     let mut menu = ModelMenuCatalog::observed(
         rows,
         if provider == ProviderType::WorkBuddyOAuth {

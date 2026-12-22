@@ -248,3 +248,101 @@ it("renders a real zero rate and active promotion rules without reviving expired
     expect(details.textContent).not.toContain("Expired offer");
   } finally { await view.close(); }
 });
+
+it.each(["workbuddy_oauth", "codebuddy_oauth"])("keeps %s comparison rows searchable but disabled and explains drift", async (product) => {
+  const data = fixture("a");
+  data.models[0].raw!.capabilities!.contextWindow = 128000;
+  data.discovery = {
+    site: "cn", revision: "active", comparisonRevision: "comparison", agent: "cli", legacy: false,
+    total: 3, active: ["hy3", "future"],
+    rows: [
+      { id: "future", displayName: "Future", reason: "not_reviewed_by_server" },
+      { id: "disabled", displayName: "Hidden", reason: "upstream_disabled" },
+      { id: "desktop", displayName: "Desktop", reason: "comparison_only" },
+    ],
+    comparison: { available: true, total: 2, added: ["desktop"], removed: ["future"] },
+  };
+  mocks.fetch.mockResolvedValue(data);
+  const view = await mount();
+  try {
+    await view.render({ product, initial: "future" });
+    const details = await openModelDetails(view.container);
+    expect(details.textContent).toContain("+ desktop");
+    expect(details.textContent).toContain("− future");
+    expect(view.container.textContent).toContain(i18n.t("buddyModels.reasons.not_reviewed_by_server"));
+    expect(view.container.textContent).not.toContain(i18n.t("buddyModels.missing"));
+    await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
+    const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+    const tab = (key: string) => Array.from(document.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))
+      .find(button => button.textContent === i18n.t(`buddyModels.filters.${key}`))!;
+    expect(options()).toHaveLength(5);
+    expect(options().filter(row => row.disabled)).toHaveLength(3);
+    expect(options()[1].textContent).toContain((128000).toLocaleString());
+    await act(async () => tab("restricted").click());
+    expect(options()).toHaveLength(3);
+    expect(options().every(row => row.disabled)).toBe(true);
+    expect(options()[2].textContent).toContain(i18n.t("buddyModels.reasons.comparison_only"));
+    await act(async () => options()[2].click());
+    expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("future");
+    await act(async () => tab("selectable").click());
+    expect(options()).toHaveLength(1);
+    expect(options()[0].textContent).toContain("hy3");
+    await act(async () => options()[0].click());
+    expect(view.container.querySelector<HTMLInputElement>("input")!.value).toBe("hy3");
+  } finally {
+    await view.close();
+  }
+});
+
+it("does not report comparison downtime and recovery as catalog changes", async () => {
+  const data = (available: boolean): BuddyAccountModels => ({
+    ...fixture("a"),
+    discovery: {
+      site: "cn", revision: "active", comparisonRevision: "comparison", agent: "cli", legacy: false,
+      total: 2, active: ["hy3", "future"],
+      rows: [
+        { id: "future", reason: "not_reviewed_by_server", comparisonChannel: available },
+        ...(available ? [{ id: "desktop", reason: "comparison_only" as const }] : []),
+      ],
+      comparison: available
+        ? { available: true, total: 3, added: ["desktop"], removed: [] }
+        : { available: false },
+    },
+  });
+  mocks.fetch.mockResolvedValueOnce(data(true)).mockResolvedValueOnce(data(false)).mockResolvedValueOnce(data(true));
+  const view = await mount();
+  try {
+    await view.render();
+    for (const available of [false, true]) {
+      const refresh = view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.refresh")}"]`)!;
+      await act(async () => refresh.click());
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      const details = await openModelDetails(view.container);
+      expect(details.textContent).toContain(available ? "+ desktop" : i18n.t("buddyModels.comparisonFailed"));
+      expect(details.textContent).toContain(i18n.t("buddyModels.changes", { added: 0, removed: 0, changed: 0 }));
+    }
+  } finally { await view.close(); }
+});
+
+it("keeps a pending-only result visible after an unavailable comparison", async () => {
+  const data = fixture("a");
+  data.models = [];
+  data.discovery = {
+    site: "intl", revision: "active", comparisonRevision: "comparison", agent: "cli", legacy: false,
+    total: 1, active: ["pending"],
+    rows: [{ id: "pending", reason: "not_reviewed_by_server" }],
+    comparison: { available: false },
+  };
+  mocks.fetch.mockResolvedValue(data);
+  const view = await mount();
+  try {
+    await view.render();
+    expect(view.container.textContent).toContain(i18n.t("buddyModels.noEligible"));
+    expect((await openModelDetails(view.container)).textContent).toContain(i18n.t("buddyModels.comparisonFailed"));
+    await act(async () => view.container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!.click());
+    const options = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+    expect(options).toHaveLength(2);
+    expect(options.every(row => row.disabled)).toBe(true);
+    expect(options[1].textContent).toContain("pending");
+  } finally { await view.close(); }
+});

@@ -22,6 +22,23 @@ pub(super) struct CatalogFlight {
     // Weak comparison preserves identical-refresh leases without retaining a
     // second catalog body. Its possible Arc allocation is in the small owner.
     latest: StdMutex<Weak<ResidentCatalog>>,
+    // Track only previews observed during the current fetch. Never retain
+    // a second catalog, nor use management data as a grant.
+    concurrent_preview: StdMutex<Option<[u8; 32]>>,
+}
+
+fn grant_digest(catalog: &FetchedCodeBuddyModelCatalog) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(
+        &mut digest,
+        &(
+            &catalog.enabled_models,
+            &catalog.preferred_models,
+            &catalog.capabilities,
+        ),
+    )
+    .expect("typed Buddy capabilities serialize into a digest");
+    digest.finalize().into()
 }
 
 #[derive(Debug, Clone)]
@@ -98,14 +115,38 @@ impl CodeBuddyRuntimeCache {
         catalog
     }
 
-    pub async fn insert_catalog(
+    #[cfg(test)]
+    pub(crate) async fn insert_catalog(
         &self,
         scope: CodeBuddyRuntimeScope,
         fetched: FetchedCodeBuddyModelCatalog,
         now_ms: i64,
     ) -> CodeBuddyModelCatalog {
+        self.publish_catalog(scope, fetched, now_ms)
+            .await
+            .expect("uncontested fixture")
+    }
+
+    pub(crate) async fn publish_catalog(
+        &self,
+        scope: CodeBuddyRuntimeScope,
+        fetched: FetchedCodeBuddyModelCatalog,
+        now_ms: i64,
+    ) -> Option<CodeBuddyModelCatalog> {
         let flight = self.catalog_flight(&scope).await;
         let mut catalogs = self.catalogs.write().await;
+        // Check under the same lock as reconciliation. A late first response
+        // has no previous lease to revoke and must not repopulate old grants.
+        if let Some(expected) = flight.as_ref().and_then(|flight| {
+            *flight
+                .concurrent_preview
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        }) {
+            if expected != grant_digest(&fetched) {
+                return None;
+            }
+        }
         let mut catalog = CodeBuddyModelCatalog {
             activity: None,
             data: Arc::new(ResidentCatalog {
@@ -191,7 +232,64 @@ impl CodeBuddyRuntimeCache {
         }
         // The current result remains usable without a retained cache entry.
         // Request projections continue through the existing request budget.
-        catalog
+        Some(catalog)
+    }
+
+    /// A preview can revoke an obsolete generation snapshot, never seed it.
+    /// Preserve equal in-flight leases. Drop stale fallbacks too on a removal.
+    pub(crate) async fn reconcile_preview(
+        &self,
+        preview: &CodeBuddyRuntimeScope,
+        current: &FetchedCodeBuddyModelCatalog,
+    ) {
+        let flights = self.catalog_flights.lock().await;
+        let mut catalogs = self.catalogs.write().await;
+        let mut digest = None;
+        for (scope, flight) in flights
+            .iter()
+            .filter(|(s, _)| s.1 == preview.1 && *s != preview)
+        {
+            if flight.lock.try_lock().is_err() {
+                *flight
+                    .concurrent_preview
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some(*digest.get_or_insert_with(|| grant_digest(current)));
+            }
+            let mut latest = flight.latest.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(previous) = latest.upgrade() else {
+                continue;
+            };
+            let old = &previous.value;
+            if old.enabled_models != current.enabled_models
+                || old.preferred_models != current.preferred_models
+                || old.capabilities != current.capabilities
+            {
+                flight.generation.fetch_add(1, Ordering::AcqRel);
+                *latest = Weak::new();
+                catalogs.remove(scope);
+            }
+        }
+    }
+
+    /// A signed manual Share refresh bypasses the normal TTL. Retain the
+    /// same-scope transient fallback, but never copy account preview data.
+    pub(crate) async fn request_recheck(&self, account: [u8; 32]) {
+        for (scope, catalog) in self.catalogs.read().await.iter() {
+            if scope.1 == account && catalog.discovery.is_none() {
+                catalog.data.recheck.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) async fn preview_stamps(&self) -> BTreeMap<[u8; 32], i64> {
+        self.catalogs
+            .read()
+            .await
+            .iter()
+            .filter(|(_, c)| c.discovery.is_some())
+            .map(|(scope, c)| (scope.1, c.fetched_at_ms))
+            .collect()
     }
 
     pub async fn invalidate_scope(&self, scope: &CodeBuddyRuntimeScope) {
@@ -223,7 +321,12 @@ impl CodeBuddyRuntimeCache {
         scope: &CodeBuddyRuntimeScope,
     ) -> Option<OwnedMutexGuard<ResidentMemoryReservation>> {
         let flight = self.catalog_flight(scope).await?;
-        Some(flight.lock.clone().lock_owned().await)
+        let guard = flight.lock.clone().lock_owned().await;
+        *flight
+            .concurrent_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(guard)
     }
 
     async fn catalog_flight(&self, scope: &CodeBuddyRuntimeScope) -> Option<Arc<CatalogFlight>> {
@@ -270,6 +373,7 @@ impl CodeBuddyRuntimeCache {
             lock: Arc::new(Mutex::new(memory)),
             generation: AtomicU64::new(0),
             latest: StdMutex::new(Weak::new()),
+            concurrent_preview: StdMutex::new(None),
         });
         flights.insert(scope.clone(), flight.clone());
         Some(flight)
@@ -300,13 +404,14 @@ mod tests {
     }
 
     fn scope(index: usize) -> CodeBuddyRuntimeScope {
-        CodeBuddyRuntimeScope(format!("fixture-scope-{index}"))
+        CodeBuddyRuntimeScope(format!("fixture-scope-{index}"), [0; 32])
     }
 
     fn fetched(model: &str) -> FetchedCodeBuddyModelCatalog {
         FetchedCodeBuddyModelCatalog {
             enabled_models: vec![model.to_string()],
             preferred_models: vec![model.to_string()],
+            discovery: None,
             exclusions: BTreeMap::new(),
             pricing: BTreeMap::new(),
             raw_configs: BTreeMap::from([(model.into(), json!({"id":model}))]),
@@ -360,6 +465,7 @@ mod tests {
                 FetchedCodeBuddyModelCatalog {
                     enabled_models: Vec::new(),
                     preferred_models: Vec::new(),
+                    discovery: None,
                     exclusions: BTreeMap::new(),
                     pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
@@ -533,5 +639,102 @@ mod tests {
             changed.epoch_is_current(&scope(0)),
             "another scope cannot revoke this catalog"
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[tokio::test]
+    async fn buddy_late_first_fetch_cannot_overwrite_a_newer_preview() {
+        let cache = CodeBuddyRuntimeCache::default();
+        let runtime = CodeBuddyRuntimeScope("runtime".into(), [1; 32]);
+        let preview = CodeBuddyRuntimeScope("preview".into(), [1; 32]);
+        let model = |tools: bool| {
+            parse_codebuddy_model_catalog(
+                &json!({"models":[{"id":"hy3","supportsReasoning":false,"supportsToolCall":tools}]}),
+                CodeBuddySite::Cn,
+            )
+            .unwrap()
+        };
+        let guard = cache.catalog_lock(&runtime).await.unwrap();
+        cache.reconcile_preview(&preview, &model(false)).await;
+        assert!(cache
+            .publish_catalog(runtime.clone(), model(true), 1)
+            .await
+            .is_none());
+        assert!(cache.stale_catalog(&runtime, 1).await.is_none());
+        drop(guard);
+        // A new request obtains its own grant, not a permanent preview veto.
+        let guard = cache.catalog_lock(&runtime).await.unwrap();
+        let grant = cache
+            .publish_catalog(runtime.clone(), model(true), 2)
+            .await
+            .unwrap();
+        drop(guard);
+        let _guard = cache.catalog_lock(&runtime).await.unwrap();
+        cache.reconcile_preview(&preview, &model(true)).await;
+        assert!(cache
+            .publish_catalog(runtime.clone(), model(true), 3)
+            .await
+            .is_some());
+        assert!(grant.epoch_is_current(&runtime));
+    }
+
+    #[tokio::test]
+    async fn buddy_preview_revokes_only_changed_sibling_authorizations() {
+        let site = CodeBuddySite::Cn;
+        let cache = CodeBuddyRuntimeCache::default();
+        let preview = CodeBuddyRuntimeScope::account_preview(
+            ProviderType::WorkBuddyOAuth,
+            "id",
+            site,
+            "www.codebuddy.cn",
+            1,
+            1,
+            3,
+            "same",
+        )
+        .unwrap();
+        let key = |fp: &str| {
+            CodeBuddyRuntimeScope::derive(
+                "claude",
+                "p",
+                1,
+                "runtime",
+                "id",
+                site,
+                "www.codebuddy.cn",
+                1,
+                1,
+                3,
+                fp,
+            )
+            .unwrap()
+        };
+        let runtime = key("same");
+        let other = key("other");
+        let enabled = parse_codebuddy_model_catalog(
+            &json!({"models":[{"id":"hy3","supportsReasoning":false}]}),
+            site,
+        )
+        .unwrap();
+        let prepared = cache
+            .insert_catalog(runtime.clone(), enabled.clone(), 1)
+            .await;
+        cache
+            .insert_catalog(other.clone(), enabled.clone(), 1)
+            .await;
+        cache.request_recheck(preview.1).await;
+        assert!(cache.catalog(&runtime, 2).await.is_none());
+        assert!(cache.stale_catalog(&runtime, 2).await.is_some());
+        assert!(cache.catalog(&other, 2).await.is_some());
+        cache.reconcile_preview(&preview, &enabled).await;
+        assert!(prepared.epoch_is_current(&runtime));
+        let empty = parse_codebuddy_model_catalog(&json!({"models":[]}), site).unwrap();
+        cache.reconcile_preview(&preview, &empty).await;
+        assert!(!prepared.epoch_is_current(&runtime));
+        assert!(cache.stale_catalog(&runtime, 2).await.is_none());
+        assert!(cache.catalog(&other, 2).await.is_some());
     }
 }

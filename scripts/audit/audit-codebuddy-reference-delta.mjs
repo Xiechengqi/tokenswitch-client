@@ -882,11 +882,18 @@ assert(
     namespaceTools.bareChildFallback === false,
   "CB-N3 namespace contract changed",
 );
+const buddyContracts = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, "assets/contract/buddy-identity-review.json"), "utf8"),
+).textContracts;
 const deepseek = enhancements.get("CB-N4");
 assert(
   deepseek.status === "live_pending" &&
     deepseek.runtimeEnabled === false &&
-    deepseek.receipt === null,
+    deepseek.receipt === null &&
+    ["cn", "intl"].every(site => {
+      const { legacyCompatible, explicitCli } = buddyContracts[site];
+      return ![...legacyCompatible, ...explicitCli].includes("deepseek-v4.1-flash");
+    }),
   "CB-N4 Deepseek gate opened without live evidence",
 );
 const cancellation = enhancements.get("CB-N5");

@@ -113,7 +113,28 @@ export interface DevinAccountModels {
   fetchedAtMs: number | null;
 }
 
+export interface BuddyDiscoveryRow {
+  id: string;
+  displayName?: string | null;
+  contextWindow?: number | null;
+  productChannel?: boolean;
+  comparisonChannel?: boolean;
+  reason: "not_reviewed_by_server" | "upstream_disabled" | "not_enabled_for_generation_identity"
+    | "missing_metadata" | "unsupported_capability" | "comparison_only";
+}
+
 export interface BuddyAccountModels {
+  discovery?: {
+    site: "cn" | "intl";
+    revision: string;
+    comparisonRevision: string;
+    agent: string;
+    legacy: boolean;
+    total: number;
+    active: string[];
+    rows: BuddyDiscoveryRow[];
+    comparison?: { available: false } | { available: true; total: number; added: string[]; removed: string[]; capabilityDrift?: string[] };
+  } | null;
   pricing?: Record<string, {
     rate: number | null; floating: boolean; tier: string | null;
     offers: { label: string | null; rate: number | null; windows: string[]; timezone: string | null; from: string | null; until: string | null }[];
@@ -121,12 +142,12 @@ export interface BuddyAccountModels {
   providerType: BuddyProviderType;
   accountId: string;
   authIdentityGeneration: number;
-  catalogExclusions?: { upstream_disabled: number; not_enabled_for_generation_identity: number; not_reviewed_by_server: number };
+  catalogExclusions?: { upstream_disabled: number; not_enabled_for_generation_identity: number; not_reviewed_by_server: number; unsupported_capability?: number };
   models: Array<{ id: string; upstreamModel: string; displayName?: string;
     raw?: { observation?: {
       outcome: "succeeded" | "model_unavailable" | "permission_denied" | "account_limited" | "rate_limited";
       observedAtMs: number; cooldownUntilMs?: number | null;
-    } | null; capabilities?: { images?: boolean; reasoning?: boolean;
+    } | null; capabilities?: { images?: boolean; tools?: boolean; contextWindow?: number | null; reasoning?: boolean;
       reasoningCapabilityKnown?: boolean; reasoningEfforts?: string[];
       selectable?: boolean;
       unavailableReason?: "cooldown" | "unknown_reasoning_capability" | "missing_reasoning_default" | null;

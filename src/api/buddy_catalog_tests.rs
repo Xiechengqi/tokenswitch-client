@@ -764,3 +764,123 @@ async fn codebuddy_workbuddy_signed_models_fail_closed_on_protocol_errors() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn buddy_signed_manual_recheck_uses_bound_cli_only_and_rejects_old_scope() {
+    use crate::domain::codebuddy::CodeBuddySite;
+    use base64::engine::general_purpose::STANDARD;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn get_signed(state: &ServerState, path: &str) -> Response {
+        let nonce = unique_test_ingress_request_id("buddy-refresh");
+        let stamp = chrono::Utc::now().timestamp_millis();
+        let signature =
+            control_signature_for_method("GET", path, TEST_CONTROL_SECRET, &[], stamp, &nonce)
+                .unwrap();
+        let request = Request::builder()
+            .uri(path)
+            .header("x-ctl-installation-id", TEST_INSTALLATION_ID)
+            .header("x-ctl-timestamp-ms", stamp.to_string())
+            .header("x-ctl-nonce", &nonce)
+            .header("x-ctl-signature", STANDARD.encode(signature))
+            .body(Body::empty())
+            .unwrap();
+        app_router(state.clone())
+            .oneshot(router_ingress_request(request, &nonce, Some("buddy-share")).await)
+            .await
+            .unwrap()
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = Router::new().route(
+        "/v3/config",
+        get(move |headers: HeaderMap| {
+            let is_compare = headers.contains_key("x-client-product");
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let id = if is_compare {
+                    "desktop-only"
+                } else if n == 0 {
+                    "hy3"
+                } else {
+                    "glm-5.3"
+                };
+                Json(
+                    json!({"models":[{"id":id,"supportsReasoning":false},{"id":"unreviewed"}],
+                         "agents":[{"name":"cli","models":[id,"unreviewed"]}]}),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = catalog_test_state("buddy-signed-catalog-refresh");
+    configure_test_router(&state).await;
+    install_buddy_catalog_fixture(
+        &state,
+        ProviderType::WorkBuddyOAuth,
+        AppKind::Codex,
+        CodeBuddySite::Cn,
+        &origin,
+    )
+    .await;
+    let runtime = "/_share-router/share-runtime?shareId=buddy-share";
+    let scope = |r: Response| {
+        r.headers()["x-tokenswitch-catalog-scope"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let catalog = |scope: &str| {
+        format!("/_share-router/model-catalog?shareId=buddy-share&app=codex&providerId=buddy-provider&scope={scope}")
+    };
+    let path = catalog(&scope(get_signed(&state, runtime).await));
+    for (manual, expected) in [(false, "hy3"), (false, "hy3"), (true, "glm-5.3")] {
+        let url = if manual {
+            format!("{path}&refreshBuddy=true")
+        } else {
+            path.clone()
+        };
+        let response = get_signed(&state, &url).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["data"][0]["id"], expected);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert!(!body.to_string().contains("unreviewed"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let preview = state
+        .prepare_buddy_account_catalog(
+            ProviderType::WorkBuddyOAuth,
+            "buddy-account",
+            1,
+            std::time::Duration::from_secs(3),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preview.discovery.as_ref().unwrap()["comparison"]["added"],
+        json!(["desktop-only"])
+    );
+    assert_eq!(
+        get_signed(&state, &path).await.status(),
+        StatusCode::CONFLICT
+    );
+    let refreshed = catalog(&scope(get_signed(&state, runtime).await));
+    let response = get_signed(&state, &refreshed).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("desktop-only"));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
+}

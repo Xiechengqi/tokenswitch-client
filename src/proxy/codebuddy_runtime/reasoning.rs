@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::CodeBuddyModelCapability;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum BuddyReasoningDefaultSource {
     DeclaredDefault,
     Legacy,
@@ -25,10 +25,33 @@ impl BuddyReasoningDefaultSource {
 
 /// V1 always uses the account default. Neither upstream JSON nor callers can
 /// opt into an unreviewed wire layout or enable client effort selection.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(super) struct ModelPolicy {
     nested: bool,
     allow_requested: bool,
+}
+
+/// Server-owned protocol compatibility. The discovery candidates in the
+/// same evidence document are intentionally absent from this type.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextReview {
+    bindings: Vec<Binding>,
+    text_contracts: std::collections::BTreeMap<String, TextContract>,
+}
+
+#[derive(serde::Deserialize)]
+struct Binding {
+    product: String,
+    site: String,
+    baseline: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TextContract {
+    legacy_compatible: Vec<String>,
+    explicit_cli: Vec<String>,
 }
 
 pub(super) fn reviewed_policy(
@@ -36,24 +59,30 @@ pub(super) fn reviewed_policy(
     site: super::CodeBuddySite,
     revision: &str,
     model: &str,
+    explicit_cli: bool,
 ) -> Option<ModelPolicy> {
-    use super::{
-        CodeBuddySite::{Cn, Intl},
-        ProviderType::{CodeBuddyOAuth, WorkBuddyOAuth},
-    };
-    // Review any identity revision separately, even for a shared model ID.
-    let ids = match (product, site, revision) {
-        (CodeBuddyOAuth, Cn, "codebuddy:cli:2.142.0:v1") => super::reviewed_models(Cn),
-        (CodeBuddyOAuth, Intl, "codebuddy:cli:2.142.0:v1") => super::reviewed_models(Intl),
-        (WorkBuddyOAuth, Cn, "workbuddy:cli:2.142.0:v1") => super::reviewed_models(Cn),
-        (WorkBuddyOAuth, Intl, "workbuddy:cli:2.142.0:v1") => super::reviewed_models(Intl),
-        _ => return None,
-    };
-    if !ids.contains(&model) {
+    static REVIEW: std::sync::LazyLock<TextReview> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../assets/contract/buddy-identity-review.json"
+        ))
+        .expect("embedded Buddy text contracts")
+    });
+    let identity = super::buddy_product_policy(product, site)
+        .ok()?
+        .client_identity;
+    if identity.revision() != revision
+        || !REVIEW.bindings.iter().any(|binding| {
+            binding.product == identity.product_agent()
+                && binding.site == site.as_str()
+                && binding.baseline == revision
+        })
+    {
         return None;
     }
-    // No candidate currently has an accepted product/site/model wire receipt.
-    Some(ModelPolicy::default())
+    let contract = REVIEW.text_contracts.get(site.as_str())?;
+    let compatible = contract.legacy_compatible.iter().any(|id| id == model)
+        || explicit_cli && contract.explicit_cli.iter().any(|id| id == model);
+    compatible.then(ModelPolicy::default)
 }
 
 pub(super) fn encode_reasoning(
@@ -334,14 +363,16 @@ mod tests {
             ProviderType::CodeBuddyOAuth,
             CodeBuddySite::Cn,
             "workbuddy:cli:2.142.0:v1",
-            "hy3"
+            "hy3",
+            true
         )
         .is_none());
         assert!(reviewed_policy(
             ProviderType::WorkBuddyOAuth,
             CodeBuddySite::Intl,
             "workbuddy:cli:2.142.0:v1",
-            "default"
+            "default",
+            true
         )
         .is_none());
         let mut cap = caps(json!({"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","high"],"defaultEffort":"high"}})).unwrap();

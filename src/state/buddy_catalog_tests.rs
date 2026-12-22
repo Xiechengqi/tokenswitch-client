@@ -415,3 +415,83 @@ async fn buddy_account_catalog_concurrent_manual_refreshes_share_one_fetch() {
     assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn buddy_comparison_is_scoped_cached_and_cannot_rotate_or_grant() {
+    use crate::domain::codebuddy::{buddy_product_policy, CodeBuddySite};
+    for product in [ProviderType::WorkBuddyOAuth, ProviderType::CodeBuddyOAuth] {
+        for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let identity = buddy_product_policy(product, site).unwrap().client_identity;
+            let candidate = identity.comparison(site);
+            let app = Router::new().route(
+                "/v3/config",
+                get(move |headers: axum::http::HeaderMap| {
+                    let n = count.fetch_add(1, AtomicOrdering::SeqCst);
+                    async move {
+                        assert_eq!(headers.get_all("user-agent").iter().count(), 1);
+                        assert_eq!(headers["authorization"], "Bearer fixture-only-access");
+                        if n.is_multiple_of(2) {
+                            assert_eq!(headers["user-agent"], identity.user_agent());
+                            assert!(headers.get("x-client-product").is_none());
+                            return (
+                                StatusCode::OK,
+                                Json(json!({"models":[{"id":"future","prompt":"private"}],
+                            "agents":[{"name":"cli","models":["future"]}]})),
+                            );
+                        }
+                        assert_eq!(headers["user-agent"], candidate.user_agent);
+                        if let Some((name, version)) = candidate.desktop {
+                            assert_eq!(headers["x-client-product"], name);
+                            assert_eq!(headers["x-client-version"], version);
+                        } else {
+                            assert!(headers.get("x-client-product").is_none());
+                        }
+                        if n > 1 {
+                            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"private"})));
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({"models":[{"id":"hy3","supportsReasoning":false}],
+                        "agents":[{"name":"cli","models":["hy3"]}]})),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let state = test_state();
+            let account = buddy_catalog_account(&state, product, site.as_str(), &endpoint).await;
+            let before = serde_json::to_value(state.accounts_snapshot().await).unwrap();
+            for force in [false, false, true] {
+                let catalog = state
+                    .prepare_buddy_account_catalog(
+                        product,
+                        &account.id,
+                        account.auth_identity_generation,
+                        Duration::from_secs(3),
+                        force,
+                    )
+                    .await
+                    .unwrap();
+                assert!(catalog.enabled_models.is_empty());
+                let detail = catalog.discovery.as_ref().unwrap();
+                assert_eq!(detail["comparison"]["available"], !force);
+                if force {
+                    assert_eq!(detail["rows"].as_array().unwrap().len(), 1);
+                } else {
+                    assert_eq!(detail["comparison"]["added"], json!(["hy3"]));
+                }
+                assert!(!detail.to_string().contains("private"));
+            }
+            assert_eq!(calls.load(AtomicOrdering::SeqCst), 4);
+            assert_eq!(
+                serde_json::to_value(state.accounts_snapshot().await).unwrap(),
+                before
+            );
+            server.abort();
+        }
+    }
+}

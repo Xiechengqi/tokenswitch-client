@@ -4598,6 +4598,7 @@ pub(in crate::api) fn buddy_catalog_exclusions(
         "upstream_disabled": count("upstream_disabled"),
         "not_enabled_for_generation_identity": count("not_enabled_for_generation_identity"),
         "not_reviewed_by_server": count("not_reviewed_by_server"),
+        "unsupported_capability": count("unsupported_capability"),
     })
 }
 

@@ -12,6 +12,8 @@ use crate::infra::resident_memory::ResidentMemoryBudget;
 mod activity;
 mod claude;
 mod codex;
+mod discovery;
+pub(crate) use discovery::attach_comparison;
 mod images;
 mod prompt_compat;
 mod reasoning;
@@ -31,50 +33,30 @@ const MAX_MODEL_ID_BYTES: usize = 256;
 const MAX_STALE_CATALOG_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const CODEBUDDY_MODEL_CATALOG_TTL_MS: i64 = 8 * 60 * 1_000;
 
-const INTL_REVIEWED_MODELS: &[&str] = &[
-    "default-model",
-    "fast-model",
-    "balanced-model",
-    "deep-model",
-    "gemini-3.1-pro",
-    "gemini-3.5-flash",
-    "glm-5.3",
-    "glm-5.2",
-    "glm-5.0",
-    "hy3",
-    "kimi-k3",
-    "kimi-k2.6",
-    "kimi-k2.5",
-];
-
-const CN_REVIEWED_MODELS: &[&str] = &[
-    "default",
-    "deepseek-v4-pro",
-    "deepseek-v4-flash",
-    "deepseek-v3-2-volc",
-    "minimax-m3",
-    "minimax-m2.7",
-    "minimax-m2.5",
-    "glm-5.2",
-    "glm-5.1",
-    "glm-5.0",
-    "glm-5.0-turbo",
-    "glm-5v-turbo",
-    "glm-4.7",
-    "glm-4.6",
-    "kimi-k3-1",
-    "kimi-k2.7",
-    "kimi-k2.6",
-    "kimi-k2.5",
-    "kimi-k2-thinking",
-    "hy3",
-    "hunyuan-chat",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CodeBuddyRuntimeScope(String);
+pub struct CodeBuddyRuntimeScope(String, [u8; 32]);
 
 impl CodeBuddyRuntimeScope {
+    /// Group only *invalidation* by exact account snapshot. Reads and
+    /// generation leases still use the complete provider-specific key.
+    pub(crate) fn account_tag(
+        id: &str,
+        generation: u64,
+        token: u64,
+        incarnation: u64,
+        fingerprint: &str,
+    ) -> [u8; 32] {
+        Sha256::new()
+            .chain_update((id.len() as u64).to_be_bytes())
+            .chain_update(id.as_bytes())
+            .chain_update(generation.to_be_bytes())
+            .chain_update(token.to_be_bytes())
+            .chain_update(incarnation.to_be_bytes())
+            .chain_update(fingerprint.as_bytes())
+            .finalize()
+            .into()
+    }
+
     /// Management previews have no Provider binding. Keep them in an explicit
     /// namespace rather than inventing a Provider ID or weakening runtime scope.
     #[allow(clippy::too_many_arguments)]
@@ -112,10 +94,16 @@ impl CodeBuddyRuntimeScope {
             digest.update((component.len() as u64).to_be_bytes());
             digest.update(component.as_bytes());
         }
-        Ok(Self(format!(
-            "buddy-account-catalog-v1:{:x}",
-            digest.finalize()
-        )))
+        Ok(Self(
+            format!("buddy-account-catalog-v1:{:x}", digest.finalize()),
+            Self::account_tag(
+                account_id,
+                auth_identity_generation,
+                token_refresh_generation,
+                account_incarnation,
+                request_identity_fingerprint,
+            ),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -166,14 +154,20 @@ impl CodeBuddyRuntimeScope {
             digest.update((value.len() as u64).to_be_bytes());
             digest.update(value.as_bytes());
         }
-        Ok(Self(format!(
-            "codebuddy-runtime-v3:{:x}",
-            digest.finalize()
-        )))
+        Ok(Self(
+            format!("codebuddy-runtime-v3:{:x}", digest.finalize()),
+            Self::account_tag(
+                account_id,
+                auth_identity_generation,
+                token_refresh_generation,
+                account_incarnation,
+                request_identity_fingerprint,
+            ),
+        ))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CodeBuddyModelCapability {
     pub id: String,
     pub display_name: Option<String>,
@@ -322,6 +316,11 @@ impl CodeBuddyModelCatalog {
                     .map(String::capacity)
                     .sum::<usize>(),
             )
+            .saturating_add(
+                self.discovery
+                    .as_ref()
+                    .map_or(0, super::request_memory::retained_json_bytes),
+            )
             .saturating_add(raw_configs)
             .saturating_add(capabilities)
             .saturating_add(self.exclusions.iter().fold(0usize, |bytes, (id, _)| {
@@ -332,6 +331,8 @@ impl CodeBuddyModelCatalog {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FetchedCodeBuddyModelCatalog {
+    /// Account preview only. Never a source for admission, pricing or forwarding.
+    pub discovery: Option<Value>,
     pub enabled_models: Vec<String>,
     /// Reviewed, enabled models in the active agent's upstream order. The
     /// public list remains sorted independently of automatic model selection.
@@ -348,6 +349,7 @@ pub enum BuddyModelExclusion {
     Disabled,
     InactiveAgent,
     Unreviewed,
+    UnsupportedCapability,
 }
 
 impl BuddyModelExclusion {
@@ -356,6 +358,7 @@ impl BuddyModelExclusion {
             Self::Disabled => "upstream_disabled",
             Self::InactiveAgent => "not_enabled_for_generation_identity",
             Self::Unreviewed => "not_reviewed_by_server",
+            Self::UnsupportedCapability => "unsupported_capability",
         }
     }
 }
@@ -461,8 +464,24 @@ pub fn parse_buddy_model_catalog(
     provider_type: ProviderType,
     site: CodeBuddySite,
 ) -> Result<FetchedCodeBuddyModelCatalog, String> {
+    parse_catalog(value, provider_type, site, false)
+}
+
+pub(crate) fn parse_buddy_preview(
+    value: &Value,
+    provider_type: ProviderType,
+    site: CodeBuddySite,
+) -> Result<FetchedCodeBuddyModelCatalog, String> {
+    parse_catalog(value, provider_type, site, true)
+}
+
+fn parse_catalog(
+    value: &Value,
+    provider_type: ProviderType,
+    site: CodeBuddySite,
+    preview: bool,
+) -> Result<FetchedCodeBuddyModelCatalog, String> {
     let identity = buddy_product_policy(provider_type, site)?.client_identity;
-    let catalog_agent = identity.catalog_agent();
     if let Some(raw_code) = value.get("code") {
         let code = json_i64(Some(raw_code))
             .ok_or_else(|| "CodeBuddy model catalog has an invalid business code".to_string())?;
@@ -483,52 +502,8 @@ pub fn parse_buddy_model_catalog(
         ));
     }
 
-    // Missing agents is the legacy schema. An explicit empty list (or an
-    // explicit CLI agent with no models) is an authoritative empty entitlement.
-    let agent_models = value
-        .pointer("/data/agents")
-        .or_else(|| value.get("agents"))
-        .map(|agents| -> Result<Vec<String>, String> {
-            let agents = agents
-                .as_array()
-                .ok_or("CodeBuddy agents must be an array")?;
-            if agents.len() > MAX_MODEL_CATALOG_ENTRIES {
-                return Err("CodeBuddy agents exceed the limit".to_string());
-            }
-            let mut ids = Vec::new();
-            let mut matched = false;
-            for agent in agents {
-                let name = agent
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or("CodeBuddy agent is missing name")?;
-                if !name.eq_ignore_ascii_case(catalog_agent) {
-                    continue;
-                }
-                if matched {
-                    return Err("Buddy catalog contains duplicate active agents".to_string());
-                }
-                matched = true;
-                let models = agent
-                    .get("models")
-                    .and_then(Value::as_array)
-                    .ok_or("CodeBuddy CLI agent models must be an array")?;
-                if models.len() > MAX_MODEL_CATALOG_ENTRIES {
-                    return Err("CodeBuddy CLI agent model list exceeds the limit".to_string());
-                }
-                for id in models {
-                    let id = id
-                        .as_str()
-                        .filter(|id| !id.is_empty() && id.len() <= MAX_MODEL_ID_BYTES)
-                        .ok_or("CodeBuddy CLI agent has an invalid model id")?;
-                    if !ids.iter().any(|value| value == id) {
-                        ids.push(id.to_string());
-                    }
-                }
-            }
-            Ok(ids)
-        })
-        .transpose()?;
+    let channels = discovery::agents(value, identity)?;
+    let agent_models = channels.cli.as_ref();
     let mut seen = BTreeMap::<String, ()>::new();
     let mut enabled_models = Vec::new();
     let mut raw_configs = BTreeMap::new();
@@ -544,7 +519,7 @@ pub fn parse_buddy_model_catalog(
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("CodeBuddy model catalog entry {index} is missing id"))?;
-        if raw_id.is_empty() || raw_id.trim() != raw_id {
+        if raw_id.is_empty() || raw_id.trim() != raw_id || raw_id.chars().any(char::is_control) {
             return Err(format!(
                 "CodeBuddy model catalog entry {index} has an invalid id"
             ));
@@ -571,14 +546,27 @@ pub fn parse_buddy_model_catalog(
             exclusions.insert(id, BuddyModelExclusion::InactiveAgent);
             continue;
         }
-        let Some(policy) =
-            reasoning::reviewed_policy(provider_type, site, identity.revision(), &id)
-        else {
+        // New text contracts require a positive grant from this exact CLI
+        // response. Legacy model tables and comparison channels never suffice.
+        let Some(policy) = reasoning::reviewed_policy(
+            provider_type,
+            site,
+            identity.revision(),
+            &id,
+            agent_models.is_some(),
+        ) else {
             unreviewed_enabled = unreviewed_enabled.saturating_add(1);
             exclusions.insert(id, BuddyModelExclusion::Unreviewed);
             continue;
         };
-        let mut capability = codebuddy_model_capability(&id, object)?;
+        let mut capability = match codebuddy_model_capability(&id, object) {
+            Ok(cap) => cap,
+            Err(_) if agent_models.is_some() => {
+                exclusions.insert(id, BuddyModelExclusion::UnsupportedCapability);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         capability.reasoning_policy = policy;
         let reviewed_config = json!({
             "id": capability.id,
@@ -604,7 +592,7 @@ pub fn parse_buddy_model_catalog(
         raw_configs.insert(id.clone(), reviewed_config);
         capabilities.insert(id, capability);
     }
-    if unreviewed_enabled > 0 && enabled_models.is_empty() {
+    if !preview && agent_models.is_none() && unreviewed_enabled > 0 && enabled_models.is_empty() {
         return Err(
             "CodeBuddy upstream catalog is non-empty but has no reviewed text model".to_string(),
         );
@@ -620,12 +608,16 @@ pub fn parse_buddy_model_catalog(
         );
     }
     let preferred_models = agent_models
-        .unwrap_or_else(|| enabled_models.clone())
-        .into_iter()
+        .unwrap_or(&enabled_models)
+        .iter()
         .filter(|model| enabled_models.contains(model))
+        .cloned()
         .collect();
+    let discovery =
+        preview.then(|| discovery::preview(entries, &channels, identity, site, &exclusions));
     enabled_models.sort();
     Ok(FetchedCodeBuddyModelCatalog {
+        discovery,
         enabled_models,
         preferred_models,
         pricing,
@@ -691,13 +683,6 @@ fn model_price(config: &Value, id: &str, credits: Option<&Value>) -> Option<Valu
         .then(|| json!({"rate":base,"floating":floating,"tier":tier,"offers":offers}))
 }
 
-fn reviewed_models(site: CodeBuddySite) -> &'static [&'static str] {
-    match site {
-        CodeBuddySite::Intl => INTL_REVIEWED_MODELS,
-        CodeBuddySite::Cn => CN_REVIEWED_MODELS,
-    }
-}
-
 fn codebuddy_model_capability(
     id: &str,
     object: &Map<String, Value>,
@@ -708,10 +693,31 @@ fn codebuddy_model_capability(
         Some(Value::Object(reasoning)) => Some(reasoning),
         Some(_) => return Err(format!("CodeBuddy model {id} reasoning must be an object")),
     };
+    // Some catalog versions flatten the effort metadata. Never infer a
+    // default from the display name, other models or a comparison response.
+    let effort_field = |nested: &str, flat: &str| -> Result<Option<&Value>, String> {
+        let inner = reasoning
+            .and_then(|r| r.get(nested))
+            .filter(|v| !v.is_null());
+        let outer = object.get(flat).filter(|v| !v.is_null());
+        if matches!((inner,outer),(Some(a),Some(b)) if a!=b) {
+            return Err(format!(
+                "CodeBuddy model {id} has conflicting {flat} metadata"
+            ));
+        }
+        Ok(inner.or(outer))
+    };
+    let supported = effort_field("supportedEfforts", "supportedEfforts")?;
+    let declared = effort_field("defaultEffort", "defaultEffort")?;
+    let legacy = effort_field("effort", "reasoningEffort")?;
     let advertised_reasoning = bool_field(object, "supportsReasoning")?;
-    let reasoning_capability_known =
-        advertised_reasoning.is_some() || only_reasoning || reasoning.is_some();
-    let supports_reasoning = advertised_reasoning.unwrap_or(only_reasoning || reasoning.is_some());
+    let reasoning_capability_known = advertised_reasoning.is_some()
+        || only_reasoning
+        || reasoning.is_some()
+        || supported.is_some()
+        || declared.is_some()
+        || legacy.is_some();
+    let supports_reasoning = advertised_reasoning.unwrap_or(reasoning_capability_known);
     // Live Intl catalogs may carry both flags. The model-level lock wins
     // over the nested toggle; it never authorizes disabling reasoning.
     let can_disable_thinking = reasoning
@@ -742,9 +748,7 @@ fn codebuddy_model_capability(
             )),
         }
     };
-    let mut reasoning_efforts = match reasoning
-        .and_then(|reasoning| reasoning.get("supportedEfforts"))
-    {
+    let mut reasoning_efforts = match supported {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(values)) => values
             .iter()
@@ -761,16 +765,8 @@ fn codebuddy_model_capability(
     };
     let mut seen_efforts = std::collections::BTreeSet::new();
     reasoning_efforts.retain(|effort| seen_efforts.insert(effort.clone()));
-    let declared_default = reasoning
-        .and_then(|value| value.get("defaultEffort"))
-        .map(parse_effort)
-        .transpose()?
-        .flatten();
-    let legacy_effort = reasoning
-        .and_then(|value| value.get("effort"))
-        .map(parse_effort)
-        .transpose()?
-        .flatten();
+    let declared_default = declared.map(parse_effort).transpose()?.flatten();
+    let legacy_effort = legacy.map(parse_effort).transpose()?.flatten();
     let (default_reasoning_effort, reasoning_default_source) =
         if let Some(default) = declared_default {
             (
@@ -1650,6 +1646,7 @@ mod tests {
                 FetchedCodeBuddyModelCatalog {
                     enabled_models: vec!["default-model".to_string()],
                     preferred_models: Vec::new(),
+                    discovery: None,
                     exclusions: BTreeMap::new(),
                     pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
@@ -1720,6 +1717,7 @@ mod tests {
                 FetchedCodeBuddyModelCatalog {
                     enabled_models: vec!["default-model".to_string()],
                     preferred_models: Vec::new(),
+                    discovery: None,
                     exclusions: BTreeMap::new(),
                     pricing: BTreeMap::new(),
                     raw_configs: BTreeMap::new(),
@@ -2366,7 +2364,10 @@ mod tests {
     fn buddy_catalog_uses_only_the_active_channel_for_each_product_and_site() {
         for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
             for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
-                let reviewed = reviewed_models(site);
+                let reviewed = match site {
+                    CodeBuddySite::Cn => ["default", "hy3"],
+                    CodeBuddySite::Intl => ["default-model", "fast-model"],
+                };
                 let mut value = json!({"data":{
                     "models":[{"id":reviewed[0]}, {"id":reviewed[1]}],
                     "agents":[

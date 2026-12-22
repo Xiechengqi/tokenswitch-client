@@ -1699,6 +1699,18 @@ fn codebuddy_client_runtime_error(
     }
 }
 
+pub(crate) fn buddy_account_catalog_tag(account: &Account, incarnation: u64) -> Option<[u8; 32]> {
+    account.provider_type.is_buddy_oauth().then(|| {
+        crate::proxy::codebuddy_runtime::CodeBuddyRuntimeScope::account_tag(
+            &account.id,
+            account.auth_identity_generation,
+            account.token_refresh_generation,
+            incarnation,
+            &codebuddy_request_identity_fingerprint(account),
+        )
+    })
+}
+
 fn codebuddy_request_identity_fingerprint(account: &Account) -> String {
     let mut digest = Sha256::new();
     digest.update(b"tokenswitch-client:codebuddy-request-identity:v2\0");
@@ -19395,22 +19407,29 @@ impl ServerStateInner {
         account: &Account,
         incarnation: u64,
         site: crate::domain::codebuddy::CodeBuddySite,
+        preview_budget: Option<Duration>,
         fetched: Result<
             (serde_json::Value, String),
             crate::clients::oauth::codebuddy::CodeBuddyClientError,
         >,
     ) -> Result<crate::proxy::codebuddy_runtime::CodeBuddyModelCatalog, CodeBuddyRuntimeError> {
-        use crate::proxy::codebuddy_runtime::parse_buddy_model_catalog;
+        use crate::proxy::codebuddy_runtime::{
+            attach_comparison, parse_buddy_model_catalog, parse_buddy_preview,
+        };
         let now = || crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
         let result = match fetched {
-            Ok((value, _)) => parse_buddy_model_catalog(&value, account.provider_type, site)
-                .map_err(|message| CodeBuddyRuntimeError::Upstream {
-                    rejected: None,
-                    management_status: None,
-                    status_code: 502,
-                    message,
-                    retryable: false,
-                }),
+            Ok((value, _)) => if preview_budget.is_some() {
+                parse_buddy_preview(&value, account.provider_type, site)
+            } else {
+                parse_buddy_model_catalog(&value, account.provider_type, site)
+            }
+            .map_err(|message| CodeBuddyRuntimeError::Upstream {
+                rejected: None,
+                management_status: None,
+                status_code: 502,
+                message,
+                retryable: false,
+            }),
             Err(error) => {
                 let transient = error.is_transient();
                 let failure = codebuddy_client_runtime_error(
@@ -19432,10 +19451,55 @@ impl ServerStateInner {
             }
         };
         match result {
-            Ok(parsed) => Ok(self
-                .codebuddy_runtime
-                .insert_catalog(scope.clone(), parsed, now())
-                .await),
+            Ok(mut parsed) => {
+                if let Some(budget) = preview_budget {
+                    self.codebuddy_runtime
+                        .reconcile_preview(scope, &parsed)
+                        .await;
+                    if parsed
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|d| d["legacy"] == false && d["total"] != 0)
+                    {
+                        // Optional comparison never drives token recovery, retries or admission.
+                        let candidate = if budget > Duration::from_millis(100) {
+                            let client = self.http_client().await;
+                            let timeout = budget.min(Duration::from_secs(3));
+                            tokio::time::timeout(
+                                timeout,
+                                crate::clients::oauth::codebuddy::compare_model_config(
+                                    &client, account, timeout,
+                                ),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        } else {
+                            None
+                        };
+                        if !self
+                            .buddy_account_catalog_snapshot_matches(
+                                account,
+                                incarnation,
+                                &codebuddy_request_identity_fingerprint(account),
+                            )
+                            .await
+                        {
+                            return Err(CodeBuddyRuntimeError::IdentityChanged);
+                        }
+                        let policy = crate::domain::codebuddy::buddy_product_policy(
+                            account.provider_type,
+                            site,
+                        )
+                        .map_err(CodeBuddyRuntimeError::InvalidAccount)?;
+                        attach_comparison(&mut parsed, candidate.as_ref(), policy.client_identity);
+                    }
+                }
+                self.codebuddy_runtime
+                    .publish_catalog(scope.clone(), parsed, now())
+                    .await
+                    .ok_or(CodeBuddyRuntimeError::IdentityChanged)
+            }
             Err(error) => {
                 self.invalidate_codebuddy_runtime_scope(scope).await;
                 Err(error)
@@ -19537,6 +19601,7 @@ impl ServerStateInner {
             }) {
                 catalog
             } else {
+                let started = std::time::Instant::now();
                 let fetched = crate::clients::oauth::codebuddy::fetch_model_config(
                     &self.http_client().await,
                     &account,
@@ -19554,6 +19619,7 @@ impl ServerStateInner {
                     &account,
                     incarnation,
                     profile.site,
+                    Some(request_timeout.saturating_sub(started.elapsed())),
                     fetched,
                 )
                 .await?
@@ -19746,6 +19812,7 @@ impl ServerStateInner {
                     &account,
                     account_incarnation,
                     profile.site,
+                    None,
                     fetched,
                 )
                 .await?

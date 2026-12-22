@@ -928,6 +928,25 @@ pub(crate) async fn fetch_model_config(
     account: &Account,
     request_timeout: Duration,
 ) -> Result<(Value, String), CodeBuddyClientError> {
+    fetch_catalog(http, account, request_timeout, false).await
+}
+
+pub(crate) async fn compare_model_config(
+    http: &reqwest::Client,
+    account: &Account,
+    request_timeout: Duration,
+) -> Result<Value, CodeBuddyClientError> {
+    fetch_catalog(http, account, request_timeout, true)
+        .await
+        .map(|r| r.0)
+}
+
+async fn fetch_catalog(
+    http: &reqwest::Client,
+    account: &Account,
+    request_timeout: Duration,
+    comparison: bool,
+) -> Result<(Value, String), CodeBuddyClientError> {
     if !account.provider_type.is_buddy_oauth() {
         return Err(CodeBuddyClientError::bad_request(format!(
             "expected codebuddy_oauth account, got {}",
@@ -940,9 +959,28 @@ pub(crate) async fn fetch_model_config(
     let access_token = profile_access_token(account)?;
     let endpoints = CodeBuddyEndpoints::for_generation(account, profile.site)?;
     let url = endpoints.url(CODEBUDDY_CONFIG_PATH)?;
-    let request = authenticated_request(
-        endpoints.client_identity()?,
-        http.get(url),
+    let identity = endpoints.client_identity()?;
+    let mut req = http.get(url);
+    let mut user_agent = identity.user_agent();
+    if comparison {
+        let variant = identity.comparison(profile.site);
+        user_agent = variant.user_agent;
+        if let Some((product, version)) = variant.desktop {
+            let origin = match profile.site {
+                CodeBuddySite::Cn => "https://www.codebuddy.cn",
+                CodeBuddySite::Intl => "https://www.workbuddy.ai",
+            };
+            req = req
+                .header("Origin", origin)
+                .header("Referer", format!("{origin}/"))
+                .header("X-Client-Product", product)
+                .header("X-Client-Version", version)
+                .header("X-Client-Platform", std::env::consts::OS);
+        }
+    }
+    let request = authenticated_request_with_agent(
+        user_agent,
+        req,
         access_token,
         &profile.uid,
         Some(&profile.enterprise_id),
@@ -2296,9 +2334,27 @@ fn authenticated_request(
     enterprise_id: Option<&str>,
     domain: &str,
 ) -> reqwest::RequestBuilder {
+    authenticated_request_with_agent(
+        identity.user_agent(),
+        request,
+        access_token,
+        uid,
+        enterprise_id,
+        domain,
+    )
+}
+
+fn authenticated_request_with_agent(
+    user_agent: &'static str,
+    request: reqwest::RequestBuilder,
+    access_token: &str,
+    uid: &str,
+    enterprise_id: Option<&str>,
+    domain: &str,
+) -> reqwest::RequestBuilder {
     let mut request = request
         .header(ACCEPT, "application/json, text/plain, */*")
-        .header(USER_AGENT, identity.user_agent())
+        .header(USER_AGENT, user_agent)
         .header(AUTHORIZATION, format!("Bearer {access_token}"))
         .header("X-User-Id", uid)
         .header("X-Domain", domain)

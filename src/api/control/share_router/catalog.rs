@@ -7,6 +7,8 @@ pub(super) const CATALOG_SCOPE: &str = "x-tokenswitch-catalog-scope";
 // Only the signed control plane sees this opaque generation. Fence account
 // replacement and provider edits even if the Share's binding IDs are unchanged.
 pub(super) async fn catalog_scope(state: &ServerState, id: &str) -> Result<String, ApiError> {
+    let previews = state.codebuddy_runtime.preview_stamps().await;
+    let mut buddy_updates = Vec::new();
     let providers = state.providers.read().await;
     let accounts = state.accounts.read().await;
     let shares = state.shares.read().await;
@@ -27,6 +29,13 @@ pub(super) async fn catalog_scope(state: &ServerState, id: &str) -> Result<Strin
                     .iter()
                     .find(|a| &a.id == account_id)
                     .map(|a| {
+                        if let Some(stamp) = accounts
+                            .account_incarnation(&a.id)
+                            .and_then(|i| crate::state::buddy_account_catalog_tag(a, i))
+                            .and_then(|tag| previews.get(&tag))
+                        {
+                            buddy_updates.push((binding.app, *stamp));
+                        }
                         (
                             a.id.clone(),
                             a.auth_identity_generation,
@@ -54,7 +63,11 @@ pub(super) async fn catalog_scope(state: &ServerState, id: &str) -> Result<Strin
         crate::proxy::codex_models::openai_api::CATALOG_REVISION,
     ))
     .map_err(ApiError::internal)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    let mut digest = Sha256::new().chain_update(bytes);
+    if !buddy_updates.is_empty() {
+        digest.update(serde_json::to_vec(&buddy_updates).map_err(ApiError::internal)?);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[derive(Deserialize)]
@@ -67,6 +80,8 @@ pub(crate) struct CatalogQuery {
     scope: String,
     #[serde(default)]
     zen_test_probes: bool,
+    #[serde(default)]
+    refresh_buddy: bool,
 }
 
 // The catalog is Share-scoped. Never inherit the control caller's request
@@ -94,6 +109,30 @@ pub(crate) async fn share_router_catalog(
     }
     if q.zen_test_probes {
         return zen_test_probes(&state, &q).await;
+    }
+    if q.refresh_buddy {
+        // Only a signed, Share-bound control request can request a recheck.
+        // Keep all advisory flags out of the public models endpoint.
+        use crate::domain::providers::runtime::RuntimeAuthRef;
+        let tag = {
+            let providers = state.providers.read().await;
+            let accounts = state.accounts.read().await;
+            providers
+                .runtime_plan(q.app, &q.provider_id)
+                .and_then(|plan| {
+                    let RuntimeAuthRef::ManagedAccount { account_id, .. } = &plan.auth_ref else {
+                        return None;
+                    };
+                    let account = accounts.accounts.iter().find(|a| &a.id == account_id)?;
+                    crate::state::buddy_account_catalog_tag(
+                        account,
+                        accounts.account_incarnation(account_id)?,
+                    )
+                })
+        };
+        if let Some(tag) = tag {
+            state.codebuddy_runtime.request_recheck(tag).await;
+        }
     }
     let mut h = HeaderMap::new();
     let owner = share

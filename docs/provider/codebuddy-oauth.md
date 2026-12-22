@@ -521,13 +521,26 @@ supportsToolCall, tags[], temperature, top_p, vendor
 - **成功空目录是权威结果**，保持为空，不与 Provider 配置、静态 alias 或其他账号目录合并。
 - `agents` 存在时，只取当前产品策略的 CLI 通道与总模型表、reviewed allowlist 的交集；显式空 agents、空 CLI models 或缺少 CLI 均不回退到总表。公开列表维持排序，自动选择另保留 CLI models 原顺序；只有缺少 agents 的兼容格式才使用总表启用项原顺序。
 - 只有 network / 408 / 429 / 5xx 才允许读取**完全相同作用域内**、24 小时硬上限内的 stale cache。
-- 认证错误、超限响应、坏 JSON、未知成功结构、身份 scope 漂移，以及"上游非空但全部模型均不在 reviewed allowlist"，一律 fail closed 并清理当前 scope。
+- 认证错误、超限响应、坏 JSON、未知成功结构和身份漂移拒绝复用旧目录。存在明确通道、全是待审核 ID 时，可调用列表为空，编辑页仍显示原因。缺少整个 agents 的旧格式只兼容原审核名单，若其中启用项全未审核，转发侧保留原协议错误。
 - `/v3/config` 若出现业务 `code`，必须可解析且为 0；无法解析的字符串、`null`、布尔或对象不能当作缺失后继续接受 `models`。模型 `id` 保留上游原样，只允许与 reviewed allowlist **精确相等**的启用项进入公开目录；首尾空白 ID 失败关闭，大小写不同的 ID 不会被强制转小写后冒充已审核模型。
-- **运行时不存在静态 entitlement fallback** —— 与 `kimi_code` 条款一致。`product.json` 内嵌目录只作为**字段补全的元数据源**（`mergeModelsById` 的 local 侧），不作为 entitlement 来源。这个区分是本 Provider 能通过该条款的原因。
+- 随包模型表只用于协议研究。运行时仅使用相同账号、产品、站点和生成身份的有效目录，缺少的 ID 不回填。
 - `/v1/models` 只在当前 Share 选中的 CodeBuddy Provider 范围内，公开上游目录与 reviewed allowlist 的交集，不参与 Provider 或账号选择。
-- live catalog 出现启用但未 reviewed 的模型时只输出不含凭据/请求内容的结构化漂移告警（site、模型计数、固定 client version），不会自动放行新模型。
+- 主目录出现未审核条目时记录站点、数量和版本。认证后的账号编辑页另有脱敏逐项说明。
+
+#### 账号模型发现与调用准入
+
+2026-12-22 起，CodeBuddy 与 WorkBuddy 使用相同的目录解析规则。授权、刷新、生成端点和身份仍各自绑定。以下规则更新旧版本的目录处理说明。
+
+1. 每次编辑页预览读取绑定账号生成身份的 `GET /v3/config`。支持数组和按名称索引的 agents。生成仅接受当前 CLI 通道与主表中启用条目的交集。产品专属通道只用于说明差异，显式空列表仍然权威。
+2. [审核契约](../../assets/contract/buddy-identity-review.json) 的 `bindings` 绑定产品、站点与基线版本。`textContracts.legacyCompatible` 兼容旧格式。`explicitCli` 的国内三项、国际两项要求实时 CLI 明确列出精确 ID。`deepseek-v4.1-flash` 仍受 CB-N4 限制，两个站点都只显示待审核。`candidates` 单独用于审查。禁止自动合并付费、区域和预览后缀。
+3. 能力字段读取同一条目内的 `reasoning.defaultEffort`、`reasoning.effort` 或唯一支持档位，也识别顶层 `defaultEffort`、`reasoningEffort` 和 `supportedEfforts`。冲突字段拒绝使用。带通道的目录逐项隔离不兼容能力。推理未知、缺少默认档位或处于冷却时，模型保留提示并禁止选择。图片与工具仍须分别声明。
+4. 预览主表非空且带 agents 时，最多增加一次同账号、同站点、同主机的只读目录对照。CodeBuddy 使用独立 CLI 2.191.3，WorkBuddy 国内使用 Desktop 5.13.1 和内置 CLI 2.185.0，国际使用 Desktop 5.12.5 和内置 CLI 2.181.0。对照占用剩余请求预算且不超过三秒。失败只影响差异展示，不触发凭据轮换或重放。
+5. 管理命令 `fetch_buddy_account_models` 在现有 `models` 和 `catalogExclusions` 旁提供 `discovery`。其中 `active` 按主通道列出启用项，`rows` 标明禁用、通道外、待审核、缺少元数据、能力异常或仅对照端可见。`comparison` 按 ID 记录增减和已审模型的能力变化。比较用的原始响应、凭据及提示词均不进入投影。对照数据不进入生成、公开模型目录或计费。
+6. 预览发现有效模型、顺序或能力变化时，撤销相同账号快照下不一致的旧转发目录。正在回源的请求若迟到且与同期预览主目录冲突，也不能写入缓存。回源时各 Provider 仍自行获取主目录。Router 在下一次运行时同步时识别预览版本变化，所有者手动刷新另可请求签名回源复核。原来的刷新间隔、过滤策略和单模型约束保持有效。
 
 ### 6.3 站点模型集差异
+
+本节记录原版 CLI 2.142.0 的历史样本。2.191.3 的样本规模与当前准入规则见[模型发现记录](protocol-evidence.md#2026-12-22-buddy-账号模型目录只读对照与-share-刷新)。
 
 `product.json` 声明的模型数：**国际 35 / 国内 23**【A】。二者几乎不重叠：
 
@@ -538,7 +551,7 @@ supportsToolCall, tags[], temperature, top_p, vendor
 
 当前 Registry 使用站点中立的 `defaultUpstreamModel: "auto"`，它是本地选择标记，不能直接发送上游。运行时先尝试当前站点默认 ID（Intl `default-model`、CN `default`），仅当它在绑定账号的有效 CLI 目录内且满足本次工具与 reasoning 要求时采用；否则按 CLI 原顺序选第一个启用、reviewed 且满足请求能力的文本模型。没有候选则在生成前拒绝。显式模型 ID 继续精确校验，不能自动替换或发送另一个模型重试。
 
-alias 表按 site 集中维护，只有对应 site 下 live-enabled 且 reviewed 的模型才能公开和调用。未知模型只计入脱敏漂移告警，不自动获得权益或能力。
+兼容清单按站点集中维护。待审核模型可以在账号编辑页查看，无法在公开目录、请求模型候选或自动选模中使用。
 
 #### 6.3.1 目录 ≠ 权限（实测，U11）
 
@@ -976,7 +989,7 @@ Router 私有账号卡片第二行复用既有 `accountLabel`，与 Server 的 O
 
 工具历史仅合并相邻的纯 assistant 调用声明：无文本、无推理或额外语义字段，调用参数完整、ID 唯一且合并后不超过 128 个；完整结果保持内容与顺序。完整批次中夹入 system/developer 指令时返回本地错误，避免移动指令或静默丢失工具结果；真正残缺历史仍沿用原合同。不从模型正文构造可执行工具调用。
 
-实时目录保留有界排除原因：`upstream_disabled`、`not_enabled_for_generation_identity`、`not_reviewed_by_server`；未出现模型为 `not_authorized_in_bound_catalog`。这些原因用于生成拒绝，管理发现的已授权模型 raw 附三类排除数量；不公开被排除模型清单，不保留未受审 payload，不改变准入。全未受审目录仍按既有合同拒绝，空授权不回填静态模型。
+实时目录的逐项排除与展示协议见[账号模型发现与调用准入](#账号模型发现与调用准入)。
 
 推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `docs/provider/protocol-evidence.md`。
 
@@ -1043,7 +1056,7 @@ Buddy 模型把所有 system 消息并入开头的系统提示。客户端每轮
 
 同一绑定的正常 token 轮换保留上游会话。产品、站点、生成身份修订、账号实例、授权代次或账号主体变化会隔离会话。Share 与调用用户继续参与派生。Codex 路由优先读显式会话头和正文中的稳定会话字段，忽略每次请求都可能改变的 `x-client-request-id`。登录、刷新、目录、生成与计费沿用产品策略。
 
-国内 21 个、国际 13 个受审 ID 仍要通过对应产品和身份的实时目录筛选。管理端给出上游禁用、渠道未启用、未审核三个排除计数。手动刷新会比较同账号、同授权代次的前后两份有效目录。最近调用结果保留 30 分钟，仅供诊断。成功记录不增加权限。
+12 月 19 日的基础名单包含国内 21 个、国际 13 个 ID。12 月 22 日增加了只在明确 CLI 授权下生效的条目，详见[账号模型发现与调用准入](#账号模型发现与调用准入)。管理端区分上游禁用、渠道未启用、待审核和能力字段不兼容。手动刷新会比较同账号、同授权代次的前后两份有效目录。最近调用结果保留 30 分钟，仅供诊断。成功记录不增加权限。
 
 模型状态按账号作用域与精确模型 ID 隔离，进程内最多保留 512 项，受驻留内存预算约束。处理规则如下。
 

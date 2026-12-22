@@ -11,7 +11,8 @@ WorkBuddy 是腾讯办公 Agent 产品，与编程产品 CodeBuddy 分开注册�
 | 原生登录 platform | `workbuddy` | `workbuddy-ai` |
 | OAuth / refresh origin | `https://www.codebuddy.cn` | `https://www.workbuddy.ai` |
 | 推理与目录 origin | `https://copilot.tencent.com` | `https://www.workbuddy.ai` |
-| generation / catalog 身份 | 受审 CLI 2.142.0 | 受审 CLI 2.142.0 |
+| generation / 主目录身份 | 受审 CLI 2.142.0 | 受审 CLI 2.142.0 |
+| 编辑页只读对照 | Desktop 5.13.1 + CLI 2.185.0 | Desktop 5.12.5 + CLI 2.181.0 |
 | refresh source | `plugin` | `plugin` |
 | 套餐 origin | 根据同站受审 token domain 闭合映射 | 根据同站受审 token domain 闭合映射 |
 | 官方逐请求用量 origin | `https://www.workbuddy.cn` | `https://www.workbuddy.ai` |
@@ -50,7 +51,7 @@ Router 新字段须显式协商，旧 reader 省略；具体字段、刷新和�
 
 WorkBuddy 与 CodeBuddy 均按发起登录时的站点验证令牌和账号域名。单次凭据须来自同一对象，别名冲突或多份凭据会被拒绝。有效期同时提供相对秒数与绝对秒或毫秒时间戳时采用较早者。刷新后仍先记录轮换回执，再校验身份。目录、额度与生成的 401 恢复绑定账号实例和令牌代次。其他请求已经换新的凭据可直接复用，重建账号后旧请求失效。含输出、工具调用、用量或无法确认完整性的结构化错误响应不重放。
 
-只有临时故障可以使用同一作用域内未超过 24 小时的旧目录。明确拒绝、协议错误和全部候选均未受审的目录会使旧目录失效。管理端将未知推理能力或缺少唯一默认档位的条目标为不可选。公开目录仅公布固定模型或别名目标的实际默认档位，`auto` 依请求选择。工具轮次与 Responses 历史要求见 [CodeBuddy 协议](codebuddy-oauth.md)。本轮沿用 CLI 2.142.0 及既有刷新来源。新客户端身份、额外模型和按模型改变出站推理编码均待各产品及站点的真实证据。
+只有临时故障可以使用同一作用域内未超过 24 小时的旧目录。管理端区分全部、可选和受限模型。Desktop 对照只用于解释差异，不参与计费、生成和选模。未知推理能力或缺少唯一默认档位时保留不可选提示。公开目录仅公布可调用项并保留固定模型及别名约束。参见[账号模型发现与调用准入](codebuddy-oauth.md#账号模型发现与调用准入)。
 
 早期接入参照 `cli2api@fb2eb35`、`workbuddy-switch@22b318c`、`workbuddy-cliproxy@6528fdc`、`codebuddy2openai@8804ad6`。当前复核的提交、出站身份和模型编码依据见[协议证据](protocol-evidence.md)。
 

@@ -193,6 +193,49 @@ impl BuddyClientIdentity {
     }
 }
 
+/// A read-only comparison against the same site's /v3/config. It never
+/// supplies credentials, a host, a generation identity or a model grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuddyCatalogComparison {
+    pub revision: &'static str,
+    pub user_agent: &'static str,
+    pub desktop: Option<(&'static str, &'static str)>,
+}
+
+impl BuddyClientIdentity {
+    pub const fn product_agent(self) -> &'static str {
+        match self {
+            Self::WorkBuddyCli => "workbuddy",
+            Self::CodeBuddyCli => "codebuddy",
+        }
+    }
+
+    pub const fn comparison(self, site: CodeBuddySite) -> BuddyCatalogComparison {
+        match (self, site) {
+            (Self::WorkBuddyCli, CodeBuddySite::Cn) => BuddyCatalogComparison {
+                revision: "workbuddy:desktop:5.13.1:cli:2.185.0",
+                user_agent: "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
+                desktop: Some(("WorkBuddy", "5.13.1")),
+            },
+            (Self::WorkBuddyCli, CodeBuddySite::Intl) => BuddyCatalogComparison {
+                revision: "workbuddy:desktop:5.12.5:cli:2.181.0",
+                user_agent: "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0",
+                desktop: Some(("workbuddy-ai", "5.12.5")),
+            },
+            (Self::CodeBuddyCli, CodeBuddySite::Cn) => BuddyCatalogComparison {
+                revision: "codebuddy:cn:cli:2.191.3",
+                user_agent: "CLI/2.191.3 CodeBuddy/2.191.3",
+                desktop: None,
+            },
+            (Self::CodeBuddyCli, CodeBuddySite::Intl) => BuddyCatalogComparison {
+                revision: "codebuddy:intl:cli:2.191.3",
+                user_agent: "CLI/2.191.3 CodeBuddy/2.191.3",
+                desktop: None,
+            },
+        }
+    }
+}
+
 /// Server-owned product policy. Auth identity is independent from the CLI
 /// generation identity: tokens from two products are never merged by domain.
 #[derive(Debug, Clone, Copy)]

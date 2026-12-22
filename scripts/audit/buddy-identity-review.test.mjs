@@ -51,3 +51,23 @@ test("Buddy comparison rejects invalid, duplicate, mixed-scope and private input
     assert.throws(() => compareBuddyIdentity(input), /Invalid Buddy comparison input/);
   }
 });
+
+test("Buddy display profiles, pending IDs and reviewed text contracts stay distinct", () => {
+  const source = readFileSync(new URL("../../src/domain/codebuddy.rs", import.meta.url), "utf8");
+  for (const b of review.bindings) {
+    assert.ok(source.includes('"' + b.comparison + '"'));
+    assert.notEqual(b.comparison, b.baseline);
+    assert.ok(b.comparison.startsWith(b.product + ":"));
+    const contract = review.textContracts[b.site];
+    assert.ok(contract);
+    const all = [...contract.legacyCompatible, ...contract.explicitCli];
+    assert.equal(all.length, new Set(all).size);
+    assert.ok(all.every(id => /^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)));
+    assert.ok(contract.explicitCli.every(id => review.candidates[b.site].includes(id)));
+    assert.ok(review.candidates[b.site].some(id => !all.includes(id)));
+    const input = fixture(b);
+    input.candidate.revision = b.comparison;
+    const report = compareBuddyIdentity(input);
+    assert.equal(report.decision, "retain_baseline");
+  }
+});

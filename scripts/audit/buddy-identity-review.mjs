@@ -44,8 +44,9 @@ export function compareBuddyIdentity(input) {
   const binding = review.bindings.find(b => b.product === baseline.product && b.site === baseline.site);
   requireInput(binding && baseline.revision === binding.baseline
     && candidate.product === binding.product && candidate.site === binding.site
-    && typeof candidate.revision === "string" && candidate.revision.startsWith(binding.product + ":cli:")
-    && /^(codebuddy|workbuddy):cli:\d{1,4}\.\d{1,4}\.\d{1,6}:v[1-9]\d{0,2}$/.test(candidate.revision)
+    && typeof candidate.revision === "string"
+    && (candidate.revision === binding.comparison || (candidate.revision.startsWith(binding.product + ":cli:")
+    && /^(codebuddy|workbuddy):cli:\d{1,4}\.\d{1,4}\.\d{1,6}:v[1-9]\d{0,2}$/.test(candidate.revision)))
     && candidate.revision !== binding.baseline);
   fields(checks, review.checks);
   requireInput(Object.values(checks).every(x => typeof x === "boolean"));
@@ -68,7 +69,7 @@ export function compareBuddyIdentity(input) {
     removed, reduced, reasoningChanges, added: added.length,
     listedCandidates: added.filter(id => review.candidates[binding.site].includes(id)),
     missingChecks,
-    decision: missingChecks.length || removed || reduced || reasoningChanges ? "retain_baseline" : "manual_review",
+    decision: candidate.revision === binding.comparison || missingChecks.length || removed || reduced || reasoningChanges ? "retain_baseline" : "manual_review",
   };
 }
 
