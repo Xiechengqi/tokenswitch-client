@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-22 当前绑定的模型目录
+
+Buddy 复核以 `cli2api@7c19a0827156` 的 CLI 名单与启用过滤、`workbuddy2api-hub@0607710ed269` 的远端目录读取为协议线索。服务器独立实现精确主通道校验，拒绝空通道放宽、对照增权和未经验证的 CB-N4 路径。Kimi Code 以设备身份和绑定账号返回的 `/coding/v1/models` 为准。Claude OAuth 编辑器、已保存发现及精确 Share 默认读取同一分页目录。各自的参考项不证明真实调用或计费。
+
+AWS 以 [ListFoundationModels](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListFoundationModels.html) 与 [Bedrock 服务描述](https://github.com/boto/botocore/blob/develop/botocore/data/bedrock/2023-04-20/service-2.json) 为依据。区域控制面使用 HTTPS、固定路径、SigV4 或已绑定的 Bearer。只读响应与推理权限分开。Kimi API Key 仅对相同专属产品路径按 Profile 凭据取数，其他 9 个套餐保留有来源日期的内置项。[逐套餐判断](api-key-coding-plans.md#模型目录来源) 只记录静态证据与离线回环边界。真实账号、区域可用性和计费均未验收。
+
 ## 2026-12-22 Claude OAuth 与 Opus / Sonnet 5.6
 
 一次性只读核对 CLIProxyAPI 的已提交对象 `9163c0f07b07df2ae1b926ce0b3e5f4459528711`，涵盖 5.6 能力、带 Provider 前缀的工具请求、模型目录和 Web Search。文件摘要固定于 `assets/contract/claude-reference-delta.json` 的 `claude56Extension`。外部仓库不参与构建、日常测试、发布或运行。Claude Code 2.1.354 官方 Linux x64 包的完整性与静态标识见 `assets/contract/claude-oauth-wire-profile.json`。静态核对没有运行官方二进制或调用真实订阅。

@@ -1,5 +1,5 @@
 //! Project the executable catalog of one bound Codex Share into the CLI wire format.
-mod http;
+pub(in crate::api) mod http;
 pub(super) use http::configured_descriptors;
 
 use super::{buddy_share_models, catalog_strings, ApiError, FetchedProviderModel, OpenAiModel};
@@ -118,6 +118,14 @@ impl Entry {
             "truncation_policy": {"mode": "tokens", "limit": 10000}, "experimental_supported_tools": [],
             "input_modalities": if self.images { &["text","image"][..] } else { &["text"][..] },
         });
+        if self.tools.is_none()
+            && self.context.is_none()
+            && self.efforts.is_empty()
+            && self.public.is_none()
+            && !self.images
+        {
+            row["description"] = json!("Model ID only. Capabilities unverified.");
+        }
         if let Some(context) = self
             .context
             .and_then(|v| i64::try_from(v).ok())
@@ -181,7 +189,7 @@ pub(in crate::api) async fn codex_share_manifest(
     state: &ServerState,
     execution: &ProviderExecution,
 ) -> Result<Vec<u8>, ApiError> {
-    let profile = share_catalog_profile(execution)
+    share_catalog_profile(execution)
         .ok_or_else(|| ApiError::bad_request("This Provider Surface has no Codex CLI catalog"))?;
     let fixed = match &execution.plan.model_policy {
         RuntimeModelPolicy::Single { upstream_model } => Some(upstream_model.trim()),
@@ -209,7 +217,9 @@ pub(in crate::api) async fn codex_share_manifest(
             if runtime.catalog.stale {
                 return Err(unavailable());
             }
-            let fixed = fixed.map(proxy::codebuddy_runtime::normalized_model_selector);
+            let fixed = fixed.map(|name| {
+                proxy::codebuddy_runtime::normalized_model_selector(name, &runtime.catalog)
+            });
             let catalog = buddy_share_models(execution, &runtime);
             let entries = catalog
                 .data
@@ -244,7 +254,8 @@ pub(in crate::api) async fn codex_share_manifest(
             .await;
             let catalog = match catalog {
                 Err(error)
-                    if profile.profile_id.as_str() == "codex.custom_http"
+                    if execution.plan.driver_id.as_str().starts_with("http.")
+                        && execution.plan.coding_plan.is_none()
                         && error.code == Some(providers::http_catalog::NO_MODELS_ENDPOINT) =>
                 {
                     http::configured_catalog(execution)
@@ -263,8 +274,9 @@ pub(in crate::api) async fn codex_share_manifest(
                         raw: m.raw,
                     })
                     .collect::<Vec<_>>();
-                let wire =
-                    fixed.and_then(|name| proxy::kimi::wire_model(&name.to_ascii_lowercase()));
+                let wire = fixed.and_then(|name| {
+                    proxy::kimi::resolve_catalog_row(name, &models).map(|row| row.id.as_str())
+                });
                 kimi_share_rows(&execution.stored, &execution.plan.model_policy, &models)
                     .into_iter()
                     .filter(|m| fixed.is_none() || wire == Some(m.id.as_str()))
@@ -273,12 +285,7 @@ pub(in crate::api) async fn codex_share_manifest(
             } else if execution.plan.coding_plan.is_none()
                 && execution.plan.driver_id.as_str().starts_with("http.")
             {
-                http::entries(
-                    execution,
-                    &catalog.models,
-                    fixed,
-                    profile.default_upstream_model.as_deref(),
-                )
+                http::entries(execution, &catalog.models, fixed)
             } else {
                 catalog_entries(execution, &catalog.models, fixed)
             };
@@ -565,34 +572,46 @@ fn descriptor_efforts<'a>(
     (allowed, default_effort)
 }
 
-/// The SDK catalog retains its configured IDs. Use the same public model
-/// capabilities as the CLI for each resolved target, even for an alias.
-pub(super) fn apply_public_capabilities(
+/// Resolve capabilities only after the caller has established catalog membership.
+/// An alias inherits the target's capabilities and explicit restrictions.
+pub(super) fn apply_http_capabilities(
     row: &mut OpenAiModel,
-    provider: &crate::domain::providers::store::StoredProvider,
+    target: &str,
+    public_api: bool,
+    upstream: Option<&Value>,
     descriptors: &BTreeMap<String, Value>,
 ) {
-    let target = proxy::adapters::responses_catalog_target(provider, &row.id);
-    let Some(model) = openai_api::lookup(&target) else {
+    let model = public_api.then(|| openai_api::lookup(target)).flatten();
+    if upstream.is_none() && model.is_none() {
         return;
-    };
-    let configured = descriptors.get(&target);
-    if let Some(cap) = public_limits(&target, configured.into_iter()) {
+    }
+    let sources = upstream.into_iter().chain(descriptors.get(target));
+    let limits = model.and_then(|_| public_limits(target, sources.clone()));
+    if let Some(cap) = limits {
         row.context_window = Some(cap.context);
         row.max_output_tokens = Some(cap.output);
+    } else if let Some(limit) = sources.clone().filter_map(descriptor_context).min() {
+        row.context_window = Some(limit);
+    }
+    let images = sources
+        .clone()
+        .filter_map(descriptor_images)
+        .chain(limits.map(|_| true))
+        .reduce(|a, b| a && b);
+    if images.is_some() {
         let mut inputs = vec!["text".into()];
-        if configured.and_then(descriptor_images) != Some(false) {
+        if images == Some(true) {
             inputs.push("image".into());
         }
-        if cap.audio {
+        if limits.is_some_and(|cap| cap.audio) {
             inputs.push("audio".into());
         }
         row.input_modalities = Some(inputs);
     }
-    row.supports_tools = function_tool_support(configured.into_iter(), Some(model));
-    let (allowed, default) = descriptor_efforts(configured.into_iter(), Some(model));
+    row.supports_tools = function_tool_support(sources.clone(), model);
+    let (allowed, default) = descriptor_efforts(sources, model);
     row.reasoning_efforts = (!allowed.is_empty()).then_some(allowed);
-    if let openai_api::Model::Reasoning { levels, .. } = model {
+    if let Some(openai_api::Model::Reasoning { levels, .. }) = model {
         row.route_details.default_reasoning_effort = levels
             .iter()
             .copied()

@@ -48,9 +48,10 @@ pub(crate) async fn forward(
         &state.account_in_flight.snapshot(),
     )?;
     let now = current_time_ms() as i64;
-    let visible = crate::domain::muse::code_catalog(&execution.plan.model_policy)
+    let visible = crate::domain::muse::account_catalog(&account, &execution.plan.model_policy, now)
         .into_iter()
         .filter(|id| crate::domain::muse::available(&account, id, now))
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if action == "models" {
         let rows = visible
@@ -62,10 +63,13 @@ pub(crate) async fn forward(
             .collect::<Vec<_>>();
         return Ok(axum::Json(json!({"object":"list","data":rows})).into_response());
     }
-    let model = visible.first().copied().ok_or_else(|| ProxyError {
-        status: StatusCode::FORBIDDEN,
-        message: "No permitted Muse model".into(),
-    })?;
+    let model = visible
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ProxyError {
+            status: StatusCode::FORBIDDEN,
+            message: "No permitted Muse model".into(),
+        })?;
     if body.len() > 64 * 1024 {
         return Err(ProxyError::bad_request(
             "Muse utility request exceeds 64 KiB",

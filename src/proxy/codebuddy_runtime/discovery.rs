@@ -352,7 +352,7 @@ mod tests {
                 (agent):{"models":["glm-5.2"]}}}});
             let mut parsed = parse_buddy_preview(&body, product, Cn).unwrap();
             let before = parse_buddy_model_catalog(&body, product, Cn).unwrap();
-            assert_eq!(parsed.enabled_models, ["hy3"]);
+            assert_eq!(parsed.enabled_models, ["future", "hy3"]);
             let policy = buddy_product_policy(product, Cn).unwrap();
             attach_comparison(
                 &mut parsed,
@@ -371,31 +371,30 @@ mod tests {
                 json!(["future", "glm-5.3-flash", "hy3"])
             );
             let rows = detail["rows"].as_array().unwrap();
-            assert_eq!(rows.len(), 6);
+            assert_eq!(rows.len(), 5);
             let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
             assert_eq!(row("glm-5.2")["productChannel"], true);
             assert_eq!(row("glm-5.3")["reason"], "upstream_disabled");
             assert_eq!(row("other")["reason"], "comparison_only");
             assert_eq!(row("hole")["reason"], "missing_metadata");
-            assert_eq!(row("future")["reason"], "not_reviewed_by_server");
+            assert!(parsed.raw_configs["future"].get("prompt").is_none());
             assert_eq!(row("glm-5.3-flash")["reason"], "unsupported_capability");
         }
     }
 
     #[test]
-    fn buddy_preview_handles_only_pending_and_detects_incompatible_comparisons() {
+    fn buddy_preview_admits_new_cli_ids_and_detects_incompatible_comparisons() {
         let product = CodeBuddyOAuth;
         let body = json!({"models":[{"id":"future","supportsReasoning":false}],"agents":[{"name":"CLI","models":["future"]}]});
         let mut parsed = parse_buddy_preview(&body, product, Intl).unwrap();
-        assert!(parsed.enabled_models.is_empty());
+        assert_eq!(parsed.enabled_models, ["future"]);
+        assert_eq!(parsed.discovery.as_ref().unwrap()["rows"], json!([]));
         assert_eq!(
-            parsed.discovery.as_ref().unwrap()["rows"][0]["id"],
-            "future"
+            parse_buddy_model_catalog(&body, product, Intl)
+                .unwrap()
+                .enabled_models,
+            ["future"]
         );
-        assert!(parse_buddy_model_catalog(&body, product, Intl)
-            .unwrap()
-            .enabled_models
-            .is_empty());
         for value in [
             json!({"code":1}),
             json!({"models":[{"id":"future"}]}),

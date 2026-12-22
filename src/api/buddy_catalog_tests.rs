@@ -804,7 +804,7 @@ async fn buddy_signed_manual_recheck_uses_bound_cli_only_and_rejects_old_scope()
                 } else if n == 0 {
                     "hy3"
                 } else {
-                    "glm-5.3"
+                    "Future-V2"
                 };
                 Json(
                     json!({"models":[{"id":id,"supportsReasoning":false},{"id":"unreviewed"}],
@@ -837,7 +837,7 @@ async fn buddy_signed_manual_recheck_uses_bound_cli_only_and_rejects_old_scope()
         format!("/_share-router/model-catalog?shareId=buddy-share&app=codex&providerId=buddy-provider&scope={scope}")
     };
     let path = catalog(&scope(get_signed(&state, runtime).await));
-    for (manual, expected) in [(false, "hy3"), (false, "hy3"), (true, "glm-5.3")] {
+    for (manual, expected) in [(false, "hy3"), (false, "hy3"), (true, "Future-V2")] {
         let url = if manual {
             format!("{path}&refreshBuddy=true")
         } else {

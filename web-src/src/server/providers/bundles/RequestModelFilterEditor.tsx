@@ -1,10 +1,10 @@
 import { useId, useState } from "react";
-import { useQueries } from "@tanstack/react-query";
+import { SavedModelSource, useSavedModelQueries } from "./SavedModelSelector";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Input } from "@/components/ui/input";
-import { providersApi, type SavedModelScope } from "@/lib/api/providers";
+import { type SavedModelScope } from "@/lib/api/providers";
 import { validRequestModelId, type DraftRequestModelFilter } from "./bundleDraft";
 
 export function RequestModelFilterEditor({
@@ -29,20 +29,10 @@ export function RequestModelFilterEditor({
   const mode = value?.mode ?? "denylist";
   const models = value?.models ?? [];
   const input = value?.input ?? "";
-  const catalogs = useQueries({
-    queries: (savedScopes ?? []).map((scope) => ({
-      queryKey: ["request-filter-model-menu", scope],
-      queryFn: ({ signal }: { signal: AbortSignal }) => providersApi.fetchSavedModels(scope, signal),
-      enabled: catalogOpened || models.length > 0,
-      staleTime: 60_000,
-      gcTime: 0,
-      retry: false,
-      refetchOnWindowFocus: false,
-    })),
-  });
+  const catalogs = useSavedModelQueries(savedScopes ?? [], catalogOpened || models.length > 0);
   const available = new Set([
     ...candidates,
-    ...catalogs.flatMap((query) => query.data?.models.map((row) => row.id) ?? []),
+    ...catalogs.flatMap((query) => !query.error && !query.data?.stale ? query.data?.models.map((row) => row.id) ?? [] : []),
   ]);
   const id = input.trim();
   const pending = id && !models.includes(id);
@@ -136,6 +126,7 @@ export function RequestModelFilterEditor({
           aria-label={t("providerEdit.searchModels")}
           className="flex max-h-44 min-w-0 flex-wrap gap-1 overflow-y-auto rounded-md border border-input p-2"
         >
+          {catalogs.map((q, i) => q.data && !q.error && <div key={i} className="w-full"><SavedModelSource catalog={q.data} /></div>)}
           {options.map((item) => (
             <button
               type="button"

@@ -208,9 +208,13 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
     if let Ok(snapshot) = &result {
         ensure_menu_snapshot_current(&account, identity.incarnation, snapshot)?;
     }
-    let (suggestions, suggestion_catalog) = (provider_type == ProviderType::ClaudeOAuth)
-        .then(claude_suggestions)
-        .unzip();
+    let (suggestions, suggestion_catalog) = (provider_type == ProviderType::ClaudeOAuth
+        && result.as_ref().is_err_and(|error| {
+            error.status == StatusCode::NOT_IMPLEMENTED
+                || error.code == Some("claude_catalog_transient")
+        }))
+    .then(claude_suggestions)
+    .unzip();
     let suggestions = suggestions.unwrap_or_default();
     let (status, catalog) = match &result {
         Ok(snapshot) => {
@@ -239,9 +243,7 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
         }
         Err(error) if error.status == StatusCode::TOO_MANY_REQUESTS => ("rate_limited", None),
         Err(error) if error.code == Some(MODEL_MENU_INCOMPLETE) => ("incomplete", None),
-        Err(error) if error.status == StatusCode::NOT_IMPLEMENTED && !suggestions.is_empty() => {
-            ("suggestions", None)
-        }
+        Err(_) if !suggestions.is_empty() => ("suggestions", None),
         Err(error) if error.status == StatusCode::NOT_IMPLEMENTED => ("unsupported", None),
         Err(_) => ("unavailable", None),
     };
@@ -339,10 +341,6 @@ impl AccountIdentity {
     }
 }
 
-fn rollout_enabled(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "on"))
-}
-
 fn scope_version(provider_type: ProviderType) -> String {
     match provider_type {
         ProviderType::CodexOAuth => crate::codex_identity::configured_version(),
@@ -380,7 +378,8 @@ async fn read_model_menu(
         ));
     }
     if (identity.provider_type == ProviderType::ClaudeOAuth
-        && !rollout_enabled("TOKENSWITCH_CLAUDE_OAUTH_MODEL_MENU"))
+        && std::env::var("TOKENSWITCH_CLAUDE_OAUTH_MODEL_MENU")
+            .is_ok_and(|v| matches!(v.as_str(), "0" | "false" | "off")))
         || (identity.provider_type == ProviderType::TraeIntl
             && std::env::var("TOKENSWITCH_TRAE_INTL_MODEL_MENU").is_ok_and(|value| value == "0"))
     {
@@ -392,6 +391,43 @@ async fn read_model_menu(
     let cache = &state.provider_model_menus;
     let version = scope_version(identity.provider_type);
     let account = identity.current(state).await?;
+    if matches!(
+        identity.provider_type,
+        ProviderType::MuseOAuth | ProviderType::MuseWeb
+    ) {
+        if account.needs_relogin {
+            return Err(ApiError::unauthorized("Muse account requires login"));
+        }
+        let now = crate::infra::time::now_ms() as i64;
+        let policy = crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough {
+            request_filter: None,
+        };
+        let ids = if identity.provider_type == ProviderType::MuseWeb {
+            crate::domain::muse::WEB_MODELS.to_vec()
+        } else {
+            crate::domain::muse::account_catalog(&account, &policy, now)
+        };
+        let items = ids
+            .into_iter()
+            .filter(|id| crate::domain::muse::available(&account, id, now))
+            .map(|id| {
+                let mut row = ModelMenuItem::new(id.into(), None);
+                if !crate::domain::muse::observed_supported(&account, id, now) {
+                    row.note = Some("reference");
+                }
+                row
+            })
+            .collect();
+        let mut catalog = ModelMenuCatalog::observed(items, "muse_reference_catalog");
+        catalog.fetched_at_ms = None;
+        return cache
+            .insert(
+                model_menu_cache_key(&account, identity.incarnation, &version),
+                catalog,
+            )
+            .await
+            .ok_or_else(|| menu_unavailable("Model catalog capacity is exhausted"));
+    }
     let refresh_here = identity.provider_type != ProviderType::GitHubCopilot
         && identity.provider_type != ProviderType::DevinOAuth
         && !identity.provider_type.is_buddy_oauth();
@@ -529,7 +565,24 @@ async fn read_model_menu(
                 return Err(error);
             }
             Err(error) => {
-                if error.code == Some(MODEL_MENU_INCOMPLETE) {
+                // A failed force refresh cannot leave an earlier success eligible as fresh.
+                if account.provider_type == ProviderType::ClaudeOAuth {
+                    cache.remove(&key).await;
+                }
+                if error.code == Some("claude_catalog_transient") {
+                    if let Some(last) =
+                        previous.filter(|s| s.checked_at.elapsed() < Duration::from_secs(300))
+                    {
+                        let mut stale = last.catalog.clone();
+                        stale.stale = true;
+                        return cache.snapshot(key, stale).ok_or_else(|| {
+                            menu_unavailable("Model catalog capacity is exhausted")
+                        });
+                    }
+                }
+                if error.code == Some(MODEL_MENU_INCOMPLETE)
+                    || error.status == StatusCode::NOT_IMPLEMENTED
+                {
                     cache.remove(&key).await;
                 }
                 return Err(error);
@@ -665,12 +718,24 @@ async fn fetch_account_catalog(
     let http = state.http_client().await;
     match account.provider_type {
         ProviderType::ClaudeOAuth => {
-            read_claude_catalog(
-                &state.web_session_http_client().await,
-                account,
-                CLAUDE_MODELS_URL,
+            #[cfg(not(test))]
+            let endpoint = CLAUDE_MODELS_URL;
+            #[cfg(test)]
+            let endpoint = account
+                .raw
+                .as_ref()
+                .and_then(|v| v["testClaudeModelsUrl"].as_str())
+                .ok_or_else(|| menu_unavailable("Claude fixture needs a local directory"))?;
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                read_claude_catalog(&state.web_session_http_client().await, account, endpoint),
             )
             .await
+            .unwrap_or_else(|_| {
+                let mut err = menu_unavailable("Claude model directory timed out");
+                err.code = Some("claude_catalog_transient");
+                Err(err)
+            })
         }
         ProviderType::CodexOAuth => {
             let endpoint = CODEX_MANIFEST_URL;
@@ -714,7 +779,12 @@ async fn fetch_account_catalog(
             let models = catalog
                 .models
                 .into_iter()
-                .filter(|id| matches!(grok_model_family(id), "text" | "build_text"))
+                .filter(|id| {
+                    !crate::domain::providers::model_routing::grok_requires_explicit_model_selection(id) && matches!(
+                        grok_catalog_family(id, catalog.capabilities.get(id)),
+                        "text" | "build_text"
+                    )
+                })
                 .map(|id| ModelMenuItem::new(id, None))
                 .collect();
             let mut response = ModelMenuCatalog::observed(models, "grok_build_models");
@@ -1038,7 +1108,29 @@ async fn read_claude_catalog(
     )
     .await
     .map_err(|error| {
-        if matches!(
+        if !error.incomplete
+            && matches!(
+                error.status,
+                Some(
+                    StatusCode::NOT_FOUND
+                        | StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::NOT_IMPLEMENTED
+                )
+            )
+        {
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "Claude account models endpoint is unavailable",
+            )
+        } else if !error.incomplete
+            && error
+                .status
+                .is_none_or(|v| v.is_server_error() || v == StatusCode::REQUEST_TIMEOUT)
+        {
+            let mut failure = upstream_error(error.status);
+            failure.code = Some("claude_catalog_transient");
+            failure
+        } else if matches!(
             error.status,
             Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
         ) || !error.incomplete
@@ -1049,9 +1141,83 @@ async fn read_claude_catalog(
         }
     })?;
     Ok(ModelMenuCatalog::observed(
-        rows.into_iter().map(as_menu_item).collect(),
+        rows.into_iter()
+            .filter(|row| {
+                crate::domain::providers::model_catalog::enabled(&row.raw)
+                    && crate::domain::providers::model_catalog::text_output(&row.raw) != Some(false)
+            })
+            .map(as_menu_item)
+            .collect(),
         "claude_oauth_models",
     ))
+}
+
+pub(super) async fn claude_saved_models(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+    timeout: Duration,
+    force: bool,
+) -> Result<ProviderModelsFetchResult, ApiError> {
+    let Some((ProviderType::ClaudeOAuth, id, generation)) =
+        execution.managed_account_identity_target()
+    else {
+        return Err(ApiError::conflict(
+            "Claude model discovery needs a bound account",
+        ));
+    };
+    let identity = AccountIdentity::load(state, ProviderType::ClaudeOAuth, id, generation).await?;
+    let result = tokio::time::timeout(
+        timeout.min(MENU_TIMEOUT),
+        read_model_menu(state, &identity, force),
+    )
+    .await
+    .map_err(|_| menu_unavailable("Claude account catalog timed out"))?;
+    let account = identity.current(state).await?;
+    if !state
+        .provider_runtime_plan(execution.stored.app, &execution.stored.provider.id)
+        .await
+        .is_some_and(|p| {
+            p.provider_revision == execution.plan.provider_revision
+                && p.runtime_fingerprint == execution.plan.runtime_fingerprint
+        })
+    {
+        return Err(ApiError::conflict(
+            "Claude provider changed during discovery",
+        ));
+    }
+    match result {
+        Ok(snapshot) => {
+            ensure_menu_snapshot_current(&account, identity.incarnation, &snapshot)?;
+            let c = &snapshot.catalog;
+            Ok(ProviderModelsFetchResult {
+                url: CLAUDE_MODELS_URL.into(),
+                source: Some(c.source.into()),
+                stale: Some(c.stale),
+                fetched_at_ms: c.fetched_at_ms,
+                models: c
+                    .items
+                    .iter()
+                    .map(|row| FetchedProviderModel {
+                        id: row.id.clone(),
+                        upstream_model: row.upstream_model.clone(),
+                        display_name: row.display_name.clone(),
+                        raw: json!({"id":row.id}),
+                    })
+                    .collect(),
+            })
+        }
+        Err(error)
+            if error.status == StatusCode::NOT_IMPLEMENTED
+                || error.code == Some("claude_catalog_transient") =>
+        {
+            let mut fallback = claude_provider_models_fetch_result(
+                crate::clients::oauth::claude_models::static_claude_model_catalog(),
+            );
+            fallback.stale = Some(true);
+            Ok(fallback)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn read_codex_catalog(

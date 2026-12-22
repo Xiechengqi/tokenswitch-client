@@ -7,6 +7,7 @@ pub(crate) mod kiro;
 pub mod matrix;
 pub mod migrate;
 pub mod model;
+pub(crate) mod model_catalog;
 pub mod model_routing;
 pub mod ollama_cloud;
 pub mod ollama_device;

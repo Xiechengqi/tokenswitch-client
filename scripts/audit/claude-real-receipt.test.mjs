@@ -22,7 +22,6 @@ const targetCommit = execFileSync("git", ["rev-parse", "HEAD"], {
 }).trim();
 const serverSecret = "claude-server-secret-for-harness";
 const routerSecret = "claude-router-secret-for-harness";
-const catalogCapturedAtMs = 1_794_528_000_000;
 
 const specs = Object.freeze({
   oauth_inference: Object.freeze({
@@ -327,6 +326,7 @@ async function startMockServer(
   let providerReads = 0;
   let shareReads = 0;
   let catalogReads = 0;
+  const catalogCapturedAtMs = Date.now() + (finalCatalogFault === "expired" ? -180_000 : finalCatalogFault === "future" ? 180_000 : 0);
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     seen.push({
@@ -471,7 +471,7 @@ async function startMockServer(
       sendJson(response, 200, {
         object: "list",
         data: responseData,
-        source: fault === "source" ? "untrusted_catalog" : "claude_code_wire_profile",
+        source: fault === "source" ? "claude_code_wire_profile" : "claude_oauth_models",
         stale: fault === "stale",
         fetchedAtMs: catalogCapturedAtMs + (fault === "capture_time" ? 1 : 0),
       });
@@ -586,7 +586,26 @@ test("Claude real harness validates all ten operation receipts independently", a
   }
 });
 
-test("Claude operations reject final static-catalog drift before receipt acceptance", async (t) => {
+test("Claude rejects expired and future account catalog timestamps on the first read", async () => {
+  const operation = Object.keys(specs)[0];
+  const value = fixture(operation);
+  for (const kind of ["expired", "future"]) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-catalog-time-"));
+    const receiptFile = path.join(directory, "receipt.json");
+    writeReceipt(receiptFile, value);
+    const mock = await startMockServer(value, { finalCatalogFault: kind });
+    try {
+      const result = await runScript(operation, fullEnv(value, mock.url, receiptFile));
+      assert.equal(result.code, 1);
+      assert.equal(mock.seen.filter((entry) => entry.path === "/v1/models").length, 1);
+    } finally {
+      await mock.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Claude operations reject final account catalog drift before receipt acceptance", async (t) => {
   for (const operation of Object.keys(specs)) {
     for (const kind of ["remove", "add", "capability", "stale", "source", "capture_time"]) {
       await t.test(`${operation}/${kind}`, async () => {
@@ -610,7 +629,7 @@ test("Claude operations reject final static-catalog drift before receipt accepta
   }
 });
 
-test("Claude operations reject invalid IDs in the full static catalog", async (t) => {
+test("Claude operations reject invalid IDs in the full account catalog", async (t) => {
   for (const operation of Object.keys(specs)) {
     for (const kind of ["missing", "blank", "duplicate", "nonstring"]) {
       await t.test(`${operation}/${kind}`, async () => {
@@ -638,7 +657,7 @@ test("Claude operations reject invalid IDs in the full static catalog", async (t
   }
 });
 
-test("Claude operations accept static catalog row reordering without content drift", async (t) => {
+test("Claude operations accept account catalog row reordering without content drift", async (t) => {
   for (const operation of Object.keys(specs)) {
     await t.test(operation, async () => {
       const value = fixture(operation);

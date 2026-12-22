@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const reviewed = new Map([
   ["shared_core", { file: "r5-shared-core.json", digest: "28784e02c009539aef37d795afe9266019de2789ed0de33ea9f777b2063563b3" }],
   ["web_session", { file: "r5-web-sessions.json", digest: "899a0361ed4098073a111c9b6bb692e5cbd4f72a8622ee6f45e3f55886f7af2a" }],
-  ["static_profiles", { file: "r5-static-profiles.json", digest: "72d958df3d3c8eeb930bc2edf06c37dae02ad1fe95877ec1e6ab21db63aabd8b" }],
+  ["static_profiles", { file: "r5-static-profiles.json", digest: "7b869614130e9bf1c5c4bf3bf3e42ef253aad631e4656831f16afb05a9ac8cb7" }],
   ["deepseek_account", { file: "r5-deepseek.json", digest: "d08a5450f0db6fa71c26bff3df1d7ea4644b9f4c7ae311a0eef83018b284c047" }],
   ["trae", { file: "r5-trae.json", digest: "e49e8d1774c5d8430643db52386b928d3fc12cc9aa560898db8f25fb9a4ea9b9" }],
   ["buddy", { file: "r5-buddy.json", digest: "9e1f11a63803a5a9aba0ade07ffd5f2137891c16752f8387e2cdf342ccf243df" }],

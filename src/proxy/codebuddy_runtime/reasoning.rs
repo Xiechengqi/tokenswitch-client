@@ -51,7 +51,9 @@ struct Binding {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TextContract {
     legacy_compatible: Vec<String>,
-    explicit_cli: Vec<String>,
+    // Keep checking the historical fixture shape without treating its IDs as policy.
+    #[serde(rename = "explicitCli")]
+    _explicit_cli: Vec<String>,
 }
 
 pub(super) fn reviewed_policy(
@@ -80,9 +82,22 @@ pub(super) fn reviewed_policy(
         return None;
     }
     let contract = REVIEW.text_contracts.get(site.as_str())?;
-    let compatible = contract.legacy_compatible.iter().any(|id| id == model)
-        || explicit_cli && contract.explicit_cli.iter().any(|id| id == model);
-    compatible.then(ModelPolicy::default)
+    // Legacy responses without agents have no channel-specific grant.
+    // Modern callers already checked membership of the *active* CLI, not
+    // the product or comparison channel. CB-N4 has a separate receipt gate.
+    if model.eq_ignore_ascii_case("deepseek-v4.1-flash")
+        || model.eq_ignore_ascii_case("auto")
+        || model.starts_with("codebuddy/")
+        || model.starts_with("workbuddy/")
+        || matches!(
+            (site, model),
+            (super::CodeBuddySite::Intl, "default") | (super::CodeBuddySite::Cn, "default-model")
+        )
+    {
+        return None;
+    }
+    (explicit_cli || contract.legacy_compatible.iter().any(|id| id == model))
+        .then(ModelPolicy::default)
 }
 
 pub(super) fn encode_reasoning(

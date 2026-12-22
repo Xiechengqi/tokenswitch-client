@@ -67,6 +67,7 @@ pub struct GrokModelCatalog {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrokModelCapability {
+    pub text_output: Option<bool>,
     pub reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: Option<String>,
     pub supports_reasoning_effort: Option<bool>,
@@ -878,12 +879,8 @@ fn parse_catalog(raw: &Value) -> Result<ParsedCatalog, String> {
         .or_else(|| raw.get("models").and_then(Value::as_array))
         .ok_or_else(|| "Grok model catalog omitted the data/models array".to_string())?;
     let mut capabilities = BTreeMap::new();
+    let mut denied = std::collections::BTreeSet::new();
     for value in values {
-        if value.get("hidden").and_then(Value::as_bool) == Some(true)
-            || value.pointer("/_meta/hidden").and_then(Value::as_bool) == Some(true)
-        {
-            continue;
-        }
         let id = value
             .as_str()
             .or_else(|| value.get("id").and_then(Value::as_str))
@@ -893,7 +890,19 @@ fn parse_catalog(raw: &Value) -> Result<ParsedCatalog, String> {
             .or_else(|| value.pointer("/_meta/model").and_then(Value::as_str))
             .or_else(|| value.pointer("/_meta/modelId").and_then(Value::as_str))
             .and_then(normalize_model_id);
+        if !crate::domain::providers::model_catalog::enabled(value)
+            || value.pointer("/_meta/hidden").and_then(Value::as_bool) == Some(true)
+        {
+            if let Some(id) = id {
+                capabilities.remove(&id);
+                denied.insert(id);
+            }
+            continue;
+        }
         let id = id.ok_or_else(|| "Grok model catalog contains an invalid model ID".to_string())?;
+        if denied.contains(&id) {
+            continue;
+        }
         let capability = parse_model_capability(value);
         if capabilities
             .insert(id, capability.clone())
@@ -955,6 +964,7 @@ fn parse_model_capability(value: &Value) -> GrokModelCapability {
         .filter(|effort| reasoning_efforts.contains(effort));
 
     GrokModelCapability {
+        text_output: crate::domain::providers::model_catalog::text_output(value),
         reasoning_efforts,
         default_reasoning_effort,
         supports_reasoning_effort: optional_bool(
@@ -1341,6 +1351,22 @@ mod tests {
                 .models
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn grok_denials_win_duplicate_order_and_output_declarations_are_retained() {
+        let catalog = parse_catalog(&serde_json::json!({
+            "data": [
+                {"id":"a","enabled":false},{"id":"a"},
+                {"id":"b"},{"id":"b","disabled":true},
+                {"id":"opaque","outputModalities":["TEXT"]},
+                {"id":"grok-text","type":"embedding"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(catalog.models, ["grok-text", "opaque"]);
+        assert_eq!(catalog.capabilities["opaque"].text_output, Some(true));
+        assert_eq!(catalog.capabilities["grok-text"].text_output, Some(false));
     }
 
     #[test]

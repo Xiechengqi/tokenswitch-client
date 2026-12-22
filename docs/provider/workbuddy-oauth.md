@@ -29,7 +29,7 @@ Account ID 使用独立 `workbuddy-` 命名空间，稳定身份是 product × s
 
 Claude Messages 和 OpenAI Chat / Responses 的 stream/nonstream 使用共同 canonical bridge，文本、工具、推理和图片输入能力由精确实时目录决定。公开 `/v1/models` 和管理发现复用相同 runtime、空目录语义、128 项 singleflight、8 分钟 fresh / 24 小时 transient-only stale；产品 Profile / Driver 进入 fingerprint，Account providerType 进入身份 digest。认证/协议错误 fail closed。只允许一次业务输出提交前的同账号 401 恢复；错误、取消、DONE+EOF、实际 usage 与内存边界见 [CodeBuddy 合同](codebuddy-oauth.md)。图片输入须由实际模型的 `supportsImages=true` 授权；图片生成、企业和未受审模型保持关闭。
 
-`auto` 使用绑定账号的有效 CLI 目录：站点默认 ID 只有在目录启用且能力相容时优先，否则按 CLI 上游顺序选择满足请求能力的 reviewed 模型；显式 ID 不替换，空目录生成前拒绝。单模型健康检查遵循配置的上游模型，避免全局 GPT 模型/effort 覆盖；透传模式保留显式测试覆盖，未配置则为 `auto`。成功返回的检查结果及健康记录显示实际解析的模型，内部响应元数据不增加上游或下游 wire header。
+`auto` 使用绑定账号的有效 CLI 目录：站点默认 ID 只有在目录启用且能力相容时优先，否则按 CLI 上游顺序选择满足请求能力的文本模型；显式 ID 不替换，空目录生成前拒绝。单模型健康检查遵循配置的上游模型，避免全局 GPT 模型/effort 覆盖；透传模式保留显式测试覆盖，未配置则为 `auto`。成功返回的检查结果及健康记录显示实际解析的模型，内部响应元数据不增加上游或下游 wire header。
 
 账号公开视图新增可选 `displayName`：真实邮箱 → 脱敏手机号 → 昵称/名称 → 本地 ID；`email` 保持邮箱语义。已保存昵称的旧账号无需重新登录。登录/显式导入承载可选手机资料，正常旋转刷新在既有 `/accounts` 身份读取中回填；UID/enterprise 校验成功后才合并非空显示字段，缺失或不可显示字段保留旧资料。显示资料不改变账号 ID、产品/站点身份、认证代次和 Provider/Share 绑定；公开接口不返回原始手机号或完整 profile。
 
@@ -222,7 +222,7 @@ Chat 请求若携带 `powered by / built on …`、`DeepSeek Harness Web GUI` �
 
 工具历史仅合并相邻的纯 assistant 调用声明：无文本、无推理或额外语义字段，调用参数完整、ID 唯一且合并后不超过 128 个；完整结果保持内容与顺序。完整批次中夹入 system/developer 指令时返回本地错误，避免移动指令或静默丢失工具结果；真正残缺历史仍沿用原合同。不从模型正文构造可执行工具调用。
 
-实时目录保留有界排除原因：`upstream_disabled`、`not_enabled_for_generation_identity`、`not_reviewed_by_server`；未出现模型为 `not_authorized_in_bound_catalog`。这些原因用于生成拒绝，管理发现的已授权模型 raw 附三类排除数量；不公开被排除模型清单，不保留未受审 payload，不改变准入。全未受审目录仍按既有合同拒绝，空授权不回填静态模型。
+主目录中有明确 CLI 名单时，新模型 ID 可直接进入能力检查。管理端保留 `upstream_disabled`、`not_enabled_for_generation_identity`、`not_reviewed_by_server` 和 `unsupported_capability` 等排除原因。没有通道字段的旧格式仍要求同站点兼容证据，独立验收中的型号仍受限制。未出现的模型为 `not_authorized_in_bound_catalog`。对照项、未返回的模型和空授权均不增加可调用范围。
 
 推理档位选择与字段编码分离，继续使用实时目录默认档位及现有顶层 `reasoning_effort`。新版本、字段分支及模型仍需独立协议/真实回执，不凭外部实现自动启用。外部提交及暂不启用项见 `docs/provider/protocol-evidence.md`。
 

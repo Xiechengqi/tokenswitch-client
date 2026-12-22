@@ -18,6 +18,8 @@ const contract = JSON.parse(
 const HARNESS_REVISION = 1;
 const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 const PLAN_MAX_AGE_MS = 15 * 60 * 1_000;
+// One 60s server cache interval plus transport and bounded clock skew.
+const CATALOG_MAX_AGE_MS = 120_000;
 const MAX_CONTROL_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function freshReceiptTimestamp(recordedAtMs, now = Date.now()) {
@@ -606,10 +608,11 @@ async function validateModel() {
   );
   if (
     !Array.isArray(catalog?.data) ||
-    catalog.source !== "claude_code_wire_profile" ||
+    catalog.source !== "claude_oauth_models" ||
     catalog.stale !== false ||
     !Number.isSafeInteger(catalog.fetchedAtMs) ||
-    catalog.fetchedAtMs <= 0
+    catalog.fetchedAtMs < Date.now() - CATALOG_MAX_AGE_MS ||
+    catalog.fetchedAtMs > Date.now() + 60_000
   ) {
     fail("Claude model catalog violated the public contract");
   }

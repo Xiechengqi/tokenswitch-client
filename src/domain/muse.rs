@@ -102,6 +102,39 @@ pub(crate) fn code_catalog(policy: &super::providers::runtime::RuntimeModelPolic
         }
     }
 }
+pub(crate) fn observed_supported(account: &Account, id: &str, now: i64) -> bool {
+    model_observation(account, id, now)
+        == Some(super::accounts::capability_evidence::AccountCapabilityObservationState::Supported)
+}
+
+/// Muse Code provides reference metadata plus exact model receipts. Only fresh
+/// positive observations for this account can expand the reference selection.
+pub(crate) fn account_catalog<'a>(
+    account: &'a Account,
+    policy: &'a super::providers::runtime::RuntimeModelPolicy,
+    now: i64,
+) -> Vec<&'a str> {
+    let mut ids = code_catalog(policy);
+    if let super::providers::runtime::RuntimeModelPolicy::Passthrough { request_filter } = policy {
+        for obs in account
+            .capability_observations
+            .values()
+            .filter(|row| row.capability == "muse_model")
+        {
+            let id = obs.dimension.as_str();
+            if valid_model_id(id)
+                && observed_supported(account, id, now)
+                && request_filter.as_ref().is_none_or(|f| f.allows(id))
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+    ids.retain(|id| available(account, id, now));
+    ids
+}
+
 pub(crate) fn code_metadata(id: &str) -> Value {
     code_model(id)
         .map(CodeModel::metadata)

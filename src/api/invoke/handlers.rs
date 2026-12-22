@@ -324,13 +324,24 @@ pub(in crate::api) async fn web_fetch_saved_provider_models(
     if !matches(&execution.plan) {
         return Err(ApiError::conflict("Saved model discovery binding changed"));
     }
-    let fetched = providers::fetch_provider_catalog(
+    let mut fetched = providers::fetch_provider_catalog(
         state,
         &execution,
         None,
         providers::CatalogAudience::Management,
     )
-    .await?;
+    .await
+    .map_err(ApiError::provider_operation)?;
+    let generic = execution.plan.driver_id.as_str().starts_with("http.")
+        && execution.plan.coding_plan.is_none()
+        && !matches!(
+            execution.plan.upstream_protocol,
+            crate::domain::providers::registry::UpstreamProtocol::GeminiNative
+                | crate::domain::providers::registry::UpstreamProtocol::Bedrock
+        );
+    if generic {
+        crate::api::models::codex::http::retain_text_models(&execution, &mut fetched.models);
+    }
     if !state
         .provider_runtime_plan(scope.app, &scope.provider_id)
         .await
@@ -344,6 +355,7 @@ pub(in crate::api) async fn web_fetch_saved_provider_models(
         .map(|m| {
             json!({
                 "id":m.id, "upstreamModel":m.upstream_model, "displayName":m.display_name,
+                "capabilitiesUnverified":generic && crate::api::models::codex::http::declared_text_support(&m.raw,execution.plan.upstream_protocol).is_none(),
             })
         })
         .collect();

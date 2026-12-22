@@ -213,12 +213,12 @@ function BuddyBoundModelInput({ catalog, ...input }: ModelInputProps & { catalog
   const selected = input.value.trim();
   const selectedDiagnostic = diagnostics.find((row) => row.id === selected);
   const options: ModelOption[] = [
-    { id: "auto", name: t("buddyModels.auto"), disabled: !canAutoSelect },
+    { id: "auto", name: t("buddyModels.auto"), disabled: catalog.data?.stale || !canAutoSelect },
     ...models.filter((model) => model.id !== "auto").map((model) => {
       const caps = model.raw?.capabilities;
       return {
         id: model.id, name: model.displayName || model.id,
-        disabled: !isSelectableBuddyModel(model),
+        disabled: catalog.data?.stale || !isSelectableBuddyModel(model),
         detail: <>
           <span className="block text-xs text-muted-foreground">
             {caps?.images === true ? t("buddyModels.imageInput") : caps?.images === false

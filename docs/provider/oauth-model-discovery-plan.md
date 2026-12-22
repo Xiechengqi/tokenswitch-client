@@ -2,11 +2,18 @@
 
 2026-12-10 · tokenswitch-client 实施计划 · 调查基线 `9c280dc`。实施前的调查以当时的源码和本地测试为依据。真实订阅账号验收仍待完成。
 
+## 2026-12-22 实现更新
+
+- Buddy 新 ID 由绑定账号的主 CLI 目录和能力证据决定。Kimi Code 用相同的解析器处理账号预览、保存后发现和推理前复核。两类目录成功为空时清空候选。上游禁用与用户策略优先。
+- Grok 先用上游的模型类型与输出模态。Muse Code 合并当前账号身份代次内有效的成功观测，负面观测优先。参考项单独标识。
+- 已保存的 HTTP 与 AWS 配置按应用、Provider 版本和运行指纹查询。全局固定模型取原生 ID 交集，过滤器按请求 ID 编辑。凭据、地址或应用配置变动后需先保存。已有手填模型不被自动覆盖。只有 ID 的模型保留，工具、图片和推理能力分别核实。
+- 区域目录和套餐目录的区别见 [Coding Plans](api-key-coding-plans.md)。实号调用和计费仍待验收。
+
 ## 实施状态
 
 - 订阅帐号编辑器现可从绑定账号加载固定模型和测试模型。新建、复制和改绑可在保存前取数。全局固定策略按启用接口求交集。Devin 与 Buddy 保留现有精确 UID、产品自动选择和推理能力显示，Buddy 透传测试现共用选模列表。
 - Codex 管理目录读取绑定账号的 manifest。编辑器缓存按实际工作区、客户端版本、凭据版本和账号实例隔离。Kiro 完整读取分页。Amazon Q、Copilot、Trae 国内、Qoder、Kimi 和 Grok 取数沿用各自账户和通道。
-- Claude 默认显示版本化内置建议。启用 `TOKENSWITCH_CLAUDE_OAUTH_MODEL_MENU=1` 可试点订阅 OAuth 分页目录，页面标识账号调用权限待验证。两个不同档位的真实回执仍待收集。
+- Claude OAuth 默认分页读取当前账号目录。编辑器、已保存 Provider 和精确绑定的 Share 使用同一来源。`TOKENSWITCH_CLAUDE_OAUTH_MODEL_MENU=0` 可关闭读取。仅在接口不支持、被显式关闭或临时故障时，管理端提供标注来源的参考项。两个不同档位的真实回执仍待收集。
 - Trae 国际参考目录默认可读，可用 `TOKENSWITCH_TRAE_INTL_MODEL_MENU=0` 关闭。聊天项经同账号、同 App 的显式原生 raw 测试返回有效文本和成功终态后才可选，证明在本进程保留最多 24 小时。只在 builder 组出现或上游禁用的项目继续仅供查看。
 - Qoder、Kiro、Amazon Q、Copilot 的模型探测进入各自原生驱动。固定绑定的探测使用配置的上游模型，Devin 手动探测可另选精确 UID。报告记录配置目标和实际出站模型，Share 健康探测使用 Router 要求的 payload revision 2。
 

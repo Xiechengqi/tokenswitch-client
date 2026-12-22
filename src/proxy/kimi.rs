@@ -52,6 +52,14 @@ pub(super) fn finalize_request(
     plan: &ProviderRuntimePlan,
     request: &mut AdapterRequest,
 ) -> Result<(), ProxyError> {
+    finalize_with_models(plan, request, None)
+}
+
+pub(super) fn finalize_with_models(
+    plan: &ProviderRuntimePlan,
+    request: &mut AdapterRequest,
+    models: Option<&[super::kimi_runtime::KimiCatalogModel]>,
+) -> Result<(), ProxyError> {
     let candidate = match &plan.model_policy {
         RuntimeModelPolicy::Single { upstream_model } => upstream_model.as_str(),
         RuntimeModelPolicy::Passthrough { .. } => request
@@ -61,11 +69,27 @@ pub(super) fn finalize_request(
             .or(request.requested_model.as_deref())
             .ok_or_else(|| ProxyError::bad_request("Kimi request is missing model"))?,
     };
-    let model = resolve_model(candidate)?;
+    let model = if let Some(rows) = models {
+        let row = resolve_catalog_row(candidate, rows).ok_or_else(|| ProxyError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            message: "Kimi model is not enabled in the bound account catalog".into(),
+        })?;
+        row.id.as_str()
+    } else {
+        resolve_model(candidate)?
+    };
     request.body = normalize_request(&request.body, model, plan.provider_key.app)?;
-    request.model = Some(model.to_string());
-    request.actual_model = Some(model.to_string());
-    request.actual_model_source = Some("kimi_model_allowlist".to_string());
+    let model = model.to_owned();
+    request.model = Some(model.clone());
+    request.actual_model = Some(model);
+    request.actual_model_source = Some(
+        if models.is_some() {
+            "kimi_account_catalog"
+        } else {
+            "kimi_offline_shape"
+        }
+        .to_string(),
+    );
     Ok(())
 }
 
@@ -112,23 +136,41 @@ pub fn supported_models() -> Vec<String> {
         .collect()
 }
 
+type CatalogRow = super::kimi_runtime::KimiCatalogModel;
+
+pub(crate) fn resolve_catalog_row<'a>(
+    selector: &str,
+    rows: &'a [CatalogRow],
+) -> Option<&'a CatalogRow> {
+    let selector = selector.trim();
+    rows.iter().find(|m| m.id == selector).or_else(|| {
+        let wire = wire_model(&selector.to_ascii_lowercase())?;
+        rows.iter().find(|m| m.id == wire)
+    })
+}
+
 pub(crate) fn catalog_aliases<'a>(
-    models: &'a [super::kimi_runtime::KimiCatalogModel],
+    models: &'a [CatalogRow],
     policy: &RuntimeModelPolicy,
-) -> impl Iterator<Item = (&'static str, &'a super::kimi_runtime::KimiCatalogModel)> {
+) -> impl Iterator<Item = (&'a str, &'a CatalogRow)> {
     let fixed = match policy {
         RuntimeModelPolicy::Passthrough { .. } => None,
         RuntimeModelPolicy::Single { upstream_model } => {
-            Some(wire_model(&upstream_model.trim().to_ascii_lowercase()))
+            Some(resolve_catalog_row(upstream_model, models))
         }
     };
-    KIMI_MODEL_ALIASES.iter().copied().filter_map(move |alias| {
-        let wire = wire_model(alias)?;
-        if fixed.is_some_and(|selected| selected != Some(wire)) {
-            return None;
-        }
-        Some((alias, models.iter().find(|row| row.id == wire)?))
-    })
+    // Native IDs win over a colliding alias, including case-sensitive IDs.
+    KIMI_MODEL_ALIASES
+        .iter()
+        .copied()
+        .filter_map(move |alias| Some((alias, resolve_catalog_row(alias, models)?)))
+        .chain(
+            models
+                .iter()
+                .filter(|row| !KIMI_MODEL_ALIASES.contains(&row.id.as_str()))
+                .map(|row| (row.id.as_str(), row)),
+        )
+        .filter(move |(_, row)| fixed.is_none_or(|m| m.is_some_and(|target| target.id == row.id)))
 }
 
 pub(crate) const K3_DEFAULT_EFFORT: &str = "max";
@@ -142,14 +184,11 @@ pub(crate) fn wire_model(alias: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_model(model: &str) -> Result<&'static str, ProxyError> {
-    let model = model.trim().to_ascii_lowercase();
-    if let Some(wire) = wire_model(&model) {
-        return Ok(wire);
+fn resolve_model(model: &str) -> Result<&str, ProxyError> {
+    if !crate::domain::providers::model_catalog::valid_id(model) {
+        return Err(ProxyError::bad_request("Invalid Kimi Code model ID"));
     }
-    Err(ProxyError::bad_request(format!(
-        "unsupported Kimi Code model {model:?}; use kimi-for-coding or a registered alias"
-    )))
+    Ok(wire_model(&model.to_ascii_lowercase()).unwrap_or(model))
 }
 
 fn normalize_request(body: &Bytes, model: &str, app: AppKind) -> Result<Bytes, ProxyError> {
@@ -533,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_alias_is_normalized_and_unknown_model_fails_closed() {
+    fn passthrough_alias_is_normalized_but_live_catalog_is_required_for_network() {
         let mut request = AdapterRequest {
             body: Bytes::from_static(br#"{"model":"sonnet","messages":[]}"#),
             upstream_endpoint: None,
@@ -564,13 +603,21 @@ mod tests {
 
         request.model = Some("unknown".to_string());
         request.actual_model = Some("unknown".to_string());
-        assert!(finalize_request(
-            &plan(RuntimeModelPolicy::Passthrough {
-                request_filter: None
-            }),
-            &mut request
-        )
-        .is_err());
+        let policy = plan(RuntimeModelPolicy::Passthrough {
+            request_filter: None,
+        });
+        finalize_request(&policy, &mut request).unwrap();
+        assert_eq!(request.actual_model.as_deref(), Some("unknown"));
+        assert!(finalize_with_models(&policy, &mut request, Some(&[])).is_err());
+        let live = [CatalogRow {
+            id: "unknown".into(),
+            raw: json!({}),
+        }];
+        finalize_with_models(&policy, &mut request, Some(&live)).unwrap();
+        assert_eq!(
+            request.actual_model_source.as_deref(),
+            Some("kimi_account_catalog")
+        );
 
         request.model = Some("kimi-k3".to_string());
         request.actual_model = Some("kimi-k3".to_string());

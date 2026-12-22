@@ -1173,6 +1173,11 @@
     "connectivityOnly": "接続先の確認のみ"
   },
   "savedModels": {
+    "plan": "プランの内蔵一覧、資料更新日",
+    "region": "AWS リージョンのモデル。利用権限は未確認",
+    "upstream": "上流のモデル一覧",
+    "unknown": "モデル ID のみ。機能は未確認",
+    "reference": "参考モデル。利用権限は未確認",
     "saveBinding": "アカウントまたは認証情報の紐付けを保存するとモデルを取得できます。",
     "source": "取得元：{{source}}",
     "route": "上流モデル：{{model}}",
@@ -1184,7 +1189,7 @@
     "modelCooldown": "モデルは一時的に利用できません。{{time}} 以降に再試行",
     "observedSuccess": "最終成功 {{time}}",
     "observedRejection": "最終拒否 {{time}}",
-    "excluded": "無効 {{disabled}} 件、生成チャネル外 {{identity}} 件、未審査 {{unreviewed}} 件を除外",
+    "excluded": "除外件数　無効 {{disabled}} 件、対象チャネル外 {{identity}} 件、確認情報不足 {{unreviewed}} 件",
     "summary": "全体 {{total}} · CLI {{active}} · 選択可 {{selectable}}",
     "legacySummary": "全体 {{total}} · チャネル情報なし · 選択可 {{selectable}}",
     "filters": {
@@ -1201,7 +1206,7 @@
     "comparisonFailed": "比較できないため、現在の生成チャネルの結果を表示しています。",
     "readOnly": "比較は参照専用です。利用可否はこのアカウントの生成チャネルに従います。",
     "reasons": {
-      "not_reviewed_by_server": "互換性の審査待ち",
+      "not_reviewed_by_server": "チャネルまたは互換性を確認できないため選択不可",
       "upstream_disabled": "上流で無効",
       "not_enabled_for_generation_identity": "現在の生成チャネル対象外",
       "missing_metadata": "モデル定義がありません",

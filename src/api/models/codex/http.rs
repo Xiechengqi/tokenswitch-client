@@ -33,7 +33,9 @@ fn configured(execution: &ProviderExecution) -> Configured {
     targets
 }
 
-pub(super) fn configured_catalog(execution: &ProviderExecution) -> ProviderModelsFetchResult {
+pub(in crate::api) fn configured_catalog(
+    execution: &ProviderExecution,
+) -> ProviderModelsFetchResult {
     ProviderModelsFetchResult {
         url: String::new(),
         source: Some("configured".into()),
@@ -55,28 +57,25 @@ pub(super) fn entries(
     execution: &ProviderExecution,
     models: &[FetchedProviderModel],
     fixed: Option<&str>,
-    registry_default: Option<&str>,
 ) -> Entries {
     let config = configured(execution);
     let public_api =
         execution.plan.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE;
     let eligible: BTreeMap<_, _> = models
         .iter()
-        .filter(|m| {
-            valid_slug(&m.id) && supports_text(execution, m, config.get(&m.id), registry_default)
-        })
+        .filter(|m| valid_slug(&m.id) && supports_text(execution, m, config.get(&m.id)))
         .filter_map(|m| {
             // Only supplement an eligible upstream row, never a client alias.
             let model = public_api
                 .then(|| openai_api::lookup(&m.upstream_model))
                 .flatten();
-            let streaming = model.is_none()
-                || (openai_api::features(&m.upstream_model).is_some_and(|f| f.streaming)
-                    && std::iter::once(&m.raw).chain(config.get(&m.id)).all(|r| {
-                        r["capabilities"]["stream"] != false
-                            && r["supportsStreaming"] != false
-                            && r["supports_streaming"] != false
-                    }));
+            let streaming = (model.is_none()
+                || openai_api::features(&m.upstream_model).is_some_and(|f| f.streaming))
+                && std::iter::once(&m.raw).chain(config.get(&m.id)).all(|r| {
+                    r["capabilities"]["stream"] != false
+                        && r["supportsStreaming"] != false
+                        && r["supports_streaming"] != false
+                });
             streaming.then_some((m.id.as_str(), (m, model)))
         })
         .collect();
@@ -113,7 +112,10 @@ fn valid_slug(slug: &str) -> bool {
         && !slug.chars().any(char::is_control)
 }
 
-fn declared_text_support(raw: &Value, protocol: UpstreamProtocol) -> Option<bool> {
+pub(in crate::api) fn declared_text_support(
+    raw: &Value,
+    protocol: UpstreamProtocol,
+) -> Option<bool> {
     let mut evidence = false;
     // An explicit declaration narrows even a configured or familiar model.
     for field in [
@@ -174,63 +176,38 @@ fn declared_text_support(raw: &Value, protocol: UpstreamProtocol) -> Option<bool
         }
         evidence = true;
     }
-    for field in [
-        "type",
-        "model_type",
-        "modelType",
-        "pipeline_tag",
-        "task",
-        "mode",
-    ] {
-        if let Some(kind) = raw[field].as_str() {
-            match kind.to_ascii_lowercase().replace('_', "-").as_str() {
-                "chat" | "llm" | "language-model" | "responses" | "text-generation"
-                | "conversational" | "image-text-to-text" => evidence = true,
-                "embedding"
-                | "embeddings"
-                | "feature-extraction"
-                | "rerank"
-                | "reranker"
-                | "moderation"
-                | "image"
-                | "audio"
-                | "video"
-                | "completion"
-                | "text-to-image"
-                | "image-generation"
-                | "image-edit"
-                | "image-to-image"
-                | "image-classification"
-                | "audio-transcription"
-                | "realtime"
-                | "video-generation"
-                | "text-to-video"
-                | "text-to-audio"
-                | "speech-to-text"
-                | "text-to-speech"
-                | "automatic-speech-recognition" => return Some(false),
-                _ => {}
-            }
-        }
+    match crate::domain::providers::model_catalog::text_output(raw) {
+        Some(false) => return Some(false),
+        Some(true) => evidence = true,
+        None => {}
     }
     evidence.then_some(true)
+}
+
+pub(in crate::api) fn retain_text_models(
+    execution: &ProviderExecution,
+    models: &mut Vec<FetchedProviderModel>,
+) {
+    let local = configured(execution);
+    models.retain(|model| supports_text(execution, model, local.get(&model.id)));
 }
 
 fn supports_text(
     execution: &ProviderExecution,
     model: &FetchedProviderModel,
     configured: Option<&Value>,
-    registry_default: Option<&str>,
 ) -> bool {
     let protocol = execution.plan.upstream_protocol;
     let remote = declared_text_support(&model.raw, protocol);
     let local = configured.and_then(|row| declared_text_support(row, protocol));
-    if remote == Some(false) || local == Some(false) {
+    if !crate::domain::providers::model_catalog::enabled(&model.raw) {
         return false;
     }
-    if remote == Some(true) || local == Some(true) {
-        return true;
+    if let Some(allowed) = remote.or(local) {
+        return allowed;
     }
+    // For ID-only catalogs, keep unfamiliar text models. Reject recognisable
+    // non-chat products, unless the upstream explicitly declared text support.
     let id = model
         .id
         .rsplit('/')
@@ -262,31 +239,5 @@ fn supports_text(
     {
         return false;
     }
-    configured.is_some()
-        || Some(model.id.as_str()) == registry_default
-        || execution.plan.upstream_protocol == UpstreamProtocol::AnthropicMessages
-        || execution.driver_is("http.openai_chat")
-            && execution.stored.provider_type == super::ProviderType::DeepSeekApi
-        || [
-            "gpt-4",
-            "gpt-5",
-            "gpt-6",
-            "gpt-3.5-turbo",
-            "chatgpt-",
-            "claude-",
-            "deepseek-chat",
-            "deepseek-reasoner",
-            "gpt-oss-",
-            "gpt-oss:",
-        ]
-        .iter()
-        .any(|s| id.starts_with(s))
-        || ["o1", "o3", "o4"].iter().any(|v| {
-            id == *v
-                || id
-                    .strip_prefix(v)
-                    .is_some_and(|suffix| suffix.starts_with('-'))
-        })
-        || id.ends_with("-instruct")
-        || id.ends_with("-chat")
+    true
 }

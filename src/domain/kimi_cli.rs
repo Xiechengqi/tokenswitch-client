@@ -19,9 +19,6 @@ pub const KIMI_DEFAULT_MODEL: &str = "kimi-for-coding";
 pub const KIMI_HIGHSPEED_MODEL: &str = "kimi-for-coding-highspeed";
 pub const KIMI_K3_MODEL: &str = "k3";
 
-pub const KIMI_REVIEWED_WIRE_MODELS: &[&str] =
-    &[KIMI_K3_MODEL, KIMI_DEFAULT_MODEL, KIMI_HIGHSPEED_MODEL];
-
 const KIMI_DEVICE_PROFILE_KEY: &str = "kimiDevice";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

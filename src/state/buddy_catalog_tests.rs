@@ -437,7 +437,7 @@ async fn buddy_comparison_is_scoped_cached_and_cannot_rotate_or_grant() {
                             assert!(headers.get("x-client-product").is_none());
                             return (
                                 StatusCode::OK,
-                                Json(json!({"models":[{"id":"future","prompt":"private"}],
+                                Json(json!({"models":[{"id":"future","supportsReasoning":false,"prompt":"private"}],
                             "agents":[{"name":"cli","models":["future"]}]})),
                             );
                         }
@@ -476,11 +476,13 @@ async fn buddy_comparison_is_scoped_cached_and_cannot_rotate_or_grant() {
                     )
                     .await
                     .unwrap();
-                assert!(catalog.enabled_models.is_empty());
+                assert_eq!(catalog.enabled_models, ["future"]);
+                assert!(!catalog.capabilities.contains_key("hy3"));
                 let detail = catalog.discovery.as_ref().unwrap();
                 assert_eq!(detail["comparison"]["available"], !force);
                 if force {
-                    assert_eq!(detail["rows"].as_array().unwrap().len(), 1);
+                    assert_eq!(detail["rows"], json!([]));
+                    assert_eq!(detail["active"], json!(["future"]));
                 } else {
                     assert_eq!(detail["comparison"]["added"], json!(["hy3"]));
                 }

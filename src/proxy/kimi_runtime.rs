@@ -408,31 +408,33 @@ pub fn parse_kimi_models(value: &Value) -> Result<FetchedKimiModelCatalog, Strin
         .unwrap_or(value)
         .as_array()
         .ok_or_else(|| "Kimi model response does not contain an array catalog".to_string())?;
-    let mut models = Vec::new();
+    use crate::domain::providers::model_catalog;
+    // Duplicates must never turn a denied row into an enabled one.
+    if entries.len() > 2048 {
+        return Err("Kimi model catalog exceeds the row limit".into());
+    }
+    let mut rows = BTreeMap::new();
     for entry in entries {
         let id = entry
             .as_str()
             .or_else(|| entry.get("id").and_then(Value::as_str))
             .or_else(|| entry.get("name").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| "Kimi model entry is missing an identifier".to_string())?;
-        if crate::domain::kimi_cli::KIMI_REVIEWED_WIRE_MODELS.contains(&id)
-            && !models.iter().any(|model: &KimiCatalogModel| model.id == id)
-        {
-            models.push(KimiCatalogModel {
-                id: id.to_string(),
-                raw: entry.clone(),
-            });
-        }
+            .filter(|id| model_catalog::valid_id(id))
+            .ok_or_else(|| "Kimi model entry is missing a valid identifier".to_string())?;
+        let enabled =
+            model_catalog::enabled(entry) && model_catalog::text_output(entry) != Some(false);
+        rows.entry(id)
+            .and_modify(|(_, active): &mut (&Value, bool)| *active &= enabled)
+            .or_insert((entry, enabled));
     }
-    if !entries.is_empty() && models.is_empty() {
-        return Err(
-            "Kimi model response contains no reviewed model identifiers; catalog contract may have drifted"
-                .to_string(),
-        );
-    }
-    models.sort_by(|left, right| left.id.cmp(&right.id));
+    let models = rows
+        .into_iter()
+        .filter(|(_, (_, active))| *active)
+        .map(|(id, (row, _))| KimiCatalogModel {
+            id: id.to_owned(),
+            raw: row.clone(),
+        })
+        .collect();
     Ok(FetchedKimiModelCatalog {
         models,
         _memory: None,
@@ -1344,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn model_parser_accepts_reviewed_shapes_and_preserves_empty_authority() {
+    fn model_parser_preserves_live_ids_and_empty_authority() {
         let parsed = parse_kimi_models(&serde_json::json!({"data": [
             {"id": "kimi-for-coding", "display_name": "Coding"},
             {"id": "future-unreviewed-model"}, {"name": "k3"}, {"id": "kimi-for-coding"}
@@ -1356,9 +1358,9 @@ mod tests {
                 .iter()
                 .map(|m| m.id.as_str())
                 .collect::<Vec<_>>(),
-            ["k3", "kimi-for-coding"]
+            ["future-unreviewed-model", "k3", "kimi-for-coding"]
         );
-        assert_eq!(parsed.models[1].raw["display_name"], "Coding");
+        assert_eq!(parsed.models[2].raw["display_name"], "Coding");
         assert!(parse_kimi_models(&serde_json::json!({"models": []}))
             .unwrap()
             .models
@@ -1366,11 +1368,13 @@ mod tests {
         assert!(parse_kimi_models(&serde_json::json!({"data": [{}]})).is_err());
         assert!(parse_kimi_models(&serde_json::json!({"data": [], "success": false})).is_err());
         assert!(parse_kimi_models(&serde_json::json!({"data": [], "next_page": 2})).is_err());
-        assert!(parse_kimi_models(&serde_json::json!({
-            "data": [{"id": "future-unreviewed-model"}]
+        let future = parse_kimi_models(&serde_json::json!({
+            "data": [{"id":"Next-v5"}, {"id":"disabled","disabled":true}, {"id":"disabled"},
+                     {"id":"hidden","hidden":true},{"id":"video","type":"video"}]
         }))
-        .unwrap_err()
-        .contains("contract may have drifted"));
+        .unwrap();
+        assert_eq!(future.models.len(), 1);
+        assert_eq!(future.models[0].id, "Next-v5");
         assert!(parse_kimi_models(&serde_json::json!({"data": {}})).is_err());
     }
 

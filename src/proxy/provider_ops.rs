@@ -34,6 +34,8 @@ use super::claude_oauth::ClaudeBodyRetryStage;
 use super::router::ProxyRoute;
 use super::{codex_provider_api_key, setting, ProxyError};
 
+mod coding_catalog;
+
 #[derive(Clone)]
 pub(crate) struct ProviderExecution {
     pub stored: StoredProvider,
@@ -835,6 +837,44 @@ impl ProviderExecution {
         adapters::finalize_runtime_request(&self.plan, &self.stored, request)
     }
 
+    /// Generation and network probes must agree with the exact account
+    /// catalog. The synchronous path is retained for offline shape checks.
+    pub async fn finalize_bound_request(
+        &self,
+        state: &crate::state::ServerState,
+        request: &mut AdapterRequest,
+    ) -> Result<(), ProxyError> {
+        if !self.driver_is("oauth.kimi_code") {
+            return self.finalize_request(request);
+        }
+        let timeout = self.request_timeout();
+        let catalog = tokio::time::timeout(
+            timeout,
+            state.kimi_model_catalog(
+                &self.plan,
+                timeout,
+                false,
+                #[cfg(test)]
+                self.stored.provider.settings_config["testKimiModelsUrl"].as_str(),
+            ),
+        )
+        .await
+        .map_err(|_| ProxyError::bad_gateway("Kimi model discovery timed out"))?;
+        if catalog.source == "kimi_models_capacity_rejected" {
+            return Err(ProxyError::request_memory_exhausted());
+        }
+        if catalog.stale || catalog.fetched_at_ms == 0 || catalog.failure_status.is_some() {
+            return Err(ProxyError {
+                status: catalog
+                    .failure_status
+                    .filter(|s| s.is_client_error() || s.is_server_error())
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                message: "Current Kimi account model catalog is unavailable".into(),
+            });
+        }
+        super::kimi::finalize_with_models(&self.plan, request, Some(&catalog.models))
+    }
+
     pub fn finalize_protocol_auth(
         &self,
         accounts: &AccountStore,
@@ -852,11 +892,48 @@ impl ProviderExecution {
         )
     }
 
-    pub fn guard_coding_plan_request(
+    pub async fn guard_bound_coding_plan_request(
+        &self,
+        state: &crate::state::ServerState,
+        route: ProxyRoute,
+        request: &AdapterRequest,
+        endpoint: &str,
+    ) -> Result<(), ProxyError> {
+        let Some(contract) = self.plan.coding_plan.as_ref() else {
+            return Ok(());
+        };
+        contract
+            .guard_final_endpoint(coding_plan_route(route)?, endpoint)
+            .map_err(|err| ProxyError::bad_request(err.to_string()))?;
+        let menu = self
+            .coding_catalog(state, false, self.request_timeout())
+            .await?;
+        self.guard_coding_plan_request(route, request, endpoint, menu.as_deref())
+    }
+
+    // A dry run checks only the local shape and the immutable destination.
+    // Missing directory membership is checked before a network probe or send.
+    pub(crate) fn guard_offline_coding_plan_request(
         &self,
         route: ProxyRoute,
         request: &AdapterRequest,
         endpoint: &str,
+    ) -> Result<(), ProxyError> {
+        if self.has_coding_catalog() {
+            let plan = self.plan.coding_plan.as_ref().expect("checked coding plan");
+            return plan
+                .guard_final_endpoint(coding_plan_route(route)?, endpoint)
+                .map_err(|err| ProxyError::bad_request(err.to_string()));
+        }
+        self.guard_coding_plan_request(route, request, endpoint, None)
+    }
+
+    fn guard_coding_plan_request(
+        &self,
+        route: ProxyRoute,
+        request: &AdapterRequest,
+        endpoint: &str,
+        menu: Option<&crate::state::provider_model_menu::CachedModelMenu>,
     ) -> Result<(), ProxyError> {
         let Some(contract) = self.plan.coding_plan.as_ref() else {
             return Ok(());
@@ -868,9 +945,18 @@ impl ProviderExecution {
             .or_else(|| request.model.clone())
             .or_else(|| request_model(&request.body))
             .ok_or_else(|| ProxyError::bad_request("coding-plan request has no model"))?;
-        if !contract.allows_model(&model) {
+        if !menu.map_or_else(
+            || contract.allows_model(&model),
+            |m| {
+                !m.catalog.stale
+                    && m.catalog
+                        .items
+                        .iter()
+                        .any(|row| row.upstream_model == model)
+            },
+        ) {
             return Err(ProxyError::bad_request(format!(
-                "model {model} is not in the coding-plan Registry catalog"
+                "model {model} is not in the bound coding-plan catalog"
             )));
         }
         contract
@@ -2449,6 +2535,21 @@ mod tests {
             &accounts,
             1,
         );
+        let (url, headers) =
+            adapters::bedrock_catalog_request(&execution.runtime_stored_view(), &execution.plan)
+                .unwrap();
+        assert_eq!(
+            url,
+            "https://bedrock.us-west-2.amazonaws.com/foundation-models"
+        );
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v.contains("/us-west-2/bedrock/aws4_request")));
+        assert!(headers.iter().any(|(k, v)| k == "x-amz-content-sha256"
+            && v == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+        let mut wrong = (*execution.plan).clone();
+        wrong.endpoint = "https://bedrock-runtime.us-west-2.amazonaws.com.invalid".into();
+        assert!(adapters::bedrock_catalog_request(&execution.stored, &wrong).is_err());
         assert_eq!(execution.plan.driver_id.as_str(), "aws.bedrock_sigv4");
 
         let stored = execution.runtime_stored_view();

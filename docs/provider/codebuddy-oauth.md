@@ -23,7 +23,7 @@ CodeBuddy / WorkBuddy 的供应商 Bundle 可选 `buddyLoginSite` 只保存新�
 
 认证中心以服务端 capability 为显示门禁，分别提供 CodeBuddy OAuth / WorkBuddy OAuth 入口，复用现有登录、轮询、取消、导入和账号管理接口，无需先创建 Provider。这里的新登录／导入站点仅为页面内按产品隔离的选择，折叠后保留、离页或刷新后重置，不写 `buddyLoginSite` 或更改绑定；账号列表显示各自安全投影的实际站点与显示名称。导入成功即刷新共享视图，过时响应不再更新旧表单。认证中心入口注册表由 UI 审计对照 Rust 托管账号 ownership 检查，既有 Trae 缺口显式登记在 Web runtime contract 中。
 
-当前 `special.codebuddy_oauth` Driver contract revision 为 **3**，新增受精确账号实时目录约束的图片输入；图片生成与未受审模型仍关闭，详见 [Buddy 图片输入合同](workbuddy-oauth.md#2026-11-03-图片输入按账号目录授权)。revision 2 增加 CodeBuddy 专属的空消息、空 delta 和 tools/tool_choice 线格式规范化；2026-09-18 增量复核又关闭了中断工具轮次、reasoning-only 历史和取消生命周期的离线缺口，2026-09-19 再完成三 Surface、双站恢复共用的请求生命周期内存预算。`assets/contract/codebuddy-reference-delta.json` 现为 append-only schema v2：原 11 个 v1 字段由独立 digest 固定，15 条不可变 observation 将 CB-01 至 CB-04、CB-N1 至 CB-N5、CORE-N1/N2、LIVE-N1 和三条拒绝边界映射到外部只读提交及本仓库 committed target object。
+当前 `special.codebuddy_oauth` Driver contract revision 为 **3**，新增受精确账号实时目录约束的图片输入；图片生成仍关闭，图片输入要求当前账号目录明确支持，详见 [Buddy 图片输入合同](workbuddy-oauth.md#2026-11-03-图片输入按账号目录授权)。revision 2 增加 CodeBuddy 专属的空消息、空 delta 和 tools/tool_choice 线格式规范化；2026-09-18 增量复核又关闭了中断工具轮次、reasoning-only 历史和取消生命周期的离线缺口，2026-09-19 再完成三 Surface、双站恢复共用的请求生命周期内存预算。`assets/contract/codebuddy-reference-delta.json` 现为 append-only schema v2：原 11 个 v1 字段由独立 digest 固定，15 条不可变 observation 将 CB-01 至 CB-04、CB-N1 至 CB-N5、CORE-N1/N2、LIVE-N1 和三条拒绝边界映射到外部只读提交及本仓库 committed target object。
 
 ---
 
@@ -340,7 +340,7 @@ POST {endpoint}/v2/chat/completions
 2. **`CODEBUDDY_BASE_URL`（env 或 settings）一旦设置即跳过压缩**；
 3. 目标模型在目录中自带 `url` 时跳过。
 
-> **对实现的结论**：tokenswitch-client 作为 `CODEBUDDY_BASE_URL` 指向的反代时，**永远不会收到 gzip 请求体**，入站无需实现解压。出站直连上游时，gzip 可选（上游同时接受未压缩体）。**U13 已关闭。**
+> **对实现的结论**　总表反映模型可见性。服务器以当前账号的 CLI 通道和能力字段决定候选，保留 `11102`、`11133` 等运行时拒绝信号。官方 CLI 命令行参数的名称约束不用于过滤整个上游目录。
 
 ### 5.6 工具调用与推理的线格式
 
@@ -519,12 +519,12 @@ supportsToolCall, tags[], temperature, top_p, vendor
 
 - 目录按 App、Provider revision/runtime fingerprint、Account、identity generation、token generation、**site**、进程内账号实例及实际请求身份摘要隔离，并 single-flight 获取。摘要覆盖凭据、profile、有效期与测试端点；不会将明文放入缓存键。同代次凭据/UID 改变或同 ID 账号重建不复用旧目录，完全相同作用域的 stale fallback 规则不变。返回目录和发起 generation 前再复核当前绑定及请求身份；分次复核不是跨存储原子事务。
 - **成功空目录是权威结果**，保持为空，不与 Provider 配置、静态 alias 或其他账号目录合并。
-- `agents` 存在时，只取当前产品策略的 CLI 通道与总模型表、reviewed allowlist 的交集；显式空 agents、空 CLI models 或缺少 CLI 均不回退到总表。公开列表维持排序，自动选择另保留 CLI models 原顺序；只有缺少 agents 的兼容格式才使用总表启用项原顺序。
+- 存在 `agents` 时，当前生成身份的 CLI 与有效模型表取交集。新原生 ID 可直接进入能力检查。显式空 agents、空 CLI models、缺少 CLI 均产生空目录。仅缺少整个 agents 的旧格式允许使用同站点 `legacyCompatible` 中的启用项。
 - 只有 network / 408 / 429 / 5xx 才允许读取**完全相同作用域内**、24 小时硬上限内的 stale cache。
-- 认证错误、超限响应、坏 JSON、未知成功结构和身份漂移拒绝复用旧目录。存在明确通道、全是待审核 ID 时，可调用列表为空，编辑页仍显示原因。缺少整个 agents 的旧格式只兼容原审核名单，若其中启用项全未审核，转发侧保留原协议错误。
-- `/v3/config` 若出现业务 `code`，必须可解析且为 0；无法解析的字符串、`null`、布尔或对象不能当作缺失后继续接受 `models`。模型 `id` 保留上游原样，只允许与 reviewed allowlist **精确相等**的启用项进入公开目录；首尾空白 ID 失败关闭，大小写不同的 ID 不会被强制转小写后冒充已审核模型。
+- 认证错误、超限响应、坏 JSON、未知成功结构和身份漂移拒绝复用旧目录。旧格式中启用项全都缺少兼容证据时，转发侧保留协议错误。
+- `/v3/config` 的业务 `code` 若存在必须可解析为 0。模型 ID 保留原样，首尾空白、重复 ID 或控制字符使目录无效。保留字、跨站默认 ID、媒体模型和独立验收中的型号不能通过新 ID 路径获得调用权限。
 - 随包模型表只用于协议研究。运行时仅使用相同账号、产品、站点和生成身份的有效目录，缺少的 ID 不回填。
-- `/v1/models` 只在当前 Share 选中的 CodeBuddy Provider 范围内，公开上游目录与 reviewed allowlist 的交集，不参与 Provider 或账号选择。
+- `/v1/models` 在当前 Share 选中的 Provider 范围内按可用能力、固定模型与请求过滤公开候选。模型目录不参与账号选择。
 - 主目录出现未审核条目时记录站点、数量和版本。认证后的账号编辑页另有脱敏逐项说明。
 
 #### 账号模型发现与调用准入
@@ -532,10 +532,10 @@ supportsToolCall, tags[], temperature, top_p, vendor
 2026-12-22 起，CodeBuddy 与 WorkBuddy 使用相同的目录解析规则。授权、刷新、生成端点和身份仍各自绑定。以下规则更新旧版本的目录处理说明。
 
 1. 每次编辑页预览读取绑定账号生成身份的 `GET /v3/config`。支持数组和按名称索引的 agents。生成仅接受当前 CLI 通道与主表中启用条目的交集。产品专属通道只用于说明差异，显式空列表仍然权威。
-2. [审核契约](../../assets/contract/buddy-identity-review.json) 的 `bindings` 绑定产品、站点与基线版本。`textContracts.legacyCompatible` 兼容旧格式。`explicitCli` 的国内三项、国际两项要求实时 CLI 明确列出精确 ID。`deepseek-v4.1-flash` 仍受 CB-N4 限制，两个站点都只显示待审核。`candidates` 单独用于审查。禁止自动合并付费、区域和预览后缀。
+2. [审核契约](../../assets/contract/buddy-identity-review.json) 的 `bindings` 绑定产品、站点与基线版本。`textContracts.legacyCompatible` 只用于旧格式。`explicitCli` 和 `candidates` 保留为研究记录，两者都不限制新格式的原生 ID 集合。`deepseek-v4.1-flash` 仍受 CB-N4 单独验收约束。禁止自动合并付费、区域和预览后缀。
 3. 能力字段读取同一条目内的 `reasoning.defaultEffort`、`reasoning.effort` 或唯一支持档位，也识别顶层 `defaultEffort`、`reasoningEffort` 和 `supportedEfforts`。冲突字段拒绝使用。带通道的目录逐项隔离不兼容能力。推理未知、缺少默认档位或处于冷却时，模型保留提示并禁止选择。图片与工具仍须分别声明。
 4. 预览主表非空且带 agents 时，最多增加一次同账号、同站点、同主机的只读目录对照。CodeBuddy 使用独立 CLI 2.191.3，WorkBuddy 国内使用 Desktop 5.13.1 和内置 CLI 2.185.0，国际使用 Desktop 5.12.5 和内置 CLI 2.181.0。对照占用剩余请求预算且不超过三秒。失败只影响差异展示，不触发凭据轮换或重放。
-5. 管理命令 `fetch_buddy_account_models` 在现有 `models` 和 `catalogExclusions` 旁提供 `discovery`。其中 `active` 按主通道列出启用项，`rows` 标明禁用、通道外、待审核、缺少元数据、能力异常或仅对照端可见。`comparison` 按 ID 记录增减和已审模型的能力变化。比较用的原始响应、凭据及提示词均不进入投影。对照数据不进入生成、公开模型目录或计费。
+5. 管理命令 `fetch_buddy_account_models` 在现有 `models` 和 `catalogExclusions` 旁提供 `discovery`。其中 `active` 按主通道列出启用项，`rows` 标明禁用、通道外、缺少兼容证据、缺少元数据、能力异常或仅对照端可见。`comparison` 按 ID 记录增减和已审模型的能力变化。比较用的原始响应、凭据及提示词均不进入投影。对照数据不进入生成、公开模型目录或计费。
 6. 预览发现有效模型、顺序或能力变化时，撤销相同账号快照下不一致的旧转发目录。正在回源的请求若迟到且与同期预览主目录冲突，也不能写入缓存。回源时各 Provider 仍自行获取主目录。Router 在下一次运行时同步时识别预览版本变化，所有者手动刷新另可请求签名回源复核。原来的刷新间隔、过滤策略和单模型约束保持有效。
 
 ### 6.3 站点模型集差异
@@ -549,9 +549,9 @@ supportsToolCall, tags[], temperature, top_p, vendor
 
 **默认别名两站不同名**【A】：国际是 `default-model`、`default-model-lite`、`fast-model`、`balanced-model`、`primary-model`、`deep-model`；国内是 `default`。
 
-当前 Registry 使用站点中立的 `defaultUpstreamModel: "auto"`，它是本地选择标记，不能直接发送上游。运行时先尝试当前站点默认 ID（Intl `default-model`、CN `default`），仅当它在绑定账号的有效 CLI 目录内且满足本次工具与 reasoning 要求时采用；否则按 CLI 原顺序选第一个启用、reviewed 且满足请求能力的文本模型。没有候选则在生成前拒绝。显式模型 ID 继续精确校验，不能自动替换或发送另一个模型重试。
+当前 Registry 使用站点中立的 `defaultUpstreamModel: "auto"`，它是本地选择标记，不能直接发送上游。运行时先尝试当前站点默认 ID（Intl `default-model`、CN `default`），仅当它在绑定账号的有效 CLI 目录内且满足本次工具与 reasoning 要求时采用；否则按 CLI 原顺序选第一个启用且满足请求能力的文本模型。没有候选则在生成前拒绝。显式模型 ID 继续精确校验，不能自动替换或发送另一个模型重试。
 
-兼容清单按站点集中维护。待审核模型可以在账号编辑页查看，无法在公开目录、请求模型候选或自动选模中使用。
+只在对照目录中出现的模型可以查看差异。它们不参与公开目录、请求模型候选或自动选模。
 
 #### 6.3.1 目录 ≠ 权限（实测，U11）
 
@@ -1056,7 +1056,7 @@ Buddy 模型把所有 system 消息并入开头的系统提示。客户端每轮
 
 同一绑定的正常 token 轮换保留上游会话。产品、站点、生成身份修订、账号实例、授权代次或账号主体变化会隔离会话。Share 与调用用户继续参与派生。Codex 路由优先读显式会话头和正文中的稳定会话字段，忽略每次请求都可能改变的 `x-client-request-id`。登录、刷新、目录、生成与计费沿用产品策略。
 
-12 月 19 日的基础名单包含国内 21 个、国际 13 个 ID。12 月 22 日增加了只在明确 CLI 授权下生效的条目，详见[账号模型发现与调用准入](#账号模型发现与调用准入)。管理端区分上游禁用、渠道未启用、待审核和能力字段不兼容。手动刷新会比较同账号、同授权代次的前后两份有效目录。最近调用结果保留 30 分钟，仅供诊断。成功记录不增加权限。
+12 月 19 日记录的国内 21 个、国际 13 个 ID 只作为旧格式兼容依据。12 月 22 日起，主 CLI 明确列出的新 ID 直接进入能力校验，详见[账号模型发现与调用准入](#账号模型发现与调用准入)。管理端区分上游禁用、渠道未启用、独立验收未完成和能力字段不兼容。手动刷新会比较同账号、同授权代次的前后两份有效目录。最近调用结果保留 30 分钟，仅供诊断。成功记录不增加权限。
 
 模型状态按账号作用域与精确模型 ID 隔离，进程内最多保留 512 项，受驻留内存预算约束。处理规则如下。
 

@@ -3784,7 +3784,9 @@ async fn forward_with_attempt_inner(
                 prepared.headers,
             )
         } else {
-            execution.finalize_request(&mut adapter_request)?;
+            execution
+                .finalize_bound_request(&state, &mut adapter_request)
+                .await?;
             if public_responses {
                 openai_mode = cli_controls.finalize_effort(
                     &mut adapter_request,
@@ -4071,7 +4073,9 @@ async fn forward_with_attempt_inner(
                     bearer_token_from_owned_headers(&target_headers),
                 );
             }
-            execution.guard_coding_plan_request(route, &adapter_request, &url)?;
+            execution
+                .guard_bound_coding_plan_request(&state, route, &adapter_request, &url)
+                .await?;
             (adapter_request, url, target_headers)
         };
 
@@ -20097,7 +20101,9 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     } else if !grok {
         adapter_request.body = clear_codex_responses_lite_marker_bytes(&adapter_request.body)?;
     }
-    execution.finalize_request(&mut adapter_request)?;
+    execution
+        .finalize_bound_request(state, &mut adapter_request)
+        .await?;
     let codex_policy = if !grok {
         let final_model = codex_model_from_body(&adapter_request.body)
             .or_else(|| adapter_request.actual_model.clone())
@@ -20211,7 +20217,9 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     } else {
         (None, None)
     };
-    execution.guard_coding_plan_request(ProxyRoute::CodexResponses, &adapter_request, &url)?;
+    execution
+        .guard_bound_coding_plan_request(state, ProxyRoute::CodexResponses, &adapter_request, &url)
+        .await?;
 
     let grok_catalog_hint = if grok {
         crate::domain::grok_cli::trace_outbound_headers("ws_http_fallback", &url, &headers);
@@ -44163,10 +44171,21 @@ mod tests {
             .unwrap();
 
         let provider_id = format!("{name}-provider");
+        let models = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let models_url = format!("http://{}/models", models.local_addr().unwrap());
+        tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/models",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"data":[{"id":"k3"},{"id":"kimi-for-coding"}]}))
+                }),
+            );
+            axum::serve(models, router).await.unwrap();
+        });
         let mut stored = stored_provider(
             AppKind::Claude,
             ProviderType::KimiCode,
-            json!({"testRuntimeEndpoint": endpoint}),
+            json!({"testRuntimeEndpoint": endpoint,"testKimiModelsUrl":models_url}),
             Some(&account_id),
         );
         stored.provider.id = provider_id.clone();

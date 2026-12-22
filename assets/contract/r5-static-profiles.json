@@ -2588,7 +2588,7 @@
       "operations": {
         "forward": "supported",
         "test": "supported",
-        "discovery": "unsupported",
+        "discovery": "supported",
         "connectivity": "supported"
       },
       "capabilities": {
@@ -2636,7 +2636,7 @@
       "operations": {
         "forward": "supported",
         "test": "supported",
-        "discovery": "unsupported",
+        "discovery": "supported",
         "connectivity": "supported"
       },
       "capabilities": {

@@ -27,6 +27,19 @@
 
 同名模型不能跨 Family、region 或 Surface 外推。manifest 只从每个 Profile 明示的模型读取 context window 与 text/image modality；没有独立字段时 tools 固定为 `not_inferred_without_explicit_model_evidence`。例如 GLM-5.3 只在有 OpenAI Coding rail evidence 的 Zhipu Codex Profiles 发布，不自动进入 Claude 或 Qoder rail。
 
+## 模型目录来源
+
+| 套餐 | 目录决策 |
+| --- | --- |
+| Kimi API Key | Claude、Codex 两个 Profile 在各自认证方式下读取固定的 `https://api.kimi.com/coding/v1/models`。只使用当前应用及凭据的响应，不复用 OAuth 账号。 |
+| 智谱国内与国际 | Coding 推理路径和 Anthropic 路径没有经过独立核实的套餐模型列表，保留各站点各协议的内置范围。 |
+| 百炼国内与国际、火山、小米中国与新加坡 | 专属生成主机或路径不足以证明相邻的 models 接口列出了当前套餐的权益。保留区域内置目录。 |
+| MiniMax 国内与国际 | 通用平台文档的 models 清单缺少套餐边界。两种协议分别沿用内置目录。 |
+
+Kimi 目录缓存按应用、绑定、凭据和运行指纹隔离，复用 60 秒，强制刷新合并窗口 2 秒。成功空目录、禁用项、拒绝访问、限流、异常结构或未读完的分页均不会回填内置项。仅同一目录接口首次请求返回 404、405 或 501 时可用 Registry 兼容范围。推理在最终固定端点校验后使用同一目录。内置来源显示 `registry_coding_plan` 和合同资料采集日期。真实套餐权限仍待独立验收。
+
+AWS Bedrock 两种已保存凭据均可读取绑定区域的 `ListFoundationModels`。只列出活跃且支持文本输入和输出的基础模型。来源 `bedrock_region` 表示区域可见。账号授权、Converse 兼容性以及是否需要 inference profile 仍须单独确认，区域清单不写入公开调用策略。
+
 ## 凭据、quota 与错误边界
 
 - inference 和 quota credential slot 都是 `/settingsConfig/...` 下的 Provider-owned secret；Provider API 对外只暴露 presence/generation，不创建推理 Account 行。

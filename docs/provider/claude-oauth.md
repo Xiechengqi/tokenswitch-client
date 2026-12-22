@@ -114,7 +114,9 @@ quota refresh 并行获取 usage、profile、bootstrap 和 `/api/oauth/claude_cl
 
 Claude Max 倍率按 usage、bootstrap、profile 和 canonical cache 的固定权威顺序解析。实时 `default_claude_max_5x` / `default_claude_max_20x` 会发布 `planType`、`planLabel`、`planSource`、`planStale` 和 `planObservedAt`。缓存倍率只可在同一 Max family 内细化实时 generic `Claude Max`，最多复用 24 小时；缓存回填继承原 `planObservedAt`，不会用本次 `queriedAt` 续命。超龄倍率退出候选，存在实时 generic Max 时立即降级显示为 `Claude Max`；quota 成功但实时响应没有任何有效计划证据、兼容缓存也已超龄时，refresh 会显式清除账号持久化的旧 `subscriptionLevel`，避免账号列表永久残留 5x/20x 标签。UI 对仍在有效窗口内的缓存计划显示缓存标识，真实 5x/20x smoke gate 则只接受非 stale 证据。
 
-Claude OAuth 模型发现不调用 Anthropic，也不会为了列模型刷新 token。管理 discovery 和 Share `GET /v1/models?app=claude` 都使用同一份版本化静态目录：
+Claude OAuth 编辑器、已保存发现与精确绑定的 Share 默认读取当前账号的分页目录，必要时按同一账号恢复凭据。成功空目录不会补充候选。账号拒绝、限流和残缺分页保留错误。接口未开放、配置关闭或暂时不可用时，管理端可展示带来源的建议。过期缓存只在同一身份下短时展示。
+
+下列 Claude Code 参考模型用于补充已知能力和提供管理端建议。
 
 - `claude-fable-5-2`
 - `claude-opus-5-6`
@@ -131,7 +133,7 @@ Claude OAuth 模型发现不调用 Anthropic，也不会为了列模型刷新 to
 - `claude-sonnet-5-5`
 - `claude-haiku-5-5`
 
-Share 响应同时公开 `source=claude_code_wire_profile`、`stale=false` 和 capture 的 `fetchedAtMs`。更新 Claude Code wire profile 时必须一起 review capture、Rust 常量、beta 矩阵、endpoint identity 和模型目录，不能只改 User-Agent 字符串。
+精确绑定的 Share 要求新鲜账号目录，响应带 `source=claude_oauth_models`、`stale=false` 和目录取数时刻 `fetchedAtMs`。更新 Claude Code wire profile 时必须一起 review capture、Rust 常量、beta 矩阵、endpoint identity 和模型目录，不能只改 User-Agent 字符串。
 
 ## 请求分类、beta 与缓存
 
@@ -332,7 +334,7 @@ Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主�
 
 各项模型目录验收都以 `app=claude`、`expectedShareId` 与 `expectedProviderId` 请求签名 Router ingress 的 `/v1/models`。Server 先按实际签名 Share 选择 Provider，再拒绝与所选 operation 预期不符的目录；普通 `providerId` 查询参数不承担选择作用。此门槛只证明目录路由绑定，静态 Claude 模型目录命中不等于订阅 entitlement，也不使目录与后续请求成为原子快照。
 
-各项私有 validator 还要求初次目录明确为 `source=claude_code_wire_profile`、`stale=false`，且 `fetchedAtMs` 为有效的正整数 capture 时间；末次 Account/Provider/Share 绑定复核后，经同一签名 Share/Provider 栅栏再读取目录。两次完整 `data` 的所有模型 ID 均须为非空字符串、无首尾空白且唯一，选定模型各恰好出现一次；目录按 ID 确定性排序后计算摘要，因此纯行重排可接受，能力字段等内容变化仍拒绝。两次来源、stale、capture 时间与摘要须相同；模型增删或元数据漂移会拒绝 receipt。静态 capture 时间不套用动态目录 TTL；本检查只保证一次验收内的目录稳定性，目录摘要不写入现有 schema-v1 receipt，也不能证明真实 Anthropic entitlement 或跨 API 原子性。
+私有 validator 要求两次目录来源均为 `claude_oauth_models`，`stale=false`，取数时刻在最近 120 秒内，允许最多 60 秒正向时钟偏差。两次读取须保持同一取数时刻和相同目录内容。完整目录中的模型 ID 必须非空、无首尾空白且唯一，选定 ID 恰好出现一次。摘要按 ID 排序，纯重排可接受，模型增删或能力变化拒绝验收。目录摘要不写入 schema-v1 receipt。目录稳定性无法单独证明真实调用权益。
 
 十个 operation 分别判断输入并维持独立 receipt。输入不全时 validator 输出 `blocked_inputs/live_pending`；fixture 模式只能验证合同并输出 `contract_verified/live_pending`。任何一个 operation 的通过都不能提升其他项，也绝不能把 SKIP、fixture 或 probe 结果记为真实通过。
 

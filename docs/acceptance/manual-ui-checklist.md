@@ -192,6 +192,14 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 - Server-owned zh/zh-TW/en/ja locale coverage remains statically validated. Human reviewers still need to check translated text fit in real viewports.
 - Manual wide and narrow viewport checks remain pending for a human reviewer.
 
+### 已绑定供应商的模型目录
+
+- [ ] CodeBuddy 与 WorkBuddy 分别切换两个站点。主 CLI 列出且声明推理能力的新原生 ID 可以选择，只有对照目录返回的 ID 不可选。
+- [ ] Kimi Code 账号和 Kimi API Key 各自使用当前凭据。刷新得到空目录后，新选择与共享列表均不显示上一轮候选，已填写的固定值不被覆盖。
+- [ ] Claude OAuth 成功取数后不附加内置建议。401 或 403 显示账号错误，管理员会话保留。临时失败时区分缓存与参考项。
+- [ ] HTTP 只返回 ID 时，选择器标明能力待确认。全局固定值使用已启用接口的原生 ID 交集。修改密钥、区域、地址后，旧候选和稍后返回的旧请求均不参与选择。
+- [ ] 内置套餐目录显示资料日期。Bedrock 显示区域可见范围及账号授权待确认。刷新、切换界面和搜索都不自动保存模型。
+
 ### Buddy 模型与图标
 
 - [ ] CodeBuddy / WorkBuddy 的中国区和国际区账号分别检查：新增、编辑、未保存切换账号时，固定模型目录自动加载；旧目录和晚到响应不出现在新账号下。

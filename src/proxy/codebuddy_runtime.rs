@@ -334,7 +334,7 @@ pub struct FetchedCodeBuddyModelCatalog {
     /// Account preview only. Never a source for admission, pricing or forwarding.
     pub discovery: Option<Value>,
     pub enabled_models: Vec<String>,
-    /// Reviewed, enabled models in the active agent's upstream order. The
+    /// Enabled models in the active agent's upstream order. The
     /// public list remains sorted independently of automatic model selection.
     pub preferred_models: Vec<String>,
     pub pricing: BTreeMap<String, Value>,
@@ -535,7 +535,7 @@ fn parse_catalog(
         }
         let disabled = bool_field(object, "disabled")?.unwrap_or(false)
             || bool_field(object, "enable")?.is_some_and(|enabled| !enabled);
-        if disabled {
+        if disabled || !crate::domain::providers::model_catalog::enabled(entry) {
             exclusions.insert(id, BuddyModelExclusion::Disabled);
             continue;
         }
@@ -544,6 +544,12 @@ fn parse_catalog(
             .is_some_and(|models| !models.contains(&id))
         {
             exclusions.insert(id, BuddyModelExclusion::InactiveAgent);
+            continue;
+        }
+        if !crate::domain::providers::model_catalog::valid_id(&id)
+            || crate::domain::providers::model_catalog::text_output(entry) == Some(false)
+        {
+            exclusions.insert(id, BuddyModelExclusion::UnsupportedCapability);
             continue;
         }
         // New text contracts require a positive grant from this exact CLI
@@ -604,7 +610,7 @@ fn parse_catalog(
             unreviewed_enabled,
             reviewed_enabled = enabled_models.len(),
             client_version = crate::domain::codebuddy::CODEBUDDY_CLIENT_VERSION,
-            "CodeBuddy live catalog contains enabled models outside the reviewed allowlist"
+            "Buddy catalog contains models requiring separate channel or compatibility evidence"
         );
     }
     let preferred_models = agent_models
@@ -878,14 +884,21 @@ fn json_i64(value: Option<&Value>) -> Option<i64> {
         .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
 }
 
-pub(crate) fn normalized_model_selector(requested: &str) -> String {
-    requested
+pub(crate) fn normalized_model_selector(
+    requested: &str,
+    catalog: &FetchedCodeBuddyModelCatalog,
+) -> String {
+    let exact = requested
         .trim()
         .strip_prefix("codebuddy/")
         .or_else(|| requested.trim().strip_prefix("workbuddy/"))
         .unwrap_or(requested.trim())
-        .trim()
-        .to_ascii_lowercase()
+        .trim();
+    if catalog.capabilities.contains_key(exact) || catalog.exclusions.contains_key(exact) {
+        exact.to_owned()
+    } else {
+        exact.to_ascii_lowercase()
+    }
 }
 
 pub fn resolve_codebuddy_model_id(
@@ -917,7 +930,7 @@ pub(crate) fn select_available_model(
     mut available: impl FnMut(&str) -> bool,
 ) -> Result<String, String> {
     requested_buddy_reasoning_effort(request)?;
-    let requested = normalized_model_selector(requested);
+    let requested = normalized_model_selector(requested, catalog);
     if requested.is_empty() {
         return Err("CodeBuddy request model is empty".to_string());
     }
@@ -940,8 +953,7 @@ pub(crate) fn select_available_model(
             })
             .map(str::to_string)
             .ok_or_else(|| {
-                "Buddy live catalog has no enabled reviewed model compatible with this request"
-                    .to_string()
+                "Buddy live catalog has no enabled model compatible with this request".to_string()
             });
     }
     Ok(requested)
@@ -1808,15 +1820,41 @@ mod tests {
     }
 
     #[test]
-    fn buddy_auto_uses_reviewed_cli_order_when_default_is_outside_the_channel() {
+    fn live_cli_grant_preserves_unknown_wire_ids_across_products_and_sites() {
+        let value = json!({"models":[{"id":"Future-V2","supportsReasoning":false},
+            {"id":"legacy","enable":false},{"id":"hidden","hidden":true},{"id":"special","type":"embedding"},
+            {"id":"deepseek-v4.1-flash","supportsReasoning":false},{"id":"desktop-only","supportsReasoning":false}],
+            "agents":[{"name":"cli","models":["Future-V2","legacy","hidden","special","deepseek-v4.1-flash"]},{"name":"desktop","models":["desktop-only"]}]});
+        for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
+            for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
+                let catalog = parse_buddy_model_catalog(&value, product, site).unwrap();
+                assert_eq!(catalog.enabled_models, ["Future-V2"]);
+                for selector in [
+                    "auto",
+                    "Future-V2",
+                    "codebuddy/Future-V2",
+                    "workbuddy/Future-V2",
+                ] {
+                    assert_eq!(
+                        resolve_codebuddy_model_id(site, selector, &catalog, &json!({})).unwrap(),
+                        "Future-V2"
+                    );
+                }
+                assert!(select_buddy_model(site, "auto", &catalog, &json!({}), true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn buddy_auto_uses_compatible_cli_order_when_default_is_outside_the_channel() {
         let value = json!({"data":{
             "models":[{"id":"default","supportsReasoning":false},{"id":"glm-5.2","supportsReasoning":false},{"id":"hy3","supportsReasoning":false},{"id":"hy4-preview"}],
             "agents":[{"name":"cli","models":["hy4-preview","hy3","glm-5.2"]}]
         }});
         for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
             let catalog = parse_buddy_model_catalog(&value, product, CodeBuddySite::Cn).unwrap();
-            assert_eq!(catalog.enabled_models, ["glm-5.2", "hy3"]);
-            assert_eq!(catalog.preferred_models, ["hy3", "glm-5.2"]);
+            assert_eq!(catalog.enabled_models, ["glm-5.2", "hy3", "hy4-preview"]);
+            assert_eq!(catalog.preferred_models, ["hy4-preview", "hy3", "glm-5.2"]);
             assert_eq!(
                 resolve_codebuddy_model_id(
                     CodeBuddySite::Cn,
@@ -2574,21 +2612,19 @@ mod compatibility_increment_tests {
                     site,
                 )
                 .unwrap();
-                assert_eq!(catalog.enabled_models, ["hy3"]);
+                assert_eq!(catalog.enabled_models, ["hy3", "unreviewed-test-model"]);
                 assert_eq!(catalog.exclusion_reason("glm-5.2"), "upstream_disabled");
                 assert_eq!(
                     catalog.exclusion_reason("kimi-k2.5"),
                     "not_enabled_for_generation_identity"
                 );
                 assert_eq!(
-                    catalog.exclusion_reason("unreviewed-test-model"),
-                    "not_reviewed_by_server"
-                );
-                assert_eq!(
                     catalog.exclusion_reason("absent"),
                     "not_authorized_in_bound_catalog"
                 );
-                assert!(!catalog.raw_configs.contains_key("unreviewed-test-model"));
+                assert!(catalog.raw_configs["unreviewed-test-model"]
+                    .get("secret")
+                    .is_none());
             }
         }
     }

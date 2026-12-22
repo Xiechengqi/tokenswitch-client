@@ -151,6 +151,7 @@ function ModelFields({
               devinCatalog={catalogs.devinCatalog}
               zenCatalog={catalogs.zenCatalog}
               oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
+              savedScopes={catalogs.fixedSavedScopes(fixedApps)}
               id={"bundle-field-upstreamModel" + suffix}
               aria-invalid={invalid}
               aria-label={t("serverProviderForm.model.upstreamModel")}

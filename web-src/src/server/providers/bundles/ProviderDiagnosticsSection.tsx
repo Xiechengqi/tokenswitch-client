@@ -126,6 +126,7 @@ export function ProviderDiagnosticsSection({
                 ? oauthCatalog([automaticProbeApp], "test")
                 : undefined
             }
+            savedScopes={automaticProbeApp && !probeModel.fixedModel ? modelCatalogs.fixedSavedScopes([automaticProbeApp]) : undefined}
             disabled={!automaticProbeApp || Boolean(probeModel.fixedModel)}
             value={probeModel.fixedModel ?? draft.testModel}
             placeholder={probeModel.defaultModel}
@@ -186,6 +187,7 @@ export function ProviderDiagnosticsSection({
                     oauthCatalog={
                       bundleProbeModel(draft, app).fixedModel ? undefined : oauthCatalog([app], "test")
                     }
+                    savedScopes={bundleProbeModel(draft, app).fixedModel ? undefined : modelCatalogs.fixedSavedScopes([app])}
                     disabled={Boolean(bundleProbeModel(draft, app).fixedModel)}
                     value={bundleProbeModel(draft, app).fixedModel ?? draft.surfaceTestModels[app]}
                     placeholder={

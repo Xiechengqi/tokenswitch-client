@@ -143,11 +143,26 @@ impl ModelMenuCache {
         self.entries.lock().await.get(key).cloned()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn clear(&self) {
+        self.entries.lock().await.clear();
+    }
+
     pub(crate) async fn remove(&self, key: &[u8; 32]) {
         self.entries.lock().await.remove(key);
     }
 
     pub(crate) async fn insert(
+        &self,
+        key: [u8; 32],
+        catalog: ModelMenuCatalog,
+    ) -> Option<Arc<CachedModelMenu>> {
+        let snapshot = self.snapshot(key, catalog)?;
+        self.entries.lock().await.insert(key, snapshot.clone());
+        Some(snapshot)
+    }
+
+    pub(crate) fn snapshot(
         &self,
         key: [u8; 32],
         catalog: ModelMenuCatalog,
@@ -178,7 +193,6 @@ impl ModelMenuCache {
             checked_at: Instant::now(),
             _memory: process_resident_memory().reserve(bytes)?,
         });
-        self.entries.lock().await.insert(key, snapshot.clone());
         Some(snapshot)
     }
 }

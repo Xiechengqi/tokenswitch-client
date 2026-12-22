@@ -57,12 +57,12 @@ export interface SavedModelScope {
   runtimeFingerprint: string;
 }
 
-interface SavedProviderModels {
+export interface SavedProviderModels {
   scope: SavedModelScope;
   source: string;
   fetchedAtMs: number | null;
   stale: boolean;
-  models: Array<{ id: string; upstreamModel: string; displayName?: string | null }>;
+  models: Array<{ id: string; upstreamModel: string; displayName?: string | null; capabilitiesUnverified?: boolean }>;
 }
 
 export interface OAuthModelMenuScope {
@@ -79,7 +79,7 @@ export interface OAuthModelMenuItem {
   id: string;
   upstreamModel: string;
   displayName: string | null;
-  note: "directory_only" | "not_selectable" | "plan_unverified" | null;
+  note: "directory_only" | "not_selectable" | "plan_unverified" | "reference" | null;
   upstreamDefault: boolean;
 }
 

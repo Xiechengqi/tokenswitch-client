@@ -1812,10 +1812,15 @@ async fn unfiltered_models_in_store(
             && (matches!(
                 p.provider_type,
                 ProviderType::GitHubCopilot
+                    | ProviderType::ClaudeOAuth
                     | ProviderType::DevinOAuth
                     | ProviderType::MuseOAuth
                     | ProviderType::MuseWeb
-            ) || p
+            ) || p.resource.profile_id.is_some() && providers.runtime_plan(p.app,&p.provider.id).is_some_and(|plan|
+                plan.coding_plan.is_some() || plan.driver_id.as_str().starts_with("http.")
+                && plan.upstream_protocol!=crate::domain::providers::registry::UpstreamProtocol::Bedrock
+                && matches!(plan.model_policy,crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough{..}))
+             || p
                 .gemini_ingress()
                 .is_some_and(|binding| binding.driver_id == "http.gemini_native"))
     }) {
@@ -2051,7 +2056,11 @@ async fn unfiltered_models_in_store(
             crate::domain::providers::runtime::RuntimeModelPolicy::Passthrough { .. } => None,
         };
         for id in &catalog.models {
-            if fixed.as_ref().is_some_and(|model| model != id)
+            if catalog
+                .capabilities
+                .get(id)
+                .is_some_and(|c| c.text_output == Some(false))
+                || fixed.as_ref().is_some_and(|model| model != id)
                 || crate::domain::providers::model_routing::grok_requires_explicit_model_selection(
                     id,
                 )
@@ -3976,8 +3985,14 @@ mod grok_catalog_provider_tests {
     }
 
     #[tokio::test]
-    async fn claude_oauth_models_route_uses_versioned_static_catalog() {
-        let state = catalog_test_state("claude-oauth-static-models");
+    async fn claude_oauth_models_route_prefers_live_account_and_supplements_known_capabilities() {
+        let state = catalog_test_state("claude-oauth-live-models");
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let router=Router::new().route("/models",get(||async{Json(json!({"data":[{"id":"claude-opus-5-5"},{"id":"claude-opus-5-6"},{"id":"claude-sonnet-5-6"},{"id":"new-text-model"},{"id":"hidden-model","disabled":true}],"has_more":false}))}));
+        tokio::spawn(async move {
+            axum::serve(socket, router).await.unwrap();
+        });
         configure_test_router(&state).await;
         configure_test_share_with_provider_type(
             &state,
@@ -3986,6 +4001,17 @@ mod grok_catalog_provider_tests {
             ProviderType::ClaudeOAuth,
         )
         .await;
+        state
+            .mutate_accounts_immediate(move |accounts| {
+                accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == "share-claude-models-account")
+                    .unwrap()
+                    .raw = Some(json!({"testClaudeModelsUrl":format!("http://{address}/models")}));
+            })
+            .await
+            .unwrap();
         let app = app_router(state);
 
         let response = app
@@ -4011,21 +4037,24 @@ mod grok_catalog_provider_tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["object"], "list");
-        assert_eq!(body["source"], "claude_code_wire_profile");
+        assert_eq!(body["source"], "claude_oauth_models");
         assert_eq!(body["stale"], false);
-        assert_eq!(
-            body["fetchedAtMs"],
-            crate::clients::oauth::claude_models::CLAUDE_MODEL_CATALOG_CAPTURED_AT_MS
-        );
+        assert!(body["fetchedAtMs"].is_number());
         let models = body["data"]
             .as_array()
             .unwrap()
             .iter()
             .map(|model| model["id"].as_str().unwrap())
             .collect::<Vec<_>>();
-        let mut expected = crate::clients::oauth::claude_models::CLAUDE_MODEL_IDS.to_vec();
-        expected.sort_unstable();
-        assert_eq!(models, expected);
+        assert_eq!(
+            models,
+            [
+                "claude-opus-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "new-text-model"
+            ]
+        );
         let opus = body["data"]
             .as_array()
             .unwrap()
@@ -4065,6 +4094,26 @@ mod grok_catalog_provider_tests {
             ProviderType::ClaudeOAuth,
         )
         .await;
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let router = Router::new().route(
+            "/models",
+            get(|| async { Json(json!({"data":[],"has_more":false})) }),
+        );
+        tokio::spawn(async move {
+            axum::serve(socket, router).await.unwrap();
+        });
+        state
+            .mutate_accounts_immediate(move |accounts| {
+                accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.id == "share-catalog-scope-account")
+                    .unwrap()
+                    .raw = Some(json!({"testClaudeModelsUrl":format!("http://{address}/models")}));
+            })
+            .await
+            .unwrap();
         let app = app_router(state);
         for (suffix, expected_status) in [
             (
@@ -5735,7 +5784,7 @@ mod grok_catalog_provider_tests {
     }
 
     #[tokio::test]
-    async fn kimi_catalog_uses_only_bound_account_and_filters_unreviewed_models() {
+    async fn kimi_catalog_uses_only_bound_account_and_admits_new_native_ids() {
         verify_kimi_share_catalog_and_generation(true).await;
     }
 
@@ -5872,11 +5921,11 @@ mod grok_catalog_provider_tests {
         let admin = admin_catalog(&state, "kimi-bound-provider", StatusCode::OK).await;
         assert_eq!(admin["source"], "coding_v1_models");
         assert_eq!(admin["stale"], false);
-        assert_eq!(admin["models"].as_array().unwrap().len(), 2);
-        assert_eq!(admin["models"][0]["id"], "k3");
-        assert_eq!(admin["models"][0]["upstreamModel"], "k3");
-        assert_eq!(admin["models"][0]["displayName"], "Kimi K3");
-        assert_eq!(admin["models"][0]["raw"]["protocol"], "anthropic");
+        assert_eq!(admin["models"].as_array().unwrap().len(), 3);
+        assert_eq!(admin["models"][0]["id"], "future-unreviewed-model");
+        assert_eq!(admin["models"][1]["upstreamModel"], "k3");
+        assert_eq!(admin["models"][1]["displayName"], "Kimi K3");
+        assert_eq!(admin["models"][1]["raw"]["protocol"], "anthropic");
         let share_request = || {
             Request::builder()
                 .uri("/v1/models?app=codex")
@@ -5893,7 +5942,7 @@ mod grok_catalog_provider_tests {
         assert_eq!(response["source"], "coding_v1_models");
         let menu = signed_catalog_get(&state, "kimi-share", SHARE_MENU_PATH, StatusCode::OK).await;
         assert!(menu_slugs(&menu).contains(&"kimi-k3"));
-        assert!(!menu_slugs(&menu).contains(&"future-unreviewed-model"));
+        assert!(menu_slugs(&menu).contains(&"future-unreviewed-model"));
         assert_eq!(
             menu["models"]
                 .as_array()
@@ -5922,13 +5971,24 @@ mod grok_catalog_provider_tests {
         assert_eq!(k3["reasoningEfforts"], json!(["low", "high", "max"]));
         assert_eq!(k3["inputModalities"], json!(["text", "image"]));
         assert!(!public.contains(&"kimi-for-coding-highspeed"));
-        assert!(!public
-            .iter()
-            .any(|id| id.contains("unreviewed") || id.contains("configured")));
+        assert!(public.contains(&"future-unreviewed-model"));
+        assert!(!public.iter().any(|id| id.contains("configured")));
         assert_eq!(
             observed.lock().unwrap().as_slice(),
             &[("Bearer bound-token".into(), "bound-kimi-device".into())]
         );
+        if committed {
+            let request=Request::builder().method(Method::POST).uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(json!({"model":"future-unreviewed-model","messages":[{"role":"user","content":"hello"}],"stream":false}).to_string())).unwrap();
+            let signed =
+                router_ingress_request(request, "kimi-current-catalog", Some("kimi-share")).await;
+            request_json(&state, signed, StatusCode::FORBIDDEN).await;
+            assert_eq!(
+                generations.lock().unwrap().as_slice(),
+                &["future-unreviewed-model"]
+            );
+        }
         let revoked = admin_catalog(&state, "kimi-bound-provider", StatusCode::OK).await;
         assert_eq!(revoked["models"], json!([]));
         assert_eq!(revoked["source"], "coding_v1_models");
@@ -5941,15 +6001,7 @@ mod grok_catalog_provider_tests {
         assert_eq!(share["data"], json!([]));
         assert_eq!(share["fetchedAtMs"], revoked["fetchedAtMs"]);
         assert_eq!(observed.lock().unwrap().len(), 2);
-        let generation_status = if committed {
-            StatusCode::FORBIDDEN
-        } else {
-            StatusCode::CONFLICT
-        };
-        for (model, status) in [
-            ("future-unreviewed-model", StatusCode::BAD_REQUEST),
-            ("kimi-k3", generation_status),
-        ] {
+        for model in ["future-unreviewed-model", "kimi-k3"] {
             let body = json!({"model":model,"messages":[{"role":"user","content":"hello"}],"stream":false});
             let request = Request::builder()
                 .method(Method::POST)
@@ -5959,12 +6011,13 @@ mod grok_catalog_provider_tests {
                 .unwrap();
             let signed =
                 router_ingress_request(request, "kimi-after-catalog", Some("kimi-share")).await;
-            let error = request_json(&state, signed, status).await;
-            if status == StatusCode::CONFLICT {
-                assert_eq!(error["error"]["code"], "CAPABILITY_UPGRADE_REQUIRED");
-            }
+            request_json(&state, signed, StatusCode::FORBIDDEN).await;
         }
-        let expected: &[&str] = if committed { &["k3"] } else { &[] };
+        let expected: &[&str] = if committed {
+            &["future-unreviewed-model"]
+        } else {
+            &[]
+        };
         assert_eq!(generations.lock().unwrap().as_slice(), expected);
         assert_eq!(observed.lock().unwrap().len(), 2);
         server.abort();
@@ -6207,10 +6260,7 @@ mod grok_catalog_provider_tests {
             ("malformed", json!({"data": {"id": "k3"}})),
             ("missing-array", json!({"unexpected": []})),
             ("missing-id", json!({"data": [{}]})),
-            (
-                "unknown-only",
-                json!({"data": [{"id": "future-unreviewed-model"}]}),
-            ),
+            ("invalid-id", json!({"data": [{"id": " invalid "}]})),
         ] {
             let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await

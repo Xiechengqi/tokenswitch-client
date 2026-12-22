@@ -66,6 +66,7 @@ export function OAuthUpstreamModelInput({ catalog, ...input }: ModelInputProps &
   });
   const options = [
     ...rows.map((row) => option(row, row.note === "plan_unverified" ? t("oauthModelMenu.planUnverified")
+      : row.note === "reference" ? t("savedModels.reference")
       : data?.source === "claude_oauth_models" ? t("oauthModelMenu.entitlementUnverified") : undefined, data?.status === "stale")),
     ...diagnostic.map((row) => option(row, t("oauthModelMenu.directoryOnly"), true)),
     ...suggestions.map((row) => option(row, t("oauthModelMenu.builtin"))),

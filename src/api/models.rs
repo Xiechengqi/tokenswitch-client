@@ -1,4 +1,4 @@
-mod codex;
+pub(in crate::api) mod codex;
 pub(super) use codex::codex_share_manifest;
 
 use super::types::{
@@ -113,7 +113,31 @@ pub(super) async fn discovered_share_models_for_execution(
     execution: &ProviderExecution,
 ) -> Result<OpenAiModelsResponse, ApiError> {
     let provider = &execution.stored;
-    let catalog = super::providers::fetch_provider_models_inner(state, execution, None).await?;
+    let generic = execution.plan.driver_id.as_str().starts_with("http.")
+        && execution.plan.coding_plan.is_none()
+        && !matches!(
+            execution.plan.upstream_protocol,
+            crate::domain::providers::registry::UpstreamProtocol::GeminiNative
+                | crate::domain::providers::registry::UpstreamProtocol::Bedrock
+        );
+    let mut catalog = match super::providers::fetch_provider_models_inner(state, execution, None)
+        .await
+    {
+        Err(err)
+            if generic && err.code == Some(super::providers::http_catalog::NO_MODELS_ENDPOINT) =>
+        {
+            codex::http::configured_catalog(execution)
+        }
+        result => result?,
+    };
+    if generic {
+        codex::http::retain_text_models(execution, &mut catalog.models);
+    }
+    if catalog.stale == Some(true) && execution.driver_is("oauth.claude_messages") {
+        return Err(ApiError::bad_gateway(
+            "Fresh Claude model directory is unavailable",
+        ));
+    }
     if !state
         .provider_runtime_plan(provider.app, &provider.provider.id)
         .await
@@ -126,19 +150,52 @@ pub(super) async fn discovered_share_models_for_execution(
             "Provider binding changed during model discovery",
         ));
     }
-    let selected = visible_catalog_rows(execution, &catalog.models);
+    let mut selected = visible_catalog_rows(execution, &catalog.models);
+    if generic
+        && matches!(
+            execution.plan.model_policy,
+            RuntimeModelPolicy::Passthrough { .. }
+        )
+    {
+        for (alias, target) in crate::proxy::adapters::configured_model_aliases(
+            &provider.provider.settings_config,
+            provider.app,
+            provider.provider_type,
+        ) {
+            selected.remove(&alias);
+            if let Some(model) = catalog
+                .models
+                .iter()
+                .find(|m| m.id == target || m.upstream_model == target)
+            {
+                selected.insert(alias, model);
+            }
+        }
+    }
+    if let Some(filter) = execution.plan.model_policy.request_filter() {
+        selected.retain(|id, _| filter.allows(id));
+    }
     let owner = model_owner(provider);
     let native = execution.driver_is("http.gemini_native");
     let codex = execution.driver_is("oauth.openai_codex");
+    let local = generic.then(|| codex::configured_descriptors(provider));
+    let public_api =
+        execution.plan.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE;
     let data = selected
         .into_iter()
         .map(|(id, model)| {
             let raw = &model.raw;
+            let claude = execution
+                .driver_is("oauth.claude_messages")
+                .then(|| {
+                    crate::domain::claude_models::claude_model_capability(&model.upstream_model)
+                })
+                .flatten();
             let caps = &raw["capabilities"];
             let images = caps["supportsImages"]
                 .as_bool()
                 .or_else(|| caps["vision"].as_bool());
-            OpenAiModel {
+            let mut row = OpenAiModel {
                 route_details: super::types::ModelRouteDetails {
                     upstream_default_reasoning_effort: caps["defaultReasoningEffort"]
                         .as_str()
@@ -157,8 +214,15 @@ pub(super) async fn discovered_share_models_for_execution(
                         .collect()
                 }),
                 reasoning_efforts: catalog_strings(&caps["reasoningEfforts"])
+                    .or_else(|| {
+                        claude.map(|c| c.effort_levels.iter().map(|s| s.to_string()).collect())
+                    })
                     .filter(|v| codex || !v.is_empty()),
-                input_modalities: if codex {
+                input_modalities: if let Some(c) = claude {
+                    Some(c.input_modalities.iter().map(|s| s.to_string()).collect())
+                } else if execution.plan.coding_plan.is_some() {
+                    catalog_strings(&raw["inputModalities"])
+                } else if codex {
                     catalog_strings(&caps["inputModalities"])
                 } else {
                     images.map(|yes| {
@@ -172,13 +236,26 @@ pub(super) async fn discovered_share_models_for_execution(
                 context_window: caps[if codex { "contextWindow" } else { "maxTokens" }]
                     .as_u64()
                     .or_else(|| raw.pointer("/limits/maxContextWindowTokens")?.as_u64())
-                    .or_else(|| raw["inputTokenLimit"].as_u64()),
+                    .or_else(|| raw["inputTokenLimit"].as_u64())
+                    .or_else(|| raw["contextWindow"].as_u64())
+                    .or_else(|| claude.map(|c| c.context_window)),
                 max_output_tokens: caps["maxOutputTokens"]
                     .as_u64()
                     .or_else(|| raw.pointer("/limits/maxOutputTokens")?.as_u64())
-                    .or_else(|| raw["outputTokenLimit"].as_u64()),
-                supports_tools: caps["tools"].as_bool(),
+                    .or_else(|| raw["outputTokenLimit"].as_u64())
+                    .or_else(|| claude.map(|c| c.max_output_tokens)),
+                supports_tools: caps["tools"].as_bool().or_else(|| claude.map(|_| true)),
+            };
+            if let Some(local) = &local {
+                codex::apply_http_capabilities(
+                    &mut row,
+                    &model.upstream_model,
+                    public_api,
+                    Some(raw),
+                    local,
+                );
             }
+            row
         })
         .collect();
     Ok(OpenAiModelsResponse {
@@ -215,7 +292,7 @@ pub(super) fn buddy_share_models(
             }
         }
         RuntimeModelPolicy::Single { upstream_model } => {
-            let selector = normalized_model_selector(upstream_model);
+            let selector = normalized_model_selector(upstream_model, catalog);
             let row = if selector == "auto" {
                 catalog
                     .resolve_current_model(
@@ -237,7 +314,7 @@ pub(super) fn buddy_share_models(
                     execution.stored.app,
                     execution.stored.provider_type,
                 ) {
-                    if normalized_model_selector(&target) == selector {
+                    if normalized_model_selector(&target, catalog) == selector {
                         visible.insert(alias, cap);
                     }
                 }
@@ -532,7 +609,8 @@ pub(in crate::api) fn openai_model_list(
                 max_output_tokens: claude_capability.map(|cap| cap.max_output_tokens),
             };
             if let Some(descriptors) = &public_descriptors {
-                codex::apply_public_capabilities(&mut row, provider, descriptors);
+                let target = crate::proxy::adapters::responses_catalog_target(provider, &row.id);
+                codex::apply_http_capabilities(&mut row, &target, true, None, descriptors);
             }
             models.entry(key).or_insert(row);
         }

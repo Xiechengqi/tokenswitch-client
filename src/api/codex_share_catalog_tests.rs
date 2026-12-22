@@ -205,10 +205,19 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(menu_slugs(&menu), ["text-a", "text-b"]);
-    assert_eq!(menu["models"][1]["shell_type"], "shell_command");
+    assert_eq!(menu_slugs(&menu), ["opaque-unknown", "text-a", "text-b"]);
+    let by_slug = |id: &str| {
+        menu["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["slug"] == id)
+            .unwrap()
+    };
+    assert_eq!(by_slug("opaque-unknown")["shell_type"], "disabled");
+    assert_eq!(by_slug("text-b")["shell_type"], "shell_command");
     assert_eq!(
-        menu["models"][1]["input_modalities"],
+        by_slug("text-b")["input_modalities"],
         json!(["text", "image"])
     );
     assert!(posts.lock().unwrap().is_empty());
@@ -413,7 +422,7 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
             Json(json!({"object":"list","data":[
                 {"id":"gpt-6.3-astra","object":"model","owned_by":"openai"},
                 {"id":"gpt-6.3-astra-preview","object":"model","owned_by":"openai"},
-                {"id":"gpt-5.5-pro-2026-04-23"},
+                {"id":"gpt-5.5-pro-2026-04-23","supportsTools":false},
                 {"id":"gpt-6.2-sol"},
                 {"id":"gpt-6.1-terra"},
                 {"id":"gpt-5.4-mini"},
@@ -455,23 +464,22 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
         );
         assert!(astra.get("use_responses_lite").is_none());
         if !fixed {
-            // The SDK list uses configured IDs. Supplementing it must not
-            // advertise those IDs in the independently fetched CLI menu.
+            // A bound passthrough SDK list uses the same live IDs. It can still
+            // describe a non-streaming target the CLI cannot use.
             let plain = signed_catalog_get(&state, "api-menu", "/v1/models", StatusCode::OK).await;
             let data = plain["data"].as_array().unwrap();
             let sdk = |id: &str| data.iter().find(|row| row["id"] == id).unwrap();
-            assert_eq!(sdk("gpt-5.6-sol")["supportsTools"], true);
-            assert_eq!(sdk("gpt-5.5-pro")["supportsTools"], false);
-            assert_eq!(sdk("gpt-5.6-sol")["defaultReasoningEffort"], "medium");
+            assert!(!data
+                .iter()
+                .any(|r| r["id"] == "gpt-5.6-sol" || r["id"] == "gpt-5.5-pro"));
+            assert_eq!(sdk("gpt-6.3-astra")["supportsTools"], true);
+            assert_eq!(sdk("gpt-6.3-astra")["defaultReasoningEffort"], "low");
             assert_eq!(
-                sdk("gpt-5.6-sol")["reasoningEfforts"],
-                json!(["none", "low", "medium", "high", "xhigh", "max"])
+                sdk("gpt-6.3-astra")["reasoningEfforts"],
+                json!(["low", "medium", "high", "xhigh", "max"])
             );
-            assert_eq!(sdk("gpt-5.5-pro")["defaultReasoningEffort"], "medium");
-            assert_eq!(
-                sdk("gpt-5.5-pro")["reasoningEfforts"],
-                json!(["medium", "xhigh"])
-            );
+            assert_eq!(sdk("gpt-6.3-astra")["contextWindow"], 1_050_000);
+            assert_eq!(sdk("gpt-5.5-pro-2026-04-23")["supportsTools"], false);
             for (id, default, first, last) in [
                 ("gpt-6.2-sol", "low", "low", "max"),
                 ("gpt-6.1-terra", "medium", "none", "max"),
@@ -1281,6 +1289,27 @@ async fn exercise_released_codex_cli(public_api: bool) {
 #[tokio::test]
 async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts() {
     use crate::domain::providers::{credentials::ProviderWriteDraft, registry::provider_registry};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/coding/v1/models", socket.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let upstream = Router::new().route(
+        "/coding/v1/models",
+        get(move |headers: HeaderMap| {
+            assert_eq!(headers["authorization"], "Bearer fixture-plan-key");
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match index {
+                    0 => StatusCode::NOT_FOUND.into_response(),
+                    1 => Json(json!({"data":[{"id":"Next-V2"},{"id":"revoked","disabled":true}]}))
+                        .into_response(),
+                    2 => Json(json!({"data":[]})).into_response(),
+                    _ => StatusCode::FORBIDDEN.into_response(),
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
     let state = catalog_test_state("coding-plan-menus");
     configure_test_router(&state).await;
     crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
@@ -1299,7 +1328,7 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
                 provider: Provider {
                     id: profile.profile_id.to_string(),
                     name: profile.label.clone(),
-                    settings_config: json!({"env":{}}),
+                    settings_config: json!({"env":{},"testCodingCatalogUrl":url,"modelMapping":{"mode":"passthrough"}}),
                     meta: None,
                     category: None,
                     extra: Default::default(),
@@ -1346,4 +1375,16 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
         checked += 1;
     }
     assert!(checked >= 10);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let share = "plan-share-codex.kimi_coding_api_key";
+    for expected in [Some("Next-V2"), None] {
+        state.provider_model_menus.clear().await;
+        let menu = signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::OK).await;
+        assert_eq!(menu["source"], "upstream_coding_plan");
+        assert_eq!(menu_slugs(&menu), expected.into_iter().collect::<Vec<_>>());
+    }
+    state.provider_model_menus.clear().await;
+    signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::FORBIDDEN).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
 }

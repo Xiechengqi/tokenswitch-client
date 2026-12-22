@@ -73,7 +73,7 @@ fn static_r5_all_26_profiles_compile_exact_rails_models_auth_and_routes() {
                 .finalize_protocol_auth(&accounts, &mut request, &mut endpoint, &mut headers)
                 .unwrap();
             execution
-                .guard_coding_plan_request(route, &request, &endpoint)
+                .guard_coding_plan_request(route, &request, &endpoint, None)
                 .unwrap();
             assert_eq!(request.actual_model.as_deref(), Some(model), "{id}");
             let header = headers
@@ -89,14 +89,41 @@ fn static_r5_all_26_profiles_compile_exact_rails_models_auth_and_routes() {
                 "{id}"
             );
             match id {
-                "claude.aws_bedrock_aksk" | "claude.aws_bedrock_api_key" => assert!(
-                    endpoint.ends_with(if stream {
-                        "/converse-stream"
+                "claude.aws_bedrock_aksk" | "claude.aws_bedrock_api_key" => {
+                    let (mut catalog_url, mut catalog_headers) = adapters::bedrock_catalog_request(
+                        &execution.runtime_stored_view(),
+                        &execution.plan,
+                    )
+                    .unwrap();
+                    execution
+                        .apply_auth_for_method("GET", &mut catalog_headers, &mut catalog_url, &auth)
+                        .unwrap();
+                    assert_eq!(
+                        catalog_url,
+                        "https://bedrock.us-west-2.amazonaws.com/foundation-models"
+                    );
+                    let auth_header = &catalog_headers
+                        .iter()
+                        .find(|(name, _)| name == "authorization")
+                        .unwrap()
+                        .1;
+                    if id == "claude.aws_bedrock_api_key" {
+                        assert_eq!(auth_header, "Bearer provider-key");
                     } else {
-                        "/converse"
-                    }),
-                    "{id}: {endpoint}"
-                ),
+                        assert!(auth_header.starts_with("AWS4-HMAC-SHA256 "));
+                        assert!(catalog_headers
+                            .iter()
+                            .any(|(n, _)| n == "x-amz-security-token"));
+                    }
+                    assert!(
+                        endpoint.ends_with(if stream {
+                            "/converse-stream"
+                        } else {
+                            "/converse"
+                        }),
+                        "{id}: {endpoint}"
+                    );
+                }
                 "claude.deepseek_api" => {
                     assert_eq!(endpoint, "https://api.deepseek.com/anthropic/v1/messages")
                 }
@@ -114,7 +141,8 @@ fn static_r5_all_26_profiles_compile_exact_rails_models_auth_and_routes() {
                         .guard_coding_plan_request(
                             route,
                             &request,
-                            "https://other-region.invalid/v1/messages"
+                            "https://other-region.invalid/v1/messages",
+                            None
                         )
                         .is_err());
                 }

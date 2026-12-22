@@ -94,15 +94,20 @@ export function useBundleModelCatalogs(
     active,
   );
   function requestCandidates(apps: CoreProviderApp[]) {
-    const buddyModels = (buddyCatalog.data?.models ?? []).filter(isSelectableBuddyModel);
+    const buddyModels = (buddyCatalog.data?.stale ? [] : buddyCatalog.data?.models ?? []).filter(isSelectableBuddyModel);
     return [...buddyModels, ...(devinCatalog.data?.models ?? []),
       ...(zenCatalog.data?.models ?? []),
-      ...apps.flatMap((app) => oauthModelMenu.data?.apps[app]?.request ?? []),
+      ...apps.flatMap((app) => oauthModelMenu.data?.status === "ready" ? oauthModelMenu.data.apps[app]?.request ?? [] : []),
       ...(oauthModelMenu.data?.suggestions ?? [])].map((row) => row.id);
   }
   function requestSavedScopes(apps: CoreProviderApp[]) {
     return usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported ? []
       : apps.map(savedModelScope).filter((scope): scope is SavedModelScope => Boolean(scope));
   }
-  return { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes };
+  function fixedSavedScopes(apps: CoreProviderApp[]) {
+    if (!active || managedProviderType || usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported) return undefined;
+    const scopes = requestSavedScopes(apps);
+    return scopes.length === apps.length ? scopes : [];
+  }
+  return { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes, fixedSavedScopes };
 }

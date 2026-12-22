@@ -1705,9 +1705,19 @@ pub(in crate::api) async fn test_provider_inner(
         execution
             .enforce_model_policy(&mut adapter_request)
             .map_err(ApiError::proxy)?;
-        execution
-            .finalize_request(&mut adapter_request)
-            .map_err(ApiError::proxy)?;
+        if query.network.unwrap_or(false) {
+            execution
+                .finalize_bound_request(state, &mut adapter_request)
+                .await
+        } else {
+            execution.finalize_request(&mut adapter_request)
+        }
+        .map_err(ApiError::proxy)?;
+        let accounts = if execution.driver_is("oauth.kimi_code") && query.network.unwrap_or(false) {
+            state.accounts_snapshot().await
+        } else {
+            accounts
+        };
         let mut endpoint = execution
             .resolve_endpoint(route, gemini_path, &adapter_request)
             .map_err(ApiError::proxy)?;
@@ -1748,9 +1758,14 @@ pub(in crate::api) async fn test_provider_inner(
                 &mut target_headers,
             )
             .map_err(ApiError::proxy)?;
-        execution
-            .guard_coding_plan_request(route, &adapter_request, &endpoint)
-            .map_err(ApiError::proxy)?;
+        if query.network.unwrap_or(false) {
+            execution
+                .guard_bound_coding_plan_request(state, route, &adapter_request, &endpoint)
+                .await
+        } else {
+            execution.guard_offline_coding_plan_request(route, &adapter_request, &endpoint)
+        }
+        .map_err(ApiError::proxy)?;
         (adapter_request, endpoint, target_headers)
     };
     let stream = adapter_request.upstream_stream_requested || requested_stream;
@@ -2428,9 +2443,9 @@ async fn test_codebuddy_provider_inner(
         Ok(Ok(Err(error))) => {
             let message = redact_provider_test_error(&error.message);
             let outcome = if message.contains("is not enabled in the bound account's live catalog")
-                || message.contains(
-                    "live catalog has no enabled reviewed model compatible with this request",
-                ) {
+                || message
+                    .contains("live catalog has no enabled model compatible with this request")
+            {
                 ProviderOperationOutcome::InvalidConfig
             } else {
                 provider_test_outcome(true, Some(error.status.as_u16()), Some(&message))
@@ -3790,11 +3805,6 @@ pub(in crate::api) async fn fetch_provider_catalog(
         ProviderType::MuseOAuth | ProviderType::MuseWeb
     ) {
         let web = stored.provider_type == ProviderType::MuseWeb;
-        let ids: Vec<_> = if web {
-            crate::domain::muse::WEB_MODELS.to_vec()
-        } else {
-            crate::domain::muse::code_catalog(&execution.plan.model_policy)
-        };
         let account =
             if let Some((kind, id, generation)) = execution.managed_account_identity_target() {
                 state
@@ -3805,6 +3815,13 @@ pub(in crate::api) async fn fetch_provider_catalog(
                 None
             };
         let now = crate::infra::time::now_ms() as i64;
+        let ids = if web {
+            crate::domain::muse::WEB_MODELS.to_vec()
+        } else if let Some(ref account) = account {
+            crate::domain::muse::account_catalog(account, &execution.plan.model_policy, now)
+        } else {
+            crate::domain::muse::code_catalog(&execution.plan.model_policy)
+        };
         let observed = |id: &str| {
             account
                 .as_ref()
@@ -3910,6 +3927,52 @@ pub(in crate::api) async fn fetch_provider_catalog(
         return fetch_trae_provider_models(state, execution, timeout_ms, fixed).await;
     }
     if let Some(contract) = execution.plan.coding_plan.as_ref() {
+        if execution.has_coding_catalog() {
+            ensure_provider_outbound_allowed(state, execution).await?;
+            let timeout = timeout_ms
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or_else(|| execution.request_timeout());
+            if let Some(snapshot) = execution
+                .coding_catalog(state, audience == CatalogAudience::Management, timeout)
+                .await
+                .map_err(|e| {
+                    let err = ApiError::proxy(e);
+                    if audience == CatalogAudience::Management {
+                        err.provider_operation()
+                    } else {
+                        err
+                    }
+                })?
+            {
+                let catalog = &snapshot.catalog;
+                let models = catalog
+                    .items
+                    .iter()
+                    .map(|row| {
+                        let known = contract.models.iter().find(|m| m.id == row.id);
+                        FetchedProviderModel {
+                            id: row.id.clone(),
+                            upstream_model: row.upstream_model.clone(),
+                            display_name: row
+                                .display_name
+                                .clone()
+                                .or_else(|| known.map(|m| m.display_name.clone())),
+                            raw: known
+                                .and_then(|m| serde_json::to_value(m).ok())
+                                .unwrap_or_else(|| json!({"id":row.id})),
+                        }
+                    })
+                    .collect();
+                return Ok(ProviderModelsFetchResult {
+                    url: crate::domain::kimi_cli::KIMI_MODELS_URL.into(),
+                    models,
+                    source: Some(catalog.source.into()),
+                    stale: Some(catalog.stale),
+                    fetched_at_ms: catalog.fetched_at_ms,
+                });
+            }
+        }
         return Ok(ProviderModelsFetchResult {
             url: format!("registry://{}/models", execution.plan.profile_id),
             models: contract
@@ -3932,9 +3995,24 @@ pub(in crate::api) async fn fetch_provider_catalog(
     if stored.provider_type == ProviderType::ClaudeOAuth
         && execution.driver_is("oauth.claude_messages")
     {
-        return Ok(claude_provider_models_fetch_result(
-            crate::clients::oauth::claude_models::static_claude_model_catalog(),
-        ));
+        let timeout = timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| execution.request_timeout());
+        return model_menu::claude_saved_models(
+            state,
+            execution,
+            timeout,
+            audience == CatalogAudience::Management,
+        )
+        .await
+        .map_err(|e| {
+            if audience == CatalogAudience::Management {
+                e.provider_operation()
+            } else {
+                e
+            }
+        });
     }
     if execution.driver_is("special.opencode_zen") {
         if stored.provider_type != ProviderType::OpenCodeZen {
@@ -4392,14 +4470,23 @@ pub(in crate::api) async fn fetch_provider_catalog(
         return Ok(grok_provider_models_fetch_result(catalog));
     }
     let accounts = state.accounts_snapshot().await;
-    let adapter = proxy::adapters::adapter_for(stored.app, stored.provider_type);
-    let mut url = execution.discovery_url().map_err(ApiError::proxy)?;
-    let mut target_headers = adapter
-        .build_headers(stored.app, stored, &accounts)
-        .map_err(ApiError::proxy)?
-        .into_iter()
-        .map(|(name, value)| (name.to_string(), value))
-        .collect::<Vec<_>>();
+    let bedrock = execution.plan.upstream_protocol
+        == crate::domain::providers::registry::UpstreamProtocol::Bedrock;
+    let (mut url, mut target_headers) = if bedrock {
+        proxy::adapters::bedrock_catalog_request(stored, &execution.plan)
+            .map_err(ApiError::proxy)?
+    } else {
+        let adapter = proxy::adapters::adapter_for(stored.app, stored.provider_type);
+        (
+            execution.discovery_url().map_err(ApiError::proxy)?,
+            adapter
+                .build_headers(stored.app, stored, &accounts)
+                .map_err(ApiError::proxy)?
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect::<Vec<_>>(),
+        )
+    };
     let materialized_auth = execution
         .materialize_auth(&accounts)
         .map_err(ApiError::proxy)?;
@@ -4409,9 +4496,13 @@ pub(in crate::api) async fn fetch_provider_catalog(
     execution
         .finalize_outbound_identity(&mut target_headers)
         .map_err(ApiError::proxy)?;
-    let http_client = state
-        .provider_http_client(execution.plan.driver_id.as_str())
-        .await;
+    let http_client = if bedrock {
+        state.web_session_http_client().await
+    } else {
+        state
+            .provider_http_client(execution.plan.driver_id.as_str())
+            .await
+    };
     let mut headers = HeaderMap::new();
     proxy::outbound_request::insert_target_headers(&mut headers, &target_headers)
         .map_err(ApiError::proxy)?;
@@ -4422,12 +4513,17 @@ pub(in crate::api) async fn fetch_provider_catalog(
     use crate::domain::providers::registry::UpstreamProtocol;
     use http_catalog::CatalogWire;
     let wire = match execution.plan.upstream_protocol {
+        UpstreamProtocol::Bedrock => CatalogWire::Bedrock,
         UpstreamProtocol::GeminiNative => CatalogWire::Gemini,
         UpstreamProtocol::AnthropicMessages => CatalogWire::Messages,
         UpstreamProtocol::OpenAiChat | UpstreamProtocol::OpenAiResponses => CatalogWire::OpenAi,
         _ => CatalogWire::Compatible,
     };
-    let fetched = http_catalog::fetch(&http_client, url, headers, timeout, wire, audience).await?;
+    let mut fetched =
+        http_catalog::fetch(&http_client, url, headers, timeout, wire, audience).await?;
+    if bedrock {
+        fetched.source = Some("bedrock_region".into());
+    }
     if !state
         .provider_runtime_plan(stored.app, &stored.provider.id)
         .await
@@ -5259,7 +5355,7 @@ fn grok_provider_models_fetch_result(
                     "id": id,
                     "object": "model",
                     "capabilityManifestVersion": 2,
-                    "modelFamily": grok_model_family(id),
+                    "modelFamily": grok_catalog_family(id,catalog.capabilities.get(id)),
                     "capabilities": {
                         "supportsReasoningEffort": capability.and_then(|value| value.supports_reasoning_effort),
                         "reasoningEfforts": capability.map(|value| &value.reasoning_efforts),
@@ -5297,11 +5393,23 @@ fn grok_model_family(id: &str) -> &'static str {
     }
 }
 
+fn grok_catalog_family(
+    id: &str,
+    cap: Option<&crate::clients::oauth::grok_models::GrokModelCapability>,
+) -> &'static str {
+    let fallback = grok_model_family(id);
+    match cap.and_then(|m| m.text_output) {
+        Some(true) if fallback != "build_text" => "text",
+        Some(false) if !matches!(fallback, "image" | "video") => "non_text",
+        _ => fallback,
+    }
+}
+
 fn grok_account_capability_manifest(
     id: &str,
     catalog: &crate::clients::oauth::grok_models::GrokModelCatalog,
 ) -> Value {
-    let family = grok_model_family(id);
+    let family = grok_catalog_family(id, catalog.capabilities.get(id));
     let text_entitlement = !catalog.stale && matches!(family, "text" | "build_text");
     serde_json::json!({
         "scope": "bound_account_entitlement",
@@ -9526,6 +9634,23 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn grok_model_type_overrides_name_based_fallback() {
+        use crate::clients::oauth::grok_models::GrokModelCapability;
+        let capability = |text_output| GrokModelCapability {
+            text_output: Some(text_output),
+            ..Default::default()
+        };
+        assert_eq!(
+            grok_catalog_family("new-model", Some(&capability(true))),
+            "text"
+        );
+        assert_eq!(
+            grok_catalog_family("grok-4", Some(&capability(false))),
+            "non_text"
+        );
+    }
+
     #[tokio::test]
     async fn grok_catalog_same_generation_token_change_cannot_reuse_old_capability() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10678,7 +10803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_oauth_model_discovery_is_static_and_performs_no_oauth_request() {
+    async fn claude_oauth_missing_endpoint_uses_marked_static_suggestions() {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -10707,10 +10832,10 @@ mod tests {
                     serde_json::from_value(json!({
                         "id": "claude-static-model-account",
                         "providerType": "claude_oauth",
-                        "accessToken": "expired-access-token",
+                        "accessToken": "fixture-token",
                         "refreshToken": "refresh-that-must-not-be-used",
-                        "expiresAt": 1,
-                        "raw": {"testOAuthTokenUrl": token_url}
+                        "expiresAt": i64::MAX/2,
+                        "raw": {"testOAuthTokenUrl": token_url,"testClaudeModelsUrl":format!("http://{address}/missing")}
                     }))
                     .unwrap(),
                 );
@@ -10755,7 +10880,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(fetched.source.as_deref(), Some("claude_code_wire_profile"));
-        assert_eq!(fetched.stale, Some(false));
+        assert_eq!(fetched.stale, Some(true));
         assert_eq!(
             fetched.fetched_at_ms,
             Some(crate::clients::oauth::claude_models::CLAUDE_MODEL_CATALOG_CAPTURED_AT_MS)

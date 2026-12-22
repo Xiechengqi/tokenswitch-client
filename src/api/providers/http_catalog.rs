@@ -11,6 +11,7 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::api) enum CatalogWire {
+    Bedrock,
     Gemini,
     Messages,
     ClaudeOAuth,
@@ -23,7 +24,7 @@ impl CatalogWire {
         match self {
             Self::Gemini => "pageToken",
             Self::Messages | Self::ClaudeOAuth => "after_id",
-            Self::OpenAi | Self::Compatible => "after",
+            Self::OpenAi | Self::Compatible | Self::Bedrock => "after",
         }
     }
 
@@ -44,6 +45,7 @@ impl CatalogWire {
             })
         };
         if [
+            "nextToken",
             "next_page_token",
             "next_cursor",
             "nextCursor",
@@ -60,6 +62,44 @@ impl CatalogWire {
         }
         if self == Self::Gemini {
             return gemini_catalog::parse_page(raw);
+        }
+        if self == Self::Bedrock {
+            if continued("has_more") {
+                return Err("unexpected Bedrock continuation");
+            }
+            let mut models = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in raw
+                .get_mut("modelSummaries")
+                .and_then(Value::as_array_mut)
+                .ok_or("missing Bedrock model summaries")?
+            {
+                let id = row["modelId"]
+                    .as_str()
+                    .filter(|id| crate::domain::providers::model_catalog::valid_id(id))
+                    .ok_or("invalid Bedrock model ID")?
+                    .to_owned();
+                if !seen.insert(id.clone()) {
+                    return Err("duplicate Bedrock model");
+                }
+                if row["modelLifecycle"]["status"] != "ACTIVE"
+                    || !crate::domain::providers::model_catalog::enabled(row)
+                    || !["inputModalities", "outputModalities"].iter().all(|k| {
+                        row[*k]
+                            .as_array()
+                            .is_some_and(|values| values.iter().any(|v| v == "TEXT"))
+                    })
+                {
+                    continue;
+                }
+                models.push(FetchedProviderModel {
+                    upstream_model: id.clone(),
+                    id,
+                    display_name: row["modelName"].as_str().map(str::to_owned),
+                    raw: row.take(),
+                });
+            }
+            return Ok((models, None));
         }
         let next = match raw.get("has_more") {
             None if self != Self::ClaudeOAuth => None,
@@ -98,7 +138,7 @@ impl CatalogWire {
             } else {
                 name
             };
-            if id.is_empty() {
+            if !crate::domain::providers::model_catalog::valid_id(id) {
                 return Err("empty model id");
             }
             models.push(FetchedProviderModel {
@@ -135,7 +175,7 @@ pub(in crate::api) async fn fetch(
         .map_err(|error| {
             let mut api = ApiError::bad_gateway(error.message);
             // The admin client uses HTTP 401 to invalidate its own login session.
-            if audience != CatalogAudience::CodexShare {
+            if audience == CatalogAudience::Management {
                 return api;
             }
             match error.status {
@@ -242,6 +282,7 @@ pub(super) async fn read_pages(
             }
         }
         let Some(cursor) = cursor else {
+            models.retain(|row| crate::domain::providers::model_catalog::enabled(&row.raw));
             if wire == CatalogWire::Gemini {
                 models.sort_by(|a, b| a.id.cmp(&b.id));
             }
@@ -265,6 +306,31 @@ mod tests {
     use super::*;
     use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
     use serde_json::json;
+
+    #[test]
+    fn bedrock_catalog_requires_active_text_models_and_complete_results() {
+        let row = json!({"modelId":"new.model:0","modelName":"New","inputModalities":["TEXT"],"outputModalities":["TEXT"],"modelLifecycle":{"status":"ACTIVE"},"responseStreamingSupported":false});
+        let mut image = row.clone();
+        image["modelId"] = json!("images");
+        image["outputModalities"] = json!(["IMAGE"]);
+        let mut legacy = row.clone();
+        legacy["modelId"] = json!("old");
+        legacy["modelLifecycle"]["status"] = json!("LEGACY");
+        let (rows, next) = CatalogWire::Bedrock
+            .page(json!({"modelSummaries":[row,image,legacy]}))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "new.model:0");
+        assert_eq!(rows[0].raw["responseStreamingSupported"], false);
+        assert!(next.is_none());
+        for raw in [
+            json!({"modelSummaries":[row,row]}),
+            json!({"modelSummaries":[],"nextToken":"partial"}),
+            json!({}),
+        ] {
+            assert!(CatalogWire::Bedrock.page(raw).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn compatible_catalog_reads_to_completion_with_the_protocol_cursor() {

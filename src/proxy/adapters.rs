@@ -15,7 +15,7 @@ use super::thinking::{apply_thinking_pipeline, ThinkingPipelineConfig};
 use super::{join_url, setting, transforms, ProxyError, ProxyRoute};
 use crate::domain::accounts::managers::{manager_for, AccountManager, CredentialKind};
 use crate::domain::accounts::store::AccountStore;
-use crate::domain::providers::model::{AppKind, ProviderType};
+use crate::domain::providers::model::{AppKind, Provider, ProviderType};
 use crate::domain::providers::model_routing::{policy_from_settings, ModelRoutingMode};
 use crate::domain::providers::registry::UpstreamProtocol;
 use crate::domain::providers::runtime::{
@@ -2621,13 +2621,6 @@ fn bedrock_sigv4_request_plan(
     let region = setting(provider, &["AWS_REGION"])
         .or_else(|| bedrock_region_from_base_url(&base_url))
         .ok_or_else(|| ProxyError::bad_request("AWS_REGION is required for Bedrock SigV4"))?;
-    let access_key = setting(provider, &["AWS_ACCESS_KEY_ID"]).ok_or_else(|| {
-        ProxyError::bad_request("AWS_ACCESS_KEY_ID is required for Bedrock SigV4")
-    })?;
-    let _secret_key = setting(provider, &["AWS_SECRET_ACCESS_KEY"]).ok_or_else(|| {
-        ProxyError::bad_request("AWS_SECRET_ACCESS_KEY is required for Bedrock SigV4")
-    })?;
-    let session_token = setting(provider, &["AWS_SESSION_TOKEN"]);
     let host = bedrock_host(&base_url, &region)?;
     let model = request
         .actual_model
@@ -2644,7 +2637,6 @@ fn bedrock_sigv4_request_plan(
         percent_encode_path_segment(model),
         operation
     );
-    let endpoint = format!("https://{host}{canonical_uri}");
     let body = serde_json::from_slice::<Value>(&request.body)
         .map_err(|error| {
             ProxyError::bad_request(format!("bedrock converse body must be valid json: {error}"))
@@ -2653,6 +2645,87 @@ fn bedrock_sigv4_request_plan(
     let body_bytes = serde_json::to_vec(&body).map_err(|error| {
         ProxyError::bad_request(format!("bedrock converse body encode failed: {error}"))
     })?;
+    bedrock_signed_plan(
+        provider,
+        region,
+        host,
+        canonical_uri,
+        Some((body, body_bytes)),
+        date_yyyymmdd,
+        amz_date,
+    )
+}
+
+/// Discovery only targets the public control plane corresponding to the bound
+/// runtime origin. Never forward AWS credentials to a template override.
+pub(crate) fn bedrock_catalog_request(
+    stored: &StoredProvider,
+    plan: &ProviderRuntimePlan,
+) -> Result<(String, Vec<(String, String)>), ProxyError> {
+    let region = plan
+        .aws_region
+        .clone()
+        .or_else(|| bedrock_region_from_base_url(&plan.endpoint))
+        .ok_or_else(|| ProxyError::bad_request("Bedrock model discovery requires a region"))?;
+    let runtime = plan.endpoint.replace("${AWS_REGION}", &region);
+    if region.is_empty()
+        || region.len() > 63
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || runtime.trim_end_matches('/')
+            != format!("https://bedrock-runtime.{region}.amazonaws.com")
+    {
+        return Err(ProxyError::bad_request(
+            "Bedrock discovery requires a matching AWS regional runtime origin",
+        ));
+    }
+    let host = format!("bedrock.{region}.amazonaws.com");
+    let uri = "/foundation-models";
+    if plan.driver_id.as_str() == "http.bedrock_bearer" {
+        return Ok((format!("https://{host}{uri}"), vec![]));
+    }
+    if plan.driver_id.as_str() != "aws.bedrock_sigv4" {
+        return Err(ProxyError::bad_request(
+            "Unsupported Bedrock discovery driver",
+        ));
+    }
+    let (date, time) = sigv4_dates_now();
+    let signed = bedrock_signed_plan(
+        &stored.provider,
+        region,
+        host,
+        uri.into(),
+        None,
+        &date,
+        &time,
+    )?;
+    let headers = bedrock_signed_headers(&signed, stored)
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+    Ok((signed.endpoint, headers))
+}
+
+fn bedrock_signed_plan(
+    provider: &Provider,
+    region: String,
+    host: String,
+    canonical_uri: String,
+    converse: Option<(Value, Vec<u8>)>,
+    date_yyyymmdd: &str,
+    amz_date: &str,
+) -> Result<BedrockSigV4RequestPlan, ProxyError> {
+    let endpoint = format!("https://{host}{canonical_uri}");
+    let method = if converse.is_some() { "POST" } else { "GET" };
+    let (body, body_bytes) = converse.unwrap_or_default();
+    let access_key = setting(provider, &["AWS_ACCESS_KEY_ID"]).ok_or_else(|| {
+        ProxyError::bad_request("AWS_ACCESS_KEY_ID is required for Bedrock SigV4")
+    })?;
+    let _secret_key = setting(provider, &["AWS_SECRET_ACCESS_KEY"]).ok_or_else(|| {
+        ProxyError::bad_request("AWS_SECRET_ACCESS_KEY is required for Bedrock SigV4")
+    })?;
+    let session_token = setting(provider, &["AWS_SESSION_TOKEN"]);
     let payload_hash = sha256_hex(&body_bytes);
     let mut canonical_headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
@@ -2673,7 +2746,7 @@ fn bedrock_sigv4_request_plan(
         .map(|(name, value)| format!("{name}:{}\n", value.trim()))
         .collect::<String>();
     let canonical_request = format!(
-        "POST\n{canonical_uri}\n\n{canonical_headers_text}\n{signed_headers}\n{payload_hash}"
+        "{method}\n{canonical_uri}\n\n{canonical_headers_text}\n{signed_headers}\n{payload_hash}"
     );
     let canonical_request_hash = sha256_hex(canonical_request.as_bytes());
     let service = "bedrock";
@@ -2731,6 +2804,19 @@ fn bedrock_sigv4_signed_request_parts(
     let body = serde_json::to_vec(&plan.body).map_err(|error| {
         ProxyError::bad_request(format!("bedrock signed body encode failed: {error}"))
     })?;
+    let headers = bedrock_signed_headers(&plan, stored);
+    Ok(BedrockSignedRequestParts {
+        endpoint: plan.endpoint.clone(),
+        body,
+        headers,
+        plan,
+    })
+}
+
+fn bedrock_signed_headers(
+    plan: &BedrockSigV4RequestPlan,
+    stored: &StoredProvider,
+) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         ("authorization", plan.authorization_header.clone()),
         ("content-type", "application/json".to_string()),
@@ -2742,12 +2828,7 @@ fn bedrock_sigv4_signed_request_parts(
         headers.push(("x-amz-security-token", session_token));
     }
 
-    Ok(BedrockSignedRequestParts {
-        endpoint: plan.endpoint.clone(),
-        body,
-        headers,
-        plan,
-    })
+    headers
 }
 
 fn bedrock_converse_body_from_anthropic(input: &Value) -> Result<Value, ProxyError> {
