@@ -7,7 +7,12 @@ pub(super) const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 pub(super) fn incomplete_stop_reason(reason: Option<&str>) -> bool {
     matches!(
         reason,
-        Some("max_tokens" | "pause_turn" | "model_context_window_exceeded")
+        Some(
+            "max_tokens"
+                | "pause_turn"
+                | "model_context_window_exceeded"
+                | "schema_enforcement_failed"
+        )
     )
 }
 
@@ -22,6 +27,7 @@ pub(super) enum AnthropicObservation {
     Lifecycle,
     Business,
     SuccessTerminal,
+    SchemaIncomplete,
     Error(AnthropicError),
 }
 
@@ -39,6 +45,7 @@ impl AnthropicObservation {
             Self::Lifecycle => "lifecycle",
             Self::Business => "business",
             Self::SuccessTerminal => "success_terminal",
+            Self::SchemaIncomplete => "incomplete",
             Self::Error(_) => "provider_error",
         }
     }
@@ -47,6 +54,7 @@ impl AnthropicObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AnthropicJsonObservation {
     Success,
+    SchemaIncomplete,
     Error(AnthropicError),
 }
 
@@ -118,6 +126,7 @@ struct AnthropicContentBlockState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AnthropicTerminal {
     Success,
+    SchemaIncomplete,
     Error(AnthropicError),
 }
 
@@ -125,6 +134,7 @@ impl AnthropicTerminal {
     pub(super) fn stream_status(&self) -> &'static str {
         match self {
             Self::Success => "completed",
+            Self::SchemaIncomplete => "incomplete",
             Self::Error(_) => "provider_failed",
         }
     }
@@ -332,6 +342,13 @@ impl AnthropicSseInspector {
                 self.require_message_start(payload_type)?;
                 self.require_content_before_stop_reason()?;
                 self.inspect_content_block_delta(&value)?;
+                if value["delta"]["type"] == "thinking_delta"
+                    && value["delta"]["thinking"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                {
+                    return Ok(Some(AnthropicObservation::Lifecycle));
+                }
                 Ok(Some(AnthropicObservation::Business))
             }
             "content_block_stop" => {
@@ -363,6 +380,18 @@ impl AnthropicSseInspector {
                     return Err(AnthropicProtocolError::new(
                         "Anthropic message_stop arrived before message_delta",
                     ));
+                }
+                // The API may end a strict tool call without content_block_stop
+                // on a schema failure. Never finish its arguments or publish a Thread.
+                if self.stop_reason.as_deref() == Some("schema_enforcement_failed")
+                    && self
+                        .open_blocks
+                        .values()
+                        .all(|block| block.kind == AnthropicContentBlockKind::ToolUse)
+                {
+                    self.open_blocks.clear();
+                    self.terminal = Some(AnthropicTerminal::SchemaIncomplete);
+                    return Ok(Some(AnthropicObservation::SchemaIncomplete));
                 }
                 if !self.open_blocks.is_empty() {
                     return Err(AnthropicProtocolError::new(
@@ -434,7 +463,27 @@ impl AnthropicSseInspector {
         if block.kind == AnthropicContentBlockKind::Unknown {
             return Ok(());
         }
+        if delta_type == "thinking_delta"
+            && delta
+                .get("estimated_tokens")
+                .is_some_and(|estimate| !estimate.is_null() && !estimate.is_u64())
+        {
+            return Err(AnthropicProtocolError::new(
+                "Invalid thinking token estimate",
+            ));
+        }
         if block.kind == AnthropicContentBlockKind::RedactedThinking {
+            if delta_type == "thinking_delta"
+                && delta.get("estimated_tokens").is_some()
+                && delta.get("thinking").is_none_or(|v| v == "")
+                && delta.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "type" | "thinking" | "estimated_tokens"))
+                })
+            {
+                return Ok(());
+            }
             return Err(AnthropicProtocolError::new(
                 "Anthropic redacted thinking content block cannot have deltas",
             ));
@@ -617,6 +666,9 @@ pub(super) fn inspect_json_value_with_timing(
         }
         timing.observe_terminal(super::request_timing::TimingResult::Complete);
     }
+    if !count_tokens && value["stop_reason"] == "schema_enforcement_failed" {
+        return Ok(AnthropicJsonObservation::SchemaIncomplete);
+    }
     Ok(AnthropicJsonObservation::Success)
 }
 
@@ -759,6 +811,39 @@ mod tests {
     use serde_json::json;
 
     const START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n";
+
+    #[test]
+    fn claude_56_schema_failure_retains_terminal_and_redacted_progress() {
+        let mut inspector = AnthropicSseInspector::default();
+        inspector.push(START.as_bytes()).unwrap();
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":150}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":null}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"schema_enforcement_failed","stop_sequence":null},"usage":{"output_tokens":42}}),
+            json!({"type":"message_stop"}),
+        ] {
+            let observations = inspector
+                .push(format!("data: {event}\n\n").as_bytes())
+                .unwrap();
+            if event["delta"]["type"] == "thinking_delta" {
+                assert_eq!(observations, vec![AnthropicObservation::Lifecycle]);
+            }
+        }
+        inspector.finish().unwrap();
+        assert_eq!(
+            inspector.terminal(),
+            Some(&AnthropicTerminal::SchemaIncomplete)
+        );
+        let body = json!({"id":"msg_1","model":"claude-opus-5-6","role":"assistant","type":"message","content":[],"stop_reason":"schema_enforcement_failed","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":42}});
+        assert_eq!(
+            inspect_json_document(body.to_string().as_bytes(), false).unwrap(),
+            AnthropicJsonObservation::SchemaIncomplete
+        );
+    }
 
     #[test]
     fn inspector_handles_every_chunk_boundary_and_crlf() {

@@ -450,6 +450,8 @@ assert(
 const expectedCapabilities = new Map([
   ["CORE-N2-CLAUDE", "fixture_verified"],
   ["CLAUDE-OPUS-5-5", "fixture_verified"],
+  ["CLAUDE-OPUS-5-6", "fixture_verified"],
+  ["CLAUDE-SONNET-5-6", "fixture_verified"],
   ["CL-N5", "fixture_verified"],
   ["CL-N6", "fixture_verified"],
 ]);
@@ -635,6 +637,43 @@ for (const family of ["sonnet", "haiku"]) {
       "decoy_zero_requests", "secret_scan",
     ],
     requiredBodyHashes: ["count_tokens", "messages_nonstream", "messages_stream", "thinking", "tool_roundtrip", "per_turn_controls", "structured_output"],
+  });
+}
+const claude56 = baseline.claude56Extension;
+assert(
+  claude56?.wireProfile === "claude-code-2.1.354-audited-2026-12-22" &&
+    claude56?.liveState === "live_pending" &&
+    JSON.stringify(claude56.operations) === '["opus_5_6","sonnet_5_6"]' &&
+    commitPattern.test(claude56.reference?.commit) &&
+    commitPattern.test(claude56.reference?.tree) && claude56.reference.files.length === 5,
+  "Claude 5.6 evidence boundary changed",
+);
+for (const file of claude56.reference.files) {
+  assertSafePath(file.path, "Claude 5.6 reference");
+  assert(digestPattern.test(file.sha256), "Claude 5.6 source digest is missing");
+  if (checkSources) {
+    const repo = sourceRootById.get("cliproxyapi");
+    assert(
+      gitTree(repo, claude56.reference.commit) === claude56.reference.tree &&
+        sha256(gitFile(repo, claude56.reference.commit, file.path, null)) === file.sha256,
+      "Claude 5.6 committed source drift",
+    );
+  }
+}
+for (const operation of claude56.operations) {
+  expectedOperations.push({
+    operation,
+    requiredChecks: [
+      "bound_account_provider_share", "exact_" + operation + "_model", "count_tokens",
+      "messages_nonstream_usage", "messages_stream_terminal", "adaptive_only",
+      "per_turn_control", "per_turn_timing", "tool_roundtrip", "thinking_prefix_binding",
+      "network_interruption_resume", "compacted_history_resume", "strict_tool_roundtrip",
+      "structured_output", "context_1m_acceptance", "no_model_fallback", "decoy_zero_requests", "secret_scan",
+    ],
+    requiredBodyHashes: [
+      "count_tokens", "messages_nonstream", "messages_stream", "thinking", "per_turn_controls",
+      "tool_roundtrip", "reconnect", "compacted_history", "strict_tool_roundtrip", "structured_output",
+    ],
   });
 }
 const fable52 = baseline.fable52Extension;

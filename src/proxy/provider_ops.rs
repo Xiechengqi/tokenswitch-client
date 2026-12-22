@@ -447,6 +447,9 @@ impl ProviderExecution {
                 retry_stage,
             )?
         };
+        if let Some(fallbacks) = &contract.fallbacks {
+            check_claude_fallback_policy(&self.plan.model_policy, fallbacks)?;
+        }
         request.claude_tool_name_map = contract.tool_name_map;
         // Only the evaluated Claude contract can supply this value. A generic
         // request or account header must never override the managed identity.
@@ -805,15 +808,17 @@ impl ProviderExecution {
                         "single-model Provider has no upstream model",
                     ));
                 }
-                let upstream_model =
-                    if self.plan.upstream_protocol == UpstreamProtocol::GeminiNative {
-                        crate::domain::providers::gemini_ingress::native_model_id(upstream_model)
-                            .ok_or_else(|| {
-                                ProxyError::bad_request("invalid fixed Gemini model resource")
-                            })?
-                    } else {
-                        upstream_model
-                    };
+                let upstream_model = if self.driver_is("oauth.claude_messages") {
+                    crate::domain::claude_models::claude_oauth_model_alias(upstream_model)
+                        .unwrap_or(upstream_model)
+                } else if self.plan.upstream_protocol == UpstreamProtocol::GeminiNative {
+                    crate::domain::providers::gemini_ingress::native_model_id(upstream_model)
+                        .ok_or_else(|| {
+                            ProxyError::bad_request("invalid fixed Gemini model resource")
+                        })?
+                } else {
+                    upstream_model
+                };
                 if runtime_model_is_body_field(self) {
                     request.body = replace_request_model(&request.body, upstream_model)?;
                 }
@@ -1385,6 +1390,38 @@ fn runtime_model_is_body_field(execution: &ProviderExecution) -> bool {
     }
 }
 
+// Evaluate only fallbacks that survived the explicit beta/shape check.
+// A server-selected default has no statically verifiable destination.
+fn check_claude_fallback_policy(
+    policy: &RuntimeModelPolicy,
+    fallbacks: &Value,
+) -> Result<(), ProxyError> {
+    match policy {
+        RuntimeModelPolicy::Single { .. } => Err(ProxyError::bad_request(
+            "Claude fallbacks are incompatible with a fixed Provider model",
+        )),
+        RuntimeModelPolicy::Passthrough {
+            request_filter: None,
+        } => Ok(()),
+        RuntimeModelPolicy::Passthrough {
+            request_filter: Some(_),
+        } => {
+            let entries = fallbacks.as_array().ok_or_else(|| {
+                ProxyError::bad_request(
+                    "Claude default fallback is incompatible with a Provider model filter",
+                )
+            })?;
+            for target in entries {
+                ProxyError::check_requested_model(
+                    policy,
+                    target.as_str().or_else(|| target["model"].as_str()),
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn request_model(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<Value>(body)
         .ok()
@@ -1646,6 +1683,32 @@ mod tests {
             }),
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn claude_56_fallbacks_cannot_escape_the_provider_policy() {
+        let policy = RuntimeModelPolicy::Passthrough {
+            request_filter: Some(
+                serde_json::from_value(json!({"mode":"allowlist","models":["claude-opus-5-6"]}))
+                    .unwrap(),
+            ),
+        };
+        let allowed = json!([{"model":"claude-opus-5-6"}]);
+        assert!(check_claude_fallback_policy(&policy, &allowed).is_ok());
+        for disallowed in [
+            json!("default"),
+            json!(["other"]),
+            json!([{"model":"other"}]),
+        ] {
+            assert!(check_claude_fallback_policy(&policy, &disallowed).is_err());
+        }
+        assert!(check_claude_fallback_policy(
+            &RuntimeModelPolicy::Single {
+                upstream_model: "claude-opus-5-5".to_string()
+            },
+            &allowed
+        )
+        .is_err());
     }
 
     #[test]

@@ -1636,13 +1636,20 @@ fn transform_response_for_downstream(
             transforms::gemini_response_to_anthropic(&input)
         }
         (UpstreamFormat::AnthropicMessages, UpstreamFormat::OpenAiResponses) => {
+            let mut input = input;
+            transforms::filter_claude_structured_output(&mut input, responses_tool_context);
             transforms::anthropic_response_to_openai_responses_with_tool_context(
                 &input,
                 responses_tool_context,
             )
         }
         (UpstreamFormat::AnthropicMessages, UpstreamFormat::OpenAiChat) => {
-            transforms::anthropic_response_to_openai_chat(&input)
+            let mut input = input;
+            transforms::filter_claude_structured_output(&mut input, responses_tool_context);
+            transforms::anthropic_response_to_openai_chat_with_tool_context(
+                &input,
+                responses_tool_context,
+            )
         }
         (UpstreamFormat::OpenAiResponses, UpstreamFormat::OpenAiChat) => {
             transforms::responses_to_chat_with_provider_tools(
@@ -4013,7 +4020,25 @@ fn apply_model_mapping(
         return (body, ModelSelection::default());
     }
 
-    if let Some(decision) = resolve_model_mapping(settings, requested_model.as_deref(), context) {
+    let mut mapping = resolve_model_mapping(settings, requested_model.as_deref(), context);
+    if context.provider_type == ProviderType::ClaudeOAuth {
+        if let Some(alias) = mapping
+            .as_ref()
+            .map(|d| d.actual_model.as_str())
+            .or(requested_model.as_deref())
+            .and_then(crate::domain::claude_models::claude_oauth_model_alias)
+        {
+            if let Some(decision) = mapping.as_mut() {
+                decision.actual_model = alias.to_owned();
+            } else if requested_model.as_deref() != Some(alias) {
+                mapping = Some(ModelMappingDecision {
+                    actual_model: alias.to_owned(),
+                    source: "claude_oauth_alias",
+                });
+            }
+        }
+    }
+    if let Some(decision) = mapping {
         value["model"] = Value::String(decision.actual_model.clone());
         if let Ok(bytes) = serde_json::to_vec(&value) {
             return (

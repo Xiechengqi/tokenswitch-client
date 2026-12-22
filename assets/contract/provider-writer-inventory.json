@@ -13,7 +13,7 @@
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "4b16aa2df47db7f60a59fb44208d5cd39682fda880f4d71c73ec862f41aa924d"
+      "sha256": "854aa6b872222ac47f11c3bfe702653a24dcff4a4e574e8db00345daff08d3f5"
     },
     {
       "path": "src/api/types/providers.rs",

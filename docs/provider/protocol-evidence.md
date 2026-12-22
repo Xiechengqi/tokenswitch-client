@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-22 Claude OAuth 与 Opus / Sonnet 5.6
+
+一次性只读核对 CLIProxyAPI 的已提交对象 `9163c0f07b07df2ae1b926ce0b3e5f4459528711`，涵盖 5.6 能力、带 Provider 前缀的工具请求、模型目录和 Web Search。文件摘要固定于 `assets/contract/claude-reference-delta.json` 的 `claude56Extension`。外部仓库不参与构建、日常测试、发布或运行。Claude Code 2.1.354 官方 Linux x64 包的完整性与静态标识见 `assets/contract/claude-oauth-wire-profile.json`。静态核对没有运行官方二进制或调用真实订阅。
+
+依据 [Opus 5.6 迁移指南](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide)、[Sonnet 5.6 模型说明](https://platform.claude.com/docs/en/models/sonnet-5-6/overview)、[thinking 块](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks) 和 [结构化输出失败](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches)，保留 adaptive-only 语义、历史签名和结构化失败的真实用量。强制工具选择直接拒绝。兼容桥不发布未完成的严格工具调用。模型发现不推断账号资格，计价沿用有效费率表。独立的 `opus_5_6`、`sonnet_5_6` 私有回执均为 `live_pending`。
+
 ## 2026-12-21 WorkBuddy 账号活动与 Buddy 计费
 
 本次用户授权覆盖国际每日签到和国内成长活动。2026-11-06 的范围决定已被替代，保留原始观察及 CB-R2。外部只读依据为 wbkit 0.5.14 的提交 `3cc1488120232d58ead8f108c9343e5aec97dcbb`。未将该项目接入构建、运行、发布或持续测试。

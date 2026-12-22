@@ -672,7 +672,7 @@ impl StreamBridgeState {
             Self::AnthropicResponses(state) => state.retained_bytes(),
             Self::ToGemini(state) => state.retained_bytes(),
             Self::GrokResponsesTools(state) => state.retained_bytes(),
-            Self::AnthropicChat(_) => 0,
+            Self::AnthropicChat(state) => state.responses.retained_bytes(),
         }
     }
 
@@ -6494,8 +6494,18 @@ fn canonicalize_arguments(arguments: &str) -> String {
         .unwrap_or_else(|| arguments.to_string())
 }
 
+/// Strict calls can be cancelled even after a complete earlier call. Keep
+/// only the payload (not a copy of every event) until message_delta resolves it.
+#[derive(Debug)]
+struct DeferredClaudeBlock {
+    start: Value,
+    partial: String,
+    closed: bool,
+}
+
 #[derive(Debug, Default)]
 struct AnthropicResponsesState {
+    deferred: BTreeMap<i64, DeferredClaudeBlock>,
     responses_tool_context: transforms::ResponsesToolContext,
     response_id: String,
     model: String,
@@ -6634,6 +6644,11 @@ impl AnthropicResponsesState {
             .retained_bytes()
             .saturating_add(self.response_id.capacity())
             .saturating_add(self.model.capacity())
+            .saturating_add(self.deferred.values().fold(0usize, |size, block| {
+                size.saturating_add(std::mem::size_of::<DeferredClaudeBlock>())
+                    .saturating_add(retained_json_bytes(&block.start))
+                    .saturating_add(block.partial.capacity())
+            }))
             .saturating_add(blocks)
             .saturating_add(output_items)
             .saturating_add(
@@ -6658,6 +6673,12 @@ impl AnthropicResponsesState {
         if self.completed {
             return Vec::new();
         }
+        if (self.responses_tool_context.claude_strict_tools
+            || self.responses_tool_context.claude_json_schema)
+            && self.defer_structured_output(input)
+        {
+            return Vec::new();
+        }
         match input.get("type").and_then(Value::as_str) {
             Some("message_start") => self.message_start(input),
             Some("content_block_start") => self.content_block_start(input),
@@ -6668,6 +6689,73 @@ impl AnthropicResponsesState {
             Some("error") => self.fail(input),
             _ => Vec::new(),
         }
+    }
+
+    fn defer_structured_output(&mut self, input: &Value) -> bool {
+        let Some(index) = input["index"].as_i64() else {
+            return false;
+        };
+        match input["type"].as_str() {
+            Some("content_block_start") => {
+                let kind = input["content_block"]["type"].as_str();
+                if kind == Some("text") && self.responses_tool_context.claude_json_schema {
+                    // Earlier text around server tools is not the JSON answer.
+                    self.deferred
+                        .retain(|_, b| b.start["content_block"]["type"] != "text");
+                } else if kind != Some("tool_use") {
+                    return false;
+                }
+                self.deferred.insert(
+                    index,
+                    DeferredClaudeBlock {
+                        start: input.clone(),
+                        partial: String::new(),
+                        closed: false,
+                    },
+                );
+                true
+            }
+            Some("content_block_delta" | "content_block_stop") => {
+                let Some(block) = self.deferred.get_mut(&index) else {
+                    return false;
+                };
+                if input["type"] == "content_block_stop" {
+                    block.closed = true;
+                } else if let Some(part) = input["delta"]["partial_json"]
+                    .as_str()
+                    .or_else(|| input["delta"]["text"].as_str())
+                {
+                    block.partial.push_str(part);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn release_structured_output(&mut self) -> Vec<StreamFrame> {
+        let mut frames = Vec::new();
+        let tool_turn = self.stop_reason.as_deref() == Some("tool_use");
+        for (index, block) in std::mem::take(&mut self.deferred) {
+            let tool = block.start["content_block"]["type"] == "tool_use";
+            if !block.closed
+                || (tool && !tool_turn)
+                || (!tool && self.stop_reason.as_deref() != Some("end_turn"))
+            {
+                continue;
+            }
+            frames.extend(self.content_block_start(&block.start));
+            if !block.partial.is_empty() {
+                let delta = if tool {
+                    json!({"type":"input_json_delta","partial_json":block.partial})
+                } else {
+                    json!({"type":"text_delta","text":block.partial})
+                };
+                frames.extend(self.content_block_delta(&json!({"index":index,"delta":delta})));
+            }
+            frames.extend(self.content_block_stop(&json!({"index":index})));
+        }
+        frames
     }
 
     fn message_start(&mut self, input: &Value) -> Vec<StreamFrame> {
@@ -7430,7 +7518,28 @@ impl AnthropicResponsesState {
     }
 
     fn complete(&mut self) -> Vec<StreamFrame> {
-        let mut frames = Vec::new();
+        // Check the entire batch before publishing even the first call. A
+        // compatibility route may not have the native Messages inspector.
+        if self.stop_reason.as_deref() == Some("tool_use")
+            && self.deferred.values().any(|block| {
+                let tool = &block.start["content_block"];
+                tool["type"] == "tool_use"
+                    && (!block.closed
+                        || !tool["input"].is_object()
+                        || (!block.partial.is_empty()
+                            && (tool["input"].as_object().is_some_and(|o| !o.is_empty())
+                                || !serde_json::from_str::<Value>(&block.partial)
+                                    .is_ok_and(|args| args.is_object()))))
+            })
+        {
+            self.deferred.clear();
+            return self.fail(&json!({"error":{"type":"upstream_error","code":"invalid_tool_input","message":"Claude returned incomplete or invalid tool arguments"}}));
+        }
+        let mut frames = self.release_structured_output();
+        if self.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+            self.blocks.clear();
+            self.output_items.clear();
+        }
         let indexes = self.blocks.keys().copied().collect::<Vec<_>>();
         for index in indexes {
             frames.extend(self.finalize_block(index));
@@ -11212,6 +11321,64 @@ mod tests {
                 transforms::StreamPayload::Json(payload)
                     if matches!(payload["type"].as_str(), Some("response.incomplete" | "response.completed"))
             )));
+    }
+
+    #[test]
+    fn claude_56_validates_the_entire_tool_batch_before_emitting_and_keeps_only_final_json() {
+        let mut context = transforms::ResponsesToolContext::default();
+        context.claude_strict_tools = true;
+        context.claude_json_schema = true;
+        let mut state = AnthropicResponsesState::new(context.clone());
+        for (index, partial) in ["{}", "{"].iter().enumerate() {
+            state.transform(&json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("c{index}"),"name":"read","input":{}}}));
+            state.transform(&json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":partial}}));
+            state.transform(&json!({"type":"content_block_stop","index":index}));
+        }
+        state.transform(&json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}));
+        let failed = state.transform(&json!({"type":"message_stop"}));
+        assert_eq!(failed[0].payload_json()["type"], "response.failed");
+        assert_eq!(failed.len(), 2);
+        let mut state = AnthropicResponsesState::new(context);
+        for (index, text) in ["preamble", r#"{"k":1}"#].iter().enumerate() {
+            assert!(state.transform(&json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})).is_empty());
+            assert!(state.transform(&json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})).is_empty());
+            state.transform(&json!({"type":"content_block_stop","index":index}));
+        }
+        state.transform(&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}));
+        let frames = state.transform(&json!({"type":"message_stop"}));
+        let output = &frames[frames.len() - 2].payload_json()["response"]["output"];
+        assert_eq!(output.as_array().unwrap().len(), 1);
+        assert_eq!(output[0]["content"][0]["text"], r#"{"k":1}"#);
+    }
+
+    #[test]
+    fn claude_56_defers_strict_outputs() {
+        for reason in ["schema_enforcement_failed", "max_tokens", "tool_use"] {
+            let mut context = transforms::ResponsesToolContext::default();
+            context.claude_strict_tools = true;
+            let mut state = AnthropicResponsesState::new(context);
+            state.transform(&json!({"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-6","usage":{"input_tokens":7}}}));
+            for event in [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"k\":1}"}}),
+                json!({"type":"content_block_stop","index":0}),
+            ] {
+                assert!(state.transform(&event).is_empty());
+            }
+            state.transform(&json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":5}}));
+            let events = state.transform(&json!({"type":"message_stop"}));
+            let terminal = events[events.len() - 2].payload_json();
+            let response = &terminal["response"];
+            assert_eq!(response["usage"]["output_tokens"], 5);
+            assert_eq!(response["usage"]["input_tokens"], 7);
+            if reason == "tool_use" {
+                assert_eq!(response["output"][0]["arguments"], r#"{"k":1}"#);
+            } else {
+                assert_eq!(events.len(), 2);
+                assert_eq!(response["output"], json!([]));
+                assert_eq!(terminal["type"], "response.incomplete");
+            }
+        }
     }
 
     #[test]

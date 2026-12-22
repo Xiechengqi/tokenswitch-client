@@ -1,22 +1,22 @@
 {
   "format": "tokenswitch-claude-oauth-wire-profile",
-  "schemaVersion": 6,
-  "profileId": "claude-code-2.1.351-audited-2026-12-19",
-  "capturedAt": "2026-12-19T00:00:00Z",
+  "schemaVersion": 7,
+  "profileId": "claude-code-2.1.354-audited-2026-12-22",
+  "capturedAt": "2026-12-22T00:00:00Z",
   "versions": {
-    "claudeCode": "2.1.351",
+    "claudeCode": "2.1.354",
     "stainlessSdk": "0.128.0",
     "node": "v26.12.1",
     "axios": "1.15.2"
   },
   "endpointIdentities": {
-    "usage": "claude-code/2.1.351",
-    "bootstrap": "claude-cli/2.1.351 (external, cli)",
+    "usage": "claude-code/2.1.354",
+    "bootstrap": "claude-cli/2.1.354 (external, cli)",
     "profile": "axios/1.15.2",
     "roles": "axios/1.15.2",
     "token": "axios/1.15.2",
     "inference": {
-      "userAgent": "claude-cli/2.1.351 (external, cli)",
+      "userAgent": "claude-cli/2.1.354 (external, cli)",
       "xStainlessPackageVersion": "0.128.0",
       "xStainlessRuntime": "node",
       "xStainlessRuntimeVersion": "v26.12.1"
@@ -72,6 +72,21 @@
           "prompt": "say ok",
           "version": "2.1.351",
           "fingerprint": "128"
+        },
+        {
+          "prompt": "ping",
+          "version": "2.1.354",
+          "fingerprint": "023"
+        },
+        {
+          "prompt": "say ok",
+          "version": "2.1.354",
+          "fingerprint": "7b7"
+        },
+        {
+          "prompt": "abcdefghijklmnopqrstuvwxyz",
+          "version": "2.1.354",
+          "fingerprint": "1e7"
         }
       ]
     }
@@ -361,8 +376,14 @@
             "defer_loading",
             "custom.defer_loading"
           ],
-          "nonEmptyObjectArrays": ["input_examples", "custom.input_examples"],
-          "nonEmptyStringArrays": ["allowed_callers", "custom.allowed_callers"],
+          "nonEmptyObjectArrays": [
+            "input_examples",
+            "custom.input_examples"
+          ],
+          "nonEmptyStringArrays": [
+            "allowed_callers",
+            "custom.allowed_callers"
+          ],
           "ordinaryToolsEnable": false
         }
       },
@@ -673,10 +694,74 @@
         "perTurnEffort": true,
         "perTurnTiming": true,
         "webSearch": true
+      },
+      "claude-opus-5-6": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "effortLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "dynamicThinking": true,
+        "rejectsDisabledThinking": true,
+        "midConversationSystem": true,
+        "midConversationToolChanges": true,
+        "perTurnEffort": true,
+        "perTurnTiming": true,
+        "webSearch": true,
+        "adaptiveOnly": true,
+        "preservedThinking": true,
+        "adaptiveOnlyBinding": true,
+        "forcedToolChoice": false,
+        "nativeJsonSchema": true,
+        "maxStrictTools": 256,
+        "progressDisplay": true,
+        "allowAbsentToolThinking": true,
+        "betweenTools": false
+      },
+      "claude-sonnet-5-6": {
+        "contextWindow": 1000000,
+        "maxOutputTokens": 128000,
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "effortLevels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "dynamicThinking": true,
+        "rejectsDisabledThinking": true,
+        "midConversationSystem": true,
+        "midConversationToolChanges": true,
+        "perTurnEffort": true,
+        "perTurnTiming": true,
+        "webSearch": true,
+        "adaptiveOnly": true,
+        "preservedThinking": true,
+        "adaptiveOnlyBinding": true,
+        "forcedToolChoice": false,
+        "nativeJsonSchema": true,
+        "maxStrictTools": 256,
+        "progressDisplay": true,
+        "allowAbsentToolThinking": true,
+        "betweenTools": false
       }
     },
     "models": [
       "claude-fable-5-2",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
       "claude-haiku-5-5",
@@ -693,11 +778,11 @@
   "provenance": {
     "kind": "official_npm_integrity_and_native_binary_static_identifiers_plus_reviewed_reference_captures",
     "containsSecrets": false,
-    "officialLinuxX64BinarySha256": "cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850",
-    "officialNpmIntegrity": "sha512-/P3ZLAFSDDfeEs2Uo3HSZ/g1RPOdNJ4Jl5n+aGNiFbvDyazzBlUj7AP+CX876oRwCgfTugSvRz5AG74gL7JdYg==",
-    "referenceCommit": "4bcc50d0f164",
+    "officialLinuxX64BinarySha256": "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5",
+    "officialNpmIntegrity": "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ==",
+    "referenceCommit": "9163c0f07b07",
     "realAccountVerification": "pending",
-    "notes": "Verified the official npm Linux x64 archive integrity and inspected static identifiers for the CLI, SDK, runtime, model names, request class, inline tools and thinking binding. Protocol behavior is based on reviewed reference code and local fixtures. No live account or entitlement verification."
+    "notes": "Verified official Linux x64 archive integrity and static CLI, SDK and model identifiers. Runtime values retained from the previous audit unless independently confirmed. Model limits and protocol behavior reviewed against the API documentation and local fixtures. No account entitlement inferred."
   },
   "previousAudits": [
     {
@@ -734,6 +819,25 @@
         "referenceCommit": "1aaf56bc",
         "realAccountVerification": "pending",
         "notes": "Official npm 2.1.321 Linux x64 archive integrity was checked before static inspection, without executing the binary or using credentials. Public version, SDK/runtime/Axios, Fable 5.2, billing salt, Thread and thinking-binding identifiers were found. Ordered request semantics are cross-evidenced by CLIProxyAPI b4e7dbd2/6db7d4b8/02ec93d0 committed source and sanitized 2.1.321 capture regression tests. The 2.1.280 provenance and synthetic checksum vectors are retained as history; no claim of a new live capture or subscription entitlement."
+      }
+    },
+    {
+      "profileId": "claude-code-2.1.351-audited-2026-12-19",
+      "capturedAt": "2026-12-19T00:00:00Z",
+      "versions": {
+        "claudeCode": "2.1.351",
+        "stainlessSdk": "0.128.0",
+        "node": "v26.12.1",
+        "axios": "1.15.2"
+      },
+      "provenance": {
+        "kind": "official_npm_integrity_and_native_binary_static_identifiers_plus_reviewed_reference_captures",
+        "containsSecrets": false,
+        "officialLinuxX64BinarySha256": "cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850",
+        "officialNpmIntegrity": "sha512-/P3ZLAFSDDfeEs2Uo3HSZ/g1RPOdNJ4Jl5n+aGNiFbvDyazzBlUj7AP+CX876oRwCgfTugSvRz5AG74gL7JdYg==",
+        "referenceCommit": "4bcc50d0f164",
+        "realAccountVerification": "pending",
+        "notes": "Verified the official npm Linux x64 archive integrity and inspected static identifiers for the CLI, SDK, runtime, model names, request class, inline tools and thinking binding. Protocol behavior is based on reviewed reference code and local fixtures. No live account or entitlement verification."
       }
     }
   ]

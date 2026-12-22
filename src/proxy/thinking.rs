@@ -130,7 +130,7 @@ pub(super) fn adaptive_thinking_is_default(model: &str) -> bool {
 pub(super) fn thinking_cannot_be_disabled(model: &str) -> bool {
     if let Some(capability) = crate::domain::claude_models::claude_model_capability(model) {
         // Sonnet 5.5 rejects "disabled" but supports explicitly switching to between_tools.
-        return capability.rejects_disabled_thinking && capability.id != "claude-sonnet-5-5";
+        return capability.rejects_disabled_thinking && !capability.between_tools;
     }
     let normalized = normalize_model_name(model);
     ["fable-5", "mythos-5"]

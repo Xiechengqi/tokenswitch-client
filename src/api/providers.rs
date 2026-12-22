@@ -1656,13 +1656,37 @@ pub(in crate::api) async fn test_provider_inner(
         ensure_provider_outbound_allowed(state, &execution).await?;
     }
     let accounts = state.accounts_snapshot().await;
-    let body = provider_test_body(
-        stored.app,
-        stored,
-        Some(&model),
-        test_prompt,
-        requested_stream,
-    );
+    // A single token can be consumed entirely by adaptive thinking. Use a
+    // small text budget only for this manual probe, never for user requests.
+    let target_model = match &execution.plan.model_policy {
+        crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model } => {
+            upstream_model.as_str()
+        }
+        _ => &model,
+    };
+    let claude_text_probe = execution.driver_is("oauth.claude_messages")
+        && crate::domain::claude_models::claude_oauth_model_alias(target_model).is_some();
+    let body = if claude_text_probe {
+        let mut probe = build_provider_model_probe(
+            stored.app,
+            stored.provider_type,
+            &model,
+            test_prompt,
+            requested_stream,
+            "",
+        );
+        probe.body["max_tokens"] = json!(256);
+        probe.body["output_config"] = json!({"effort":"low"});
+        probe.body_json()
+    } else {
+        provider_test_body(
+            stored.app,
+            stored,
+            Some(&model),
+            test_prompt,
+            requested_stream,
+        )
+    };
     let (adapter_request, endpoint, mut target_headers) = if execution
         .driver_is("oauth.claude_messages")
     {
@@ -1838,6 +1862,21 @@ pub(in crate::api) async fn test_provider_inner(
                         }
                         Err(error) => network_error = Some(error),
                     }
+                } else if claude_text_probe {
+                    let result = read_provider_control_response_body(&mut response, PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES).await
+                        .and_then(|body| {
+                            let expected = actual_model.as_deref()
+                                .and_then(crate::domain::claude_models::claude_model_capability)
+                                .map(|cap| cap.id)
+                                .ok_or_else(|| "Claude OAuth probe did not resolve a model".to_string())?;
+                            if strict_text_probe_for_model(stored.app, &body, stream, Some(expected)) {
+                                Ok(())
+                            } else {
+                                Err(format!("Claude OAuth probe expected {expected}, visible text and an end_turn terminal"))
+                            }
+                        });
+                    network_stream_completed = stream.then_some(result.is_ok());
+                    network_error = result.err();
                 } else if execution.driver_is("oauth.grok_responses") {
                     let result = read_provider_control_response_body(
                         &mut response,
@@ -6071,6 +6110,15 @@ fn forwarded_probe_stream_completed(
 }
 
 fn strict_text_probe_completed(app: AppKind, body: &[u8], stream: bool) -> bool {
+    strict_text_probe_for_model(app, body, stream, None)
+}
+
+fn strict_text_probe_for_model(
+    app: AppKind,
+    body: &[u8],
+    stream: bool,
+    expected: Option<&str>,
+) -> bool {
     fn has_text(value: &Value) -> bool {
         value.as_str().is_some_and(|text| !text.trim().is_empty())
     }
@@ -6094,6 +6142,9 @@ fn strict_text_probe_completed(app: AppKind, body: &[u8], stream: bool) -> bool 
                 && match app {
                     AppKind::Claude => {
                         value["type"] == "message"
+                            && expected.is_none_or(|model| {
+                                value["model"] == model && value["stop_reason"] == "end_turn"
+                            })
                             && value["content"].as_array().is_some_and(|content| {
                                 content
                                     .iter()
@@ -6115,6 +6166,8 @@ fn strict_text_probe_completed(app: AppKind, body: &[u8], stream: bool) -> bool 
     };
     let mut text = false;
     let mut completed = false;
+    let mut started = false;
+    let mut end_turn = false;
     for event in events.into_iter().chain(tail) {
         if matches!(
             event.event.as_deref(),
@@ -6140,6 +6193,29 @@ fn strict_text_probe_completed(app: AppKind, body: &[u8], stream: bool) -> bool 
         }
         if completed && kind != Some("ping") {
             return false;
+        }
+        if let Some(model) = expected {
+            match kind {
+                Some("ping") => continue,
+                Some("message_start") if !started && value["message"]["model"] == model => {
+                    started = true
+                }
+                Some("message_start") => return false,
+                _ if !started => return false,
+                Some("message_delta") if !value["delta"]["stop_reason"].is_null() => {
+                    if end_turn || value["delta"]["stop_reason"] != "end_turn" {
+                        return false;
+                    }
+                    end_turn = true;
+                }
+                Some("message_stop") if !end_turn => return false,
+                Some("content_block_start" | "content_block_delta" | "content_block_stop")
+                    if end_turn =>
+                {
+                    return false
+                }
+                _ => {}
+            }
         }
         match (app, kind) {
             (AppKind::Claude, Some("content_block_start")) => {
@@ -7005,6 +7081,35 @@ mod tests {
                     drop(state);
                     std::fs::remove_dir_all(config_dir).unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_56_probe_requires_reported_model_text_and_end_turn() {
+        let id = "claude-opus-5-6";
+        let doc=json!({"type":"message","model":id,"content":[{"type":"text","text":"pong"}],"stop_reason":"end_turn"}).to_string();
+        let stream = [
+            json!({"type":"message_start","message":{"model":id}}),
+            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"pong"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
+        ]
+        .into_iter()
+        .map(|v| format!("data: {v}\n\n"))
+        .collect::<String>();
+        for (source, streaming) in [(doc, false), (stream, true)] {
+            let verify = |input: &str| {
+                strict_text_probe_for_model(AppKind::Claude, input.as_bytes(), streaming, Some(id))
+            };
+            assert!(verify(&source));
+            for (key, replacement) in [
+                (id, "claude-opus-5-5"),
+                ("pong", " "),
+                ("end_turn", "schema_enforcement_failed"),
+                ("end_turn", "max_tokens"),
+            ] {
+                assert!(!verify(&source.replace(key, replacement)));
             }
         }
     }

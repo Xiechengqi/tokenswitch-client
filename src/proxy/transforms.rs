@@ -39,6 +39,8 @@ pub(crate) struct ResponsesToolContext {
     historical_names: HistoricalToolNames,
     validation_error: Option<String>,
     web_search_requested: bool,
+    pub(super) claude_json_schema: bool,
+    pub(super) claude_strict_tools: bool,
 }
 
 impl ResponsesToolContext {
@@ -1201,7 +1203,7 @@ fn native_claude_output_format(
     let descriptor = format.get("json_schema").unwrap_or(format);
     let model = input["model"].as_str().unwrap_or_default();
     if !crate::domain::claude_models::claude_model_capability(model)
-        .is_some_and(|cap| cap.supports_native_json_schema())
+        .is_some_and(|cap| cap.native_json_schema)
     {
         return if descriptor
             .get("strict")
@@ -1352,6 +1354,19 @@ fn openai_chat_to_anthropic_with_policy(
 
     merge_adjacent_anthropic_messages(&mut output_messages);
     drop_empty_anthropic_messages(&mut output_messages);
+    let allow_skipped_thinking = target == AnthropicTarget::ClaudeOAuth
+        && input["model"]
+            .as_str()
+            .and_then(crate::domain::claude_models::claude_model_capability)
+            .is_some_and(|cap| cap.adaptive_only && cap.allow_absent_tool_thinking);
+    if allow_skipped_thinking
+        && ends_in_tool_results(&output_messages)
+        && !trailing_turn_supports_thinking(&output_messages, true)
+    {
+        return Err(TransformError::new(
+            "Claude tool continuation requires paired calls and intact thinking history",
+        ));
+    }
     if !preserve_tool_turns {
         drop_incomplete_anthropic_tool_turns(&mut output_messages);
     }
@@ -1364,7 +1379,8 @@ fn openai_chat_to_anthropic_with_policy(
         ));
     }
     ensure_leading_anthropic_user_message(&mut output_messages);
-    let thinking_history_is_valid = trailing_turn_supports_thinking(&output_messages, false);
+    let thinking_history_is_valid =
+        trailing_turn_supports_thinking(&output_messages, allow_skipped_thinking);
 
     let mut output = Map::new();
     copy_string(input, &mut output, "model");
@@ -1478,12 +1494,15 @@ fn openai_responses_to_anthropic_with_policy(
         );
     }
 
-    let fable_52 = !preserve_tool_turns
+    let allow_skipped_thinking = !preserve_tool_turns
         && input
             .get("model")
             .and_then(Value::as_str)
             .and_then(crate::domain::claude_models::claude_model_capability)
-            .is_some_and(|capability| capability.id == "claude-fable-5-2");
+            .is_some_and(|capability| {
+                capability.allow_absent_tool_thinking
+                    && (target == AnthropicTarget::ClaudeOAuth || !capability.adaptive_only)
+            });
     let mut lost_turn_thinking = false;
     let mut messages = Vec::new();
     match input.get("input") {
@@ -1524,7 +1543,7 @@ fn openai_responses_to_anthropic_with_policy(
                 }
                 leading_system = false;
                 let converted = openai_response_item_to_anthropic(item, &tool_context)?;
-                if fable_52 {
+                if allow_skipped_thinking {
                     if item["role"] == "user" {
                         lost_turn_thinking = false;
                     }
@@ -1557,18 +1576,12 @@ fn openai_responses_to_anthropic_with_policy(
     drop_empty_anthropic_messages(&mut messages);
     // Check the original pairing before generic history cleanup can demote an
     // unmatched tool result to text. Missing opaque reasoning is not a skipped turn.
-    let fable_tool_turn = fable_52
-        && messages
-            .iter()
-            .rev()
-            .find(|message| message["role"] != "system")
-            .is_some_and(|message| {
-                !anthropic_message_block_ids(message, "tool_result", "tool_use_id").is_empty()
-            });
-    if fable_tool_turn && (lost_turn_thinking || !trailing_turn_supports_thinking(&messages, true))
+    let tool_continuation = allow_skipped_thinking && ends_in_tool_results(&messages);
+    if tool_continuation
+        && (lost_turn_thinking || !trailing_turn_supports_thinking(&messages, true))
     {
         return Err(TransformError::new(
-            "Claude Fable 5.2 tool continuation requires paired calls and intact thinking history",
+            "Claude tool continuation requires paired calls and intact thinking history",
         ));
     }
     if !preserve_tool_turns {
@@ -1583,7 +1596,7 @@ fn openai_responses_to_anthropic_with_policy(
         ));
     }
     ensure_leading_anthropic_user_message(&mut messages);
-    let thinking_history_is_valid = trailing_turn_supports_thinking(&messages, fable_tool_turn);
+    let thinking_history_is_valid = trailing_turn_supports_thinking(&messages, tool_continuation);
     output.insert("messages".to_string(), Value::Array(messages));
     apply_openai_reasoning_to_anthropic(input, &mut output, thinking_history_is_valid, target)?;
     apply_openai_tool_controls_to_anthropic(input, &mut output, Some(&tool_context), target)?;
@@ -2812,11 +2825,53 @@ fn gemini_prompt_block_reason(input: &Value) -> Option<&str> {
         .filter(|reason| !reason.is_empty())
 }
 
+/// Restrict only the structured-output bridge. Native Messages always retain
+/// the complete response, including server tool events and stop details.
+pub(super) fn filter_claude_structured_output(input: &mut Value, context: &ResponsesToolContext) {
+    if !context.claude_json_schema && !context.claude_strict_tools {
+        return;
+    }
+    let reason = input["stop_reason"].as_str();
+    let tools = reason == Some("tool_use");
+    let text = reason == Some("end_turn");
+    if let Some(parts) = input.get_mut("content").and_then(Value::as_array_mut) {
+        let mut last = parts.iter().filter(|b| b["type"] == "text").count();
+        parts.retain(|block| match block["type"].as_str() {
+            Some("tool_use") => tools,
+            Some("text") if context.claude_json_schema => {
+                last -= 1;
+                text && last == 0
+            }
+            _ => true,
+        });
+    }
+}
+
 pub fn anthropic_response_to_openai_chat(input: &Value) -> Result<Value, TransformError> {
+    anthropic_response_to_openai_chat_with_tool_context(input, &ResponsesToolContext::default())
+}
+
+fn structured_incomplete(input: &Value, context: &ResponsesToolContext) -> bool {
+    (context.claude_json_schema || context.claude_strict_tools)
+        && super::anthropic_semantics::incomplete_stop_reason(input["stop_reason"].as_str())
+}
+
+pub(super) fn anthropic_response_to_openai_chat_with_tool_context(
+    input: &Value,
+    context: &ResponsesToolContext,
+) -> Result<Value, TransformError> {
     let content_blocks = input
         .get("content")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("anthropic response content must be an array"))?;
+    if input["stop_reason"] == "schema_enforcement_failed" {
+        return Ok(json!({
+            "id":input["id"], "model":input["model"], "object":"chat.completion",
+            "created": super::openai_chat_compat::preferred_created(input),
+            "choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"length"}],
+            "usage":openai_usage_from_anthropic_usage(input.get("usage"))
+        }));
+    }
     let mut text = Vec::new();
     let mut tool_calls = Vec::new();
     let mut reasoning = Vec::new();
@@ -2845,13 +2900,13 @@ pub fn anthropic_response_to_openai_chat(input: &Value) -> Result<Value, Transfo
     }
     let empty_output = text.is_empty() && tool_calls.is_empty() && reasoning.is_empty();
     let is_refusal = input.get("stop_reason").and_then(Value::as_str) == Some("refusal");
-    if empty_output && !is_refusal {
+    if empty_output && !is_refusal && !structured_incomplete(input, context) {
         return Err(TransformError::new("anthropic response content is empty"));
     }
 
     let mut message = Map::new();
     message.insert("role".to_string(), Value::String("assistant".to_string()));
-    if empty_output {
+    if empty_output && is_refusal {
         message.insert("content".to_string(), Value::Null);
         message.insert(
             "refusal".to_string(),
@@ -2910,6 +2965,13 @@ pub(crate) fn anthropic_response_to_openai_responses_with_tool_context(
         .get("content")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("anthropic response content must be an array"))?;
+    if input["stop_reason"] == "schema_enforcement_failed" {
+        return Ok(json!({
+            "id":input["id"], "model":input["model"], "object":"response", "status":"incomplete",
+            "incomplete_details":{"reason":"schema_enforcement_failed"}, "output":[], "output_text":"",
+            "usage":openai_responses_usage_from_anthropic_usage(input.get("usage"))
+        }));
+    }
     let mut message_content = Vec::new();
     let mut output = Vec::new();
     let mut output_text = Vec::new();
@@ -3001,7 +3063,7 @@ pub(crate) fn anthropic_response_to_openai_responses_with_tool_context(
         }
     }
     flush_response_output_message(&mut output, &mut message_content);
-    if output.is_empty() {
+    if output.is_empty() && !structured_incomplete(input, tool_context) {
         if input.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
             message_content.push(json!({
                 "type": "refusal",
@@ -5964,6 +6026,16 @@ fn anthropic_message_has_content(message: &Value) -> bool {
         .is_none_or(|content| !content.is_empty())
 }
 
+fn ends_in_tool_results(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] != "system")
+        .is_some_and(|message| {
+            !anthropic_message_block_ids(message, "tool_result", "tool_use_id").is_empty()
+        })
+}
+
 fn trailing_turn_supports_thinking(messages: &[Value], allow_absent_thinking: bool) -> bool {
     // Reviewed Claude OAuth models allow system instructions after a user
     // turn. They do not change the underlying user/tool replay boundary.
@@ -6004,7 +6076,15 @@ fn trailing_turn_supports_thinking(messages: &[Value], allow_absent_thinking: bo
                 Some("thinking" | "redacted_thinking")
             )
         });
-    if requires_signature && !blocks.iter().any(anthropic_history_thinking_is_signed) {
+    if (requires_signature && !blocks.iter().any(anthropic_history_thinking_is_signed))
+        || (allow_absent_thinking
+            && blocks.iter().any(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                ) && !anthropic_history_thinking_is_signed(block)
+            }))
+    {
         return false;
     }
 
@@ -7853,7 +7933,7 @@ fn apply_openai_reasoning_to_anthropic(
 
     let between_tools = target == AnthropicTarget::ClaudeOAuth
         && crate::domain::claude_models::claude_model_capability(model)
-            .is_some_and(|cap| cap.id == "claude-sonnet-5-5");
+            .is_some_and(|cap| cap.between_tools);
     if between_tools && (explicitly_disabled || !thinking_history_is_valid) {
         output.insert("thinking".to_string(), json!({"type":"between_tools"}));
     } else if !thinking_history_is_valid {
@@ -8107,7 +8187,9 @@ pub(super) fn gemini_finish_reason_to_anthropic(reason: Option<&str>) -> &'stati
 pub(super) fn anthropic_stop_reason_to_openai(reason: Option<&str>) -> &'static str {
     match reason {
         Some("tool_use") => "tool_calls",
-        Some("max_tokens" | "model_context_window_exceeded") => "length",
+        Some("max_tokens" | "model_context_window_exceeded" | "schema_enforcement_failed") => {
+            "length"
+        }
         Some("refusal") => "content_filter",
         _ => "stop",
     }
@@ -8122,6 +8204,7 @@ pub(super) fn anthropic_responses_incomplete_details(reason: Option<&str>) -> Op
             Some(json!({"reason": "max_output_tokens"}))
         }
         Some("pause_turn") => Some(Value::Null),
+        Some("schema_enforcement_failed") => Some(json!({"reason":"schema_enforcement_failed"})),
         _ => None,
     }
 }

@@ -4039,6 +4039,19 @@ mod grok_catalog_provider_tests {
             json!(["low", "medium", "high", "xhigh", "max"])
         );
         assert_eq!(opus["supportsTools"], true);
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let item = body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["id"] == model)
+                .unwrap();
+            assert_eq!(item["contextWindow"], 1_000_000);
+            assert_eq!(item["maxOutputTokens"], 128_000);
+            assert_eq!(item["reasoningEfforts"], opus["reasoningEfforts"]);
+            assert_eq!(item["inputModalities"], json!(["text", "image"]));
+            assert_eq!(item["supportsTools"], true);
+        }
     }
 
     #[tokio::test]

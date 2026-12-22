@@ -7989,6 +7989,11 @@ async fn forward_with_attempt_inner(
                 Ok(observation) => {
                     let metric = match &observation {
                         AnthropicJsonObservation::Success => "success_terminal",
+                        AnthropicJsonObservation::SchemaIncomplete => {
+                            request_context.stream_status = Some("incomplete".into());
+                            request_context.failure_kind = Some("schema_enforcement_failed".into());
+                            "incomplete"
+                        }
                         AnthropicJsonObservation::Error(_) => "provider_error",
                     };
                     crate::metrics::record_proxy_semantic_guard("anthropic_document", metric);
@@ -31380,6 +31385,43 @@ fn rewrite_claude_version_gate_prelude(
     (chunk, false)
 }
 
+// Only classify explicit upstream reasons. A generic 400, 403, 404 or
+// rate-limit response cannot establish account entitlements.
+fn claude_request_rejection_hint(error: &Value) -> Option<&'static str> {
+    let code = error
+        .pointer("/details/error_code")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str);
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if code == Some("thinking_prefix_mismatch")
+        || message.contains("bound to a different conversation")
+    {
+        Some("Claude rejected a thinking block bound to a different conversation. Restore the original history prefix and signed blocks, or start a new conversation.")
+    } else if code == Some("data_retention_required")
+        || (message.contains("data retention")
+            && (message.contains("required") || message.contains("requires")))
+    {
+        Some("Claude rejected this model under the organization's data retention policy. Ask the administrator to check model eligibility and retention requirements.")
+    } else if code == Some("model_disabled_by_admin")
+        || (message.contains("model") && message.contains("disabled by your administrator"))
+    {
+        Some("The organization administrator has disabled this Claude model. Check the organization's allowed models.")
+    } else if code == Some("model_access_denied")
+        || message.contains("does not have access to this model")
+    {
+        Some("The bound Claude account does not have access to this model. Check the exact model ID and account permissions.")
+    } else if code == Some("fast_mode_unavailable")
+        || message.contains("fast mode is not available")
+    {
+        Some("Claude fast mode is unavailable for this request. Select standard speed.")
+    } else {
+        None
+    }
+}
+
 fn maybe_rewrite_claude_cli_version_gate_body(
     status: StatusCode,
     stored: &StoredProvider,
@@ -31413,6 +31455,15 @@ fn maybe_rewrite_claude_cli_version_gate_body(
         Err(_) => std::str::from_utf8(&body).is_ok_and(is_claude_cli_version_gate_message),
     };
     if !gate {
+        if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+            if let Some(hint) = claude_request_rejection_hint(&value["error"]) {
+                if let Some(rewritten) =
+                    rewrite_error_message_body(&body, hint, "invalid_request_error")
+                {
+                    return (rewritten, true);
+                }
+            }
+        }
         return (body, false);
     }
     tracing::error!(
@@ -35777,6 +35828,9 @@ impl StreamForwardState {
             _ => self.status_code,
         };
         let terminal_error_message = match (&anthropic_terminal, &semantic_terminal) {
+            (Some(AnthropicTerminal::SchemaIncomplete), _) => {
+                Some("schema_enforcement_failed".to_string())
+            }
             (Some(AnthropicTerminal::Error(error)), _) => Some(format!(
                 "{}: {}",
                 error.error_type,
@@ -50863,6 +50917,38 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                 claude_body_retry_stage_for_error_message(message, None, body),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn claude_56_rejections_keep_error_code_and_request_id() {
+        let stored = stored_provider(
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            json!({}),
+            Some("acct-1"),
+        );
+        let cli = ClaudeAdvertisedCli::from_headers(&[], "native");
+        for code in [
+            "model_access_denied",
+            "data_retention_required",
+            "model_disabled_by_admin",
+            "thinking_prefix_mismatch",
+            "fast_mode_unavailable",
+            "unrelated",
+        ] {
+            let body = json!({"type":"error","request_id":"req_1","error":{"type":"invalid_request_error","message":"original","details":{"error_code":code}}});
+            let (bytes, changed) = maybe_rewrite_claude_cli_version_gate_body(
+                StatusCode::BAD_REQUEST,
+                &stored,
+                ProxyRoute::ClaudeMessages,
+                Bytes::from(body.to_string()),
+                Some(&cli),
+            );
+            let result: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(changed, code != "unrelated");
+            assert_eq!(result["request_id"], "req_1");
+            assert_eq!(result["error"]["details"]["error_code"], code);
         }
     }
 

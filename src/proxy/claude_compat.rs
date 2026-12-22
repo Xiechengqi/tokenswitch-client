@@ -72,6 +72,162 @@ pub(super) fn prepare_instructions_and_search(body: &mut Value) -> Result<(), Pr
     Ok(())
 }
 
+/// Inspect only top-level message text. A blank text block inside a tool
+/// result, or an empty signed thinking block, is not ours to edit.
+pub(super) fn strip_empty_text(body: &mut Value) -> Result<bool, ProxyError> {
+    fn empty(block: &Value) -> bool {
+        block["type"] == "text" && block["text"] == ""
+    }
+    let Some(turns) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (index, turn) in turns.iter().enumerate() {
+        let Some(blocks) = turn["content"].as_array() else {
+            continue;
+        };
+        if !blocks.iter().any(empty) {
+            continue;
+        }
+        changed = true;
+        if blocks.iter().all(empty)
+            && (turn["role"] != "assistant"
+                || turn.as_object().is_none_or(|t| t.len() != 2)
+                || index == 0
+                || index + 1 == turns.len()
+                || turns[index - 1]["role"] != "user"
+                || turns[index + 1]["role"] != "user"
+                || [index - 1, index + 1].iter().any(|&i| {
+                    turns[i]["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|b| b["type"] == "tool_result"))
+                }))
+        {
+            return Err(ProxyError::bad_request(format!(
+                "Claude messages.{index}.content would be empty after removing empty text"
+            )));
+        }
+    }
+    if changed {
+        turns.retain_mut(|turn| {
+            let Some(blocks) = turn.get_mut("content").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let was_empty = blocks.is_empty();
+            blocks.retain(|block| !empty(block));
+            was_empty || !blocks.is_empty()
+        });
+    }
+    Ok(changed)
+}
+
+/// Normalize only the reviewed always-adaptive generation. Do not synthesize
+/// a display policy or effort for a caller that omitted both settings.
+pub(super) fn prepare_adaptive_only(body: &mut Value, counting: bool) -> Result<(), ProxyError> {
+    if !counting {
+        if body["speed"] == "fast" {
+            return Err(ProxyError::bad_request("Fast mode is unavailable for Claude 5.6 on the official OAuth endpoint; use standard speed"));
+        }
+        if body["messages"]
+            .as_array()
+            .and_then(|turns| turns.last())
+            .is_some_and(|turn| turn["role"] == "assistant")
+        {
+            return Err(ProxyError::bad_request(
+                "Claude 5.6 does not accept assistant prefill",
+            ));
+        }
+        if body["context_management"]["edits"]
+            .as_array()
+            .is_some_and(|edits| {
+                edits.iter().any(|edit| {
+                    edit["type"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("compact_"))
+                })
+            })
+            || body.get("compaction").is_some_and(Value::is_object)
+        {
+            let suggested = if matches!(
+                body["output_config"]["effort"].as_str(),
+                Some("max" | "xhigh")
+            ) {
+                64_000
+            } else {
+                16_000
+            };
+            if body["max_tokens"]
+                .as_u64()
+                .is_some_and(|limit| limit < suggested)
+            {
+                tracing::debug!(
+                    suggested,
+                    "Claude compaction may exhaust the requested output budget"
+                );
+            }
+        }
+    }
+    if body
+        .get("output_config")
+        .is_some_and(|config| !config.is_object())
+    {
+        return Err(ProxyError::bad_request(
+            "Claude output_config must be an object",
+        ));
+    }
+    if let Some(effort) = body
+        .get_mut("output_config")
+        .and_then(|config| config.get_mut("effort"))
+    {
+        let level = effort
+            .as_str()
+            .and_then(crate::domain::claude_models::canonical_effort_name)
+            .ok_or_else(|| {
+                ProxyError::bad_request("Unsupported Claude 5.6 output_config.effort")
+            })?;
+        *effort = json!(level);
+    }
+    if let Some(thinking) = body.get_mut("thinking") {
+        let default_effort =
+            match thinking["type"].as_str() {
+                Some("adaptive") if thinking.get("budget_tokens").is_none() => None,
+                Some("enabled") if thinking["budget_tokens"].as_u64().is_some_and(|n| n > 0) => {
+                    Some("medium")
+                }
+                Some("disabled" | "between_tools") if thinking.get("budget_tokens").is_none() => {
+                    Some("low")
+                }
+                _ => return Err(ProxyError::bad_request(
+                    "Claude 5.6 requires adaptive thinking; invalid thinking.type or budget_tokens",
+                )),
+            };
+        if let Some(effort) = default_effort {
+            thinking["type"] = json!("adaptive");
+            thinking.as_object_mut().unwrap().remove("budget_tokens");
+            if body["output_config"].get("effort").is_none() {
+                body["output_config"]["effort"] = json!(effort);
+            }
+        }
+    }
+    if let Some(object) = body.as_object_mut() {
+        for key in ["temperature", "top_p", "top_k"] {
+            object.remove(key);
+        }
+    }
+    if body["mcp_servers"].as_array().is_some_and(|servers| {
+        servers.iter().any(|server| {
+            server["name"]
+                .as_str()
+                .is_some_and(|name| name.contains(':'))
+        })
+    }) {
+        return Err(ProxyError::bad_request(
+            "Claude 5.6 MCP server names must not contain ':'",
+        ));
+    }
+    Ok(())
+}
+
 fn is_unsigned_blank_thinking(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("thinking")
         && block
@@ -147,7 +303,7 @@ pub(super) fn may_apply_preserved_thinking_binding(body: &Value) -> bool {
             Some("adaptive" | "enabled")
         ) || (thinking["type"] == "enabled"
             && crate::domain::claude_models::claude_model_capability(model)
-                .is_some_and(|capability| capability.adaptive_only_binding()))
+                .is_some_and(|capability| capability.adaptive_only_binding))
             || thinking
                 .pointer("/block_binding/prefix_mismatch_behavior")
                 .is_some()
@@ -260,21 +416,35 @@ pub(crate) fn strip_orphaned_search_citations(body: &mut Value, removing_results
     changed
 }
 
-fn rejected_schema_key(schema: &Value, depth: usize) -> bool {
+fn rejected_schema_key(
+    schema: &Value,
+    depth: usize,
+    strict_modern: bool,
+    check_tool_names: bool,
+) -> bool {
     if depth > 64 {
         return true;
     }
     let Some(object) = schema.as_object() else {
         return false;
     };
+    if strict_modern
+        && object
+            .keys()
+            .any(|k| k == "nullable" || k.starts_with("x-"))
+    {
+        return true;
+    }
     if let Some(properties) = object.get("properties").and_then(Value::as_object) {
-        if properties.keys().any(|name| {
-            name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'-'))
-        }) {
+        if check_tool_names
+            && properties.keys().any(|name| {
+                name.is_empty()
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'-'))
+            })
+        {
             return true;
         }
     }
@@ -291,8 +461,9 @@ fn rejected_schema_key(schema: &Value, depth: usize) -> bool {
             .get(key)
             .and_then(Value::as_object)
             .is_some_and(|map| {
-                map.values()
-                    .any(|value| rejected_schema_key(value, depth + 1))
+                map.values().any(|value| {
+                    rejected_schema_key(value, depth + 1, strict_modern, check_tool_names)
+                })
             })
         {
             return true;
@@ -313,10 +484,12 @@ fn rejected_schema_key(schema: &Value, depth: usize) -> bool {
         "propertyNames",
     ] {
         if let Some(value) = object.get(key) {
-            if rejected_schema_key(value, depth + 1)
-                || value
-                    .as_array()
-                    .is_some_and(|values| values.iter().any(|v| rejected_schema_key(v, depth + 1)))
+            if rejected_schema_key(value, depth + 1, strict_modern, check_tool_names)
+                || value.as_array().is_some_and(|values| {
+                    values
+                        .iter()
+                        .any(|v| rejected_schema_key(v, depth + 1, strict_modern, check_tool_names))
+                })
             {
                 return true;
             }
@@ -326,7 +499,11 @@ fn rejected_schema_key(schema: &Value, depth: usize) -> bool {
         if object
             .get(key)
             .and_then(Value::as_array)
-            .is_some_and(|values| values.iter().any(|v| rejected_schema_key(v, depth + 1)))
+            .is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|v| rejected_schema_key(v, depth + 1, strict_modern, check_tool_names))
+            })
         {
             return true;
         }
@@ -334,7 +511,27 @@ fn rejected_schema_key(schema: &Value, depth: usize) -> bool {
     false
 }
 
-fn validate_tool(tool: &mut Value, fallback: bool) -> Result<(), ProxyError> {
+fn validate_tool(
+    tool: &mut Value,
+    fallback: bool,
+    remaining: &mut Option<usize>,
+) -> Result<(), ProxyError> {
+    let strict = tool["strict"] == true;
+    if let Some(budget) = remaining {
+        if strict {
+            *budget = budget.checked_sub(1).ok_or_else(|| {
+                ProxyError::bad_request("Claude 5.6 supports at most 256 strict tools")
+            })?;
+        }
+        if tool["type"].as_str().is_some_and(|kind| {
+            (kind.starts_with("computer_") && kind != "computer_toolset_20260801")
+                || (kind.starts_with("text_editor_") && kind != "text_editor_20250728")
+        }) {
+            return Err(ProxyError::bad_request(
+                "Claude 5.6 requires computer_toolset_20260801 or text_editor_20250728",
+            ));
+        }
+    }
     if tool
         .get("type")
         .and_then(Value::as_str)
@@ -345,11 +542,11 @@ fn validate_tool(tool: &mut Value, fallback: bool) -> Result<(), ProxyError> {
     let Some(schema) = tool.get("input_schema") else {
         return Ok(());
     };
-    if !rejected_schema_key(schema, 0) {
+    if !rejected_schema_key(schema, 0, strict && remaining.is_some(), true) {
         return Ok(());
     }
     if !fallback || tool.get("strict") == Some(&Value::Bool(true)) {
-        return Err(ProxyError::bad_request("Claude tool schema contains an unsupported property name or exceeds schema depth; strict schemas are never silently weakened"));
+        return Err(ProxyError::bad_request("Claude tool schema has an unsupported keyword, property name or nesting depth. Strict schemas cannot be weakened"));
     }
     let description = format!(
         "{}\n\nOriginal parameter schema (preserve its property names and constraints):\n{}",
@@ -371,9 +568,25 @@ pub(crate) fn validate_tool_schemas(body: &mut Value) -> Result<(), ProxyError> 
 }
 
 fn validate_tool_schemas_with_policy(body: &mut Value, fallback: bool) -> Result<(), ProxyError> {
+    let mut remaining = body["model"]
+        .as_str()
+        .and_then(crate::domain::claude_models::claude_model_capability)
+        .and_then(|cap| cap.max_strict_tools);
+    if remaining.is_some()
+        && ["/output_config/format/schema", "/output_format/schema"]
+            .iter()
+            .any(|path| {
+                body.pointer(path)
+                    .is_some_and(|schema| rejected_schema_key(schema, 0, true, false))
+            })
+    {
+        return Err(ProxyError::bad_request(
+            "Unsupported Claude JSON schema; check nullable, extension keywords and nesting depth",
+        ));
+    }
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
-            validate_tool(tool, fallback)?;
+            validate_tool(tool, fallback, &mut remaining)?;
         }
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
@@ -385,7 +598,7 @@ fn validate_tool_schemas_with_policy(body: &mut Value, fallback: bool) -> Result
                             == Some("tool_definition")
                     {
                         if let Some(tool) = block.pointer_mut("/tool/definition") {
-                            validate_tool(tool, fallback)?;
+                            validate_tool(tool, fallback, &mut remaining)?;
                         }
                     }
                 }
@@ -465,6 +678,30 @@ mod tests {
             assert_eq!(strip_unsigned_blank_thinking(&mut body).unwrap(), 0);
             assert_eq!(body, original);
         }
+    }
+
+    #[test]
+    fn claude_56_checks_strict_limits_across_inline_and_top_level_tools() {
+        let strict = json!({"strict":true,"input_schema":{"type":"object"}});
+        let mut body = json!({"model":"claude-opus-5-6","tools":vec![strict.clone();256],
+            "output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"customer name":{"type":"string","default":{"nullable":true}}}}}}});
+        assert!(validate_tool_schemas_with_policy(&mut body, true).is_ok());
+        body["messages"] = json!([{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":strict}}]}]);
+        assert!(validate_tool_schemas_with_policy(&mut body, true).is_err());
+        body["tools"] = json!([]);
+        body["output_config"]["format"]["schema"]["properties"]["customer name"]["x-order"] =
+            json!(1);
+        assert!(validate_tool_schemas_with_policy(&mut body, true).is_err());
+    }
+
+    #[test]
+    fn claude_56_strip_empty_text_is_shallow_and_preserves_tool_boundaries() {
+        let mut body = json!({"messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"text","text":" "},{"type":"tool_result","content":[{"type":"text","text":""}]}]}]});
+        assert!(strip_empty_text(&mut body).unwrap());
+        assert_eq!(body["messages"][0]["content"][0]["text"], " ");
+        assert_eq!(body["messages"][0]["content"][1]["content"][0]["text"], "");
+        let mut invalid = json!({"messages":[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"text","text":""}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a"}]}]});
+        assert!(strip_empty_text(&mut invalid).is_err());
     }
 
     #[test]
@@ -556,10 +793,10 @@ mod tests {
         ] {
             let mut schema = json!({"type":"object"});
             schema[key] = json!({"properties":{"bad name":{"type":"string"}}});
-            assert!(rejected_schema_key(&schema, 0), "{key}");
+            assert!(rejected_schema_key(&schema, 0, false, true), "{key}");
         }
         let schema = json!({"properties":{"default":{"default":{"properties":{"bad name":1}}}},"enum":[{"properties":{"bad name":1}}]});
-        assert!(!rejected_schema_key(&schema, 0));
+        assert!(!rejected_schema_key(&schema, 0, false, true));
         let mut body = json!({"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"strict":true,"input_schema":{"dependencies":{"x":{"properties":{"bad name":{}}}}}}}}]}]});
         assert!(validate_tool_schemas_with_policy(&mut body, true).is_err());
     }

@@ -114,6 +114,24 @@ const operationSpecs = Object.freeze({
     expectedPlan: null,
     exactModel: "claude-haiku-5-5",
   }),
+  opus_5_6: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_MODEL",
+    receiptEnv: "CLAUDE_OPUS_5_6_REAL_RECEIPT_FILE",
+    expectedPlan: null,
+    exactModel: "claude-opus-5-6",
+  }),
+  sonnet_5_6: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_MODEL",
+    receiptEnv: "CLAUDE_SONNET_5_6_REAL_RECEIPT_FILE",
+    expectedPlan: null,
+    exactModel: "claude-sonnet-5-6",
+  }),
 });
 
 function env(name, fallback = "") {
@@ -180,7 +198,7 @@ if (!spec) {
       verificationState: "blocked_inputs",
       liveState: "live_pending",
       missingInputs: [
-        "--operation oauth_inference|max_5x_plan|max_20x_plan|fable_5_1|opus_5_5|fable_5_2|sonnet_5_5|haiku_5_5",
+        "--operation oauth_inference|max_5x_plan|max_20x_plan|fable_5_1|opus_5_5|fable_5_2|sonnet_5_5|haiku_5_5|opus_5_6|sonnet_5_6",
       ],
     }),
   );
@@ -690,7 +708,7 @@ function expectedDecisions() {
       rateLimitScope: "fable_pool",
       modelFallback: "disabled",
     });
-  } else if (["opus_5_5", "sonnet_5_5", "haiku_5_5"].includes(operation)) {
+  } else if (["opus_5_5", "sonnet_5_5", "haiku_5_5", "opus_5_6", "sonnet_5_6"].includes(operation)) {
     Object.assign(decisions, {
       modelFallback: "disabled",
       context1mProbe: "bounded_small_request",

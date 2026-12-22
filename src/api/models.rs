@@ -529,7 +529,7 @@ pub(in crate::api) fn openai_model_list(
                     .and_then(|capability| capability.context_window)
                     .or_else(|| claude_capability.map(|capability| capability.context_window)),
                 supports_tools: claude_capability.map(|_| true),
-                max_output_tokens: None,
+                max_output_tokens: claude_capability.map(|cap| cap.max_output_tokens),
             };
             if let Some(descriptors) = &public_descriptors {
                 codex::apply_public_capabilities(&mut row, provider, descriptors);

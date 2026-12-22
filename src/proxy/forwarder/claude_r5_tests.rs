@@ -313,6 +313,106 @@ async fn claude_r5_cache_betas_and_two_turn_alias_keep_business_payload_opaque()
 }
 
 #[tokio::test]
+async fn claude_56_schema_failure_never_publishes_a_tool_or_retries() {
+    let message = json!({"id":"msg_56","type":"message","role":"assistant","model":"claude-opus-5-6",
+        "content":[{"type":"tool_use","id":"toolu_56","name":"Read","input":{"marker":"not_executable"}}],
+        "stop_reason":"schema_enforcement_failed","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":31}});
+    let (url, observed, server) = claude_r5_probe(message, false).await;
+    let state = forwarder_test_state("claude-56-schema");
+    let id =
+        install_claude_oauth_forwarder_test_provider(&state, "claude-56-schema", url.clone()).await;
+    let provider = state
+        .providers
+        .read()
+        .await
+        .providers
+        .iter()
+        .find(|p| p.provider.id == id)
+        .unwrap()
+        .provider
+        .clone();
+    state
+        .mutate_providers_immediate(move |providers| {
+            providers.upsert(AppKind::Codex, provider);
+        })
+        .await
+        .unwrap();
+    state
+        .override_provider_runtime_endpoint_for_test(AppKind::Codex, &id, url)
+        .await
+        .unwrap();
+
+    for stream in [false, true] {
+        for route in [
+            ProxyRoute::ClaudeMessages,
+            ProxyRoute::CodexResponses,
+            ProxyRoute::CodexChatCompletions,
+        ] {
+            let tool = json!({"name":"Read","strict":true,"parameters":{"type":"object","additionalProperties":false}});
+            let mut input = match route {
+                ProxyRoute::CodexResponses => {
+                    json!({"input":"q","tools":[{"type":"function","name":"Read","strict":true,"parameters":tool["parameters"]}]})
+                }
+                ProxyRoute::CodexChatCompletions => {
+                    json!({"messages":[{"role":"user","content":"q"}],"tools":[{"type":"function","function":tool}],"stream_options":{"include_usage":true}})
+                }
+                _ => {
+                    json!({"messages":[{"role":"user","content":"q"}],"tools":[{"name":"Read","strict":true,"input_schema":tool["parameters"]}]})
+                }
+            };
+            input["model"] = json!("anthropic/claude-opus-5.6[1M]");
+            input["stream"] = json!(stream);
+            input["max_tokens"] = json!(128);
+            let response = forward_for_test_surface(
+                state.clone(),
+                route,
+                id.clone(),
+                None,
+                HeaderMap::new(),
+                Bytes::from(input.to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = collect_response_body(response).await;
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let marker = match route {
+                ProxyRoute::ClaudeMessages => "schema_enforcement_failed",
+                ProxyRoute::CodexResponses => "schema_enforcement_failed",
+                _ => r#""finish_reason":"length""#,
+            };
+            assert!(text.contains(marker), "{route:?} {stream}: {text}");
+            assert!(!text.contains("response.completed"));
+            if route != ProxyRoute::ClaudeMessages {
+                assert!(
+                    !text.contains("not_executable")
+                        && !text.contains("function_call")
+                        && !text.contains("tool_calls"),
+                    "{text}"
+                );
+            }
+            let tokens = if route == ProxyRoute::CodexChatCompletions {
+                "completion_tokens"
+            } else {
+                "output_tokens"
+            };
+            assert!(text.contains(&format!(r#""{tokens}":31"#)), "{text}");
+        }
+    }
+    let sent = observed.lock().unwrap();
+    assert_eq!(sent.len(), 6);
+    for (headers, body) in sent.iter() {
+        assert_eq!(body["model"], "claude-opus-5-6");
+        assert_eq!(body["tools"][0]["strict"], true);
+        assert!(headers["anthropic-beta"]
+            .to_str()
+            .unwrap()
+            .contains("context-1m"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn claude_r5_refusal_keeps_terminal_semantics_on_all_compatibility_routes() {
     let fixture = claude_r5_fixture();
     let (url, observed, server) = claude_r5_probe(fixture["refusalResponse"].clone(), false).await;

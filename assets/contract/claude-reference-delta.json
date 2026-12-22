@@ -3,7 +3,42 @@
   "schemaVersion": 2,
   "legacySchemaVersion": 1,
   "capturedAt": "2026-09-18T00:00:00Z",
-  "updatedAt": "2026-11-13T00:00:00Z",
+  "updatedAt": "2026-12-22T00:00:00Z",
+  "claude56Extension": {
+    "reference": {
+      "sourceId": "cliproxyapi",
+      "commit": "9163c0f07b07df2ae1b926ce0b3e5f4459528711",
+      "tree": "4ca4b1c2bb594765e00a24bb0748f1860ba5144f",
+      "files": [
+        {
+          "path": "internal/registry/models/models.json",
+          "sha256": "9f6008d2536bbfe0cd246422561c810098ba1d98ad7bbc651c746861b963ddc3"
+        },
+        {
+          "path": "internal/runtime/executor/claude_executor_request.go",
+          "sha256": "d6023c0f07e46c9d78fbd2ebd4c2ad04097c18b0c041efa1bdb761ca647bff79"
+        },
+        {
+          "path": "internal/runtime/executor/claude_models_56_test.go",
+          "sha256": "743bc6706b941c4415fa6c78927ca6153d96f75466f518ed8b6513639a707982"
+        },
+        {
+          "path": "internal/runtime/executor/helps/claude_tool_choice.go",
+          "sha256": "b69fa2322c93acf0acebb0e7148ba05278198d866279797534198c72e1ac5f00"
+        },
+        {
+          "path": "internal/translator/claude/openai/responses/claude_openai-responses_request.go",
+          "sha256": "04a389dff9e8fac16bf78b601b92b50f646d7ef8dfc923f42c041757e63232e3"
+        }
+      ]
+    },
+    "wireProfile": "claude-code-2.1.354-audited-2026-12-22",
+    "operations": [
+      "opus_5_6",
+      "sonnet_5_6"
+    ],
+    "liveState": "live_pending"
+  },
   "fable52Extension": {
     "reference": {
       "sourceId": "cliproxyapi",
@@ -402,6 +437,80 @@
       "receipt": null,
       "requiredChecks": ["bound_account_provider_share", "exact_haiku_5_5_model", "count_tokens", "messages_nonstream_usage", "messages_stream_terminal", "dynamic_thinking", "tool_roundtrip", "per_turn_control", "no_implicit_timing", "disabled_thinking", "adaptive_only_binding", "structured_output", "context_1m_acceptance", "no_model_fallback", "decoy_zero_requests", "secret_scan"],
       "requiredBodyHashes": ["count_tokens", "messages_nonstream", "messages_stream", "thinking", "tool_roundtrip", "per_turn_controls", "structured_output"]
+    },
+    {
+      "operation": "opus_5_6",
+      "status": "live_pending",
+      "receipt": null,
+      "requiredChecks": [
+        "bound_account_provider_share",
+        "exact_opus_5_6_model",
+        "count_tokens",
+        "messages_nonstream_usage",
+        "messages_stream_terminal",
+        "adaptive_only",
+        "per_turn_control",
+        "per_turn_timing",
+        "tool_roundtrip",
+        "thinking_prefix_binding",
+        "network_interruption_resume",
+        "compacted_history_resume",
+        "strict_tool_roundtrip",
+        "structured_output",
+        "context_1m_acceptance",
+        "no_model_fallback",
+        "decoy_zero_requests",
+        "secret_scan"
+      ],
+      "requiredBodyHashes": [
+        "count_tokens",
+        "messages_nonstream",
+        "messages_stream",
+        "thinking",
+        "per_turn_controls",
+        "tool_roundtrip",
+        "reconnect",
+        "compacted_history",
+        "strict_tool_roundtrip",
+        "structured_output"
+      ]
+    },
+    {
+      "operation": "sonnet_5_6",
+      "status": "live_pending",
+      "receipt": null,
+      "requiredChecks": [
+        "bound_account_provider_share",
+        "exact_sonnet_5_6_model",
+        "count_tokens",
+        "messages_nonstream_usage",
+        "messages_stream_terminal",
+        "adaptive_only",
+        "per_turn_control",
+        "per_turn_timing",
+        "tool_roundtrip",
+        "thinking_prefix_binding",
+        "network_interruption_resume",
+        "compacted_history_resume",
+        "strict_tool_roundtrip",
+        "structured_output",
+        "context_1m_acceptance",
+        "no_model_fallback",
+        "decoy_zero_requests",
+        "secret_scan"
+      ],
+      "requiredBodyHashes": [
+        "count_tokens",
+        "messages_nonstream",
+        "messages_stream",
+        "thinking",
+        "per_turn_controls",
+        "tool_roundtrip",
+        "reconnect",
+        "compacted_history",
+        "strict_tool_roundtrip",
+        "structured_output"
+      ]
     }
   ],
   "sourceExtensions": [
@@ -1196,6 +1305,54 @@
           "anchors": ["invalid_custom_names_only", "TOKENSWITCH_CLAUDE_CUSTOM_TOOL_ALIAS"]
         }
       ]
+    },
+    {
+      "id": "CLAUDE-OPUS-5-6",
+      "status": "fixture_verified",
+      "contracts": [
+        {
+          "path": "src/domain/claude_models.rs",
+          "anchors": [
+            "id: \"claude-opus-5-6\""
+          ]
+        },
+        {
+          "path": "src/proxy/claude_oauth.rs",
+          "anchors": [
+            "claude_56_messages_and_count_tokens"
+          ]
+        },
+        {
+          "path": "src/proxy/stream_transforms.rs",
+          "anchors": [
+            "claude_56_defers_strict_outputs"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CLAUDE-SONNET-5-6",
+      "status": "fixture_verified",
+      "contracts": [
+        {
+          "path": "src/domain/claude_models.rs",
+          "anchors": [
+            "id: \"claude-sonnet-5-6\""
+          ]
+        },
+        {
+          "path": "src/proxy/claude_oauth.rs",
+          "anchors": [
+            "claude_56_messages_and_count_tokens"
+          ]
+        },
+        {
+          "path": "src/proxy/stream_transforms.rs",
+          "anchors": [
+            "claude_56_defers_strict_outputs"
+          ]
+        }
+      ]
     }
   ],
   "r4Reviews": [
@@ -1276,7 +1433,7 @@
           {
             "path": "src/domain/claude_models.rs",
             "anchors": [
-              "supports_forced_tool_choice"
+              "pub forced_tool_choice: bool"
             ]
           },
           {

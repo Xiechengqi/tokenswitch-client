@@ -271,6 +271,113 @@ impl<'a> Timeline<'a> {
     }
 }
 
+// Only explicit request declarations grant permission to browse. Historical
+// web_search_call items and ordinary functions named web_search do not.
+fn web_search_declaration(input: &Value) -> Result<Option<Value>, TransformError> {
+    let invalid = || {
+        TransformError::new("Claude OAuth cannot preserve these web_search permissions or options")
+    };
+    let mut declarations = input["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| {
+            matches!(
+                tool["type"].as_str(),
+                Some(
+                    "web_search"
+                        | "web_search_preview"
+                        | "web_search_preview_2025_03_11"
+                        | "web_search_2025_08_26"
+                )
+            )
+        })
+        .chain(input.get("web_search_options"));
+    let Some(spec) = declarations.next() else {
+        return Ok(None);
+    };
+    if declarations.next().is_some()
+        || !input["model"]
+            .as_str()
+            .and_then(crate::domain::claude_models::claude_model_capability)
+            .is_some_and(|cap| cap.web_search)
+        || spec.as_object().is_none_or(|obj| {
+            obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "type"
+                        | "filters"
+                        | "allowed_domains"
+                        | "blocked_domains"
+                        | "max_uses"
+                        | "user_location"
+                        | "external_web_access"
+                        | "search_context_size"
+                )
+            })
+        })
+        || spec.get("external_web_access").is_some_and(|v| v != true)
+        || spec.get("filters").is_some_and(|v| {
+            v.as_object().is_none_or(|obj| {
+                obj.keys()
+                    .any(|k| !matches!(k.as_str(), "allowed_domains" | "blocked_domains"))
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    let mut tool = json!({"type":"web_search_20250305","name":"web_search"});
+    for key in ["allowed_domains", "blocked_domains"] {
+        let mut values = spec.get(key).into_iter().chain(spec["filters"].get(key));
+        if let Some(domains) = values.next() {
+            if values.next().is_some()
+                || domains.as_array().is_none_or(|items| {
+                    items.is_empty()
+                        || items
+                            .iter()
+                            .any(|v| v.as_str().is_none_or(|d| d.trim().is_empty()))
+                })
+            {
+                return Err(invalid());
+            }
+            tool[key] = domains.clone();
+        }
+    }
+    if tool.get("allowed_domains").is_some() && tool.get("blocked_domains").is_some() {
+        return Err(invalid());
+    }
+    if let Some(max) = spec.get("max_uses") {
+        if max.as_u64().is_none_or(|n| n == 0) {
+            return Err(invalid());
+        }
+        tool["max_uses"] = max.clone();
+    }
+    if let Some(loc) = spec.get("user_location").filter(|v| !v.is_null()) {
+        if loc["type"] != "approximate" {
+            return Err(invalid());
+        }
+        let fields = loc
+            .get("approximate")
+            .unwrap_or(loc)
+            .as_object()
+            .ok_or_else(invalid)?;
+        let mut location = json!({"type":"approximate"});
+        for (key, value) in fields {
+            if key == "type" || value.is_null() {
+                continue;
+            }
+            if !matches!(key.as_str(), "city" | "region" | "country" | "timezone")
+                || !value.is_string()
+            {
+                return Err(invalid());
+            }
+            location[key] = value.clone();
+        }
+        tool["user_location"] = location;
+    }
+    Ok(Some(tool))
+}
+
 pub(crate) fn convert(
     input: &mut Value,
     context: &mut ResponsesToolContext,
@@ -302,6 +409,22 @@ pub(crate) fn convert(
         Some(choice) => restrict_choice(choice, context, &children)?,
         None => None,
     };
+    let capability = input["model"]
+        .as_str()
+        .and_then(crate::domain::claude_models::claude_model_capability);
+    let choice = &input["tool_choice"];
+    let kind = choice.as_str().or_else(|| choice["type"].as_str());
+    if matches!(kind, Some("web_search" | "web_search_preview"))
+        || (capability.is_some_and(|cap| !cap.forced_tool_choice)
+            && matches!(
+                kind,
+                Some("required" | "any" | "function" | "tool" | "custom" | "tool_search")
+            ))
+    {
+        return Err(TransformError::new(
+            "Claude OAuth cannot honor a forced tool_choice for this model or tool",
+        ));
+    }
     let timeline = Timeline::prepare(input, context, allowed.as_ref())?;
     let mut output = if chat {
         openai_chat_to_anthropic_with_policy(input, AnthropicTarget::ClaudeOAuth)?
@@ -312,7 +435,7 @@ pub(crate) fn convert(
             timeline.additions,
         )?
     };
-    if let Some(allowed) = allowed {
+    if let Some(ref allowed) = allowed {
         let missing = || {
             TransformError::new(
                 "Claude allowed_tools contains a tool that cannot be represented upstream",
@@ -350,6 +473,44 @@ pub(crate) fn convert(
             output.as_object_mut().unwrap().remove("tools");
         }
     }
+    if allowed.is_none() {
+        if let Some(search) = web_search_declaration(input)? {
+            let tools = output
+                .as_object_mut()
+                .unwrap()
+                .entry("tools")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            if tools.iter().any(|tool| tool["name"] == "web_search") {
+                return Err(TransformError::new(
+                    "Claude web_search collides with another declaration",
+                ));
+            }
+            tools.push(search);
+            context.web_search_requested = true;
+            apply_openai_tool_controls_to_anthropic(
+                input,
+                output.as_object_mut().unwrap(),
+                Some(context),
+                AnthropicTarget::ClaudeOAuth,
+            )?;
+        }
+    }
+    if capability.is_some_and(|cap| cap.max_strict_tools.is_some()) {
+        context.claude_json_schema = output["output_config"]["format"]["type"] == "json_schema";
+        context.claude_strict_tools = output["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tool| tool["strict"] == true)
+            || output["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .any(|b| b["type"] == "tool_addition" && b["tool"]["definition"]["strict"] == true);
+    }
     // Add bare aliases only to the finished response context. They cannot
     // become declarations or grant a selector access to a historical call.
     for (bare, child) in children {
@@ -371,6 +532,49 @@ mod tests {
         let mut context = responses_tool_context(&input);
         let output = convert(&mut input, &mut context)?;
         Ok((output, context))
+    }
+
+    #[test]
+    fn claude_56_bridge_permissions_and_schema() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let mut request = json!({"model":model,"input":"q","tools":[{"type":"web_search_preview","filters":{"allowed_domains":["example.org"]},"max_uses":2},{"type":"function","strict":true,"name":"read","parameters":{"type":"object"}}],
+                "text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object"}}}});
+            let (out, context) = run(request.clone()).unwrap();
+            assert!(
+                context.claude_json_schema
+                    && context.claude_strict_tools
+                    && context.web_search_requested
+            );
+            assert_eq!(
+                out["tools"][1],
+                json!({"name":"web_search","type":"web_search_20250305","allowed_domains":["example.org"],"max_uses":2})
+            );
+            request["tools"][0]["external_web_access"] = json!(false);
+            assert!(run(request.clone()).is_err());
+            request["tool_choice"] = json!({"type":"allowed_tools","mode":"auto","tools":[{"name":"read","type":"function"}]});
+            let (out, context) = run(request).unwrap();
+            assert!(!context.web_search_requested);
+            assert_eq!(out["tools"].as_array().unwrap().len(), 1);
+            let (chat,_) = run(json!({"model":model,"messages":[{"role":"user","content":"q"}],"web_search_options":{"user_location":{"type":"approximate","approximate":{"country":"US"}}},"tool_choice":"none"})).unwrap();
+            assert_eq!(chat["tools"][0]["user_location"]["country"], "US");
+            assert_eq!(chat["tool_choice"]["type"], "none");
+            assert!(run(json!({"model":model,"input":"q","tool_choice":"required"})).is_err());
+        }
+    }
+
+    #[test]
+    fn claude_56_bridge_checks_tool_pairing_before_cleanup() {
+        let mut chat = json!({"model":"claude-opus-5-6","messages":[{"role":"user","content":"q"},{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]});
+        assert_eq!(run(chat.clone()).unwrap().0["thinking"]["type"], "adaptive");
+        chat["messages"][2]["tool_call_id"] = json!("b");
+        assert!(run(chat).is_err());
+        let mut req = json!({"model":"claude-sonnet-5-6","input":[{"role":"user","content":"q"},{"type":"function_call","call_id":"a","name":"read","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"ok"}]});
+        assert!(run(req.clone()).is_ok());
+        req["input"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!({"type":"reasoning","summary":[]}));
+        assert!(run(req).is_err());
     }
 
     #[test]

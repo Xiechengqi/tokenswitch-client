@@ -2,9 +2,21 @@
 
 本文描述 tokenswitch-client 对 Claude OAuth 的生产边界、运行时约束和验收方式。目标是把一个明确绑定的 Claude OAuth 账号稳定暴露为 Anthropic Messages API，不提供账号池、负载均衡或跨账号故障转移。
 
-## Fable 5.2 / Claude Code 2.1.351
+## Opus 5.6 与 Sonnet 5.6
 
-当前 wire profile 为 `claude-code-2.1.351-audited-2026-12-19`，公开 npm 原生包完整性、静态标识与只读参考捕获分别记录在 wire-profile / reference-delta 合同。能力表明确包含 `claude-fable-5-2`；模型目录不执行网络探测，也不授予账号上游 entitlement。
+两个精确模型 ID 为 `claude-opus-5-6` 和 `claude-sonnet-5-6`。Claude OAuth 在原始请求模型过滤后识别这两个 ID 的 `5.6` 写法、可选的 `anthropic/` 前缀和 `[1m]` 或 `[1M]` 后缀。1M beta 仍取决于最终发送模型。目录声明 1M 上下文、128K 最大输出、文本与图片输入、五档 effort。订阅权益、组织保留策略和实际价格需分别核实。当前 tariff 没有适用规则时按原有机制显示未定价。
+
+- Messages 和 CountTokens 统一拒绝强制工具选择，移除不兼容的采样参数。原生请求省略 thinking 时保持省略。旧式正数预算 `enabled` 转为 adaptive 和 medium，`disabled` 或 `between_tools` 转为 adaptive 和 low，显式合法 effort 优先。用户的生成上限保持不变。生成请求不支持 assistant 预填或 OAuth Fast mode。
+- 原生签名和 redacted 块原样保留。原生前缀保持不变时沿用上游绑定策略。重建、修复、Thread 续接且带签名历史时，未显式指定策略才补 `drop_block`。转换器区分没有产生 thinking 的配对工具轮、推理记录丢失和 ID 不匹配。空文本清理不触碰工具输入、结果和签名内容。
+- 兼容转换仅对显式搜索声明生成 `web_search_20250305`，保留域名限制、粗略位置和次数。无法保留权限时拒绝。过滤后的工具集合不会重新加入搜索。严格工具和输出 schema 拒绝已知不兼容的关键字，顶层与内联严格工具合计最多 256 个。
+- 原生响应保留 `schema_enforcement_failed` 与实际 usage。兼容转换等待结构化结果终态后才发布工具参数或最后一段 JSON。失败时 Responses 返回 `incomplete`，Chat 返回 `length`。未完成的调用不作为成功 Thread 保存。空 thinking 进度中的 `estimated_tokens` 不参与计费。
+- 不自动切换模型。显式 `fallbacks` 需匹配所声明的 beta 和 Provider 模型策略。固定模型不接受回退，配置了过滤器时拒绝无法校验目标的 `default`。手动网络测试使用 256 个输出 token 的上限和 low effort，核对实际模型、非空文本与 `end_turn`。该测试不代表真实使用场景已验收。
+
+分别运行 `node scripts/smoke/claude-real-receipt.mjs --operation opus_5_6` 或 `--operation sonnet_5_6` 验收私有回执。两个型号各自保持 `live_pending`。
+
+## Fable 5.2 与 Claude Code 2.1.354
+
+当前 wire profile 为 `claude-code-2.1.354-audited-2026-12-22`，公开 npm 原生包完整性、静态标识与只读参考捕获分别记录在 wire-profile / reference-delta 合同。能力表明确包含 `claude-fable-5-2`；模型目录不执行网络探测，也不授予账号上游 entitlement。
 
 - 原生识别同时校验新版 JSON 编码 `metadata.user_id` 与旧 `_session_` 格式；UA 单独不能确认原生客户端。header/body 会话身份冲突拒绝。
 - 已审计 preserved-thinking 模型回放签名历史时，仅在合法 thinking 模式且调用者没有显式策略时补 `prefix_mismatch_behavior=drop_block`；不伪造签名，不清空全部历史。
@@ -92,11 +104,11 @@ OAuth endpoint fallback 只用于明确的 connect-stage 网络失败（请求�
 
 ## Wire profile、控制面与模型目录
 
-Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire-profile.json`，当前 profile 为 `claude-code-2.1.351-audited-2026-12-19`。它使用 Claude Code `2.1.351`、Stainless `0.128.0`、Node `v26.12.1` 和 Axios `1.15.2`。2026-12-19 核对官方 npm Linux x64 archive integrity、binary SHA-256 和公开静态标识；请求顺序语义另由冻结的只读参考捕获测试交叉印证，不宣称完成二进制协议反编译或新的真实捕获。审计没有使用真实凭据或访问 Anthropic；合同不保存真实账号标识或原始请求正文，真实订阅账号验证仍为 pending。usage 使用 `claude-code/2.1.351`，bootstrap/inference 使用 CLI identity，profile、roles 和 token endpoint 使用 Axios identity。默认身份可用 `TOKENSWITCH_CLI_UA_VERSION` 或完整 `TOKENSWITCH_CLI_UA` 紧急覆盖；候选版本必须不低于内建 profile，合法完整 UA 优先，旧值或无效值会被拒绝并 fail closed 到固定 profile。启动日志与 profile gauge 会显示最终版本、来源和是否拒绝了旧覆盖。
+Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire-profile.json`，当前 profile 为 `claude-code-2.1.354-audited-2026-12-22`。它使用 Claude Code `2.1.354`、Stainless `0.128.0`、Node `v26.12.1` 和 Axios `1.15.2`。2026-12-22 核对官方 npm Linux x64 archive integrity、binary SHA-256 和公开静态标识；请求顺序语义另由冻结的只读参考捕获测试交叉印证，不宣称完成二进制协议反编译或新的真实捕获。审计没有使用真实凭据或访问 Anthropic；合同不保存真实账号标识或原始请求正文，真实订阅账号验证仍为 pending。usage 使用 `claude-code/2.1.354`，bootstrap/inference 使用 CLI identity，profile、roles 和 token endpoint 使用 Axios identity。默认身份可用 `TOKENSWITCH_CLI_UA_VERSION` 或完整 `TOKENSWITCH_CLI_UA` 紧急覆盖；候选版本必须不低于内建 profile，合法完整 UA 优先，旧值或无效值会被拒绝并 fail closed 到固定 profile。启动日志与 profile gauge 会显示最终版本、来源和是否拒绝了旧覆盖。
 
 `node scripts/audit/audit-claude-wire-profile.mjs` 默认离线校验合同、Rust 常量和 `.env.example` 的一致性；scheduled/人工升级审计可显式运行 `node scripts/audit/audit-claude-wire-profile.mjs --check-npm` 对比 npm `latest` dist-tag并记录 `stable`。Server 运行时不会访问 npm，也不会因审计网络不可用影响反代。`.env.example` 故意将两个 identity override 留空，避免旧部署配置永久压过更新后的内建 profile。
 
-Billing 的 `cc_version` 使用 `<公开版本>.<三位 prompt fingerprint>`。fingerprint 在任何 system→message 迁移前从原始请求第一条真实 user text 取样，按 JavaScript UTF-16 code unit 索引 4、7、20（缺位补 `0`），拼接 salt `59cf53e54c78` 和有效 CLI version 后计算 SHA-256，取前三位 hex；2.1.351 的 `ping` 值为 `996`、`say ok` 值为 `128`，2.1.321 对应值为 `cf7`、`20d`，历史 2.1.280/2.1.258 的 `d7b`/`1e2` 继续保留。billing block 不带 `cache_control`，后续 identity/prompt block 继续承担缓存断点。CCH 按 `cch=00000` 占位生成，seed 为 `0x4D659218E32A3268`；签名在日期、工具别名恢复、thinking、cache-control 等 body rewrite 全部完成后计算，所有 `model` 字符串递归置空，并递归排除 `max_tokens`、`fallbacks`、`fallback_credit_token`。2.1.321 合成 golden CCH 为 `a7426`，历史 `daec4`/`8d393` 继续保留；这不是新真实捕获。紧急回滚可设置 `TOKENSWITCH_CLAUDE_CCH_POLICY=disabled`，此时 billing block 中的 CCH 成员会被移除，不会回退到旧 seed。
+Billing 的 `cc_version` 使用 `<公开版本>.<三位 prompt fingerprint>`。fingerprint 在任何 system→message 迁移前从原始请求第一条真实 user text 取样，按 JavaScript UTF-16 code unit 索引 4、7、20（缺位补 `0`），拼接 salt `59cf53e54c78` 和有效 CLI version 后计算 SHA-256，取前三位 hex；2.1.354 的 `ping` 值为 `023`、`say ok` 值为 `7b7`，2.1.321 对应值为 `cf7`、`20d`，历史 2.1.280/2.1.258 的 `d7b`/`1e2` 继续保留。billing block 不带 `cache_control`，后续 identity/prompt block 继续承担缓存断点。CCH 按 `cch=00000` 占位生成，seed 为 `0x4D659218E32A3268`；签名在日期、工具别名恢复、thinking、cache-control 等 body rewrite 全部完成后计算，所有 `model` 字符串递归置空，并递归排除 `max_tokens`、`fallbacks`、`fallback_credit_token`。2.1.321 合成 golden CCH 为 `a7426`，历史 `daec4`/`8d393` 继续保留；这不是新真实捕获。紧急回滚可设置 `TOKENSWITCH_CLAUDE_CCH_POLICY=disabled`，此时 billing block 中的 CCH 成员会被移除，不会回退到旧 seed。
 
 quota refresh 并行获取 usage、profile、bootstrap 和 `/api/oauth/claude_cli/roles`。四路 enrichment 都有超时和有界响应读取；roles/profile/bootstrap 失败只影响辅助证据，不覆盖已经成功的 token 或 usage quota，也不在日志、指标或公开 API 中暴露原始 OAuth body。
 
@@ -105,6 +117,8 @@ Claude Max 倍率按 usage、bootstrap、profile 和 canonical cache 的固定�
 Claude OAuth 模型发现不调用 Anthropic，也不会为了列模型刷新 token。管理 discovery 和 Share `GET /v1/models?app=claude` 都使用同一份版本化静态目录：
 
 - `claude-fable-5-2`
+- `claude-opus-5-6`
+- `claude-sonnet-5-6`
 - `claude-opus-4-6`
 - `claude-sonnet-4-6`
 - `claude-haiku-4-5-20251001`
@@ -265,7 +279,7 @@ Prometheus 标签禁止包含账号 ID、Provider ID 或 request ID；这些实�
 
 ## 真实账号验收
 
-真实验收分为 `oauth_inference`、`max_5x_plan`、`max_20x_plan`、`fable_5_1`、`opus_5_5`、`fable_5_2`、`sonnet_5_5` 和 `haiku_5_5` 八个互相独立的 operation。`claude-oauth-real.mjs` 仍可先做低成本 probe，但 probe 输出不能提升 live 状态：
+真实验收分为 `oauth_inference`、`max_5x_plan`、`max_20x_plan`、`fable_5_1`、`opus_5_5`、`fable_5_2`、`sonnet_5_5`、`haiku_5_5`、`opus_5_6` 和 `sonnet_5_6` 十个互相独立的 operation。`claude-oauth-real.mjs` 仍可先做低成本 probe，但 probe 输出不能提升 live 状态：
 
 ```bash
 SERVER_URL='https://server.example.com' \
@@ -302,7 +316,7 @@ CLAUDE_OAUTH_INFERENCE_REAL_RECEIPT_FILE='/private/claude-oauth-inference.json' 
 node scripts/smoke/claude-real-receipt.mjs --operation oauth_inference
 ```
 
-其他 operation 使用 `.env.example` 中各自的 Max 5x、Max 20x、Fable 5.1、Opus 5.5、Fable 5.2、Sonnet 5.5 和 Haiku 5.5 变量。validator 先核对当前 Git commit、唯一 Claude OAuth Account generation、`oauth.claude_messages` Provider、明确 Share binding 和精确模型；计划 operation 还会强制刷新并绑定 fresh canonical plan projection。`oauth_inference` 因要求同账号首次 401 恢复，Max 5x/20x 与 Fable 5.1/5.2 因要求套餐或刷新证据，均只接受控制面明确投影为 `refreshable_oauth` 且持有 refresh token 的 Account；验收开始和结束都复核，缺能力字段或凭据丢失即失败。Opus 5.5、Sonnet 5.5 和 Haiku 5.5 可分别使用 `access_only_setup_token` 验收，各自需要精确模型和独立回执。Fable 5.1/5.2 分别要求精确模型及独立 receipt，使用明确的 Max 20x 测试账号；不能由普通模型、另一个 Fable 版本或仅有计划解析结果替代，也不据此判定其他套餐没有模型权益。
+其他 operation 使用 `.env.example` 中各自的 Max 5x、Max 20x、Fable 5.1、Opus 5.5、Fable 5.2、Sonnet 5.5、Haiku 5.5、Opus 5.6 和 Sonnet 5.6 变量。validator 先核对当前 Git commit、唯一 Claude OAuth Account generation、`oauth.claude_messages` Provider、明确 Share binding 和精确模型；计划 operation 还会强制刷新并绑定 fresh canonical plan projection。`oauth_inference` 因要求同账号首次 401 恢复，Max 5x/20x 与 Fable 5.1/5.2 因要求套餐或刷新证据，均只接受控制面明确投影为 `refreshable_oauth` 且持有 refresh token 的 Account；验收开始和结束都复核，缺能力字段或凭据丢失即失败。Opus 5.5、Sonnet 5.5 和 Haiku 5.5 可分别使用 `access_only_setup_token` 验收，各自需要精确模型和独立回执。Fable 5.1/5.2 分别要求精确模型及独立 receipt，使用明确的 Max 20x 测试账号；不能由普通模型、另一个 Fable 版本或仅有计划解析结果替代，也不据此判定其他套餐没有模型权益。
 
 Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主字段再当作额外绑定。每项 validator 均要求 Claude App 在原始 `bindings` 中恰好一条匹配所选 Provider，并核对主字段与其对应的唯一条目一致；Share 还须明确 `enabled=true/status=active`。重复、冲突或停用时在模型目录请求前失败关闭。此项只约束验收证据，不改变生产 Share 路由，也不使控制面多次读取成为原子快照。
 
@@ -320,7 +334,7 @@ Share 控制面投影的 `bindings` 已包含 `share.app` 主条目，不把主�
 
 各项私有 validator 还要求初次目录明确为 `source=claude_code_wire_profile`、`stale=false`，且 `fetchedAtMs` 为有效的正整数 capture 时间；末次 Account/Provider/Share 绑定复核后，经同一签名 Share/Provider 栅栏再读取目录。两次完整 `data` 的所有模型 ID 均须为非空字符串、无首尾空白且唯一，选定模型各恰好出现一次；目录按 ID 确定性排序后计算摘要，因此纯行重排可接受，能力字段等内容变化仍拒绝。两次来源、stale、capture 时间与摘要须相同；模型增删或元数据漂移会拒绝 receipt。静态 capture 时间不套用动态目录 TTL；本检查只保证一次验收内的目录稳定性，目录摘要不写入现有 schema-v1 receipt，也不能证明真实 Anthropic entitlement 或跨 API 原子性。
 
-八个 operation 分别判断输入并维持独立 receipt。输入不全时 validator 输出 `blocked_inputs/live_pending`；fixture 模式只能验证合同并输出 `contract_verified/live_pending`。任何一个 operation 的通过都不能提升其他项，也绝不能把 SKIP、fixture 或 probe 结果记为真实通过。
+十个 operation 分别判断输入并维持独立 receipt。输入不全时 validator 输出 `blocked_inputs/live_pending`；fixture 模式只能验证合同并输出 `contract_verified/live_pending`。任何一个 operation 的通过都不能提升其他项，也绝不能把 SKIP、fixture 或 probe 结果记为真实通过。
 
 ## 非目标与剩余外部风险
 
@@ -349,7 +363,7 @@ Claude OAuth 流只有在 `message_start`、至少一条含对象 `delta` 且 us
 
 Claude OAuth 的 Messages、Chat、Responses、Gemini 流/非流和独立 `count_tokens` 路径接入共享 request/attempt 观察器。HTTP 从转发入口开始，API 收包和鉴权不在该时段；既有 `first_token_ms`、deadline、用量、重试和提交判定保持。准入、发出、headers、首语义内容、body handoff、终态和末次已核算 request owner 释放分别观测，取消到释放也独立计时。HTTP body handoff 只表示框架交出正文，不代表 socket 写成功或客户端已消费。
 
-首语义内容排除空 block、ping、签名、usage 与停止原因；有效零 `count_tokens` 仍算结果。`max_tokens`、`pause_turn` 和 `model_context_window_exceeded` 仅将当前 attempt 观察为 incomplete。指标标签使用固定 Provider/surface/phase/result，不含账号、模型、会话、正文或工具参数。JSON 生成响应复用既有语义/usage 解析结果；非权威观察失败不新增响应拒绝。此观察器不构成厂商接受性或性能提升证据，八项真实 operation 继续分别保持 `live_pending`。
+首语义内容排除空 block、ping、签名、usage 与停止原因；有效零 `count_tokens` 仍算结果。`max_tokens`、`pause_turn`、`schema_enforcement_failed` 和 `model_context_window_exceeded` 将当前 attempt 观察为 incomplete。指标标签使用固定 Provider/surface/phase/result，不含账号、模型、会话、正文或工具参数。JSON 生成响应复用既有语义/usage 解析结果；非权威观察失败不新增响应拒绝。此观察器不构成厂商接受性或性能提升证据，十项真实 operation 继续分别保持 `live_pending`。
 
 ## 2026-11-27 R6 Advisor 归属研究结论
 

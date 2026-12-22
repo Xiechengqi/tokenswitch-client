@@ -97,6 +97,24 @@ const specs = Object.freeze({
     model: "claude-haiku-5-5",
     plan: null,
   }),
+  opus_5_6: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_OPUS_5_6_MODEL",
+    receiptEnv: "CLAUDE_OPUS_5_6_REAL_RECEIPT_FILE",
+    model: "claude-opus-5-6",
+    plan: null,
+  }),
+  sonnet_5_6: Object.freeze({
+    accountEnv: "CLAUDE_OAUTH_TEST_ACCOUNT",
+    providerEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_PROVIDER_ID",
+    shareEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_SHARE_ID",
+    modelEnv: "TOKENSWITCH_CLAUDE_SONNET_5_6_MODEL",
+    receiptEnv: "CLAUDE_SONNET_5_6_REAL_RECEIPT_FILE",
+    model: "claude-sonnet-5-6",
+    plan: null,
+  }),
 });
 
 function canonical(value) {
@@ -166,7 +184,7 @@ function expectedDecisions(operation) {
       rateLimitScope: "fable_pool",
       modelFallback: "disabled",
     });
-  } else if (["opus_5_5", "sonnet_5_5", "haiku_5_5"].includes(operation)) {
+  } else if (["opus_5_5", "sonnet_5_5", "haiku_5_5", "opus_5_6", "sonnet_5_6"].includes(operation)) {
     Object.assign(decisions, {
       modelFallback: "disabled",
       context1mProbe: "bounded_small_request",
@@ -529,7 +547,7 @@ function fullEnv(value, url, receiptFile) {
   };
 }
 
-test("Claude real harness validates all eight operation receipts independently", async (t) => {
+test("Claude real harness validates all ten operation receipts independently", async (t) => {
   for (const operation of Object.keys(specs)) {
     await t.test(operation, async () => {
       const value = fixture(operation);

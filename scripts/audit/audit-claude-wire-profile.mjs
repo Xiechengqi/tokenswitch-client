@@ -31,8 +31,8 @@ function fail(message) {
 if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
   fail("versions.claudeCode must be a three-part numeric version");
 }
-if (profile.schemaVersion !== 6 || version !== "2.1.351") {
-  fail("expected Claude Code 2.1.351 profile with schemaVersion 6");
+if (profile.schemaVersion !== 7 || version !== "2.1.354") {
+  fail("expected Claude Code 2.1.354 profile with schemaVersion 7");
 }
 
 const captureDate = profile?.capturedAt?.slice(0, 10);
@@ -107,7 +107,8 @@ for (const [goldenVersion, expectedFingerprint] of [
   ["2.1.258", "1e2"],
   ["2.1.280", "d7b"],
   ["2.1.321", "cf7"],
-  [version, "996"],
+  ["2.1.351", "996"],
+  [version, "023"],
 ]) {
   if (
     !fingerprint?.goldenVectors?.some(
@@ -214,6 +215,17 @@ for (const [id, timing, rejectsDisabled] of [
     fail(`${id} capability contract drifted`);
   }
 }
+for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+  const cap = profile.modelCatalog.capabilitiesByModel[id];
+  if (profile.modelCatalog.models.filter(model => model === id).length !== 1 ||
+      !modelDomainSource.includes('id: "' + id + '"') ||
+      Object.keys(opus55).some(key => JSON.stringify(cap?.[key]) !== JSON.stringify(opus55[key])) ||
+      !cap.adaptiveOnly || !cap.preservedThinking || !cap.adaptiveOnlyBinding ||
+      !cap.nativeJsonSchema || !cap.progressDisplay || !cap.allowAbsentToolThinking ||
+      cap.maxStrictTools !== 256 || cap.betweenTools !== false || cap.forcedToolChoice !== false) {
+    fail(id + " capability contract drifted");
+  }
+}
 const controls = profile?.runtimeControls;
 const gzip = controls?.requestGzip;
 if (
@@ -247,11 +259,11 @@ if (
 }
 if (
   profile?.provenance?.officialLinuxX64BinarySha256 !==
-  "cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850" ||
+  "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5" ||
   profile?.provenance?.officialNpmIntegrity !==
-    "sha512-/P3ZLAFSDDfeEs2Uo3HSZ/g1RPOdNJ4Jl5n+aGNiFbvDyazzBlUj7AP+CX876oRwCgfTugSvRz5AG74gL7JdYg=="
+    "sha512-+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=="
 ) {
-  fail("official Claude Code 2.1.351 Linux x64 package digest drifted");
+  fail("official Claude Code 2.1.354 Linux x64 package digest drifted");
 }
 if (!profile.previousAudits?.some((audit) =>
   audit.profileId === "claude-code-2.1.321-audited-2026-11-13" &&
