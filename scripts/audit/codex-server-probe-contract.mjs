@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const digest = /^[a-f0-9]{64}$/;
+const probeSources = [
+  "scripts/bench/codex-server-probe.py",
+  "scripts/bench/codex-request-compression.py",
+  "src/test_support/codex_server_probe.rs",
+];
 
 function distribution(value, count, label) {
   assert(value && Number.isSafeInteger(value.count) && value.count > 0, `${label}: missing samples`);
@@ -105,4 +112,12 @@ export function auditCodexServerProbe(report, codecProbe) {
     if (row.case === "cancel") required("tokenswitch_forward_wait_seconds", "phase=cancel_drain,");
   }
   assert.equal(remaining.size, 0);
+
+  // Keep the standalone tests, report importer and release audit on the same
+  // source checks. Never refresh a source digest on an old measurement.
+  for (const source of probeSources) {
+    const bytes = readFileSync(new URL(`../../${source}`, import.meta.url));
+    assert.equal(report.sourceSha256?.[source], createHash("sha256").update(bytes).digest("hex"),
+      `Codex Server measurement source changed: ${source}. Rerun the 101-sample loopback probe and record the new report.`);
+  }
 }

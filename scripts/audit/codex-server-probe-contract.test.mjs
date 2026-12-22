@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import test from "node:test";
 import { auditCodexServerProbe } from "./codex-server-probe-contract.mjs";
@@ -9,6 +10,20 @@ const codec = asset("codex-r4-compression-probe.json");
 
 test("Codex frozen loopback measurement has complete delivery and release evidence", () => {
   auditCodexServerProbe(report, codec);
+  const { measurement } = asset("codex-reference-delta.json").r4Reviews.find((row) => row.id === "R4-CORE-03");
+  const bytes = fs.readFileSync(new URL("../../assets/contract/codex-r4-server-probe.json", import.meta.url));
+  assert.equal(measurement.sha256, createHash("sha256").update(bytes).digest("hex"));
+});
+
+test("a stale probe or a short smoke run cannot replace the measured report", () => {
+  for (const source of Object.keys(report.sourceSha256)) {
+    const stale = structuredClone(report);
+    stale.sourceSha256[source] = "0".repeat(64);
+    assert.throws(() => auditCodexServerProbe(stale, codec), /measurement source changed/);
+  }
+  const smoke = structuredClone(report);
+  smoke.results[0].samples = 3;
+  assert.throws(() => auditCodexServerProbe(smoke, codec), /insufficient measured samples/);
 });
 
 test("a replayed generation cannot masquerade as one measured request", () => {

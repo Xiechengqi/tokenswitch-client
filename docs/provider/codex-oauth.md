@@ -614,8 +614,23 @@ referral 的会话 key/entry/索引 owner 随缓存和进行中的客户端 clon
 
 ## 实际 Server 测量与本轮压缩决定
 
-`scripts/bench/codex-server-probe.py` 显式运行 Linux 下的独立 ignored 测试，装配真实 API router 和正常签名 Share ingress，只使用固定合成绑定和启动前核对过的回环 HTTP/WS runtime plan。子进程清除显式出站代理并固定进程父预算为0（仅观测），不改变正常 Server 的配置。四种输入复用 codec 探针生成器；native WS、WS HTTP fallback、HTTP SSE、HTTP JSON 与取消/8 MiB慢读共22行，小样本已全部通过。正式报告已冻结在`assets/contract/codex-r4-server-probe.json`：19条普通/取消行各101次、三条慢读行各31次，合计2012次measured generation，另排除110次warmup；每次恰好一次上游生成，全部request owner及high-water回调达到预期。分位数按nearest-rank计算，31次慢读的p99等于该行最大值，完整数字见计划§20.4。
+Linux 回环测试使用真实 API router 和签名 Share 入口，账号、请求和上游都由本机模拟。测试启动前核对 HTTP 和 WebSocket 的回环地址。测试子进程只在临时目录启用 SQLite 权限账本，清除显式出站代理并将进程内存预算设为仅观测，不修改运行中的服务。
 
-每项5次warmup在最后request owner释放和high-water回调后排除；Server首语义内容、客户端首到达、终态、WS实际sink完成、取消drain和最后已核算owner释放分别统计，操作等待可以重叠。WS turn延迟不含连接握手，HTTP转发时钟不含先前API接收/鉴权。准备输入字节先于WS envelope，实际上游规范化应用字节另计，均不包含传输封装。
+修改探针脚本、输入生成器或 Rust 测试装配后，在仓库根目录重新测量并导入报告。
 
-慢读采用16个已完成512 KiB message item和稀疏终态重建，每个SSE未完成事件保持现有2 MiB上限；客户端每chunk/frame延迟5ms，HTTP分块仍由传输决定。RSS包含同一debug测试进程内Server、假上游、客户端、collector、sampler和allocator retention，不是隔离生产Server RSS或容量依据。仅观测默认值保持不变，未新增HTTP出站、下游或WS压缩。全部行的整进程采样RSS峰值为318.34 MiB；请求owner释放后，物理socket/actor owner仍可短暂保留，不能等同全进程逻辑量或RSS归零。本轮压缩候选以keep_current_encoding关闭，未来启用需独立端点接受、scratch预算、协商/flush/重试合同及传输收益。完整方法、数字、失败试运行边界和本类review见计划§20.4。
+```bash
+report="$(mktemp)"
+python3 -B scripts/bench/codex-server-probe.py --samples 101 --output "$report" &&
+  node scripts/bench/record-codex-server-probe.mjs "$report" &&
+  node --test scripts/audit/codex-server-probe-contract.test.mjs &&
+  node scripts/audit/audit-codex-reference-delta.mjs &&
+  rm -- "$report"
+```
+
+导入命令会先核对探针源码摘要、输入、样本数、请求结果和资源释放记录，再将报告写入 `assets/contract/codex-r4-server-probe.json` 并同步 `codex-reference-delta.json` 中的报告摘要。提交的报告只保留测试程序文件名和摘要。使用 `--samples 3` 可以做功能自测，样本量不足以更新正式报告。
+
+正式测量覆盖原生 WebSocket、WebSocket 回退 HTTP、HTTP SSE 和 HTTP JSON。19 个普通及取消场景各测 101 次，3 个慢读场景各测 31 次，共 2,012 次，每次请求只允许一次模拟上游生成。每个场景另排除 5 次预热，等最后一个请求内存持有者释放并收到高水位回调后再开始计数。分位数采用 nearest-rank 算法，31 次慢读的 p99 等于该场景的最大值。
+
+首个语义内容、客户端首到达、终态、WebSocket 写入完成、取消后的资源释放分别统计，操作等待时间可以重叠。WebSocket 每轮延迟不含握手，HTTP 转发延迟不含之前的 API 接收和鉴权。输入字节在封装为 WebSocket 消息前计算，规范化后的上游应用字节另计，均不包含传输封装。
+
+慢读场景使用 16 个 512 KiB 消息项和稀疏终态重建。单个 SSE 待处理事件的上限仍为 2 MiB。客户端每次读取后等待 5 ms，并核对 8 MiB 负载。报告的 RSS 包含同一调试进程中的服务、模拟上游、客户端、采集器及分配器保留的内存。各场景峰值见报告的 `rssSampledPeakBytes`。该结果不能用来推断生产容量、提速幅度或厂商支持情况。HTTP 和 WebSocket 继续沿用现有编码。启用压缩前仍需验证端点支持、临时内存预算、协商、流式刷新、重试和传输收益。

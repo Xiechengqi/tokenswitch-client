@@ -1018,10 +1018,6 @@ assert(
 
 const serverProbe = JSON.parse(fs.readFileSync(path.join(repoRoot, "assets/contract/codex-r4-server-probe.json"), "utf8"));
 auditCodexServerProbe(serverProbe, codecProbe);
-for (const source of ["scripts/bench/codex-server-probe.py", "scripts/bench/codex-request-compression.py", "src/test_support/codex_server_probe.rs"]) {
-  assert(serverProbe.sourceSha256?.[source] === sha256(fs.readFileSync(path.join(repoRoot, source))),
-    `Codex Server measurement source changed: ${source}`);
-}
 assert(baseline.r4CategoryReview?.status === "offline_complete" &&
   baseline.r4CategoryReview.implementationCommit === null &&
   baseline.r4CategoryReview.liveAcceptance === "live_pending" &&
