@@ -131,8 +131,16 @@ type Leases = (
 type OwnedRead<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = (reqwest::Response, T)> + Send>>;
 pub(super) fn document_usage(document: Value, context: &mut UsageLogContext) -> TokenUsage {
+    document_usage_with_terminal(document, context, None)
+}
+
+pub(super) fn document_usage_with_terminal(
+    document: Value,
+    context: &mut UsageLogContext,
+    terminal: Option<&str>,
+) -> TokenUsage {
     let mut observer = crate::domain::usage::value_pricing::ResourceUsageObserver::default();
-    observer.observe(&document);
+    observer.observe_with_responses_terminal(&document, terminal);
     context.value_resources = observer.usage();
     let mut response_model = ResponseModelEvidence::default();
     response_model.observe(&document);

@@ -23,6 +23,13 @@ pub struct HostedToolRequest {
     pub surface: String,
     #[serde(default)]
     pub max_calls: Option<u64>,
+    /// A single image tool with measured inputs and parallel calls disabled.
+    /// This records the request shape, not an upstream call-count guarantee.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial_image: bool,
+    /// Local-only proof of a child dispatch. Never deserialize a caller's parent.
+    #[serde(skip)]
+    pub(crate) bridge_parent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,12 +61,15 @@ pub(crate) fn set_defaults(body: &mut Value) -> bool {
     {
         return false;
     }
-    let maximum = if has_image { 1 } else { MAX_CALLS };
-    if body
+    if has_image {
+        // Codex rejects max_tool_calls on image requests. Never manufacture
+        // one or silently drop a limit the caller explicitly required.
+        body["parallel_tool_calls"] = json!(false);
+    } else if body
         .get("max_tool_calls")
-        .is_none_or(|v| v.as_u64().is_some_and(|n| n > maximum))
+        .is_none_or(|v| v.as_u64().is_some_and(|n| n > MAX_CALLS))
     {
-        body["max_tool_calls"] = json!(maximum);
+        body["max_tool_calls"] = json!(MAX_CALLS);
     }
     fn image_defaults(group: &mut Value) {
         if let Some(tools) = group.get_mut("tools").and_then(Value::as_array_mut) {
@@ -160,6 +170,7 @@ fn image_plan(
             .get("partial_images")
             .is_some_and(|v| v.as_u64() != Some(0))
         || body.get("n").is_some_and(|v| v.as_u64() != Some(1))
+        || tool.get("n").is_some_and(|v| v.as_u64() != Some(1))
     {
         return Err("USD image tier requires one 1024x1024 medium image without partial previews");
     }
@@ -291,18 +302,23 @@ pub fn inspect(body: &Value, operation: InferenceOperation) -> Option<HostedTool
         if tools.len() != 1 {
             return Err("USD hosted tools require one bounded tool type per response");
         }
+        let tool = tools[0];
+        let kind = tool["type"].as_str().unwrap_or_default();
+        if kind == "image_generation" {
+            if body.get("max_tool_calls").is_some() {
+                return Err("Codex image generation does not support max_tool_calls");
+            }
+            if body["parallel_tool_calls"] != false {
+                return Err("USD image generation requires parallel_tool_calls=false");
+            }
+            image_plan(body, tool, operation, false, &mut result.quantities)?;
+            result.serial_image = true;
+            return Ok(());
+        }
         let limit = body["max_tool_calls"]
             .as_u64()
             .filter(|n| (1..=MAX_CALLS).contains(n))
             .ok_or("hosted tool call limit is unavailable")?;
-        let tool = tools[0];
-        let kind = tool["type"].as_str().unwrap_or_default();
-        if kind == "image_generation" {
-            if limit != 1 {
-                return Err("image tool requires one call per response");
-            }
-            return image_plan(body, tool, operation, false, &mut result.quantities);
-        }
         let key =
             match kind {
                 kind if search_variant(kind) => {
@@ -451,7 +467,7 @@ pub(crate) enum Verification {
     Bounded,
 }
 
-/// Only these outbound shapes have a Client-enforced ceiling. A price, a base
+/// Only these outbound shapes have a Client-enforced request policy. A price, a base
 /// fallback, or a marker from a different transport is insufficient.
 pub(crate) fn verification(
     rates: &BTreeMap<String, String>,
@@ -526,7 +542,8 @@ pub(crate) fn verified_plan(rates: &BTreeMap<String, String>, plan: &ResourcePla
                         && tools.max_calls == Some(n)
                 } else {
                     n == 1
-                        && (tools.surface == "images" || tools.max_calls == Some(1))
+                        && tools.max_calls.is_none()
+                        && (tools.surface == "images" || tools.serial_image)
                         && plan.quantities.len() <= 2
                         && plan.quantities.contains_key(&format!(
                             "image.output/codex-v1/{}/{}/1024x1024/medium",
@@ -553,6 +570,8 @@ pub struct ImageResult {
 pub struct HostedToolReceipt {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image_called: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_result: Option<ImageResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -824,7 +843,7 @@ mod tests {
     const PNG:&str="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     #[test]
-    fn bounded_defaults_require_an_exact_signed_shape_and_enforced_limit() {
+    fn bounded_defaults_require_an_exact_signed_shape_and_its_request_controls() {
         for (operation, surface, mut body) in [
             (
                 InferenceOperation::ImageGeneration,
@@ -857,6 +876,14 @@ mod tests {
                 rates.insert(key.replace("/codex-v1/", "/codex-bounded-v1/"), "0".into());
             }
             assert!(verified_plan(&rates, &plan), "{surface}");
+            if matches!(surface, "http" | "images-bridge") {
+                let mut missing = plan.clone();
+                let tools = missing.codex_tools.as_mut().unwrap();
+                assert!(tools.serial_image);
+                assert_eq!(tools.max_calls, None);
+                tools.serial_image = false;
+                assert!(!verified_plan(&rates, &missing));
+            }
             let mut bad = plan.clone();
             *bad.quantities.values_mut().next().unwrap() += 1;
             assert!(!verified_plan(&rates, &bad));
@@ -887,6 +914,30 @@ mod tests {
             ]);
             assert!(verification(&rates, &"a".repeat(64), key).is_none());
         }
+    }
+
+    #[test]
+    fn codex_images_reject_unsupported_caller_caps_and_unverified_shapes() {
+        let mut body = json!({"input":[{"type":"additional_tools","tools":[{"type":"image_generation","action":"generate"}]}],"parallel_tool_calls":true});
+        set_defaults(&mut body);
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert!(body.get("max_tool_calls").is_none());
+        let check = |v: &Value| inspect(v, InferenceOperation::Responses).unwrap();
+        assert!(check(&body).serial_image);
+        for limit in [json!(1), json!(0), json!(null), json!("1")] {
+            let mut capped = body.clone();
+            capped["max_tool_calls"] = limit.clone();
+            set_defaults(&mut capped);
+            assert_eq!(capped["max_tool_calls"], limit);
+            assert!(check(&capped).blocked.is_some());
+        }
+        for parallel in [json!(true), json!(null)] {
+            let mut bad = body.clone();
+            bad["parallel_tool_calls"] = parallel;
+            assert!(check(&bad).blocked.is_some());
+        }
+        body["input"][0]["tools"][0]["n"] = json!(2);
+        assert!(check(&body).blocked.is_some());
     }
 
     #[test]

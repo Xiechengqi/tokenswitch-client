@@ -1709,6 +1709,16 @@ fn admit_with_allowance_in_tx(
             },
         )
         .optional()?;
+    let bridge_parent = a
+        .resource_plan
+        .as_ref()
+        .and_then(|p| p.codex_tools.as_ref())
+        .and_then(|t| t.bridge_parent);
+    // The one image stage is not a retry. A replay (including concurrent
+    // dispatches) must never obtain a second permission to generate.
+    if bridge_parent.is_some() {
+        ensure!(existing.is_none(), "VALUE_QUOTA_DUPLICATE_IMAGE_STAGE");
+    }
     if let Some(old) = existing {
         // Re-pricing replaces the stored revision but records the one the
         // attempt was admitted with; a replay of that admission is the same
@@ -1957,7 +1967,34 @@ fn admit_with_allowance_in_tx(
                 .checked_add(extra)
                 .context("add-on overflow")?;
         }
-        if spent >= limit {
+        if let Some(parent) = bridge_parent {
+            // Keep the original slot and soft cap. Only a pending personal USD
+            // text generation in this exact allowance can own the second stage.
+            ensure!(
+                trial.is_none()
+                    && a.scope.entitlement_id.is_none()
+                    && parent > 0
+                    && parent < u32::MAX
+                    && a.attempt_id == u32::MAX.to_string()
+                    && a.resource_plan.as_ref().is_some_and(|p| p.soft_limit
+                        && p.codex_tool_billing
+                        && p.codex_tools
+                            .as_ref()
+                            .is_some_and(|t| t.serial_image && t.surface == "images-bridge"))
+                    && unpriced_reason.is_none(),
+                "VALUE_QUOTA_INVALID_IMAGE_STAGE"
+            );
+            let owns_slot:bool=tx.query_row("SELECT EXISTS(
+                SELECT 1 FROM value_quota_attempts a JOIN value_quota_tool_charges t USING(request_id,attempt_id)
+                WHERE a.request_id=?1 AND a.attempt_id=?2 AND a.scope=?3 AND a.window_id=?4
+                AND a.policy_epoch=?5 AND a.quota_enforced=1 AND a.metering_status='pending'
+                AND a.pricing_revision=?6 AND a.started_at_ms=?7 AND t.evidence_json IS NULL
+                AND t.limit_picos=?8 AND a.unpriced_reason IS NULL)",
+                params![a.request_id,parent.to_string(),key,a.window.id,a.policy_epoch,a.pricing_revision,a.started_at_ms,limit.to_string()],
+                |row|row.get(0))?;
+            ensure!(owns_slot, "VALUE_QUOTA_IMAGE_PARENT_UNAVAILABLE");
+        }
+        if spent >= limit && bridge_parent.is_none() {
             return Err(ValueQuotaRejection {
                 kind: ValueQuotaRejectionKind::Exhausted,
                 resets_at_ms: a.window.ends_at_ms,
@@ -1971,13 +2008,15 @@ fn admit_with_allowance_in_tx(
             .checked_sub(spent)
             .and_then(|v| v.checked_sub(pending))
             .context("value quota arithmetic overflow")?;
-        if available <= 0 {
+        if bridge_parent.is_some() {
+            available = available.max(0);
+        } else if available <= 0 {
             return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
         }
         if let Some(trial) = trial {
             available = available.min(trial_available_in_tx(tx, a.scope, trial)?);
         }
-        if let Some(limit) = a.parallel_limit {
+        if let Some(limit) = a.parallel_limit.filter(|_| bridge_parent.is_none()) {
             let in_flight: i64 = if a.window.account.is_some() {
                 tx.query_row(
                     "SELECT count(*) FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
@@ -2763,8 +2802,28 @@ pub(super) fn attach_openai_task(
     Ok(())
 }
 
-/// The usage log of one request settles the admitted attempt it belongs to
-/// (`attempt_id == attempt_count`) and nothing else.
+/// Settle the driver against its own frozen tariff without appending a second
+/// user-facing request. The outer generation still owns the Share lifecycle.
+pub(crate) fn settle_chat_image_stage(
+    config_dir: &Path,
+    log: &crate::domain::usage::store::UsageLog,
+) -> anyhow::Result<()> {
+    ensure!(
+        log.attempt_count == u32::MAX,
+        "VALUE_QUOTA_INVALID_IMAGE_STAGE"
+    );
+    assert_committed(config_dir)?;
+    let mut connection = open_database(&database_path(config_dir), false)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        settle_log_in_tx(&tx, log, false)?,
+        "VALUE_QUOTA_IMAGE_STAGE_UNAVAILABLE"
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+/// Only settle the matching attempt (`attempt_id == attempt_count`).
 pub(super) fn settle_usage_log(
     tx: &Transaction<'_>,
     log: &crate::domain::usage::store::UsageLog,
@@ -2817,6 +2876,17 @@ fn settle_log_in_tx(
         }
         return Ok(false);
     };
+    // A bridge emits a synthetic image item so Responses clients and image
+    // history can render it. Only discount that single item when this exact
+    // request and allowance already have a settled, separately priced stage.
+    let billed_image = log.attempt_count != u32::MAX
+        && log
+            .image_summary
+            .as_ref()
+            .is_some_and(|s| s.execution_mode.as_deref() == Some("bridge"))
+        && rows
+            .iter()
+            .any(|row| row.0 == u32::MAX.to_string() && row.1 == scope && row.4 > 0);
     let scope: Scope = serde_json::from_str(&scope)?;
     ensure!(
         log.share_id.as_deref() == Some(&scope.share_id)
@@ -2851,7 +2921,19 @@ fn settle_log_in_tx(
             {
                 None
             } else {
-                resource_usage_for_log(log, meta.as_ref(), outcome)
+                let mut resources = resource_usage_for_log(log, meta.as_ref(), outcome);
+                if billed_image {
+                    if let Some(usage) = &mut resources {
+                        if let Some(count) = usage.quantities.get_mut("image.output") {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                usage.quantities.remove("image.output");
+                            }
+                        }
+                    }
+                    resources = resources.filter(|u| !u.quantities.is_empty());
+                }
+                resources
             },
             request_id: &log.request_id,
             attempt_id: &attempt,

@@ -265,7 +265,7 @@ function Probe({
   const [menu, setMenu] = useState<CodexImageModels>();
   const [catalogTime, setCatalogTime] = useState(0);
   const [local, setLocal] = useState(false);
-  const [shareAction, setShareAction] = useState<"generate" | "edit" | "auto" | "explicit">(chat ? "explicit" : "generate");
+  const [shareAction, setShareAction] = useState<"generate" | "edit" | "auto" | "explicit">(chat ? values.codexChatImageMode === "auto" ? "auto" : "explicit" : "generate");
   const [selectedImage, setSelectedImage] = useState("gpt-image-2");
   const [selected, setSelected] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -288,12 +288,12 @@ function Probe({
   const auto = chat && values.codexChatImageMode === "auto" && selectedImage === "gpt-image-2";
   const handoff =
     auto &&
-    supported &&
     shareId &&
     shareImageTestUrl(result?.routerUrl, shareId, providerId, chatModel);
 
+  const effectiveAction = !auto && shareAction === "auto" ? "explicit" : shareAction;
   const shareUrl = result?.active && result.ok === undefined && shareId && selectedImage === "gpt-image-2"
-    ? shareImageTestUrl(result.routerUrl, shareId, providerId, chatModel, shareAction, chat ? undefined : mode)
+    ? shareImageTestUrl(result.routerUrl, shareId, providerId, chatModel, effectiveAction, chat ? undefined : mode)
     : undefined;
   const onShare = !!shareUrl && !local;
   const verification = selectedImage === "gpt-image-2" ? menu?.verification?.[chatModel] : undefined;
@@ -475,6 +475,7 @@ function Probe({
       )}
       {chat && verification && !hasResult && !result && (
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums text-muted-foreground">
+          <span>{t("codexOauth.explicitTest")}</span>
           <span>HTTP · {verificationText("http")}</span>
           {values.codexWebsocketEnabled && <span>WebSocket · {verificationText("ws")}</span>}
         </div>
@@ -554,10 +555,10 @@ function Probe({
                   </label>
                   {onShare && <label className="image-field min-w-0 flex-1">
                     <span>{t("codexOauth.testAction")}</span>
-                    <select value={shareAction} onChange={e => setShareAction(e.target.value as typeof shareAction)}>
+                    <select value={effectiveAction} onChange={e => setShareAction(e.target.value as typeof shareAction)}>
                       {chat ? <>
                         <option value="explicit">{t("codexOauth.explicitTest")}</option>
-                        {auto && <option disabled={!supported} value="auto">{t("codexOauth.chatImageAutoInject")}</option>}
+                        {auto && <option value="auto">{t("codexOauth.chatImageAutoInject")}</option>}
                       </> : <>
                         <option value="generate">{t("codexOauth.generate")}</option>
                         <option value="edit">{t("codexOauth.edit")}</option>
@@ -594,7 +595,7 @@ function Probe({
               <ExternalLink className="size-3.5" />
             </a>
           ) : (
-            auto && supported && !shareId && <p>{t("codexOauth.noShare")}</p>
+            auto && !shareId && <p>{t("codexOauth.noShare")}</p>
           )}
         </div>
       )}
@@ -608,9 +609,7 @@ function Probe({
               <span className="text-xs tabular-nums text-muted-foreground">
                 {t("codexOauth.confirmTime", { time: duration(ticketEnd - now) })}
               </span>
-              {onShare && shareUrl && shareAction === "auto" && !supported ? (
-                <span role="status">{t("codexOauth.autoPending")}</span>
-              ) : onShare && shareUrl ? (
+              {onShare && shareUrl ? (
                 <Button asChild><a href={shareUrl} target="_blank" rel="noopener noreferrer">
                   {t("codexOauth.openShare")}<ExternalLink className="ml-1 size-4" />
                 </a></Button>

@@ -39,6 +39,16 @@ pub struct ImageSummary {
     pub spec_mismatch: bool,
     pub upstream_request_id: Option<String>,
     pub subscription_credits: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_available: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -243,7 +253,12 @@ impl UsageLog {
                 self.stream_status.as_deref(),
                 Some("failed" | "error" | "upstream_error" | "protocol_error" | "incomplete")
             );
-        let called = m.entry == "api" || observed;
+        if m.execution_mode.as_deref() == Some("bridge") && receipt.is_some_and(|r| r.image_failed)
+        {
+            m.reason = Some("image_stage_failed".into());
+        }
+        let called =
+            m.entry == "api" || observed || m.reason.as_deref() == Some("image_stage_failed");
         let complete = receipt.is_some_and(|r| r.inventory_complete);
         let image = receipt.and_then(|r| r.image_result.as_ref());
         m.output_count = self
@@ -278,6 +293,8 @@ impl UsageLog {
             } else {
                 "declared"
             }
+        } else if m.reason.as_deref() == Some("image_stage_failed") {
+            "failed"
         } else if interrupted {
             "cancelled"
         } else if failed && (called || m.is_test || m.trigger == "explicit") {

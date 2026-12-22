@@ -994,6 +994,7 @@ struct NegotiatedShareCapabilities {
     service_terminal: bool,
     image_summary: bool,
     image_history: bool,
+    image_bridge: bool,
     share_termination: bool,
     provider_identity: bool,
     gemini_ingress: bool,
@@ -8206,6 +8207,25 @@ impl ServerStateInner {
         tokio::task::spawn_blocking(move || store.insert(data, mime_type))
             .await
             .context("join image capability insert task")?
+    }
+
+    pub(crate) async fn save_chat_image(
+        &self,
+        scope: String,
+        data: bytes::Bytes,
+        mime: String,
+    ) -> anyhow::Result<()> {
+        let store = Arc::clone(&self.image_capabilities);
+        tokio::task::spawn_blocking(move || store.store_chat(data, mime, scope)).await?
+    }
+
+    pub(crate) async fn chat_image(
+        &self,
+        scope: String,
+        mode: crate::image_store::ImageCapabilityRead,
+    ) -> anyhow::Result<Option<crate::image_store::ImageCapability>> {
+        let store = Arc::clone(&self.image_capabilities);
+        tokio::task::spawn_blocking(move || store.get_chat(&scope, mode)).await?
     }
 
     pub(crate) async fn image_capability(
@@ -21386,6 +21406,10 @@ impl ServerStateInner {
                         value_quotas: capability.value_quotas(),
                         cache_creation_ttl: capability.cache_creation_ttl(),
                         image_summary: capability.capabilities.iter().any(|v| v == "codexImagesV1"),
+                        image_bridge: capability
+                            .capabilities
+                            .iter()
+                            .any(|v| v == "codexChatBridgeV1"),
                         image_history: capability
                             .capabilities
                             .iter()
@@ -26211,6 +26235,26 @@ pub(crate) async fn share_request_log_entry(
         .or_else(|| log.actual_model.clone())
         .unwrap_or_default();
     let capabilities = state.router_log_capabilities().await;
+    let mut image_summary = capabilities
+        .filter(|c| c.image_summary)
+        .and_then(|_| log.resolved_image_summary());
+    if let Some(summary) = image_summary.as_mut().filter(|s| {
+        capabilities.is_some_and(|c| c.image_bridge)
+            && s.execution_mode.as_deref() == Some("bridge")
+            && s.status == "completed"
+    }) {
+        let key = log
+            .user_email
+            .as_deref()
+            .and_then(|user| crate::image_store::chat_scope(&share_id, user, &log.request_id));
+        summary.download_available = Some(match key {
+            Some(key) if crate::image_store::chat_storage_enabled() => state
+                .chat_image(key, crate::image_store::ImageCapabilityRead::Head)
+                .await
+                .is_ok_and(|r| r.is_some()),
+            _ => false,
+        });
+    }
     let service_terminal = if log.completed_at_ms > 0
         && log.outcome != UsageOutcome::Pending
         && log.usage_state != UsageState::Pending
@@ -26255,7 +26299,25 @@ pub(crate) async fn share_request_log_entry(
         // The Router reserializes the DTO when verifying a signed batch.
         // Unknown fields would change the signed bytes on an older Router.
         image_summary: capabilities.filter(|c| c.image_summary).and_then(|c| {
-            let mut summary = log.resolved_image_summary()?;
+            let mut summary = image_summary?;
+            if !c.image_bridge {
+                summary.download_available = None;
+                summary.chat_protocol = None;
+                summary.execution_mode = None;
+                summary.conversation_model = None;
+                summary.reasoning_effort = None;
+                if summary.reason.as_deref().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "bridge_disabled"
+                            | "unsafe_context"
+                            | "incompatible_format"
+                            | "image_stage_failed"
+                    )
+                }) {
+                    summary.reason = Some("unsupported_transport".into());
+                }
+            }
             if !c.image_history {
                 if summary.trigger == "observed" {
                     return None;

@@ -37,6 +37,29 @@ pub(crate) fn signed_share_post(
     path: &str,
     body: &[u8],
 ) -> axum::http::HeaderMap {
+    signed_share_request(
+        secret,
+        installation,
+        share,
+        subdomain,
+        email,
+        "POST",
+        path,
+        body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn signed_share_request(
+    secret: &str,
+    installation: &str,
+    share: &str,
+    subdomain: &str,
+    email: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> axum::http::HeaderMap {
     use crate::clients::router::ingress;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -57,7 +80,7 @@ pub(crate) fn signed_share_post(
         user_role: None,
         user_country: None,
         is_health_check: false,
-        method: "POST".into(),
+        method: method.into(),
         path_and_query: path.into(),
         body_sha256: ingress::body_sha256_hex(body),
         issued_at_ms: chrono::Utc::now().timestamp_millis(),

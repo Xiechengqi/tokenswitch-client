@@ -124,7 +124,9 @@ pub use forwarder::forward_images_edits;
 pub use forwarder::forward_images_generations;
 pub(crate) use forwarder::muse_cli::forward as muse_cli;
 pub(crate) use forwarder::muse_web::lookup as muse_media_lookup;
-pub(crate) use forwarder::validate_and_acquire_share_invocation;
+pub(crate) use forwarder::{
+    validate_and_acquire_share_invocation, validate_and_acquire_share_invocation_value_operation,
+};
 pub(crate) use request_governance::decode_request_body_for_proxy_with_limit;
 pub use router::ProxyRoute;
 pub(crate) use sse_transport::SseEventDecoder;

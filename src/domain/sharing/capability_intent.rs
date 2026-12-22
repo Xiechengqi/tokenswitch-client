@@ -206,6 +206,12 @@ pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
     if let Some(choice) = body.get("tool_choice").filter(|v| v.is_object()) {
         match choice.get("type").and_then(Value::as_str) {
             Some("function" | "custom" | "tool" | "auto" | "none" | "any" | "required") => {}
+            // A type-only selector points at the declared image tool. Its
+            // action was checked above. Treating this as a second, actionless
+            // declaration would require edit permission just to generate.
+            Some("image_generation")
+                if choice.as_object().is_some_and(|fields| fields.len() == 1)
+                    && declared_tools(body).any(|tool| tool["type"] == "image_generation") => {}
             Some("allowed_tools" | "namespace") => {
                 out.extend(operations(choice, InferenceOperation::Unknown));
             }
@@ -454,6 +460,28 @@ mod tests {
         )
         .is_empty());
     }
+    #[test]
+    fn capability_image_selector_reuses_only_a_declared_action() {
+        let check = |body: &Value| operations(body, InferenceOperation::Responses);
+        let both = vec![Op::ImageGenerate, Op::ImageEdit];
+        let mut request = json!({"tool_choice":{"type":"image_generation"}});
+        assert_eq!(check(&request), both);
+        for (action, expected) in [
+            ("generate", vec![Op::ImageGenerate]),
+            ("edit", vec![Op::ImageEdit]),
+            ("auto", both.clone()),
+        ] {
+            request["tools"] = json!([{"type":"image_generation","action":action}]);
+            assert_eq!(check(&request), expected);
+        }
+        request["tools"] = json!([{"type":"image_generation","action":"generate"}]);
+        request["tool_choice"]["action"] = json!("edit");
+        assert_eq!(check(&request), both);
+        request["tool_choice"] = json!({"type":"image_generation"});
+        request["input"] = json!([{"type":"additional_tools","tools":[{"type":"image_generation","action":"edit"}]}]);
+        assert_eq!(check(&request), both);
+    }
+
     #[test]
     fn capability_auto_image_tools_need_both_actions_and_unknown_controls_fail_closed() {
         assert_eq!(

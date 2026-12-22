@@ -283,7 +283,7 @@ it("rejects unsafe Router origins and discards private query strings", () => {
   );
 });
 
-it("withholds confirmation on denial and expires automatic access without changing the selected Share", async () => {
+it("keeps automatic Share testing available when the native evidence expires", async () => {
   vi.useFakeTimers();
   fetchSpy
     .mockResolvedValueOnce(response(menu))
@@ -313,8 +313,8 @@ it("withholds confirmation on denial and expires automatic access without changi
     vi.advanceTimersByTime(21000);
   });
   const link = container.querySelector<HTMLAnchorElement>("a[target='_blank']")!;
-  expect(new URL(link.href).searchParams.get("imageTest")).toBe("explicit");
-  expect(container.querySelector<HTMLOptionElement>(".image-tests option[value=auto]")?.disabled).toBe(true);
+  expect(new URL(link.href).searchParams.get("imageTest")).toBe("auto");
+  expect(container.querySelector<HTMLOptionElement>(".image-tests option[value=auto]")?.disabled).toBe(false);
   expect(button("probeRun")).toBeUndefined();
 });
 

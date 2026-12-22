@@ -29,7 +29,7 @@ pub(super) fn is_tool(tool: &Value) -> bool {
     )
 }
 
-fn has_image_tool(body: &Value) -> bool {
+pub(super) fn has_image_tool(body: &Value) -> bool {
     declared_tools(body).any(|tool| {
         is_tool(tool)
             || (tool["type"] == "function" && tool["name"] == "image_gen.imagegen")
@@ -169,8 +169,7 @@ pub(super) fn observed_output(value: &Value) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct AutoImagePatch {
     had_tools: bool,
-    had_parallel: bool,
-    limit: Option<Value>,
+    parallel: Option<Value>,
 }
 
 impl AutoImagePatch {
@@ -183,13 +182,10 @@ impl AutoImagePatch {
             } else {
                 obj.remove("tools");
             }
-            if !self.had_parallel {
-                obj.remove("parallel_tool_calls");
-            }
-            if let Some(value) = &self.limit {
-                obj.insert("max_tool_calls".into(), value.clone());
+            if let Some(value) = &self.parallel {
+                obj.insert("parallel_tool_calls".into(), value.clone());
             } else {
-                obj.remove("max_tool_calls");
+                obj.remove("parallel_tool_calls");
             }
         }
     }
@@ -217,9 +213,7 @@ pub(super) async fn auto_inject(
     if body
         .get("tool_choice")
         .is_some_and(|v| v.as_str() != Some("auto"))
-        || body
-            .get("max_tool_calls")
-            .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+        || body.get("max_tool_calls").is_some()
         || body.get("tools").is_some_and(|v| !v.is_array())
     {
         return Err("tool_choice_restricted");
@@ -263,12 +257,9 @@ pub(super) async fn auto_inject(
     let model = model.to_owned();
     let patch = AutoImagePatch {
         had_tools: body.get("tools").is_some(),
-        had_parallel: body.get("parallel_tool_calls").is_some(),
-        limit: body.get("max_tool_calls").cloned(),
+        parallel: body.get("parallel_tool_calls").cloned(),
     };
     let obj = body.as_object_mut().ok_or("unsupported_model")?;
-    obj.entry("parallel_tool_calls")
-        .or_insert(Value::Bool(false));
     obj.entry("tools")
         .or_insert_with(|| json!([]))
         .as_array_mut()

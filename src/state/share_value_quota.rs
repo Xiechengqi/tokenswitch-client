@@ -470,6 +470,22 @@ pub(crate) struct ValueAttemptGuard {
     enforced: bool,
 }
 impl ValueAttemptGuard {
+    pub(crate) async fn settle_image_stage(
+        mut self,
+        log: crate::domain::usage::store::UsageLog,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.enforced
+                && log.request_id == self.request_id
+                && self.attempt_id == u32::MAX.to_string(),
+            "invalid image stage"
+        );
+        let dir = self.state.config_dir.clone();
+        tokio::task::spawn_blocking(move || ledger::settle_chat_image_stage(&dir, &log)).await??;
+        self.request_id.clear();
+        self.state.value_watermark_dirty.notify_one();
+        Ok(())
+    }
     /// SQLite has committed the OpenAI task together with its Usage row.
     pub(crate) fn task_committed(mut self) {
         self.request_id.clear();
@@ -2390,6 +2406,10 @@ impl ServerStateInner {
         // Restore and rebind publish the stores while holding this gate.
         // Wait without any store guards, then re-read the current policy and
         // keep admission serialized only through the durable reservation.
+        let bridge_child = resource_plan
+            .as_ref()
+            .and_then(|p| p.codex_tools.as_ref())
+            .is_some_and(|t| t.bridge_parent.is_some());
         let _admission = self.shares_persistence.gate.lock().await;
         let config = self.config_snapshot().await;
         let providers = self.providers.read().await;
@@ -2547,6 +2567,10 @@ impl ServerStateInner {
                             && g.manager != ShareGrantManager::RouterShareMarket
                             && g.policy.value_quota.is_some()
                     });
+            anyhow::ensure!(
+                !bridge_child || (personal_usd && codex_tools_negotiated),
+                "CAPABILITY_STATE_CHANGED"
+            );
             if let Some(plan) = resource_plan.as_mut().filter(|_| personal_usd) {
                 // All new attempts sharing this allowance allocate from the same balance.
                 let mut executing_codex = false;
@@ -2862,6 +2886,7 @@ impl ServerStateInner {
             );
             // An owner-managed grant meters an unknown tier as `tier_unpriced`
             // ($0, re-priced later); a Market seat still refuses before send.
+            anyhow::ensure!(!bridge_child || enforce, "CAPABILITY_STATE_CHANGED");
             let tier = effective_tier
                 .or_else(|| {
                     (!enforce || grant.manager != ShareGrantManager::RouterShareMarket)

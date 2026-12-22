@@ -1,5 +1,18 @@
 # Protocol evidence policy
 
+## 2026-12-22 · OpenAI OAuth 的 Share 图片请求与 Codex CLI
+
+- 测试 Share 的显式对话测试收到 HTTP 400 和 `unsupported_parameter (max_tool_calls)`。Router 测试体省略了该字段，Client 的美元工具计价在最后一步补入了它。本机供应商诊断不经过这一步。
+- 只读复核 `CLIProxyAPI@fb3ba1e15` 的 `codex_openai_images.go`、`codex_executor_request.go` 和 `codex2api@c5f0b276` 的 `proxy/images.go`、`proxy/executor.go`。两者用 Responses 驱动图片时都省略 `max_tool_calls`，对 Lite 请求都避免自动添加托管生图工具。
+- 用 Codex CLI 0.177.4、自定义 Responses 供应商和本地模拟服务复现。`gpt-6.3-astra` 的 `medium` 和 `gpt-6.2-sol` 的 `max` 都使用 Lite，请求中没有独立生图函数或托管生图工具。Codex `8aedba0c` 的 `core/src/tools/spec_plan.rs` 还检查独立生图函数的认证方式。自定义 API Key 不能证明客户端有此函数。历史 Share 请求摘要不含完整工具清单，不能据此推断每次请求的具体跳过原因。
+- 本地用签名 Share 和模拟上游检查实际出站参数、回执去重、超出单张规格的结算与隔离。关闭并行不保证上游只执行一次。未向真实订阅发起图片请求，真实结果保持 `live_pending`。
+- 本地还复现了两个独立边界。只授权生成时，纯类型的 `tool_choice` 被误读为自动选择生成或编辑，返回 403。已完成事件内层没有 `object` 时，非流式聚合丢失了终态，图片计数已为 2，结算仍处于待确认。测试环境的该用户同时拥有两项授权，实际 400 来自参数拒绝。
+
+## 2026-12-22 · 对话兼容生图的离线验证
+
+- 用官方 Codex CLI 0.177.4 的隔离配置、自定义 API 密钥、本机签名 Share 和模拟订阅服务，覆盖 `gpt-6.2-sol` 的 `max` 和 `gpt-6.3-astra` 的 `medium`。模拟模型选择服务端提供的普通函数，CLI 收到最终提示，没有执行私有函数。另在三种沙箱设置下捕获默认请求，均为 Responses Lite。
+- 测试检查原对话的模型与推理强度、原有函数声明、私有调用隐藏、图片完整解码、单次生图、分阶段计费、低余额截断及本人下载。模拟服务给出的调用决定无法证明真实订阅模型的选工具行为或上游接受性。保持 `live_pending`，未部署或调用真实付费端点。
+
 ## 2026-12-22 当前绑定的模型目录
 
 Buddy 复核以 `cli2api@7c19a0827156` 的 CLI 名单与启用过滤、`workbuddy2api-hub@0607710ed269` 的远端目录读取为协议线索。服务器独立实现精确主通道校验，拒绝空通道放宽、对照增权和未经验证的 CB-N4 路径。Kimi Code 以设备身份和绑定账号返回的 `/coding/v1/models` 为准。Claude OAuth 编辑器、已保存发现及精确 Share 默认读取同一分页目录。各自的参考项不证明真实调用或计费。

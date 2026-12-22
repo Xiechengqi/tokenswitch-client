@@ -17,6 +17,8 @@ pub(crate) const CODEX_IMAGE_EVIDENCE_TTL_MS: i64 = 30 * 60 * 1000;
 pub(crate) enum CodexImageOperation {
     HostedHttp,
     HostedWebSocket,
+    ChatBridgeHttp,
+    ChatBridgeWebSocket,
     ResponsesGeneration,
     ResponsesEdit,
     DirectGeneration,

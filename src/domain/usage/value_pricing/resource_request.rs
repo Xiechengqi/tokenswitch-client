@@ -436,6 +436,17 @@ impl ResourceUsageObserver {
         }
     }
     pub fn observe(&mut self, value: &Value) {
+        self.observe_with_responses_terminal(value, None);
+    }
+
+    /// The SSE aggregator unwraps response.completed, and the inner document
+    /// need not repeat the event type or object tag. Only pass the terminal
+    /// from an accepted Responses aggregate, never HTTP status or EOF.
+    pub(crate) fn observe_with_responses_terminal(
+        &mut self,
+        value: &Value,
+        terminal: Option<&str>,
+    ) {
         let root = value
             .get("response")
             .or_else(|| value.get("message"))
@@ -448,11 +459,20 @@ impl ResourceUsageObserver {
                 .get_or_insert_with(Default::default)
                 .image_called = true;
         }
-        let completed = matches!(
-            value["type"].as_str(),
-            Some("response.completed" | "response.done")
-        ) && root.get("status").is_none_or(|s| s == "completed")
-            || root["object"] == "response" && root["status"] == "completed";
+        let completed = match terminal {
+            Some("completed") => {
+                root.get("object").is_none_or(|v| v == "response")
+                    && root.get("status").is_none_or(|s| s == "completed")
+            }
+            Some(_) => false,
+            None => {
+                matches!(
+                    value["type"].as_str(),
+                    Some("response.completed" | "response.done")
+                ) && root.get("status").is_none_or(|s| s == "completed")
+                    || root["object"] == "response" && root["status"] == "completed"
+            }
+        };
         if completed || root.get("usage").is_some() && root.get("output").is_some() {
             let receipt = self.codex_receipt.get_or_insert_with(Default::default);
             receipt.inventory_complete |= completed
@@ -593,6 +613,7 @@ impl ResourceUsageObserver {
             if entry["type"] == "image_generation_call" {
                 let receipt = self.codex_receipt.get_or_insert_with(Default::default);
                 receipt.image_called = true;
+                receipt.image_failed |= entry["status"] == "failed";
                 if entry.get("status").is_none_or(|s| s == "completed")
                     && entry["result"].as_str().is_some_and(|s| !s.is_empty())
                 {
@@ -824,6 +845,33 @@ impl ResourceUsageObserver {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn codex_image_aggregation_requires_a_complete_terminal_and_valid_inventory() {
+        let complete = |v: &Value, terminal| {
+            let mut observer = ResourceUsageObserver::default();
+            observer.observe_with_responses_terminal(v, terminal);
+            observer
+                .usage()
+                .and_then(|u| u.codex_receipt)
+                .is_some_and(|r| r.inventory_complete)
+        };
+        let mut doc =
+            json!({"status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":5}});
+        assert!(!complete(&doc, None));
+        assert!(complete(&doc, Some("completed")));
+        doc["object"] = json!("response");
+        assert!(complete(&doc, None));
+        assert!(!complete(&doc, Some("incomplete")));
+        doc["status"] = json!("incomplete");
+        assert!(!complete(&doc, Some("completed")));
+        doc["status"] = json!("completed");
+        doc["output"] = json!([{"type":"image_generation_call","status":"completed"}]);
+        assert!(!complete(&doc, Some("completed")));
+        doc.as_object_mut().unwrap().remove("output");
+        assert!(!complete(&doc, Some("completed")));
+    }
+
     #[test]
     fn typed_tool_media_are_authorized_but_business_data_is_opaque() {
         for ty in ["function_call_output", "custom_tool_call_output"] {

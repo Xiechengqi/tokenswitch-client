@@ -1668,6 +1668,15 @@ pub(super) async fn validate_router_share_surface(
     headers: &HeaderMap,
     app: AppKind,
 ) -> Result<(String, ShareInFlightGuard), proxy::ProxyError> {
+    validate_router_asset_surface(state, headers, app, false).await
+}
+
+async fn validate_router_asset_surface(
+    state: &ServerState,
+    headers: &HeaderMap,
+    app: AppKind,
+    chat_image: bool,
+) -> Result<(String, ShareInFlightGuard), proxy::ProxyError> {
     let share_id = headers
         .get("x-tokenswitch-share-id")
         .and_then(|value| value.to_str().ok())
@@ -1681,8 +1690,16 @@ pub(super) async fn validate_router_share_surface(
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let (_, guard) =
-        proxy::validate_and_acquire_share_invocation(state, share_id, app, user_email).await?;
+    // Reading a previously billed artifact is not a new generation. Retain
+    // the current grant, binding and concurrency checks for USD users.
+    let (_, guard) = if chat_image {
+        proxy::validate_and_acquire_share_invocation_value_operation(
+            state, share_id, app, user_email,
+        )
+        .await?
+    } else {
+        proxy::validate_and_acquire_share_invocation(state, share_id, app, user_email).await?
+    };
     let provider_id = state
         .shares
         .read()
@@ -7460,12 +7477,23 @@ async fn ephemeral_image_file(
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
     let (_provider_id, _share_guard) =
-        validate_router_share_surface(&state, &headers, AppKind::Codex)
+        validate_router_asset_surface(&state, &headers, AppKind::Codex, token.starts_with("chat-"))
             .await
             .map_err(|error| {
                 InferenceApiError::proxy(InferenceSurface::OpenAi, request_id.clone(), error)
             })?;
-    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let chat = token
+        .strip_prefix("chat-")
+        .filter(|_| crate::image_store::chat_storage_enabled())
+        .and_then(|request| {
+            crate::image_store::chat_scope(
+                headers.get("x-tokenswitch-share-id")?.to_str().ok()?,
+                headers.get("x-tokenswitch-user-email")?.to_str().ok()?,
+                request,
+            )
+        });
+    if chat.is_none() && (token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     let mode = if method == Method::HEAD {
@@ -7473,7 +7501,11 @@ async fn ephemeral_image_file(
     } else {
         crate::image_store::ImageCapabilityRead::Body
     };
-    let image = match state.image_capability(token, mode).await {
+    let result = match chat {
+        Some(scope) => state.chat_image(scope, mode).await,
+        None => state.image_capability(token, mode).await,
+    };
+    let image = match result {
         Ok(Some(image)) => image,
         Ok(None) => return Ok(StatusCode::NOT_FOUND.into_response()),
         Err(error) if error.is::<crate::image_store::ImageCapabilityCapacityError>() => {

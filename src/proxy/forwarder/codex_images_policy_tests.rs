@@ -42,6 +42,17 @@ async fn codex_images_policy_upstream_rejecting_token(
                         .and_then(|value| value.to_str().ok())
                         == Some(token)
                 });
+                let payload = if payload == "bridge_fixture" && !shared.lock().unwrap().is_empty() {
+                    codex_images_policy_response()
+                } else if payload == "bridge_fixture" {
+                    let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    chat_bridge_fixture().replace("gpt-6.2-sol", &model)
+                } else {
+                    payload
+                };
                 shared.lock().unwrap().push(CodexImagesPolicyCapture {
                     path: uri.path().to_string(),
                     headers,
@@ -557,6 +568,9 @@ async fn codex_hosted_image_share(
                 "usdEquivalentQuotaV1",
                 "resourceValueQuotaV2",
                 "codexHostedToolsV1",
+                "codexImagesV1",
+                "codexChatBridgeV1",
+                "codexImageHistoryV1",
                 "shareGrantCapabilitiesV1",
             ],
         )
@@ -601,7 +615,7 @@ async fn codex_hosted_image_share(
         "id":"hosted-image-share", "app":"codex", "ownerEmail":"image-owner@example.test",
         "providerId":execution.stored.provider.id, "providerType":"codex_oauth",
         "enabled":true, "status":"active", "autoStart":true, "freeAccess":false,
-        "tunnelSubdomain":"hosted-image", "previousResponseCacheEnabled":false,
+        "tunnelSubdomain":"hosted-image", "previousResponseCacheEnabled":auto_inject,
         "bindings":[{"app":"codex","providerId":execution.stored.provider.id,"providerType":"codex_oauth"}]
     })).unwrap();
     state
@@ -982,6 +996,10 @@ fn install_codex_hosted_image_tariff(
             resources.insert(key, price.into());
         }
     }
+    snapshot.models.insert(
+        "gpt-6.3-astra".into(),
+        snapshot.models["gpt-6.2-sol"].clone(),
+    );
     let revision = snapshot.revision().unwrap();
     ledger::install_snapshot(&state.config_dir, &scope, &revision, &snapshot, 1).unwrap();
     ledger::activate_snapshot(&state.config_dir, &scope, &revision).unwrap();
@@ -1004,6 +1022,10 @@ async fn codex_hosted_image_auto_injection_uses_fresh_evidence_and_share_tariff(
     let mut explicit = request.clone();
     explicit["tools"] =
         json!([{"type":"image_generation","action":"generate","output_format":"png"}]);
+    // The Router Share probe already omits max_tool_calls. Exercise the final
+    // paid request, not just the direct provider diagnostic.
+    explicit["tool_choice"] = json!({"type":"image_generation"});
+    explicit["parallel_tool_calls"] = json!(false);
     for body in [explicit, request] {
         let response =
             codex_hosted_image_request(&state, "/v1/chat/completions", body, false).await;
@@ -1044,11 +1066,109 @@ async fn codex_hosted_image_auto_injection_uses_fresh_evidence_and_share_tariff(
     let captures = upstream.captures.lock().unwrap();
     assert_eq!(captures.len(), 3);
     assert_eq!(captures[2].body["tools"], captures[1].body["tools"]);
-    assert_eq!(captures[2].body["max_tool_calls"], 1);
+    assert_eq!(captures[0].body["tool_choice"]["type"], "image_generation");
+    for capture in captures.iter() {
+        assert!(capture.body.get("max_tool_calls").is_none());
+        assert_eq!(capture.body["parallel_tool_calls"], false);
+    }
     assert_eq!(
         captures[1].body["tools"],
         json!([{"type":"image_generation","action":"generate","output_format":"png","model":"gpt-image-2","size":"1024x1024","quality":"medium"}])
     );
+    upstream.task.abort();
+}
+
+#[tokio::test]
+async fn codex_image_share_generation_does_not_require_or_grant_edit() {
+    let upstream =
+        codex_images_policy_upstream(StatusCode::OK, codex_images_policy_response()).await;
+    let state = codex_hosted_image_share(
+        "hosted-generate-only",
+        upstream.endpoint.clone(),
+        HostedImageAccess::AutoInject,
+    )
+    .await;
+    let mut explicit = json!({"model":"gpt-6.2-sol","input":"test","stream":false,
+        "tools":[{"type":"image_generation","action":"generate"}],
+        "tool_choice":{"type":"image_generation"},"max_tool_calls":1});
+    let capped = codex_hosted_image_request(&state, "/v1/responses", explicit.clone(), false).await;
+    assert_eq!(capped.status(), StatusCode::BAD_REQUEST);
+    explicit.as_object_mut().unwrap().remove("max_tool_calls");
+    explicit["tools"][0]["action"] = json!("edit");
+    let denied = codex_hosted_image_request(&state, "/v1/responses", explicit, false).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(upstream.captures.lock().unwrap().is_empty());
+    let body = json!({"model":"gpt-image-2","prompt":"test","n":1,"quality":"medium",
+        "size":"1024x1024","output_format":"png","response_format":"b64_json","stream":false});
+    let response = codex_hosted_image_request(&state, "/v1/images/generations", body, false).await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["data"][0]["b64_json"],
+        CODEX_IMAGES_POLICY_PNG
+    );
+    let captures = upstream.captures.lock().unwrap();
+    assert_eq!(captures.len(), 1);
+    assert!(captures[0].body.get("max_tool_calls").is_none());
+    assert_eq!(captures[0].body["parallel_tool_calls"], false);
+    upstream.task.abort();
+}
+
+#[tokio::test]
+async fn codex_hosted_image_multiple_outputs_are_charged_and_quarantined() {
+    let images: Vec<_> = ["img_one", "img_two"]
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id, "type":"image_generation_call", "status":"completed",
+                "result":CODEX_IMAGES_POLICY_PNG, "output_format":"png"
+            })
+        })
+        .collect();
+    let payload = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.done","output_index":0,"item":images[0]}),
+        json!({"type":"response.completed","response":{"id":"resp_multi","status":"completed",
+            "model":"gpt-6.2-sol", "output":images, "usage":{"input_tokens":3,"output_tokens":5}}})
+    );
+    let upstream = codex_images_policy_upstream(StatusCode::OK, payload).await;
+    let state = codex_hosted_image_share(
+        "hosted-serial-overrun",
+        upstream.endpoint.clone(),
+        HostedImageAccess::AutoInject,
+    )
+    .await;
+    let body = json!({"model":"gpt-6.2-sol","input":"test","stream":false,
+        "tools":[{"type":"image_generation","action":"generate"}]});
+    let response = codex_hosted_image_request(&state, "/v1/responses", body.clone(), false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let report = state
+        .value_quota_breakdown("hosted-image-share", "image-owner@example.test")
+        .await
+        .unwrap();
+    // Two distinct images and eight text tokens. The repeated item is counted once.
+    assert_eq!(
+        report["rows"][0]["confirmedPicos"], "360008000000",
+        "{report}"
+    );
+    let log = state.usage.read().await.logs.last().unwrap().clone();
+    let summary = log.resolved_image_summary().unwrap();
+    assert_eq!(summary.output_count, Some(2));
+    assert!(summary.spec_mismatch);
+    let refused = codex_hosted_image_request(&state, "/v1/responses", body, false).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(upstream.captures.lock().unwrap().len(), 1);
     upstream.task.abort();
 }
 
@@ -1132,7 +1252,8 @@ async fn hosted_image_edit_completes_with_three_cents_and_projects_the_owner_dif
     assert_ne!(refused.status(), StatusCode::OK);
     let calls = upstream.captures.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].body["max_tool_calls"], 1);
+    assert!(calls[0].body.get("max_tool_calls").is_none());
+    assert_eq!(calls[0].body["parallel_tool_calls"], false);
     assert_eq!(calls[0].body["tools"][0]["quality"], "medium");
     upstream.task.abort();
 }
@@ -1464,7 +1585,7 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
     };
     let ws = CodexImageOperation::HostedWebSocket;
     let http = CodexImageOperation::HostedHttp;
-    let base = json!({"model":"gpt-6.2-sol","input":"test","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"max_tool_calls":4});
+    let base = json!({"model":"gpt-6.2-sol","input":"test","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"parallel_tool_calls":true});
     let mut body = base.clone();
     let scope = CodexImageScope::new(
         &execution.plan,
@@ -1489,7 +1610,8 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
     let (_, patch) = auto_inject(&state, &execution, &accounts, &context, &mut body, ws)
         .await
         .unwrap();
-    assert_eq!(body["max_tool_calls"], 1);
+    assert!(body.get("max_tool_calls").is_none());
+    assert_eq!(body["parallel_tool_calls"], false);
     assert_eq!(body["tools"][0], base["tools"][0]);
     assert_eq!(body["tools"][1]["model"], "gpt-image-2");
     for frame in [
@@ -1508,7 +1630,9 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
         assert_eq!(matches!(result, TungsteniteMessage::Binary(_)), binary);
         assert_eq!(responses_websocket_http_body(&result).unwrap(), body);
     }
-    // A WS-only proof must not silently enable or charge an HTTP image call.
+    // A WS-only proof never enables native HTTP. The independent fallback
+    // may offer a private function with its own authorization and price.
+    context.request_id = Some("req_turn_http_fallback".into());
     let intent = super::super::codex_request_policy::extract_intent(&base);
     for verified in [false, true] {
         if verified {
@@ -1540,8 +1664,20 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
             verified
         );
         assert_eq!(prepared.codex_hosted_image_scope.is_some(), verified);
+        assert!(wire.get("max_tool_calls").is_none());
+        // Native hosted tools must serialize. A bridge fallback restores
+        // the caller's original choice for ordinary functions.
+        if verified {
+            assert_eq!(wire["parallel_tool_calls"], false);
+        } else {
+            assert_eq!(wire["parallel_tool_calls"], base["parallel_tool_calls"]);
+        }
+        assert_eq!(prepared.chat_bridge.is_some(), !verified);
+        if !verified {
+            assert_eq!(wire["tools"][1]["name"], "tokenswitch_generate_image");
+        }
         let summary = prepared.codex_generation_facts.unwrap().image_summary;
-        assert_eq!(summary.is_some(), verified);
+        assert!(summary.is_some());
         if let Some(summary) = summary {
             assert_eq!(
                 (summary.transport.as_str(), summary.trigger.as_str()),
@@ -1553,6 +1689,7 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
     assert_eq!(body, base);
     for (key, value) in [
         ("tool_choice", json!("none")),
+        ("max_tool_calls", json!(1)),
         ("previous_response_id", json!("resp_x")),
         ("tools", json!([{"type":"web_search"}])),
         ("tools", json!([{"type":"image_generation"}])),
@@ -1628,4 +1765,512 @@ fn codex_image_history_requires_a_receipt_and_deduplicates_outputs() {
     assert_eq!(log.resolved_image_summary().unwrap().status, "cancelled");
     log.provider_type = ProviderType::Codex;
     assert!(log.resolved_image_summary().is_none());
+}
+
+fn chat_bridge_fixture() -> String {
+    let item = json!({"type":"function_call","name":"tokenswitch_generate_image","status":"completed","id":"fc_123","call_id":"call_one","arguments":"{\"prompt\":\"a blue moon\"}"});
+    [
+        json!({"type":"response.created","response":{"id":"resp_text","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"tokenswitch_generate_image","id":"fc_123","call_id":"call_one","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_123","output_index":0,"delta":"private_fragment"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"resp_text","object":"response","status":"completed","model":"gpt-6.2-sol","output":[item],"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+    ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_lite_executes_one_paid_stage_without_exposing_private_calls() {
+    for stream in [false, true] {
+        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("bridge-lite-{stream}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        if stream {
+            state
+                .mutate_shares_immediate(|shares| {
+                    shares
+                        .shares
+                        .iter_mut()
+                        .find(|s| s.id == "hosted-image-share")
+                        .unwrap()
+                        .user_grants
+                        .get_mut("image-owner@example.test")
+                        .unwrap()
+                        .policy
+                        .value_quota
+                        .as_mut()
+                        .unwrap()
+                        .limit_usd_micros = "10000".into();
+                })
+                .await
+                .unwrap();
+        }
+        let original = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"shell","parameters":{"type":"object"}}]});
+        let body = json!({"model":"gpt-6.2-sol","reasoning":{"effort":"max"},"stream":stream,
+            "input":[original,{"type":"message","role":"user","content":"draw a blue moon"}]});
+        let response = codex_hosted_image_request(&state, "/v1/responses", body, true).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let wire = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        assert!(
+            !wire.contains("private_fragment")
+                && !wire.contains("tokenswitch_generate_image")
+                && !wire.contains("call_one"),
+            "{wire}"
+        );
+        assert!(wire.contains(CODEX_IMAGES_POLICY_PNG), "{wire}");
+        if stream {
+            assert!(wire.contains("response.output_item.done"));
+        }
+        let report = state
+            .value_quota_breakdown("hosted-image-share", "image-owner@example.test")
+            .await
+            .unwrap();
+        let log = state.usage.read().await.logs.last().unwrap().clone();
+        let summary = log.resolved_image_summary().unwrap();
+        assert_eq!(summary.status, "completed", "{summary:?} {report}");
+        assert_eq!(summary.execution_mode.as_deref(), Some("bridge"));
+        assert_eq!(summary.output_count, Some(1));
+        assert_eq!(state.previous_response_cache_stats().current_entries, 0);
+        let synced = crate::state::share_request_log_entry(&state, &log)
+            .await
+            .unwrap()
+            .image_summary
+            .unwrap();
+        assert_eq!(synced.download_available, Some(true));
+        assert_eq!(synced.chat_protocol.as_deref(), Some("lite"));
+        assert_eq!(
+            report["rows"][0]["confirmedPicos"],
+            if stream {
+                "10000000000"
+            } else {
+                "180020000000"
+            },
+            "{report}"
+        );
+        let path = format!("/v1/images/files/chat-{}", log.request_id);
+        let mut req = axum::http::Request::get(&path);
+        req.headers_mut().unwrap().extend(signed_share_request(
+            "codex-image-fixture-control",
+            "codex-image-fixture",
+            "hosted-image-share",
+            "hosted-image",
+            "image-owner@example.test",
+            "GET",
+            &path,
+            b"",
+        ));
+        let file = send_fixture_request(&state, req.body(Body::empty()).unwrap()).await;
+        let status = file.status();
+        let data = axum::body::to_bytes(file.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{data:?}");
+        assert_eq!(STANDARD.encode(data), CODEX_IMAGES_POLICY_PNG);
+        let scope = crate::image_store::chat_scope(
+            "hosted-image-share",
+            "image-owner@example.test",
+            &log.request_id,
+        )
+        .unwrap();
+        assert!(state
+            .chat_image(scope, crate::image_store::ImageCapabilityRead::Body)
+            .await
+            .unwrap()
+            .is_some());
+        for (s, u) in [
+            ("hosted-image-share", "other@example.test"),
+            ("other", "image-owner@example.test"),
+        ] {
+            let key = crate::image_store::chat_scope(s, u, &log.request_id).unwrap();
+            assert!(state
+                .chat_image(key, crate::image_store::ImageCapabilityRead::Body)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        let captures = upstream.captures.lock().unwrap();
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[0].body["reasoning"]["effort"], "max");
+        assert_eq!(
+            captures[0].body["input"][0]["tools"][0]["name"],
+            "tokenswitch_generate_image"
+        );
+        assert_eq!(captures[0].body["input"][1]["tools"], original["tools"]);
+        assert!(captures[0]
+            .headers
+            .contains_key(CODEX_RESPONSES_LITE_HEADER));
+        assert!(!captures[1]
+            .headers
+            .contains_key(CODEX_RESPONSES_LITE_HEADER));
+        assert_eq!(
+            captures[1].body["input"][0]["content"][0]["text"],
+            "a blue moon"
+        );
+        assert_eq!(captures[1].body["tools"][0]["type"], "image_generation");
+        assert!(captures[1].body["reasoning"].get("effort").is_none());
+        assert!(captures[1].body.get("max_tool_calls").is_none());
+        upstream.task.abort();
+    }
+}
+
+// Opt-in offline smoke test. The CLI is given a clean home and a fake API
+// token. Both the Share ingress and the upstream are local test fixtures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a local official Codex CLI executable in TOKENSWITCH_TEST_CODEX"]
+async fn codex_chat_bridge_stock_cli_lite() {
+    for (model, effort) in [("gpt-6.2-sol", "max"), ("gpt-6.3-astra", "medium")] {
+        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("stock-cli-{effort}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let dir = state.config_dir.join("test-cli-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                r#"
+model = "{model}"
+model_reasoning_effort = "{effort}"
+model_provider = "tokenswitch"
+check_for_update_on_startup = false
+[model_providers.tokenswitch]
+name = "Share local test"
+base_url = "http://{addr}/v1"
+wire_api = "responses"
+env_key = "TOKENSWITCH_API_KEY"
+request_max_retries = 0
+stream_max_retries = 0
+"#
+            ),
+        )
+        .unwrap();
+        let client = state.clone();
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                let client = client.clone();
+                async move {
+                    let lite = headers
+                        .get(CODEX_RESPONSES_LITE_HEADER)
+                        .is_some_and(|v| v == "true");
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    codex_hosted_image_request(&client, "/v1/responses", body, lite).await
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cli = std::env::var("TOKENSWITCH_TEST_CODEX").unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(50),
+            tokio::process::Command::new(cli)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &dir)
+                .env("CODEX_HOME", &dir)
+                .env("TOKENSWITCH_API_KEY", "local-fixture")
+                .env("HTTPS_PROXY", "http://127.0.0.1:9")
+                .env("NO_PROXY", "127.0.0.1")
+                .current_dir(&dir)
+                .kill_on_drop(true)
+                .args([
+                    "exec",
+                    "--json",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "Please generate an image of a blue moon.",
+                ])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        server.abort();
+        upstream.task.abort();
+        let captures = upstream.captures.lock().unwrap();
+        assert!(
+            output.status.success()
+                && stdout.contains("图片已生成")
+                && !stdout.contains("tokenswitch_generate_image"),
+            "model={model} calls={} {stdout} {stderr}",
+            captures.len()
+        );
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[0].body["model"], model);
+        assert_eq!(captures[0].body["reasoning"]["effort"], effort);
+        assert!(captures[0]
+            .headers
+            .contains_key(CODEX_RESPONSES_LITE_HEADER));
+        assert_eq!(
+            captures[0].body["input"][0]["tools"][0]["name"],
+            "tokenswitch_generate_image"
+        );
+        assert_eq!(captures[1].body["model"], "gpt-6.2-sol");
+        assert!(captures[1].body["reasoning"].get("effort").is_none());
+    }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_unverified_chat_and_responses_handle_text_and_failure() {
+    for (path, lite, mode) in [
+        ("/v1/chat/completions", false, "bridge_fixture"),
+        ("/v1/responses", false, "bridge_fixture"),
+        ("/v1/responses", true, "failed"),
+        ("/v1/responses", true, "text"),
+    ] {
+        let payload = match mode {
+            "text" => format!(
+                "data: {}\n\n",
+                json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"plain answer"}]}],"usage":{"input_tokens":7,"output_tokens":5}}})
+            ),
+            "failed" => chat_bridge_fixture(),
+            _ => mode.to_owned(),
+        };
+        let upstream = codex_images_policy_upstream(StatusCode::OK, payload).await;
+        let chat = path.ends_with("completions");
+        let state = codex_hosted_image_share(
+            &format!("bridge-{mode}-{chat}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let mut request = json!({"model":"gpt-6.2-sol","stream":false});
+        request[if chat { "messages" } else { "input" }] =
+            json!([{"role":"user","content":"hello"}]);
+        let resp = codex_hosted_image_request(&state, path, request, lite).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let output = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!output.contains("tokenswitch_generate_image"), "{output}");
+        let log = state.usage.read().await.logs.last().unwrap().clone();
+        if mode == "text" {
+            assert!(
+                output.contains("plain answer") && !log.has_observed_image(),
+                "{output}"
+            );
+        } else if mode == "failed" {
+            assert!(output.contains("图片生成未完成"), "{output}");
+            assert_eq!(log.resolved_image_summary().unwrap().status, "failed");
+        } else {
+            let document: Value = serde_json::from_str(&output).unwrap();
+            if chat {
+                let uri = document
+                    .pointer("/choices/0/message/images/0/image_url/url")
+                    .and_then(Value::as_str)
+                    .unwrap();
+                assert_eq!(
+                    uri,
+                    format!("data:image/png;base64,{CODEX_IMAGES_POLICY_PNG}")
+                );
+            } else {
+                assert_eq!(document["output"][0]["result"], CODEX_IMAGES_POLICY_PNG);
+            }
+            assert_eq!(log.resolved_image_summary().unwrap().status, "completed");
+        }
+        assert_eq!(
+            upstream.captures.lock().unwrap().len(),
+            if mode == "text" { 1 } else { 2 }
+        );
+        upstream.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_preserves_caller_tool_continuations() {
+    for stream in [false, true] {
+        let item = json!({"type":"function_call","id":"fc_shell","call_id":"call_shell",
+            "status":"completed","name":"shell","arguments":"{}"});
+        let payload = [
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp_shell","object":"response",
+                "status":"completed","model":"gpt-6.2-sol","output":[item],
+                "usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}}),
+        ]
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let upstream = codex_images_policy_upstream(StatusCode::OK, payload).await;
+        let state = codex_hosted_image_share(
+            &format!("bridge-shell-{stream}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        for body in [
+            json!({"input":[{"role":"user","content":"list files"}]}),
+            json!({"previous_response_id":"resp_shell","input":[
+                {"type":"function_call_output","call_id":"call_shell","output":"README.md"}
+            ]}),
+        ] {
+            let mut request = body;
+            request["model"] = json!("gpt-6.2-sol");
+            request["stream"] = json!(stream);
+            request["parallel_tool_calls"] = json!(true);
+            request["tools"] =
+                json!([{"type":"function","name":"shell","parameters":{"type":"object"}}]);
+            let response =
+                codex_hosted_image_request(&state, "/v1/responses", request, false).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let wire = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, StatusCode::OK, "{wire}");
+            assert!(
+                wire.contains("call_shell") && !wire.contains("tokenswitch_generate_image"),
+                "{wire}"
+            );
+            assert_eq!(state.previous_response_cache_stats().current_entries, 1);
+        }
+        let captures = upstream.captures.lock().unwrap();
+        assert_eq!(captures.len(), 2);
+        assert_eq!(captures[0].body["parallel_tool_calls"], true);
+        assert_eq!(
+            captures[0].body["tools"][1]["name"],
+            "tokenswitch_generate_image"
+        );
+        let next = &captures[1].body;
+        assert_eq!(next["input"][0]["name"], "shell");
+        assert_eq!(next["input"][1]["type"], "function_call_output");
+        assert!(!next.to_string().contains("tokenswitch_generate_image"));
+        upstream.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let send = tx.clone();
+    let route = axum::routing::get(move |ws: WebSocketUpgrade| {
+        let sender = send.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                if let Some(Ok(message)) = socket.next().await {
+                    let v: Value = serde_json::from_slice(&message.into_data()).unwrap();
+                    sender.send(v).unwrap();
+                    for line in chat_bridge_fixture()
+                        .lines()
+                        .filter_map(|s| s.strip_prefix("data: "))
+                    {
+                        if socket.send(AxumWsMessage::Text(line.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = socket.next().await;
+                }
+            })
+        }
+    })
+    .post(move |body: Bytes| {
+        let sender = tx.clone();
+        async move {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            sender.send(v).unwrap();
+            (
+                [(CONTENT_TYPE, "text/event-stream")],
+                codex_images_policy_response(),
+            )
+        }
+    });
+    let app = axum::Router::new().route("/v1/responses", route);
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state =
+        codex_hosted_image_share("bridge-ws", endpoint, HostedImageAccess::AutoInject).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let app = crate::api::app_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().extend(signed_share_request(
+        "codex-image-fixture-control",
+        "codex-image-fixture",
+        "hosted-image-share",
+        "hosted-image",
+        "image-owner@example.test",
+        "GET",
+        "/v1/responses",
+        b"",
+    ));
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let body = json!({"type":"response.create","model":"gpt-6.2-sol","input":[{"role":"user","content":"moon"}],"reasoning":{"effort":"max"},"client_metadata":{(CODEX_RESPONSES_LITE_WS_METADATA):"true"}});
+    ws.send(TungsteniteMessage::Text(body.to_string()))
+        .await
+        .unwrap();
+    let mut images = 0;
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let TungsteniteMessage::Text(s) = msg else {
+            continue;
+        };
+        assert!(
+            !s.contains("tokenswitch_generate_image") && !s.contains("private_fragment"),
+            "{s}"
+        );
+        let event: Value = serde_json::from_str(&s).unwrap();
+        assert!(
+            event["type"] != "error" && event["type"] != "response.failed",
+            "{s}"
+        );
+        if event["type"] == "response.output_item.done"
+            && event["item"]["type"] == "image_generation_call"
+        {
+            images += 1;
+            assert_eq!(event["item"]["result"], CODEX_IMAGES_POLICY_PNG);
+        }
+        if event["type"] == "response.completed" {
+            assert_eq!(images, 1, "{s}");
+            break;
+        }
+    }
+    ws.close(None).await.unwrap();
+    let wire = rx.try_recv().unwrap();
+    assert_eq!(
+        wire["input"][0]["tools"][0]["name"],
+        "tokenswitch_generate_image"
+    );
+    assert_eq!(
+        wire["client_metadata"][CODEX_RESPONSES_LITE_WS_METADATA],
+        "true"
+    );
+    assert_eq!(
+        rx.try_recv().unwrap()["tools"][0]["type"],
+        "image_generation"
+    );
+    assert!(rx.try_recv().is_err());
+    let report = state
+        .value_quota_breakdown("hosted-image-share", "image-owner@example.test")
+        .await
+        .unwrap();
+    let log = state.usage.read().await.logs.last().unwrap().clone();
+    let summary = log.resolved_image_summary().unwrap();
+    assert_eq!(summary.transport, "ws");
+    assert_eq!(summary.status, "completed");
+    assert_eq!(
+        report["rows"][0]["confirmedPicos"], "180020000000",
+        "{report}"
+    );
+    upstream.abort();
+    server.abort();
 }

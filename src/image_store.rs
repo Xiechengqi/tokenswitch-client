@@ -74,6 +74,8 @@ struct ImageCapabilityMetadata {
     sha256: String,
     created_at_ms: i64,
     expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_scope: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +122,26 @@ impl ImageCapabilityStore {
         mime_type: String,
         now_ms: i64,
     ) -> anyhow::Result<ImageCapabilityHandle> {
+        self.insert_scoped(data, mime_type, now_ms, None)
+    }
+
+    pub(crate) fn store_chat(
+        &self,
+        data: Bytes,
+        mime: String,
+        scope: String,
+    ) -> anyhow::Result<()> {
+        self.insert_scoped(data, mime, now_ms(), Some(scope))
+            .map(|_| ())
+    }
+
+    fn insert_scoped(
+        &self,
+        data: Bytes,
+        mime_type: String,
+        now_ms: i64,
+        chat_scope: Option<String>,
+    ) -> anyhow::Result<ImageCapabilityHandle> {
         anyhow::ensure!(
             u64::try_from(data.len()).unwrap_or(u64::MAX) <= IMAGE_CAPABILITY_MAX_TOTAL_BYTES,
             "generated image exceeds the capability store capacity"
@@ -162,6 +184,7 @@ impl ImageCapabilityStore {
             sha256: hex::encode(Sha256::digest(&data)),
             created_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(IMAGE_CAPABILITY_TTL_MS),
+            chat_scope,
         };
         let data_path = self.data_path(&token);
         crate::infra::storage::write_bytes_atomic(&data_path, &data)
@@ -200,13 +223,49 @@ impl ImageCapabilityStore {
         now_ms: i64,
         mode: ImageCapabilityRead,
     ) -> anyhow::Result<Option<ImageCapability>> {
+        self.read_scoped(token, now_ms, mode, false)
+    }
+
+    pub(crate) fn get_chat(
+        &self,
+        scope: &str,
+        mode: ImageCapabilityRead,
+    ) -> anyhow::Result<Option<ImageCapability>> {
+        self.read_scoped(scope, now_ms(), mode, true)
+    }
+    fn read_scoped(
+        &self,
+        token: &str,
+        now_ms: i64,
+        mode: ImageCapabilityRead,
+        chat: bool,
+    ) -> anyhow::Result<Option<ImageCapability>> {
         if !valid_token(token) {
             crate::metrics::record_image_capability_event("miss");
             return Ok(None);
         }
         let mut lock = self.lock()?;
         let mut snapshot = self.cleanup_locked(now_ms)?;
-        let Some(metadata) = snapshot.entries.get(token).cloned() else {
+        // The public bearer-style file identifier must never resolve a chat file.
+        let token = if chat {
+            let Some((id, _)) = snapshot
+                .entries
+                .iter()
+                .find(|(_, v)| v.chat_scope.as_deref() == Some(token))
+            else {
+                return Ok(None);
+            };
+            id.clone()
+        } else {
+            token.to_owned()
+        };
+        let token = token.as_str();
+        let Some(metadata) = snapshot
+            .entries
+            .get(token)
+            .filter(|m| m.chat_scope.is_some() == chat)
+            .cloned()
+        else {
             if !snapshot.expired.contains(token) && !snapshot.corrupt.contains(token) {
                 crate::metrics::record_image_capability_event("miss");
             }
@@ -451,6 +510,27 @@ impl Drop for ImageStoreLock {
             let _ = FileExt::unlock(&file);
         }
     }
+}
+
+/// Look up only the authenticated caller's artifact. The request ID itself
+/// is not a credential and is safe to include in the text transcript.
+pub(crate) fn chat_scope(share: &str, user: &str, request: &str) -> Option<String> {
+    if share.is_empty()
+        || user.is_empty()
+        || request.len() > 128
+        || request.is_empty()
+        || !request
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(
+        serde_json::to_vec(&(share, user.to_ascii_lowercase(), request)).ok()?,
+    )))
+}
+pub(crate) fn chat_storage_enabled() -> bool {
+    std::env::var("TOKENSWITCH_CODEX_CHAT_IMAGE_STORAGE").as_deref() != Ok("0")
 }
 
 fn valid_metadata(metadata: &ImageCapabilityMetadata) -> bool {

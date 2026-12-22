@@ -620,6 +620,7 @@ pub(super) async fn http_fallback(
         grok_effective_effort: None,
         codex_hosted_image_scope: None,
         codex_generation_facts: Some(facts),
+        chat_bridge: None,
     })
 }
 
