@@ -8,10 +8,9 @@
 
 Router 负责统一请求审核、身份绑定和复核。Server 不保存新的内容样本，也不根据响应内容封禁用户。回归测试见 src/proxy/policy.rs、src/proxy/anthropic_semantics.rs、src/proxy/forwarder.rs 和 src/api/error.rs。测试使用模拟协议，未向真实服务提交敏感提示词。
 
-本地双进程验收使用真实 SSH 反向隧道、临时用户和回环上游。先构建两个 debug 二进制，在 Server 仓库中运行以下命令。构建目录自定义时用 `--router-bin` 和 `--client-bin` 指定路径。
+本地双进程验收使用真实 SSH 反向隧道、临时用户和回环上游。先构建两个 debug 二进制，再从 Server 仓库根目录运行以下命令。脚本默认在同级目录 `../tokenswitch-router` 查找 Router。若仓库位于其他位置，将 `TOKENSWITCH_ROUTER_ROOT` 设为 Router 仓库的绝对路径。构建目录自定义时用 `--router-bin` 和 `--client-bin` 指定路径。
 
 ```bash
-export TOKENSWITCH_ROUTER_ROOT=/data/projects/cc-switch-router
 python3 -B scripts/smoke/share-market-golden-path.py --moderation-feedback
 ```
 
