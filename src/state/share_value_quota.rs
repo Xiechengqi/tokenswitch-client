@@ -2290,6 +2290,50 @@ impl ServerStateInner {
         self.admit_share_value_request(context, model, tier, estimate, verified, None)
             .await
     }
+    /// A client continuation will be a new, normally metered text request.
+    /// Check settled spend after the image stage. The current text attempt
+    /// still owns its slot and reservation until its final SSE is delivered.
+    pub(crate) async fn can_continue_chat_image(&self, context: &UsageLogContext) -> bool {
+        let (Some(id), Some(email)) = (&context.share_id, &context.user_email) else {
+            return false;
+        };
+        let config = self.config_snapshot().await;
+        let (scope, period, limit) = {
+            let shares = self.shares.read().await;
+            let Some(grant) = shares
+                .get(id)
+                .and_then(|share| share.user_grants.get(&email.to_ascii_lowercase()))
+                .filter(|g| g.active)
+            else {
+                return false;
+            };
+            let (Ok(scope), Ok(period), Some(limit)) = (
+                grant_scope(&config, id, email, grant),
+                window(grant, now_ms_i64()),
+                grant
+                    .policy
+                    .value_quota
+                    .as_ref()
+                    .and_then(|q| q.limit_picos().ok()),
+            ) else {
+                return false;
+            };
+            (scope, period, limit)
+        };
+        let dir = self.config_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            ledger::status(&dir, &scope, &period).is_ok_and(|status| {
+                status.metering_status != "blocked"
+                    && status
+                        .used_picos
+                        .parse::<i128>()
+                        .is_ok_and(|spent| spent < limit)
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Optional hosted images use the same current grant and capability checks
     /// as admission. This preview cannot reserve or spend quota.
     pub(crate) async fn check_codex_chat_image_price(

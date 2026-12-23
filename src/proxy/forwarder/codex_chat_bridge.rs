@@ -17,6 +17,7 @@ pub(super) struct Bridge {
     scope: CodexImageScope,
     driver: String,
     call: Call,
+    pub(super) save: Option<codex_image_save::Candidate>,
 }
 
 #[derive(Default)]
@@ -290,6 +291,7 @@ pub(super) async fn offer(
             driver,
             scope,
             call: Call::default(),
+            save: None,
         },
         s,
     ))
@@ -303,7 +305,7 @@ impl Bridge {
         context: &UsageLogContext,
         prompt: &str,
         memory: Option<&RequestMemoryBudget>,
-        delivery: &tokio::sync::oneshot::Sender<Option<(Value, bool)>>,
+        delivery: &tokio::sync::oneshot::Sender<Option<(Value, bool, codex_image_save::Original)>>,
     ) -> Result<Value, ProxyError> {
         if !enabled() {
             return Err(ProxyError::conflict("Image bridge disabled"));
@@ -617,7 +619,7 @@ async fn validate_and_store(
     state: &ServerState,
     context: &UsageLogContext,
     item: &Value,
-) -> Result<bool, ProxyError> {
+) -> Result<(bool, codex_image_save::Original), ProxyError> {
     let raw = hosted::completed_result(item).ok_or_else(|| ProxyError::bad_gateway("No image"))?;
     let mime = hosted::image_mime(raw, item["output_format"].as_str())?;
     let bytes = STANDARD.decode(raw).map_err(ProxyError::bad_gateway)?;
@@ -636,14 +638,16 @@ async fn validate_and_store(
     .await
     .map_err(ProxyError::bad_gateway)?
     .ok_or_else(|| ProxyError::bad_gateway("Invalid image"))?;
+    let original = codex_image_save::Original::new(&bytes, mime);
     let Some(scope) = file_scope(context).filter(|_| crate::image_store::chat_storage_enabled())
     else {
-        return Ok(false);
+        return Ok((false, original));
     };
-    Ok(state
+    let saved = state
         .save_chat_image(scope, bytes, mime.to_owned())
         .await
-        .is_ok())
+        .is_ok();
+    Ok((saved, original))
 }
 
 impl Bridge {
@@ -672,6 +676,7 @@ impl Bridge {
                     driver: self.driver.clone(),
                     scope: self.scope.clone(),
                     call: Call::default(),
+                    save: None,
                 };
                 let (delivery, result) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {
@@ -688,7 +693,7 @@ impl Bridge {
                     let validated = match generated {
                         Ok(item) => validate_and_store(&state, &context, &item)
                             .await
-                            .map(|saved| (item, saved)),
+                            .map(|(saved, original)| (item, saved, original)),
                         Err(error) => Err(error),
                     };
                     let image = match validated {
@@ -709,19 +714,43 @@ impl Bridge {
             }
         };
         let id = context.request_id.as_deref().unwrap_or("");
-        let (item,text)=match image{
-            Some((item,true))=>(item, format!("图片已生成。可在 Router 的 Share → 图片中下载原图（最长保留 1 小时）。请求编号 {id}")),
-            Some((item,false))=>(item, "图片已生成并随本次响应返回。未保存下载副本。".to_owned()),
-            None=>(json!({"id":format!("ig_{}",uuid::Uuid::new_v4().simple()),"type":"image_generation_call","status":"failed","result":""}),
-                "图片生成未完成，可能已消耗额度。请核对 Share 请求记录，避免重复生成。".to_owned())
+        let (item, text, follow) = match image {
+            Some((item, saved, original)) => {
+                let progress = match self.save.take() {
+                    Some(candidate) => {
+                        candidate
+                            .register(state, context, &item, original, saved)
+                            .await
+                    }
+                    None => None,
+                };
+                let follow = progress.is_some();
+                let text = progress.unwrap_or_else(|| if saved {
+                    format!("图片已生成。可在 Router 的 Share → 图片中下载原图（最长保留 1 小时）。请求编号 {id}")
+                } else {
+                    "图片已生成并随本次响应返回。未保存下载副本。".to_owned()
+                });
+                (item, text, follow)
+            }
+            None => (
+                json!({"id":format!("ig_{}",uuid::Uuid::new_v4().simple()),"type":"image_generation_call","status":"failed","result":""}),
+                "图片生成未完成，可能已消耗额度。请核对 Share 请求记录，避免重复生成。".to_owned(),
+                false,
+            ),
         };
-        complete_event(event, self.call.index, item, &text)
+        complete_event(event, self.call.index, item, &text, follow)
     }
 }
 
 // Emit the standard Responses lifecycle. The driver usage belongs solely to
 // its own ledger attempt. Keep the original text usage and response identity.
-fn complete_event(mut terminal: Value, index: Option<u64>, item: Value, text: &str) -> Vec<Value> {
+fn complete_event(
+    mut terminal: Value,
+    index: Option<u64>,
+    item: Value,
+    text: &str,
+    follow: bool,
+) -> Vec<Value> {
     let mut output = terminal["response"]
         .get_mut("output")
         .map(Value::take)
@@ -738,12 +767,22 @@ fn complete_event(mut terminal: Value, index: Option<u64>, item: Value, text: &s
         .unwrap_or(output.len() as u64);
     let mid = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let part = json!({"type":"output_text","text":text,"annotations":[]});
-    let message =
+    let mut message =
         json!({"type":"message","id":mid,"role":"assistant","status":"completed","content":[part]});
+    let mut added =
+        json!({"type":"message","id":mid,"role":"assistant","status":"in_progress","content":[]});
+    if follow {
+        terminal["response"]["end_turn"] = json!(false);
+        added["phase"] = json!("commentary");
+        message["phase"] = json!("commentary");
+    } else if terminal["response"]["end_turn"] == false {
+        // The private tool has been consumed. Never loop on its upstream hint.
+        terminal["response"]["end_turn"] = json!(true);
+    }
     let mut events = vec![
         json!({"type":"response.output_item.added","output_index":n,"item":{"id":item["id"],"type":"image_generation_call","status":"in_progress","result":""}}),
         json!({"type":"response.output_item.done","output_index":n,"item":item}),
-        json!({"type":"response.output_item.added","output_index":n+1,"item":{"id":mid,"type":"message","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.output_item.added","output_index":n+1,"item":added}),
         json!({"type":"response.content_part.added","item_id":mid,"output_index":n+1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
         json!({"type":"response.output_text.delta","item_id":mid,"output_index":n+1,"content_index":0,"delta":text}),
         json!({"type":"response.output_text.done","item_id":mid,"output_index":n+1,"content_index":0,"text":text}),

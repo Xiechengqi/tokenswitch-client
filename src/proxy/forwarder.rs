@@ -97,6 +97,7 @@ use super::claude_oauth::ClaudeBodyRetryStage;
 #[cfg(test)]
 use super::claude_quota_headers::parse_anthropic_reset_header;
 use super::claude_thread_alias::{self, ClaudeThreadAliasScope, ClaudeThreadMode};
+use super::codex_image_save;
 use super::deepseek;
 use super::execution::context::{
     AttemptBudget, AttemptLimits, BindingSnapshot, BindingSnapshotError, CommitGuard, DelaySource,
@@ -924,6 +925,7 @@ struct ForwardAttemptContext {
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
+    codex_ingress_limit: Option<usize>,
     grok_session_id: Option<String>,
     grok_reasoning_recovery_attempted: bool,
     provider_binding_pinned: bool,
@@ -962,6 +964,7 @@ impl Default for ForwardAttemptContext {
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
+            codex_ingress_limit: None,
             grok_session_id: None,
             grok_reasoning_recovery_attempted: false,
             provider_binding_pinned: false,
@@ -1418,6 +1421,26 @@ fn decode_response_body_with_memory(
         decoded.body = transport_memory.retain_bytes(decoded.body);
     }
     Ok(decoded)
+}
+
+pub(crate) async fn forward_codex_responses(
+    state: ServerState,
+    headers: HeaderMap,
+    body: Bytes,
+    codex_ingress_limit: Option<usize>,
+) -> Result<Response, ProxyError> {
+    Box::pin(forward_with_attempt(
+        state,
+        ProxyRoute::CodexResponses,
+        None,
+        headers,
+        body,
+        ForwardAttemptContext {
+            codex_ingress_limit,
+            ..Default::default()
+        },
+    ))
+    .await
 }
 
 pub async fn forward(
@@ -2867,6 +2890,7 @@ async fn forward_with_attempt_inner(
             state.request_body_limits.default_bytes,
             attempt_context.request_memory(),
         )?;
+        let incoming_len = body.len();
         let claude_body_retry_stage = attempt_context.body_retry_stage;
         let mut request_context = request_context_from_headers(&headers);
         request_context.operation = inference_operation_for_route(route);
@@ -3918,6 +3942,35 @@ async fn forward_with_attempt_inner(
                                 "invalid Codex image tool request: {error}"
                             ))
                         })?;
+                    let mut save = codex_image_save::Prepared::default();
+                    if auto
+                        && route == ProxyRoute::CodexResponses
+                        && !test
+                        && !request_context.is_health_check
+                        && attempt_context.codex_body_override.is_none()
+                        && adapter_request.stream_requested
+                        && request_context.share_id.is_some()
+                    {
+                        if let Some(cli) = codex_image_save::Cli::from_headers(&headers) {
+                            let limit = attempt_context
+                                .codex_ingress_limit
+                                .unwrap_or(super::LEGACY_REQUEST_BODY_LIMIT_BYTES)
+                                .min(state.request_body_limits.default_bytes);
+                            save = codex_image_save::prepare(
+                                &state,
+                                &execution,
+                                &request_context,
+                                cli,
+                                &mut image_body,
+                                limit.saturating_sub(incoming_len),
+                            );
+                            if save.changed {
+                                adapter_request.body =
+                                    super::codex_hosted_images::encode(&image_body)?;
+                            }
+                        }
+                    }
+                    let auto = auto && !save.continuation;
                     let now = super::codex_hosted_images::now_ms();
                     codex_hosted_image_scope = super::codex_hosted_images::scope(
                         &execution,
@@ -3980,7 +4033,8 @@ async fn forward_with_attempt_inner(
                         )
                         .await
                         {
-                            Ok((bridge, summary)) => {
+                            Ok((mut bridge, summary)) => {
+                                bridge.save = save.candidate;
                                 chat_bridge = Some(bridge);
                                 adapter_request.body =
                                     super::codex_hosted_images::encode(&image_body)?;
@@ -8820,6 +8874,19 @@ pub(crate) async fn forward_admitted_responses_ws(
     };
     let strict_compatibility =
         matches!(ws_mode, ResponsesWebsocketMode::Codex) && super::codex_compat::strict(&headers)?;
+    let image_peer = (matches!(ws_mode, ResponsesWebsocketMode::Codex)
+        && ingress_route == ProxyRoute::CodexResponses
+        && !strict_compatibility
+        && codex_chat_bridge::enabled()
+        && codex_image_tool_strip_policy(&stored) != CodexImageToolStripPolicy::Always
+        && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
+        && !request_context
+            .request_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("req_image_test_"))
+        && !request_context.is_health_check)
+        .then(|| codex_image_save::Peer::from_headers(&headers))
+        .flatten();
     let client_headers = if matches!(ws_mode, ResponsesWebsocketMode::Codex) {
         codex_responses_client_headers(&headers)?
     } else if matches!(ws_mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
@@ -8856,6 +8923,7 @@ pub(crate) async fn forward_admitted_responses_ws(
         if let Err(error) = bridge_responses_websocket(
             socket,
             ResponsesWebsocketBridgeOptions {
+                image_peer,
                 strict_compatibility,
                 headers: target.headers,
                 connect_timeout: request_timeout,
@@ -14487,6 +14555,7 @@ fn responses_websocket_http_replay_allowed(
 
 #[derive(Clone)]
 struct ResponsesWebsocketBridgeOptions<'a> {
+    image_peer: Option<codex_image_save::Peer>,
     strict_compatibility: bool,
     headers: Vec<(String, String)>,
     connect_timeout: Duration,
@@ -15597,6 +15666,7 @@ async fn bridge_responses_websocket_inner(
     timing_slot: TimingSlot,
 ) -> Result<(), ProxyError> {
     let ResponsesWebsocketBridgeOptions {
+        image_peer,
         strict_compatibility,
         mut headers,
         connect_timeout,
@@ -15646,6 +15716,7 @@ async fn bridge_responses_websocket_inner(
     let mut active_response_started_at: Option<Instant> = None;
     let mut active_usage_turn: Option<ResponsesWebsocketUsageTurn> = None;
     let mut bridge_events = VecDeque::<ResponsesWebSocketReadMessage>::new();
+    let mut image_socket = codex_image_save::Socket::new(image_peer);
     let mut capability_session_operations = std::collections::BTreeSet::new();
     let mut capability_session_invalid_control = None;
     let mut session_hosted_tools = false;
@@ -15668,7 +15739,14 @@ async fn bridge_responses_websocket_inner(
         matches!(mode, ResponsesWebsocketMode::Grok).then(ResponsesRepeatTracker::default);
     let connection_id = new_audit_correlation_id("connection");
     loop {
+        if !response_in_flight {
+            image_socket.discard_unconfirmed();
+        }
+        let expiry = image_socket.deadline();
         tokio::select! {
+                    _ = async { if let Some(at)=expiry { tokio::time::sleep_until(at.into()).await; } }, if !response_in_flight && expiry.is_some() => {
+                        image_socket.clear();
+                    }
                     downstream_message = downstream.next() => {
                         let Some(message) = downstream_message else {
                             if let Some(timing) = active_attempt.request_memory().and_then(RequestMemoryBudget::timing) {
@@ -15710,6 +15788,17 @@ async fn bridge_responses_websocket_inner(
                             AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {}
                         }
                         let inbound_received_at = Instant::now();
+                        let message = if expiry.is_some() && !response_in_flight && !session_image_controls {
+                            // Even a private empty delta may only resume the exact account,
+                            // credential and workspace that produced its parent.
+                            let binding = if state.share_uses_codex_tool_billing(&request_context).await {
+                                codex_previous_response_cache_scope(
+                                    state, &execution, &request_context,
+                                    Some(authorization_from_owned_headers(&headers).unwrap_or("")),
+                                ).await
+                            } else { None };
+                            image_socket.resume(state,binding.as_ref(),&message).unwrap_or(message)
+                        } else { message };
                         let inbound_message_bytes = axum_websocket_message_payload_len(&message);
                         let mut incoming_turn_memory = if response_in_flight {
                             None
@@ -16305,6 +16394,24 @@ async fn bridge_responses_websocket_inner(
                             let mut chat_bridge = None;
                             let mut bridge_summary=None;
                             let lite=codex_responses_lite_requested_value(&effective_response_body);
+                            let mut save=codex_image_save::Prepared::default();
+                            if auto_image_eligible {
+                                if let (Some(binding),Some(original)) =
+                                    (previous_response_cache_scope.as_ref(),original_response_body.as_ref()) {
+                                    image_socket.stage_warmup(binding,original);
+                                }
+                                if let Some(cli)=original_response_body.as_ref().and_then(|b|image_socket.cli(b)){
+                                    save=codex_image_save::prepare(state,&execution,&request_context,cli,&mut effective_response_body,
+                                        state.request_body_limits.default_bytes.saturating_sub(inbound_message_bytes));
+                                    if save.changed {
+                                        message=codex_update_tool_frame(message,|wire|{
+                                            wire["input"]=effective_response_body["input"].clone();
+                                            true
+                                        })?;
+                                    }
+                                }
+                            }
+                            let auto_image_eligible=auto_image_eligible && !save.continuation;
                             if auto_image_eligible && !super::codex_hosted_images::requested(&effective_response_body) {
                                 let mut context = request_context.clone();
                                 // The per-turn quota context is initialized only after finalizing
@@ -16328,7 +16435,13 @@ async fn bridge_responses_websocket_inner(
                                         // function is not a billable declaration for this turn.
                                         let mut wire=effective_response_body.clone();
                                         match codex_chat_bridge::offer(state,&execution,&context,&mut wire,protocol,"ws",false).await {
-                                            Ok((bridge,summary))=>{
+                                            Ok((mut bridge,summary))=>{
+                                                if let (Some(candidate),Some(original),Some((memory,_)),Some(binding))=
+                                                    (save.candidate,original_response_body.as_ref(),incoming_turn_memory.as_ref(),previous_response_cache_scope.as_ref()) {
+                                                    if image_socket.stage(binding,original,&effective_response_body["input"],&candidate,memory).is_some(){
+                                                        bridge.save=Some(candidate);
+                                                    }
+                                                }
                                                 message=codex_update_tool_frame(message,|target|{
                                                     for k in ["input","tools","parallel_tool_calls"]{
                                                         if let Some(v)=wire.get(k){target[k]=v.clone();}
@@ -17387,6 +17500,7 @@ async fn bridge_responses_websocket_inner(
                                     };
                                     if events.is_empty(){continue}
                                     if events.len()>1{
+                                        image_socket.complete(&events);
                                         turn.chat_bridge=None;
                                         for event in events{
                                             let bytes=serde_json::to_vec(&event)?;
@@ -18068,6 +18182,9 @@ async fn bridge_responses_websocket_inner(
                                     || (semantic_observation.is_none()
                                         && grok_websocket_completed_success(&message));
                             if completed_success {
+                                if image_peer.is_some() && response_in_flight && active_response_body.as_ref().is_some_and(|b| b["generate"]==false) {
+                                    image_socket.completed_warmup(codex_websocket_response_id(&message));
+                                }
                                 if matches!(mode,ResponsesWebsocketMode::Grok) && response_in_flight {
                                     if let (Some(socket), Some(body)) = (entry.as_ref(),active_response_body.as_ref()){
                                         grok_parents.remember(socket.created_at,body,&message);
@@ -47215,6 +47332,7 @@ mod tests {
                         let bridge = bridge_responses_websocket(
                             socket,
                             ResponsesWebsocketBridgeOptions {
+                                image_peer: None,
                                 strict_compatibility: false,
                                 headers: target_headers,
                                 connect_timeout: Duration::from_secs(1),
@@ -49160,6 +49278,7 @@ mod tests {
                         let _ = bridge_responses_websocket(
                             socket,
                             ResponsesWebsocketBridgeOptions {
+                                image_peer: None,
                                 strict_compatibility: false,
                                 headers: upstream_headers,
                                 connect_timeout: Duration::from_secs(1),

@@ -717,8 +717,30 @@ async fn codex_hosted_image_request(
     body: Value,
     lite: bool,
 ) -> Response {
+    codex_image_request_with_headers(state, path, body, lite, &HeaderMap::new()).await
+}
+
+async fn codex_image_request_with_headers(
+    state: &ServerState,
+    path: &str,
+    body: Value,
+    lite: bool,
+    client: &HeaderMap,
+) -> Response {
     let body = serde_json::to_vec(&body).unwrap();
     let mut request = axum::http::Request::post(path);
+    for name in [
+        "user-agent",
+        "originator",
+        "x-codex-turn-metadata",
+        "session-id",
+        "thread-id",
+        "x-tokenswitch-ingress-body-limit",
+    ] {
+        if let Some(value) = client.get(name) {
+            request = request.header(name, value);
+        }
+    }
     request.headers_mut().unwrap().extend(signed_share_post(
         "codex-image-fixture-control",
         "codex-image-fixture",
@@ -2254,10 +2276,14 @@ async fn codex_chat_bridge_capability_rechecks_only_proven_legacy_image_echoes()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a local official Codex CLI executable in TOKENSWITCH_TEST_CODEX"]
 async fn codex_chat_bridge_stock_cli_lite() {
-    for (model, effort) in [("gpt-6.2-sol", "max"), ("gpt-6.3-astra", "medium")] {
+    for (model, effort, sandbox) in [
+        ("gpt-6.2-sol", "max", "workspace-write"),
+        ("gpt-6.3-astra", "medium", "workspace-write"),
+        ("gpt-6.3-astra", "medium", "read-only"),
+    ] {
         let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
         let state = codex_hosted_image_share(
-            &format!("stock-cli-{effort}"),
+            &format!("stock-cli-{effort}-{sandbox}"),
             upstream.endpoint.clone(),
             HostedImageAccess::AutoInject,
         )
@@ -2295,7 +2321,8 @@ stream_max_retries = 0
                         .get(CODEX_RESPONSES_LITE_HEADER)
                         .is_some_and(|v| v == "true");
                     let body: Value = serde_json::from_slice(&body).unwrap();
-                    codex_hosted_image_request(&client, "/v1/responses", body, lite).await
+                    codex_image_request_with_headers(&client, "/v1/responses", body, lite, &headers)
+                        .await
                 }
             }),
         );
@@ -2318,7 +2345,7 @@ stream_max_retries = 0
                     "--json",
                     "--skip-git-repo-check",
                     "--sandbox",
-                    "read-only",
+                    sandbox,
                     "Please generate an image of a blue moon.",
                 ])
                 .output(),
@@ -2339,7 +2366,17 @@ stream_max_retries = 0
             "model={model} calls={} {stdout} {stderr}",
             captures.len()
         );
-        assert_eq!(captures.len(), 2);
+        let save = sandbox == "workspace-write";
+        assert_eq!(captures.len(), if save { 3 } else { 2 }, "{stdout}");
+        if save {
+            let continuation = captures[2].body.to_string();
+            assert!(continuation.contains("CODEX_THREAD_ID"));
+            verify_cli_rollout_image(&dir, &stdout, &continuation);
+            assert!(!continuation.contains(CODEX_IMAGES_POLICY_PNG));
+            assert!(!continuation.contains("tokenswitch_generate_image"));
+            assert!(stdout.contains("plain answer"), "{stdout}");
+            assert_eq!(stdout.matches("turn.started").count(), 1);
+        }
         assert_eq!(captures[0].body["model"], model);
         assert_eq!(captures[0].body["reasoning"]["effort"], effort);
         assert!(captures[0]
@@ -2352,6 +2389,46 @@ stream_max_retries = 0
         assert_eq!(captures[1].body["model"], "gpt-6.2-sol");
         assert!(captures[1].body["reasoning"].get("effort").is_none());
     }
+}
+
+// Read only the isolated fixture's current thread, never the developer's real
+// Codex home. The mock model returns plain text, not a simulated tool call.
+fn verify_cli_rollout_image(home: &std::path::Path, stdout: &str, continuation: &str) {
+    use sha2::{Digest, Sha256};
+    let thread = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| v["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fn children(path: std::path::PathBuf) -> impl Iterator<Item = std::path::PathBuf> {
+        std::fs::read_dir(path).unwrap().map(|f| f.unwrap().path())
+    }
+    let suffix = format!("-{thread}.jsonl");
+    let file = children(home.join("sessions"))
+        .flat_map(children)
+        .flat_map(children)
+        .flat_map(children)
+        .find(|p| p.to_string_lossy().ends_with(&suffix))
+        .unwrap();
+    let rollout = std::fs::read_to_string(file).unwrap();
+    let images = rollout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|v| {
+            v["type"] == "response_item"
+                && v["payload"]["type"] == "image_generation_call"
+                && v["payload"]["status"] == "completed"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(images.len(), 1);
+    let image = &images[0]["payload"];
+    let data = STANDARD.decode(image["result"].as_str().unwrap()).unwrap();
+    assert_eq!(STANDARD.encode(&data), CODEX_IMAGES_POLICY_PNG);
+    assert!(continuation.contains(image["id"].as_str().unwrap()));
+    assert!(continuation.contains(&hex::encode(Sha256::digest(data))));
 }
 
 #[tokio::test]
@@ -2485,7 +2562,29 @@ async fn codex_chat_bridge_preserves_caller_tool_continuations() {
 
 #[tokio::test]
 async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
+    run_codex_image_socket(SocketDelivery::Standard).await;
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_socket_resumes_empty_delta() {
+    run_codex_image_socket(SocketDelivery::Resume).await;
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_socket_respects_revoked_parent_access() {
+    run_codex_image_socket(SocketDelivery::Revoked).await;
+}
+
+enum SocketDelivery {
+    Standard,
+    Resume,
+    Revoked,
+}
+
+async fn run_codex_image_socket(delivery: SocketDelivery) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let save = !matches!(delivery, SocketDelivery::Standard);
+    let revoke = matches!(delivery, SocketDelivery::Revoked);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2494,10 +2593,18 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
         let sender = send.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                if let Some(Ok(message)) = socket.next().await {
-                    let v: Value = serde_json::from_slice(&message.into_data()).unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(v)=serde_json::from_slice::<Value>(&message.into_data()) else{break};
+                    let gen=v.to_string().contains("tokenswitch_generate_image");
+                    let id=if v["generate"]==false{"resp_warm"}else{"resp_saved"};
                     sender.send(v).unwrap();
-                    for line in chat_bridge_fixture()
+                    let payload=if gen{chat_bridge_fixture()}else{
+                        [
+                            json!({"type":"response.created","response":{"id":id,"status":"in_progress","output":[]}}),
+                            json!({"type":"response.completed","response":{"id":id,"object":"response","status":"completed","model":"gpt-6.2-sol","output":[],"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+                        ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
+                    };
+                    for line in payload
                         .lines()
                         .filter_map(|s| s.strip_prefix("data: "))
                     {
@@ -2505,7 +2612,6 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
                             break;
                         }
                     }
-                    let _ = socket.next().await;
                 }
             })
         }
@@ -2523,8 +2629,16 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
     });
     let app = axum::Router::new().route("/v1/responses", route);
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let state =
-        codex_hosted_image_share("bridge-ws", endpoint, HostedImageAccess::AutoInject).await;
+    let state = codex_hosted_image_share(
+        match delivery {
+            SocketDelivery::Standard => "bridge-ws",
+            SocketDelivery::Resume => "bridge-ws-save",
+            SocketDelivery::Revoked => "bridge-ws-revoked",
+        },
+        endpoint,
+        HostedImageAccess::AutoInject,
+    )
+    .await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
     let app = fixture_app_router(&state);
@@ -2540,8 +2654,38 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
         "/v1/responses",
         b"",
     ));
+    let cli = image_save_cli_headers("workspace-write");
+    if save {
+        req.headers_mut().extend(cli.clone());
+    }
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-    let body = json!({"type":"response.create","model":"gpt-6.2-sol","input":[{"role":"user","content":"moon"}],"reasoning":{"effort":"max"},"client_metadata":{(CODEX_RESPONSES_LITE_WS_METADATA):"true"}});
+    let mut body = json!({"type":"response.create","model":"gpt-6.2-sol","input":[{"role":"user","content":"moon"}],"reasoning":{"effort":"max"},"client_metadata":{(CODEX_RESPONSES_LITE_WS_METADATA):"true"}});
+    if save {
+        let meta: Value = serde_json::from_slice(cli["x-codex-turn-metadata"].as_bytes()).unwrap();
+        body["input"] = image_save_body()["input"].take();
+        body["client_metadata"]["x-codex-turn-metadata"] = json!(meta.to_string());
+        body["client_metadata"]["turn_id"] = meta["turn_id"].clone();
+        let mut warm = body.clone();
+        warm["generate"] = json!(false);
+        warm["input"] = json!([]);
+        ws.send(TungsteniteMessage::Text(warm.to_string()))
+            .await
+            .unwrap();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+            assert!(v["type"] != "error", "{v}");
+            if v["type"] == "response.completed" {
+                break;
+            }
+        }
+        assert_eq!(rx.try_recv().unwrap()["generate"], false);
+        body["previous_response_id"] = json!("resp_warm");
+    }
     ws.send(TungsteniteMessage::Text(body.to_string()))
         .await
         .unwrap();
@@ -2572,7 +2716,44 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
         }
         if event["type"] == "response.completed" {
             assert_eq!(images, 1, "{s}");
+            assert_eq!(event["response"]["end_turn"] == false, save, "{s}");
             break;
+        }
+    }
+    if save {
+        if revoke {
+            state
+                .mutate_shares_immediate(|shares| {
+                    shares.shares[0].previous_response_cache_enabled = false;
+                })
+                .await
+                .unwrap();
+        }
+        body["input"] = json!([]);
+        body["previous_response_id"] = json!("resp_text");
+        ws.send(TungsteniteMessage::Text(body.to_string()))
+            .await
+            .unwrap();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_slice(&frame.into_data()).unwrap();
+            if revoke {
+                assert_eq!(v["type"], "error", "{v}");
+                assert!(v.to_string().contains("previous_response"), "{v}");
+                break;
+            }
+            assert!(
+                v["type"] != "error" && v["type"] != "response.failed",
+                "{v}"
+            );
+            if v["type"] == "response.completed" {
+                assert_eq!(v["response"]["id"], "resp_saved");
+                break;
+            }
         }
     }
     ws.close(None).await.unwrap();
@@ -2589,7 +2770,26 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
         rx.try_recv().unwrap()["tools"][0]["type"],
         "image_generation"
     );
+    if save && !revoke {
+        let follow = rx.try_recv().unwrap();
+        assert!(follow.get("previous_response_id").is_none());
+        assert!(follow.to_string().contains("CODEX_THREAD_ID"));
+        assert!(follow.to_string().contains("./moon.png"));
+        assert!(!follow.to_string().contains("tokenswitch_generate_image"));
+        assert!(!follow.to_string().contains(CODEX_IMAGES_POLICY_PNG));
+        assert!(chat_image_incidents(&state).is_empty());
+        assert!(rx.try_recv().is_err());
+        upstream.abort();
+        server.abort();
+        return;
+    }
     assert!(rx.try_recv().is_err());
+    if revoke {
+        assert!(chat_image_incidents(&state).is_empty());
+        upstream.abort();
+        server.abort();
+        return;
+    }
     let report = state
         .value_quota_breakdown("hosted-image-share", "image-owner@example.test")
         .await
@@ -2605,4 +2805,237 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
     );
     upstream.abort();
     server.abort();
+}
+
+fn image_save_cli_headers(sandbox: &str) -> HeaderMap {
+    let thread = uuid::Uuid::new_v4().to_string();
+    let meta = json!({"session_id":thread, "thread_id":thread, "turn_id":uuid::Uuid::new_v4().to_string(),
+        "thread_source":"user","turn_trigger":"user","request_kind":"turn","sandbox_mode":sandbox});
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "user-agent",
+        "codex-tui/0.177.4 (Ubuntu 22.4.0; x86_64) terminal"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("originator", "codex-tui".parse().unwrap());
+    headers.insert("session-id", thread.parse().unwrap());
+    headers.insert("thread-id", thread.parse().unwrap());
+    headers.insert("x-codex-turn-metadata", meta.to_string().parse().unwrap());
+    headers
+}
+
+fn image_save_body() -> Value {
+    json!({"model":"gpt-6.3-astra","stream":true,"reasoning":{"effort":"medium"},
+        "input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions",
+        "tools":[{"type":"custom","name":"exec","description":"Supports tools.exec_command"}]}]},
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"Draw a moon and save it to ./moon.png"}]}]})
+}
+
+async fn image_save_turn(
+    state: &ServerState,
+    mut body: Value,
+    headers: &HeaderMap,
+    lite: bool,
+) -> Value {
+    if !lite {
+        let tools = body["input"].as_array_mut().unwrap().remove(0);
+        body["tools"] = tools["tools"].clone();
+    }
+    let response =
+        codex_image_request_with_headers(state, "/v1/responses", body, lite, headers).await;
+    let status = response.status();
+    let wire = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&wire).unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains("tokenswitch_generate_image"));
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data:")?).ok())
+        .find(|v| v["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("missing terminal {text}"))["response"]
+        .take()
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_is_one_shot_and_preserves_local_tool_results() {
+    for lite in [true, false] {
+        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("image-save-{lite}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let headers = image_save_cli_headers("workspace-write");
+        let mut request = image_save_body();
+        let response = image_save_turn(&state, request.clone(), &headers, lite).await;
+        assert_eq!(response["end_turn"], false, "{response}");
+        let img = &response["output"][0];
+        assert_eq!(img["result"], CODEX_IMAGES_POLICY_PNG);
+        assert_eq!(response["output"][1]["phase"], "commentary");
+        assert!(response["output"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("本地"));
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend(response["output"].as_array().unwrap().iter().cloned());
+        // Multiple transport attempts must not cause another save or image.
+        for _ in 0..2 {
+            let answer = image_save_turn(&state, request.clone(), &headers, lite).await;
+            assert_ne!(answer["end_turn"], false);
+        }
+        let input = request["input"].as_array_mut().unwrap();
+        input.push(
+            json!({"type":"function_call","name":"shell","call_id":"local_1","arguments":"{}"}),
+        );
+        input.push(json!({"type":"function_call_output","call_id":"local_1","output":"verified ./moon.png"}));
+        image_save_turn(&state, request, &headers, lite).await;
+        assert!(chat_image_incidents(&state).is_empty());
+        let logs = state.usage.read().await;
+        assert_eq!(
+            logs.logs.iter().filter(|l| l.has_observed_image()).count(),
+            1
+        );
+        drop(logs);
+        let captures = upstream.captures.lock().unwrap();
+        assert_eq!(captures.len(), 5);
+        for (n, capture) in captures[2..].iter().enumerate() {
+            let payload = capture.body.to_string();
+            assert!(payload.contains(img["id"].as_str().unwrap()));
+            assert_eq!(payload.contains("CODEX_THREAD_ID"), n == 0);
+            assert!(!payload.contains(CODEX_IMAGES_POLICY_PNG));
+            assert!(!payload.contains("tokenswitch_generate_image"));
+            assert!(!super::super::codex_hosted_images::requested(&capture.body));
+            assert!(payload.contains("./moon.png"));
+        }
+        assert!(captures[4].body.to_string().contains("verified ./moon.png"));
+        upstream.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_skips_unsupported_or_exhausted_clients() {
+    for case in [
+        "read-only",
+        "budget",
+        "tools",
+        "exhausted",
+        "title",
+        "unknown",
+    ] {
+        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("image-save-{case}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let mut headers = image_save_cli_headers(if case == "read-only" {
+            case
+        } else {
+            "danger-full-access"
+        });
+        let mut body = image_save_body();
+        match case {
+            "budget" => {
+                headers.insert("x-tokenswitch-ingress-body-limit", "60000".parse().unwrap());
+            }
+            "tools" => {
+                body["input"].as_array_mut().unwrap().remove(0);
+            }
+            "unknown" => {
+                headers.remove("originator");
+            }
+            "title" => {
+                let mut meta: Value =
+                    serde_json::from_slice(headers["x-codex-turn-metadata"].as_bytes()).unwrap();
+                meta["thread_source"] = json!("thread_title");
+                headers.insert("x-codex-turn-metadata", meta.to_string().parse().unwrap());
+            }
+            "exhausted" => state
+                .mutate_shares_immediate(|shares| {
+                    shares
+                        .shares
+                        .iter_mut()
+                        .find(|s| s.id == "hosted-image-share")
+                        .unwrap()
+                        .user_grants
+                        .get_mut("image-owner@example.test")
+                        .unwrap()
+                        .policy
+                        .value_quota
+                        .as_mut()
+                        .unwrap()
+                        .limit_usd_micros = "10000".into();
+                })
+                .await
+                .unwrap(),
+            _ => {}
+        }
+        let response = image_save_turn(&state, body, &headers, true).await;
+        assert_ne!(response["end_turn"], false, "{case} {response}");
+        assert_eq!(response["output"][0]["result"], CODEX_IMAGES_POLICY_PNG);
+        assert!(response["output"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("下载原图"));
+        assert_eq!(upstream.captures.lock().unwrap().len(), 2);
+        upstream.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_rejects_mismatched_echoes() {
+    let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+    let state = codex_hosted_image_share(
+        "image-save-identity",
+        upstream.endpoint.clone(),
+        HostedImageAccess::AutoInject,
+    )
+    .await;
+    let headers = image_save_cli_headers("workspace-write");
+    let mut request = image_save_body();
+    let response = image_save_turn(&state, request.clone(), &headers, true).await;
+    request["input"]
+        .as_array_mut()
+        .unwrap()
+        .extend(response["output"].as_array().unwrap().iter().cloned());
+    for case in [
+        "thread", "id", "result", "prompt", "progress", "new-turn", "valid",
+    ] {
+        let mut replay = request.clone();
+        let mut h = headers.clone();
+        match case {
+            "thread" => h = image_save_cli_headers("workspace-write"),
+            "id" => replay["input"][2]["id"] = json!("ig_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            "result" => replay["input"][2]["result"] = json!("AAAA"),
+            "prompt" => replay["input"][1]["content"][0]["text"] = json!("changed request"),
+            "progress" => replay["input"][3]["content"][0]["text"] = json!("changed progress"),
+            "new-turn" => {
+                let mut meta: Value =
+                    serde_json::from_slice(headers["x-codex-turn-metadata"].as_bytes()).unwrap();
+                meta["turn_id"] = json!(uuid::Uuid::new_v4().to_string());
+                h.insert("x-codex-turn-metadata", meta.to_string().parse().unwrap());
+            }
+            _ => {}
+        }
+        image_save_turn(&state, replay, &h, true).await;
+        let captures = upstream.captures.lock().unwrap();
+        let payload = captures.last().unwrap().body.to_string();
+        assert_eq!(
+            payload.contains("CODEX_THREAD_ID"),
+            case == "valid",
+            "{case}"
+        );
+        if matches!(case, "id" | "thread") {
+            assert!(payload.contains(CODEX_IMAGES_POLICY_PNG));
+        }
+        assert!(!payload.contains("tokenswitch_generate_image"), "{case}");
+    }
+    assert!(chat_image_incidents(&state).is_empty());
+    upstream.task.abort();
 }

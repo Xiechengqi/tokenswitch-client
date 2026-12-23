@@ -1303,6 +1303,9 @@ async fn verify_router_ingress(
         }
     }
     request.extensions_mut().insert(context.clone());
+    request
+        .extensions_mut()
+        .insert(IngressBodyLimit(body_limit));
     let headers = request.headers_mut();
     for (name, value) in [
         ("x-tokenswitch-share-id", context.share_id.as_deref()),
@@ -7394,13 +7397,17 @@ async fn proxy_codex_chat_completions(
         .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
 }
 
+#[derive(Clone, Copy)]
+struct IngressBodyLimit(usize);
+
 async fn proxy_codex_responses(
     State(state): State<ServerState>,
+    limit: Option<axum::Extension<IngressBodyLimit>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
-    proxy::forward(state, ProxyRoute::CodexResponses, None, headers, body)
+    proxy::forward_codex_responses(state, headers, body, limit.map(|axum::Extension(v)| v.0))
         .await
         .map_err(|error| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error))
 }
