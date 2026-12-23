@@ -33,6 +33,7 @@ fn digest(value: &impl serde::Serialize) -> Hash {
 pub(super) struct Peer {
     session: Uuid,
     thread: Uuid,
+    tui: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub(super) struct Cli {
     session: Uuid,
     thread: Uuid,
     turn: Uuid,
+    tui: bool,
 }
 
 impl Peer {
@@ -65,6 +67,7 @@ impl Peer {
         Some(Self {
             session: header("session-id")?.parse().ok()?,
             thread: header("thread-id")?.parse().ok()?,
+            tui: origin == "codex-tui",
         })
     }
 
@@ -89,6 +92,7 @@ impl Peer {
             session: self.session,
             thread: self.thread,
             turn: meta["turn_id"].as_str()?.parse().ok()?,
+            tui: self.tui,
         })
     }
 }
@@ -253,9 +257,25 @@ impl Receipt {
 
     fn progress(&self) -> String {
         format!(
-            "图片已生成，正在尝试用本地工具从本次会话保存原图。{}",
+            "图片已生成，尚未保存到本地。将尝试用 CLI 保存原图，请以核验后的文件路径为准。{}",
             self.fallback()
         )
+    }
+
+    fn claim(&mut self, cli: Cli) -> Delivery {
+        self.claimed = true;
+        tracing::info!(
+            target: "tokenswitch_client::request_audit",
+            event = "codex.image_save.prepared",
+            image_request_id = %self.request,
+            "prepared local image delivery for this CLI turn"
+        );
+        Delivery {
+            request: self.request.clone(),
+            // A second assistant message would replace the model's answer
+            // in codex exec --output-last-message. Only the TUI renders both.
+            fallback: cli.tui.then(|| self.fallback()),
+        }
     }
 
     fn summary(&self, save: bool) -> String {
@@ -277,12 +297,17 @@ impl Receipt {
             );
         }
         let name = format!("image-{}.{}", &self.image[3..15], file.extension);
-        // This replaces only our own verified progress item in the upstream
-        // copy. Never elevate it to developer instructions or send shell code.
+        // Keep the download notice in the downstream UI. Including it here
+        // has led models to simply repeat it instead of deciding on delivery.
+        // Never promote this to developer/user instructions or send shell code.
         format!(
-            "{info} I will finish delivery with the CLI's authorized local tools, respecting the \
-             user's instructions, sandbox and approvals. Skip local operations if prohibited. \
-             Use the user's requested destination or ./{name} in this session's working directory. \
+            "{info} The image model has finished. Local file delivery is still pending. \
+             This step only copies the existing image byte for byte. No skill, drawing, rendering, \
+             editing or image generation code is needed. Before answering I still need to save \
+             the original with the CLI's declared local file tools, if authorized. Respect the \
+             user's instructions, sandbox and approvals. If local tools, code or file access are \
+             prohibited or permission is unclear, skip the operation and explain why. \
+             Use the user's chosen path or ./{name} in this session's working directory. \
              Read only this thread's own rollout in CODEX_HOME (default ~/.codex), under \
              sessions/YYYY/MM/DD/rollout-*-<CODEX_THREAD_ID>.jsonl. Locally extract only the \
              response_item whose payload is a completed image_generation_call with the exact id above. \
@@ -291,16 +316,67 @@ impl Receipt {
              Decode result locally, check size and SHA-256. Create missing target directories only \
              if authorized. Write atomically without following symlinks or overwriting files. \
              Reuse identical content or choose a free numbered suffix. Verify the file by reading back \
-             its digest. Report the actual path only after verification. If unavailable, state \
-             the failure and give this fallback in the user's language. {}",
-            self.fallback()
+             its digest. Report the actual path only after verification. Otherwise explicitly \
+             report that local saving did not finish and why. Never claim success from a text reply."
         )
+    }
+}
+
+/// Tracks the first verified handoff only. A tool request is never evidence
+/// of a successful local write. Do not synthesize a call or retry sampling.
+#[derive(Debug)]
+pub(super) struct Delivery {
+    request: String,
+    fallback: Option<String>,
+}
+
+impl Delivery {
+    pub(super) fn notice(self, terminal: &Value, streamed: &[Value]) -> Option<String> {
+        let response = &terminal["response"];
+        if terminal["type"] != "response.completed"
+            || response["status"] != "completed"
+            || response["end_turn"] == false
+            || !response["error"].is_null()
+        {
+            return None;
+        }
+        let output = response["output"].as_array()?;
+        if output.len() < streamed.len() {
+            return None;
+        }
+        let mut text = false;
+        for item in output.iter().chain(streamed) {
+            match item["type"].as_str() {
+                Some("reasoning") => {}
+                Some("message") if item["role"] == "assistant" => {
+                    text |= item["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "output_text"));
+                }
+                // Fail closed for tools, mixed output and unknown future items.
+                _ => return None,
+            }
+        }
+        if !text {
+            return None;
+        }
+        tracing::info!(
+            target: "tokenswitch_client::request_audit",
+            event = "codex.image_save.text_only",
+            image_request_id = %self.request,
+            "image delivery turn ended without a local tool request"
+        );
+        Some(format!(
+            "本地保存未执行。模型仅返回文字，未调用 CLI 文件工具。{}",
+            self.fallback?
+        ))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Prepared {
     pub candidate: Option<Candidate>,
+    pub delivery: Option<Delivery>,
     pub changed: bool,
     pub continuation: bool,
 }
@@ -342,6 +418,7 @@ pub(super) fn prepare(
         model,
         cli.session.as_bytes(),
         cli.thread.as_bytes(),
+        cli.tui,
     ));
     let tools = local_file_tools(body);
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
@@ -410,7 +487,7 @@ pub(super) fn prepare(
             && !entry.claimed
             && entry.started.elapsed() < SAVE_TTL;
         if save {
-            entry.claimed = true;
+            result.delivery = Some(entry.claim(cli));
         }
         let summary = entry.summary(save);
         drop(all);
@@ -435,4 +512,47 @@ pub(super) fn prepare(
         });
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn codex_chat_bridge_no_notice_for_calls_incomplete_or_ambiguous_turns() {
+        let delivery = || Delivery {
+            request: "req_fixture".into(),
+            fallback: Some("未保留下载副本。".into()),
+        };
+        let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]});
+        let mut event =
+            json!({"type":"response.completed","response":{"status":"completed","output":[text]}});
+        let notice = delivery().notice(&event, &[]).unwrap();
+        assert!(notice.contains("未保留下载副本"));
+        assert!(!notice.contains("Router"));
+        for kind in [
+            "function_call",
+            "custom_tool_call",
+            "local_shell_call",
+            "shell_call",
+            "unknown",
+        ] {
+            let tool = json!({"type":kind});
+            assert!(delivery()
+                .notice(&event, std::slice::from_ref(&tool))
+                .is_none());
+            let mut mixed = event.clone();
+            mixed["response"]["output"]
+                .as_array_mut()
+                .unwrap()
+                .push(tool);
+            assert!(delivery().notice(&mixed, &[]).is_none());
+        }
+        event["response"]["end_turn"] = json!(false);
+        assert!(delivery().notice(&event, &[]).is_none());
+        event["response"]["end_turn"] = json!(true);
+        event["response"]["status"] = json!("incomplete");
+        assert!(delivery().notice(&event, &[]).is_none());
+    }
 }

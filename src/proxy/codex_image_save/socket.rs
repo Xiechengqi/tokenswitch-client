@@ -1,7 +1,7 @@
 //! Stock CLI WS continuations carry only a parent id and an input delta.
 //! Never send a synthetic picture id to the upstream or teach the shared
 //! previous_response_id cache that a private function is a public tool.
-use super::{Candidate, Cli, Hash, Peer, SAVE_TTL};
+use super::{Candidate, Cli, Delivery, Hash, Peer, SAVE_TTL};
 use crate::domain::sharing::previous_response_cache::PreviousResponseCacheScope;
 use crate::proxy::request_memory::{
     serialized_json_bytes, RequestMemoryBudget, RequestMemoryComponent,
@@ -180,7 +180,7 @@ impl Socket {
         state: &ServerState,
         binding: Option<&PreviousResponseCacheScope>,
         message: &Message,
-    ) -> Option<Message> {
+    ) -> Option<(Message, Option<Delivery>)> {
         let pending = self.pending.take()?;
         if pending.parent.is_empty()
             || pending.at.elapsed() >= SAVE_TTL
@@ -210,6 +210,7 @@ impl Socket {
         }
         let cli = self.cli(&frame)?;
         let delta = frame["input"].as_array()?;
+        let mut delivery = None;
         if let Some(picture) = pending.image {
             if !delta.is_empty()
                 || picture.cli != cli
@@ -227,7 +228,7 @@ impl Socket {
                     && e.started.elapsed() < SAVE_TTL
             })?;
             let summary = entry.summary(true);
-            entry.claimed = true;
+            delivery = Some(entry.claim(cli));
             drop(receipts);
             input.push(json!({"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":summary}]}));
             frame["input"] = Value::Array(input);
@@ -237,10 +238,11 @@ impl Socket {
             return None;
         }
         frame.as_object_mut()?.remove("previous_response_id");
-        Some(if matches!(message, Message::Binary(_)) {
+        let message = if matches!(message, Message::Binary(_)) {
             Message::Binary(serde_json::to_vec(&frame).ok()?)
         } else {
             Message::Text(frame.to_string())
-        })
+        };
+        Some((message, delivery))
     }
 }

@@ -738,8 +738,14 @@ impl Bridge {
                 false,
             ),
         };
-        complete_event(event, self.call.index, item, &text, follow)
+        complete_event(event, self.call.index, Some(item), &text, follow)
     }
+}
+
+/// A text-only follow-up has no new image, call or usage. Append a separate
+/// status message and preserve the model's answer and the terminal identity.
+pub(super) fn delivery_notice(terminal: Value, text: &str) -> Vec<Value> {
+    complete_event(terminal, None, None, text, false)
 }
 
 // Emit the standard Responses lifecycle. The driver usage belongs solely to
@@ -747,7 +753,7 @@ impl Bridge {
 fn complete_event(
     mut terminal: Value,
     index: Option<u64>,
-    item: Value,
+    item: Option<Value>,
     text: &str,
     follow: bool,
 ) -> Vec<Value> {
@@ -762,9 +768,16 @@ fn complete_event(
             }
         })
         .unwrap_or_default();
-    let n = index
+    let mut n = index
         .filter(|i| *i == output.len() as u64)
         .unwrap_or(output.len() as u64);
+    let mut events = Vec::new();
+    if let Some(item) = item {
+        events.push(json!({"type":"response.output_item.added","output_index":n,"item":{"id":item["id"],"type":"image_generation_call","status":"in_progress","result":""}}));
+        events.push(json!({"type":"response.output_item.done","output_index":n,"item":item}));
+        output.push(item);
+        n += 1;
+    }
     let mid = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let part = json!({"type":"output_text","text":text,"annotations":[]});
     let mut message =
@@ -779,17 +792,14 @@ fn complete_event(
         // The private tool has been consumed. Never loop on its upstream hint.
         terminal["response"]["end_turn"] = json!(true);
     }
-    let mut events = vec![
-        json!({"type":"response.output_item.added","output_index":n,"item":{"id":item["id"],"type":"image_generation_call","status":"in_progress","result":""}}),
-        json!({"type":"response.output_item.done","output_index":n,"item":item}),
-        json!({"type":"response.output_item.added","output_index":n+1,"item":added}),
-        json!({"type":"response.content_part.added","item_id":mid,"output_index":n+1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-        json!({"type":"response.output_text.delta","item_id":mid,"output_index":n+1,"content_index":0,"delta":text}),
-        json!({"type":"response.output_text.done","item_id":mid,"output_index":n+1,"content_index":0,"text":text}),
-        json!({"type":"response.content_part.done","item_id":mid,"output_index":n+1,"content_index":0,"part":part}),
-        json!({"type":"response.output_item.done","output_index":n+1,"item":message}),
-    ];
-    output.push(item);
+    events.extend([
+        json!({"type":"response.output_item.added","output_index":n,"item":added}),
+        json!({"type":"response.content_part.added","item_id":mid,"output_index":n,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        json!({"type":"response.output_text.delta","item_id":mid,"output_index":n,"content_index":0,"delta":text}),
+        json!({"type":"response.output_text.done","item_id":mid,"output_index":n,"content_index":0,"text":text}),
+        json!({"type":"response.content_part.done","item_id":mid,"output_index":n,"content_index":0,"part":part}),
+        json!({"type":"response.output_item.done","output_index":n,"item":message}),
+    ]);
     output.push(message);
     terminal["response"]["output"] = Value::Array(output);
     let seq = terminal["sequence_number"].as_u64();

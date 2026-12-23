@@ -5,6 +5,8 @@
 - 只读复核 `openai/codex@50c90d2e9294930c2a5ee77eb106498f1e2a096e` 的 `codex-rs/codex-api/src/sse/responses.rs`、`core/src/session/turn.rs`、`core/src/event_mapping.rs` 和 `core/src/exec_env.rs`。已完成的服务端图片没有本地保存路径。只有 `response.completed` 中的 `response.end_turn=false` 指示客户端继续采样，普通进度消息本身不触发续接。
 - 原版 CLI 0.177.4、本地隔离配置、模拟 Responses 服务。交互式 CLI 和 `codex exec` 都能在同轮续接。HTTP 续接带回图片编号和完整数据，本地会话中的 2,157,963 字节 PNG 与输入样本摘要一致。后台标题另起请求，临时会话没有本地记录。续接收到 403 时 CLI 会报告本轮失败。
 - WebSocket 回环观察到空输入预热、引用预热的用户帧以及引用生图响应的空输入增量。不能用 HTTP 的完整回显假设匹配 WebSocket。官方 CLI 仅用于可选的本地协议验证，外部仓库不参与构建和发布。模拟上游不能证明真实订阅模型会选择本地工具，真实执行保持 `live_pending`。
+- 测试环境 Codex TUI 0.177.4 的一次 `gpt-6.3-astra` 会话中，CLI 收到完整 PNG 和保存进度，同轮续接后只收到了文字，没有本地工具调用。两次 HTTP Responses 均成功，账本只记录一次生图。独立从该会话提取的原图写入后摘要一致。旧日志无法证明续接时模型实际收到的提示或跳过工具的原因。
+- 同版本的原版 CLI 回环确认，交互式 TUI 能显示原回复和后续保存状态。`codex exec -o` 只写入最后一条消息，即使后续消息标记为 `commentary` 也会覆盖原回复。因此仅在 TUI 的已匹配保存续接完整返回纯文字时追加提示，脚本模式保留模型原答。
 
 ## 2026-12-22 · OpenAI OAuth 的 Share 图片请求与 Codex CLI
 

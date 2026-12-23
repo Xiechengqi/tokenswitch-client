@@ -3780,6 +3780,7 @@ async fn forward_with_attempt_inner(
         let mut codex_previous_response_cache_write = None;
         let mut codex_hosted_image_scope = None;
         let mut chat_bridge = None;
+        let mut image_delivery = None;
         // Only the authenticated Share test needs to distinguish missing
         // prerequisites from a model that chose to answer in text.
         let mut image_test_trigger = None;
@@ -3964,6 +3965,7 @@ async fn forward_with_attempt_inner(
                                 &mut image_body,
                                 limit.saturating_sub(incoming_len),
                             );
+                            image_delivery = save.delivery.take();
                             if save.changed {
                                 adapter_request.body =
                                     super::codex_hosted_images::encode(&image_body)?;
@@ -6873,6 +6875,7 @@ async fn forward_with_attempt_inner(
                     &stored,
                     route,
                     codex_previous_response_cache_write.clone(),
+                    image_delivery,
                 ),
                 codex_pending_function_call_patcher: CodexPendingFunctionCallPatcher::new(
                     &stored, route,
@@ -15788,7 +15791,7 @@ async fn bridge_responses_websocket_inner(
                             AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {}
                         }
                         let inbound_received_at = Instant::now();
-                        let message = if expiry.is_some() && !response_in_flight && !session_image_controls {
+                        let (message, resumed_delivery) = if expiry.is_some() && !response_in_flight && !session_image_controls {
                             // Even a private empty delta may only resume the exact account,
                             // credential and workspace that produced its parent.
                             let binding = if state.share_uses_codex_tool_billing(&request_context).await {
@@ -15797,8 +15800,8 @@ async fn bridge_responses_websocket_inner(
                                     Some(authorization_from_owned_headers(&headers).unwrap_or("")),
                                 ).await
                             } else { None };
-                            image_socket.resume(state,binding.as_ref(),&message).unwrap_or(message)
-                        } else { message };
+                            image_socket.resume(state,binding.as_ref(),&message).unwrap_or((message,None))
+                        } else { (message,None) };
                         let inbound_message_bytes = axum_websocket_message_payload_len(&message);
                         let mut incoming_turn_memory = if response_in_flight {
                             None
@@ -16498,6 +16501,7 @@ async fn bridge_responses_websocket_inner(
                                 }),
                                 grok_tool_context.clone(),
                             );
+                            output_patcher.image_delivery = resumed_delivery.or(save.delivery);
                             active_response_intent = Some(intent.clone());
                             active_grok_reasoning_retry_message = grok_reasoning_replay
                                 .as_ref()
@@ -22689,6 +22693,7 @@ fn responses_websocket_http_error(
 
 #[derive(Debug, Default)]
 struct CodexWebsocketOutputPatcher {
+    image_delivery: Option<codex_image_save::Delivery>,
     delivered_response: Option<response_semantics::DeliveredResponseIdentity>,
     output_items_by_index: BTreeMap<i64, Value>,
     output_items_fallback: Vec<Value>,
@@ -22704,6 +22709,7 @@ impl CodexWebsocketOutputPatcher {
     ) {
         self.reset_delivered_response();
         self.clear_output_items();
+        self.image_delivery = None;
         self.cache_write = cache_write;
         self.grok_tools =
             grok_tool_context.map(super::stream_transforms::GrokResponsesToolsState::new);
@@ -22746,6 +22752,31 @@ impl CodexWebsocketOutputPatcher {
             return vec![message];
         };
         let Some(state) = self.grok_tools.as_mut() else {
+            if value["type"] == "response.completed" {
+                if let Some(delivery) = self.image_delivery.take() {
+                    let mut terminal = value;
+                    self.patch_completed(&mut terminal);
+                    let streamed = self.collected_output_items();
+                    if let Some(text) = delivery.notice(&terminal, &streamed) {
+                        // The downstream notice is not an upstream output or a cached tool.
+                        if let Some(cache) = self.cache_write.take() {
+                            cache.store_completed(&terminal, &streamed);
+                        }
+                        self.clear_output_items();
+                        return codex_chat_bridge::delivery_notice(terminal, &text)
+                            .into_iter()
+                            .map(|frame| {
+                                let text = frame.to_string();
+                                if binary {
+                                    TungsteniteMessage::Binary(text.into_bytes())
+                                } else {
+                                    TungsteniteMessage::Text(text)
+                                }
+                            })
+                            .collect();
+                    }
+                }
+            }
             let mut message = message;
             self.patch_message(&mut message);
             return vec![message];
@@ -22860,6 +22891,7 @@ impl CodexWebsocketOutputPatcher {
 
     fn clear(&mut self) {
         self.clear_output_items();
+        self.image_delivery = None;
         self.cache_write = None;
         self.grok_tools = None;
     }
@@ -36542,6 +36574,7 @@ impl StreamForwardState {
 #[derive(Debug, Default)]
 pub(super) struct CodexCompletedOutputPatcher {
     enabled: bool,
+    image_delivery: Option<codex_image_save::Delivery>,
     buffer: Vec<u8>,
     output_items_by_index: BTreeMap<i64, Value>,
     output_items_fallback: Vec<Value>,
@@ -36553,8 +36586,10 @@ impl CodexCompletedOutputPatcher {
         stored: &StoredProvider,
         route: ProxyRoute,
         cache_write: Option<PreviousResponseCacheWriteContext>,
+        image_delivery: Option<codex_image_save::Delivery>,
     ) -> Self {
         Self {
+            image_delivery,
             enabled: stored.provider_type == ProviderType::CodexOAuth
                 && matches!(
                     route,
@@ -36613,6 +36648,21 @@ impl CodexCompletedOutputPatcher {
                     cache_write.store_completed(&value, &streamed_output_items);
                 }
                 self.clear_output_items();
+                if let Some(text) = self
+                    .image_delivery
+                    .take()
+                    .and_then(|d| d.notice(&value, &streamed_output_items))
+                {
+                    let mut response = String::new();
+                    for frame in codex_chat_bridge::delivery_notice(value, &text) {
+                        response.push_str(&encode_sse_json_event(
+                            frame["type"].as_str().unwrap_or_default(),
+                            &frame,
+                        ));
+                    }
+                    // patch_sse_blocks appends the original event delimiter.
+                    return response.trim_end_matches(['\r', '\n']).to_owned();
+                }
                 if !patched {
                     return event.to_string();
                 }
@@ -36678,6 +36728,7 @@ impl CodexCompletedOutputPatcher {
 
     fn abort_response(&mut self) {
         self.clear_output_items();
+        self.image_delivery = None;
         self.cache_write = None;
     }
 

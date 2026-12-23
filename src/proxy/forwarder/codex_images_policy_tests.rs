@@ -2343,6 +2343,8 @@ stream_max_retries = 0
                 .args([
                     "exec",
                     "--json",
+                    "--output-last-message",
+                    "result.txt",
                     "--skip-git-repo-check",
                     "--sandbox",
                     sandbox,
@@ -2371,6 +2373,15 @@ stream_max_retries = 0
         if save {
             let continuation = captures[2].body.to_string();
             assert!(continuation.contains("CODEX_THREAD_ID"));
+            assert!(continuation.contains("Local file delivery is still pending"));
+            assert!(!continuation.contains("Router 的 Share"));
+            assert!(!stdout.contains("本地保存未执行"), "{stdout}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("result.txt"))
+                    .unwrap()
+                    .trim(),
+                "plain answer"
+            );
             verify_cli_rollout_image(&dir, &stdout, &continuation);
             assert!(!continuation.contains(CODEX_IMAGES_POLICY_PNG));
             assert!(!continuation.contains("tokenswitch_generate_image"));
@@ -2598,7 +2609,14 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
                     let gen=v.to_string().contains("tokenswitch_generate_image");
                     let id=if v["generate"]==false{"resp_warm"}else{"resp_saved"};
                     sender.send(v).unwrap();
-                    let payload=if gen{chat_bridge_fixture()}else{
+                    let payload=if gen{chat_bridge_fixture()}else if id=="resp_saved" {
+                        let text=json!({"id":"msg_ws","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"plain answer"}]});
+                        [
+                            json!({"type":"response.created","response":{"id":id,"status":"in_progress","output":[]}}),
+                            json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                            json!({"type":"response.completed","response":{"id":id,"object":"response","status":"completed","model":"gpt-6.2-sol","output":[],"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+                        ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
+                    }else{
                         [
                             json!({"type":"response.created","response":{"id":id,"status":"in_progress","output":[]}}),
                             json!({"type":"response.completed","response":{"id":id,"object":"response","status":"completed","model":"gpt-6.2-sol","output":[],"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
@@ -2752,6 +2770,16 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
             );
             if v["type"] == "response.completed" {
                 assert_eq!(v["response"]["id"], "resp_saved");
+                assert_eq!(
+                    v["response"]["output"][0]["content"][0]["text"],
+                    "plain answer"
+                );
+                assert!(
+                    v["response"]["output"][1]
+                        .to_string()
+                        .contains("本地保存未执行"),
+                    "{v}"
+                );
                 break;
             }
         }
@@ -2884,9 +2912,13 @@ async fn codex_chat_bridge_image_save_is_one_shot_and_preserves_local_tool_resul
             .unwrap()
             .extend(response["output"].as_array().unwrap().iter().cloned());
         // Multiple transport attempts must not cause another save or image.
-        for _ in 0..2 {
+        for index in 0..2 {
             let answer = image_save_turn(&state, request.clone(), &headers, lite).await;
             assert_ne!(answer["end_turn"], false);
+            assert_eq!(answer["output"][0]["content"][0]["text"], "plain answer");
+            assert_eq!(answer["usage"]["total_tokens"], 12);
+            assert_eq!(answer.to_string().contains("本地保存未执行"), index == 0);
+            assert_eq!(answer.to_string().contains("下载原图"), index == 0);
         }
         let input = request["input"].as_array_mut().unwrap();
         input.push(
@@ -2907,6 +2939,11 @@ async fn codex_chat_bridge_image_save_is_one_shot_and_preserves_local_tool_resul
             let payload = capture.body.to_string();
             assert!(payload.contains(img["id"].as_str().unwrap()));
             assert_eq!(payload.contains("CODEX_THREAD_ID"), n == 0);
+            if n == 0 {
+                assert!(payload.contains("Local file delivery is still pending"));
+                assert!(!payload.contains("下载原图"));
+                assert!(capture.body.get("tool_choice").is_none_or(|v| v == "auto"));
+            }
             assert!(!payload.contains(CODEX_IMAGES_POLICY_PNG));
             assert!(!payload.contains("tokenswitch_generate_image"));
             assert!(!super::super::codex_hosted_images::requested(&capture.body));
