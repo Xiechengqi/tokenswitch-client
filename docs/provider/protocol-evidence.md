@@ -1,5 +1,22 @@
 # Protocol evidence policy
 
+## 2026-12-23 · 上游安全拒绝与响应归因
+
+本地协议夹具验证了 HTTP 错误、Responses 文档、SSE 聚合和上游 WebSocket。识别位置是原生错误对象、停止原因、输入拦截原因和输出类型。对话正文中的相同字符串、普通权限失败、配额耗尽和输出长度上限都不能作为违规证据。Grok 仅在专用适配器确认内容拒绝时写入对应标识。Devin 的工具配置拒绝仍保持原有请求作用域，不归为内容违规。
+
+明确的请求策略错误不触发压缩、重发、限流标记或供应商故障。已经观察到的用量继续记入原请求。聚合时无法交付正常文档的策略错误走各下游的请求错误响应。上游已经收到请求，因此不设置未发送标志。常规 JSON 转发保留原协议，附加的归因只在已验签的 Share 隧道上传递。流已提交时沿用原协议帧。
+
+Router 负责统一请求审核、身份绑定和复核。Server 不保存新的内容样本，也不根据响应内容封禁用户。回归测试见 src/proxy/policy.rs、src/proxy/anthropic_semantics.rs、src/proxy/forwarder.rs 和 src/api/error.rs。测试使用模拟协议，未向真实服务提交敏感提示词。
+
+本地双进程验收使用真实 SSH 反向隧道、临时用户和回环上游。先构建两个 debug 二进制，在 Server 仓库中运行以下命令。构建目录自定义时用 `--router-bin` 和 `--client-bin` 指定路径。
+
+```bash
+export TOKENSWITCH_ROUTER_ROOT=/data/projects/cc-switch-router
+python3 -B scripts/smoke/share-market-golden-path.py --moderation-feedback
+```
+
+通过实际租赁授权验证观察、过滤、拒答、冷却、申诉和排除误判。钱包资金由测试库预置，测不到真实渠道的扣费。结果写入 `/tmp/share-moderation-feedback-evidence.json`，独立于市场发布验收。
+
 ## 2026-12-23 · Codex CLI 兼容生图续接
 
 - 只读复核 `openai/codex@50c90d2e9294930c2a5ee77eb106498f1e2a096e` 的 `codex-rs/codex-api/src/sse/responses.rs`、`core/src/session/turn.rs`、`core/src/event_mapping.rs` 和 `core/src/exec_env.rs`。已完成的服务端图片没有本地保存路径。只有 `response.completed` 中的 `response.end_turn=false` 指示客户端继续采样，普通进度消息本身不触发续接。

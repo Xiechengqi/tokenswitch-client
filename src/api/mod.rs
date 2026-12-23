@@ -1368,6 +1368,19 @@ async fn verify_router_ingress(
         next.run(request).await
     };
     strip_internal_ingress_response_headers(&mut response);
+    // Only locally derived facts may cross a verified Share ingress.
+    if context.share_id.is_some() {
+        if let Some(signal) = response
+            .extensions()
+            .get::<proxy::policy::Signal>()
+            .copied()
+        {
+            response.headers_mut().insert(
+                proxy::policy::HEADER,
+                HeaderValue::from_static(signal.reason()),
+            );
+        }
+    }
     edge::hold(response, permit)
 }
 
@@ -1474,6 +1487,7 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         INTERNAL_INGRESS_ERROR_HEADER,
         INTERNAL_INGRESS_AGE_MS_HEADER,
         INTERNAL_INGRESS_SERVER_TIME_MS_HEADER,
+        proxy::policy::HEADER,
     ] {
         response.headers_mut().remove(name);
     }
@@ -4408,8 +4422,13 @@ mod grok_catalog_provider_tests {
             .headers_mut()
             .insert("x-application-header", HeaderValue::from_static("kept"));
 
+        response.headers_mut().insert(
+            proxy::policy::HEADER,
+            HeaderValue::from_static("cyber_policy"),
+        );
         strip_internal_ingress_response_headers(&mut response);
 
+        assert!(!response.headers().contains_key(proxy::policy::HEADER));
         assert!(response
             .headers()
             .get(crate::clients::router::ingress::INTERNAL_INGRESS_ERROR_HEADER)

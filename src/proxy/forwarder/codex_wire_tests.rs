@@ -437,6 +437,59 @@ async fn codex_wire_structured_output_preserves_business_keys() {
 }
 
 #[tokio::test]
+async fn codex_wire_policy_feedback_is_scoped_to_one_signed_request() {
+    let upstream = spawn_test_overflow_upstream(vec![
+        TestOverflowReply {
+            status: StatusCode::FORBIDDEN,
+            content_type: "application/json",
+            body: json!({"error":{"type":"invalid_request_error","code":"cyber_policy"}}).to_string(),
+        },
+        TestOverflowReply {
+            status: StatusCode::OK,
+            content_type: "text/event-stream",
+            body: "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"content_policy_violation\"},\"usage\":{\"total_tokens\":12}}}\n\n".into(),
+        },
+        summary_success_reply(),
+    ]).await;
+    let state = codex_wire_share(
+        "wire-policy",
+        &format!("http://{}", upstream.address),
+        AppKind::Codex,
+    )
+    .await;
+    for (share, expected, reason) in [
+        ("wire-a", StatusCode::FORBIDDEN, Some("cyber_policy")),
+        (
+            "wire-a",
+            StatusCode::BAD_REQUEST,
+            Some("content_policy_violation"),
+        ),
+        ("wire-b", StatusCode::OK, None),
+    ] {
+        let response = codex_wire_post(
+            &state,
+            share,
+            "/v1/responses",
+            json!({"model":"gpt-6.2-sol","input":"hello","stream":false}),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), expected);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-tokenswitch-internal-policy")
+                .and_then(|v| v.to_str().ok()),
+            reason
+        );
+        assert!(!response.headers().contains_key("retry-after"));
+        let _ = collect_response_body(response).await;
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 3);
+    upstream.server.abort();
+}
+
+#[tokio::test]
 async fn codex_wire_subscription_limit_cools_both_shares_after_one_generation() {
     let upstream = spawn_test_overflow_upstream(vec![TestOverflowReply {status:StatusCode::BAD_REQUEST,content_type:"application/json",
         body:json!({"error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded","message":"subscription window","resets_in_seconds":300,"retry_after":2,"retry_after_ms":2000}}).to_string()}]).await;

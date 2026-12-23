@@ -559,6 +559,20 @@ pub(super) fn mark_empty_failure(value: &mut Value) {
     response["error"] = serde_json::json!({"type":"server_error","code":"empty_incomplete_response","message":"Upstream ended the response without output or a stop reason"});
 }
 
+/// A WS turn can end on an error without a following response.failed or
+/// [DONE]. Keeping a policy error in the prelude would replay the generation
+/// on transport close. Ordinary error frames retain their recovery semantics.
+pub(super) fn classify_ws_turn(value: &Value) -> SemanticObservation {
+    match classify_value(value) {
+        SemanticObservation::ErrorFrame(failure)
+            if super::policy::Signal::failure(&failure.code).is_some() =>
+        {
+            SemanticObservation::Failure(failure)
+        }
+        observation => observation,
+    }
+}
+
 pub(super) fn classify_value(value: &Value) -> SemanticObservation {
     let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
     let response = value
@@ -810,6 +824,9 @@ fn failure_from_value(value: &Value, response: &Value, status: Option<&str>) -> 
         .filter(|code| !code.trim().is_empty())
         .unwrap_or("upstream_error")
         .to_string();
+    let code = super::policy::Signal::from_envelope(error)
+        .map(|signal| signal.reason().to_owned())
+        .unwrap_or(code);
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -984,14 +1001,14 @@ pub(super) fn error_value_is_substantive(error: &Value) -> bool {
 }
 
 fn classify_failure_origin(code: &str) -> FailureOrigin {
+    if super::policy::Signal::failure(code).is_some() {
+        return FailureOrigin::Client;
+    }
     let code = normalize_failure_token(code);
     if matches!(
         code.as_str(),
         "bad_request"
             | "bad_request_error"
-            | "content_filter"
-            | "content_filter_error"
-            | "content_policy_violation"
             | "context_length_exceeded"
             | "cancelled"
             | "canceled"
@@ -1001,13 +1018,10 @@ fn classify_failure_origin(code: &str) -> FailureOrigin {
             | "invalid_request"
             | "invalid_request_error"
             | "missing_required_parameter"
-            | "moderation_blocked"
-            | "prompt_blocked"
             | "request_too_large"
             | "request_cancelled"
             | "response_cancelled"
             | "response_canceled"
-            | "safety_violation"
             | "unsupported_parameter"
             | "unprocessable_entity"
             | "validation_error"

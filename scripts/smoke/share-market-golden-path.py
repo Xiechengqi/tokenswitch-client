@@ -95,8 +95,9 @@ def raise_harness_terminated(signum, _frame):
 
 
 class Evidence:
-    def __init__(self, path):
+    def __init__(self, path, moderation=False):
         self.path = Path(path)
+        self.moderation = moderation
         self.started_at = rfc3339_now()
         self.steps = []
         self.artifacts = {}
@@ -126,6 +127,10 @@ class Evidence:
             "steps": self.steps,
             "artifacts": self.artifacts,
         }
+        if self.moderation:
+            doc["schema"] = "tokenswitch.moderation-feedback.v1"
+            doc["classification"]["ingress"] = "share"
+            doc["classification"]["timeControl"] = "wall_clock"
         if error:
             doc["error"] = str(error)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +177,7 @@ class Http:
 class MockUpstream:
     def __init__(self):
         self.requests = []
+        self.override_response = None
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -206,6 +212,9 @@ class MockUpstream:
                     }],
                     "usage": {"prompt_tokens": 17, "completion_tokens": 5, "total_tokens": 22},
                 }
+                if outer.override_response is not None:
+                    outer.override_response(self, payload)
+                    return
                 data = json.dumps(payload).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
@@ -290,11 +299,14 @@ def insert_dynamic(conn, table, values):
     )
 
 
-def seed_router_users(db_path, seller_email, buyer_email):
+def seed_router_users(db_path, seller_email, buyer_email, include_owner=False):
     now = rfc3339_now()
     result = {}
     with connect_db(db_path) as conn:
-        for label, email in (("seller", seller_email), ("buyer", buyer_email)):
+        accounts = [("seller", seller_email), ("buyer", buyer_email)]
+        if include_owner:
+            accounts.append(("owner", "owner@example.test"))
+        for label, email in accounts:
             user_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"golden-user:{email}"))
             access = f"gpa_{label}_{secrets.token_urlsafe(24)}"
             refresh = f"gpr_{label}_{secrets.token_urlsafe(30)}"
@@ -477,12 +489,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--router-bin", type=Path, default=DEFAULT_ROUTER_BIN)
     parser.add_argument("--client-bin", type=Path, default=DEFAULT_CLIENT_BIN)
-    parser.add_argument("--evidence", type=Path, default=Path("/tmp/share-market-golden-path-evidence.json"))
+    parser.add_argument("--evidence", type=Path)
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--moderation-feedback", action="store_true",
+                        help="Run the isolated policy scenario on the Share and write separate evidence")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, raise_harness_terminated)
     signal.signal(signal.SIGINT, raise_harness_terminated)
-    evidence = Evidence(args.evidence)
+    if args.evidence is None:
+        scenario = "moderation-feedback" if args.moderation_feedback else "market-golden-path"
+        args.evidence = Path(f"/tmp/share-{scenario}-evidence.json")
+    evidence = Evidence(args.evidence, moderation=args.moderation_feedback)
+    if args.moderation_feedback:
+        import moderation_feedback
+        evidence.artifact("moderation", executable_evidence(Path(moderation_feedback.__file__)))
     procs = []
     upstream = MockUpstream()
     tmp = Path(tempfile.mkdtemp(prefix="share-market-golden-"))
@@ -555,7 +575,7 @@ def main():
 
         seller_email = "seller@example.test"
         buyer_email = "buyer@example.test"
-        users = seed_router_users(db, seller_email, buyer_email)
+        users = seed_router_users(db, seller_email, buyer_email, include_owner=args.moderation_feedback)
         with connect_db(db) as conn:
             seed_wallet(conn, users["buyer"]["userId"], 150, "golden-buyer-funding")
             now = rfc3339_now()
@@ -577,6 +597,8 @@ def main():
 
         client_env = dict(os.environ)
         client_env.update({"HOME": str(client_home), "RUST_LOG": "info"})
+        if args.moderation_feedback:
+            client_env.update({"HTTPS_PROXY": env_router["HTTPS_PROXY"], "https_proxy": env_router["https_proxy"]})
         init_log = (tmp / "client-init.log").open("ab")
         init_cmd = [str(args.client_bin), "init", "--router-url", f"http://localhost:{api_port}",
                     "--owner-email", seller_email, "--client-subdomain", "goldennode",
@@ -745,6 +767,10 @@ def main():
         if invocation.get("choices", [{}])[0].get("message", {}).get("content") != "golden-path-ok":
             raise RuntimeError(f"unexpected invocation response: {invocation}")
         evidence.step("buyer_invocation_through_router_tunnel", upstreamRequests=len(upstream.requests))
+        if args.moderation_feedback:
+            moderation_feedback.verify_share(router_http, users, upstream, evidence, invoke_host, invoke_body)
+            evidence.write("passed")
+            return 0
 
         # Usage evidence is deliberately separated from billing evidence. For a
         # prepaid calendar-month seat, exact token usage is a fulfilment fact in

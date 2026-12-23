@@ -24,6 +24,7 @@ pub(crate) enum InferenceSurface {
 
 #[derive(Debug)]
 pub(crate) struct InferenceApiError {
+    policy: Option<proxy::policy::Signal>,
     surface: InferenceSurface,
     status: StatusCode,
     message: String,
@@ -52,6 +53,10 @@ impl InferenceApiError {
             |reason| reason.presentation(surface == InferenceSurface::Anthropic),
         );
         Self {
+            policy: proxy::policy::Signal::from_error(&error).or_else(|| {
+                (rejection == Some(proxy::DevinUpstreamRejection::ContentPolicy))
+                    .then_some(proxy::policy::Signal::Policy)
+            }),
             surface,
             status,
             message: rejection.map_or_else(
@@ -76,7 +81,13 @@ impl InferenceApiError {
         request_id: Option<String>,
         error: ApiError,
     ) -> Self {
+        let policy = if error.status == StatusCode::BAD_REQUEST {
+            error.code.and_then(proxy::policy::Signal::failure)
+        } else {
+            None
+        };
         Self {
+            policy,
             surface,
             status: error.status,
             message: error.message,
@@ -86,7 +97,11 @@ impl InferenceApiError {
                 .unwrap_or_else(|| api_error_type(error.status)),
             retryable: error.retryable.unwrap_or(false),
             retry_after_seconds: error.retry_after_seconds,
-            scope: (error.code == Some("provider_requested_model_filtered")).then_some("provider"),
+            scope: if policy.is_some() {
+                Some("request")
+            } else {
+                (error.code == Some("provider_requested_model_filtered")).then_some("provider")
+            },
             current: None,
             limit: None,
             request_id,
@@ -235,6 +250,9 @@ impl InferenceApiError {
 impl IntoResponse for InferenceApiError {
     fn into_response(self) -> Response {
         let mut response = (self.status, Json(self.body())).into_response();
+        if let Some(signal) = self.policy {
+            response.extensions_mut().insert(signal);
+        }
         if self.code == "provider_requested_model_filtered" {
             response
                 .headers_mut()
@@ -1033,6 +1051,38 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn policy_errors_are_non_retryable_on_all_surfaces() {
+        for surface in [
+            InferenceSurface::OpenAi,
+            InferenceSurface::Anthropic,
+            InferenceSurface::Gemini,
+        ] {
+            let policy = || proxy::ProxyError {
+                status: StatusCode::BAD_REQUEST,
+                message: "[CC_POLICY] cyber_policy".into(),
+            };
+            for error in [
+                InferenceApiError::proxy(surface, None, policy()),
+                InferenceApiError::api(surface, None, ApiError::proxy(policy())),
+            ] {
+                assert!(!error.retryable);
+                assert!(!error.body().to_string().contains("[CC_POLICY]"));
+                let response = error.into_response();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(response.headers()["x-tokenswitch-error-scope"], "request");
+                assert_eq!(
+                    response.extensions().get::<proxy::policy::Signal>(),
+                    Some(&proxy::policy::Signal::Cyber)
+                );
+                assert!(!response.headers().contains_key(proxy::policy::HEADER));
+                assert!(!response
+                    .headers()
+                    .contains_key("x-tokenswitch-upstream-sent"));
+            }
+        }
+    }
 
     #[test]
     fn pricing_rejections_keep_readable_messages_and_structured_facts_on_all_surfaces() {

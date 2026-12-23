@@ -153,6 +153,11 @@ pub(super) fn is_context_length_exceeded_body(body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
+    if super::policy::Signal::document(&value).is_some()
+        || super::policy::Signal::from_envelope(&value).is_some()
+    {
+        return false;
+    }
     [
         "/error/code",
         "/error/type",
@@ -176,7 +181,8 @@ pub(super) fn is_context_length_exceeded_body(body: &[u8]) -> bool {
 }
 
 pub(super) fn is_context_length_failure(code: &str, message: &str) -> bool {
-    context_code_matches(code) || context_message_matches(message)
+    super::policy::Signal::failure(code).is_none()
+        && (context_code_matches(code) || context_message_matches(message))
 }
 
 pub(super) fn extract_summary_output(body: &[u8]) -> Option<String> {

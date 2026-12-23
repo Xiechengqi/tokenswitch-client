@@ -441,6 +441,15 @@ impl ClaudeSseErrorDetector {
         }
         let payload = self.current_data.join("\n");
         let value = serde_json::from_str::<serde_json::Value>(&payload).ok()?;
+        if let Some(signal) =
+            super::policy::Signal::from_envelope(value.get("error").unwrap_or(&value))
+        {
+            self.flush_event();
+            return Some(ClaudeSseError {
+                error_type: signal.reason().to_owned(),
+                message: None,
+            });
+        }
         let error_type = value
             .pointer("/error/type")
             .or_else(|| value.get("type"))

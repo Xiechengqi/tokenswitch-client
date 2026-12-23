@@ -69,6 +69,7 @@ pub(crate) mod opencode_zen;
 mod outbound_identity;
 pub(crate) mod outbound_request;
 mod overflow_compact;
+pub(crate) mod policy;
 pub mod protocol_compat;
 pub(crate) mod provider_ops;
 mod providers;
@@ -496,6 +497,9 @@ impl ProxyError {
     }
 
     pub fn client_message(&self) -> &str {
+        if policy::Signal::from_error(self).is_some() {
+            return "The upstream policy prevented completion of this request";
+        }
         if self
             .message_without_retry_metadata()
             .starts_with(Self::CODEX_UNSUPPORTED_PREFIX)
@@ -615,6 +619,9 @@ impl ProxyError {
     }
 
     pub fn error_scope(&self) -> Option<&'static str> {
+        if policy::Signal::from_error(self).is_some() {
+            return Some("request");
+        }
         if self.status == axum::http::StatusCode::FORBIDDEN
             && self.message == Self::REQUEST_MODEL_REJECTION
         {
@@ -669,6 +676,9 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if let Some(signal) = policy::Signal::from_error(self) {
+            return signal.reason();
+        }
         for code in ["deepseek_credential_invalid", "deepseek_access_denied"] {
             if self
                 .message_without_retry_metadata()
@@ -885,6 +895,9 @@ impl ProxyError {
     }
 
     pub fn retryable(&self) -> bool {
+        if policy::Signal::from_error(self).is_some() {
+            return false;
+        }
         if self.zen_free_lane_gate().is_some() {
             return false;
         }

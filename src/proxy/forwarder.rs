@@ -4918,7 +4918,9 @@ async fn forward_with_attempt_inner(
                 PROXY_BUFFERED_RESPONSE_BODY_LIMIT_BYTES,
                 attempt_context.request_memory(),
             )?;
-            if super::grok_replay::is_explicit_rejection(status.as_u16(), &decoded.body) {
+            if super::policy::Signal::http_error(status, &decoded.body).is_none()
+                && super::grok_replay::is_explicit_rejection(status.as_u16(), &decoded.body)
+            {
                 grok_provider::clear_rejected(&state, grok_reasoning_replay.as_ref()).await;
                 if let Some(next_attempt) =
                     attempt_context.after_grok_reasoning_recovery(&execution)
@@ -4974,6 +4976,7 @@ async fn forward_with_attempt_inner(
             if codex::effective_http_status(status, &original_decoded.body)
                 != StatusCode::TOO_MANY_REQUESTS
                 && codex::catalog_rejection(&original_decoded.body).is_none()
+                && super::policy::Signal::http_error(status, &original_decoded.body).is_none()
                 && codex_image_tool_rejection_body(&original_decoded.body)
             {
                 if let Some(retry_body) =
@@ -8010,7 +8013,14 @@ async fn forward_with_attempt_inner(
                 }
             }
         };
-        if status == StatusCode::FORBIDDEN {
+        let mut policy_signal =
+            super::policy::Signal::http_error(status, &decoded.body).or_else(|| {
+                (stored.provider_type == ProviderType::GrokOAuth
+                    && status == StatusCode::FORBIDDEN
+                    && super::grok::is_content_refusal(&response_headers, &decoded.body))
+                .then_some(super::policy::Signal::Grok)
+            });
+        if status == StatusCode::FORBIDDEN && policy_signal.is_none() {
             maybe_mark_grok_cooldown(&state, &execution, status, &response_headers, &decoded.body)
                 .await;
         }
@@ -8022,7 +8032,7 @@ async fn forward_with_attempt_inner(
             &decoded.body,
             &mut request_context,
         );
-        if !status.is_success() {
+        if !status.is_success() && policy_signal.is_none() {
             state.observe_openai_api(
                 &execution.plan,
                 final_model.as_deref(),
@@ -8040,6 +8050,7 @@ async fn forward_with_attempt_inner(
             claude_cli.as_ref(),
         );
         if sent_gzip
+            && policy_signal.is_none()
             && !version_gate_rewritten
             && claude_request_gzip::explicit_rejection(status, &bytes)
         {
@@ -8055,7 +8066,8 @@ async fn forward_with_attempt_inner(
                 continue 'attempt;
             }
         }
-        let next_body_retry_stage = if !version_gate_rewritten
+        let next_body_retry_stage = if policy_signal.is_none()
+            && !version_gate_rewritten
             && route == ProxyRoute::ClaudeMessages
             && execution.driver_is("oauth.claude_messages")
         {
@@ -8089,7 +8101,10 @@ async fn forward_with_attempt_inner(
             maybe_rewrite_grok_cli_version_gate_body(status, &stored, bytes);
         bytes = rewritten;
         let mut grok_context_window = None;
-        if stored.provider_type == ProviderType::GrokOAuth && status == StatusCode::BAD_REQUEST {
+        if policy_signal.is_none()
+            && stored.provider_type == ProviderType::GrokOAuth
+            && status == StatusCode::BAD_REQUEST
+        {
             let class = super::classify_grok_error(status, &response_headers, &bytes);
             if let super::GrokError::Context(limit) = class {
                 let error = json!({"error": {
@@ -8216,6 +8231,7 @@ async fn forward_with_attempt_inner(
             );
         }
         if let Some(AnthropicJsonObservation::Error(error)) = &anthropic_json_observation {
+            policy_signal = super::policy::Signal::failure(&error.error_type);
             status = claude_semantic_error_status(&error.error_type);
             status_code = status.as_u16();
         }
@@ -8261,6 +8277,7 @@ async fn forward_with_attempt_inner(
             if let SemanticObservation::Failure(failure)
             | SemanticObservation::ErrorFrame(failure) = &observation
             {
+                policy_signal = super::policy::Signal::failure(&failure.code);
                 state.observe_openai_terminal(&stored, Some(&failure.code));
                 if super::overflow_compact::is_context_length_failure(
                     &failure.code,
@@ -8387,6 +8404,9 @@ async fn forward_with_attempt_inner(
             TokenUsage::default()
         } else {
             adapter.parse_usage_observing(&bytes, &stored, route, |value| {
+                if status.is_success() {
+                    policy_signal = super::policy::Signal::document(value).or(policy_signal);
+                }
                 if status.is_success() && semantic_upstream_format == UpstreamFormat::OpenAiChat {
                     chat_failure = super::transforms::chat_choice_failure(value);
                 }
@@ -8496,6 +8516,29 @@ async fn forward_with_attempt_inner(
                 adapter.transform_response_for_request(bytes, &stored, route, &adapter_request)
             } {
                 Ok(bytes) => bytes,
+                Err(_) if policy_signal.is_some() => {
+                    // The target format may require output that a rejected
+                    // generation cannot have. Account observed tokens before
+                    // constructing a client-native, non-retryable error.
+                    let signal = policy_signal.expect("checked above");
+                    let error = signal.into_error();
+                    log_invocation_usage(
+                        &state,
+                        &stored,
+                        error.status.as_u16(),
+                        started.elapsed().as_millis(),
+                        model_metadata(&adapter_request),
+                        usage,
+                        UsageLogContext {
+                            stream_status: Some("client_error".into()),
+                            usage_state: Some(observed_or_missing_usage_state(usage)),
+                            error_message: Some(signal.reason().into()),
+                            ..request_context
+                        },
+                    )
+                    .await;
+                    return Err(error);
+                }
                 Err(error) => {
                     record_provider_outcome(
                         &state,
@@ -8517,7 +8560,8 @@ async fn forward_with_attempt_inner(
         if !status.is_success() && request_context.error_message.is_none() {
             request_context.error_message = codex_probe_error_log(&request_context, status, &bytes);
         }
-        let codex_image_access_denied = codex_hosted_image_scope.is_some()
+        let codex_image_access_denied = policy_signal.is_none()
+            && codex_hosted_image_scope.is_some()
             && super::codex_hosted_images::access_denied(status, &bytes);
         if codex_hosted_image_scope.is_some() {
             if status.is_success()
@@ -8643,6 +8687,7 @@ async fn forward_with_attempt_inner(
             .await;
         }
         match anthropic_json_observation {
+            _ if policy_signal.is_some() => {}
             Some(AnthropicJsonObservation::Error(error)) => {
                 let outcome = claude_sse_error_outcome(&error.error_type)
                     .unwrap_or(ProviderOutcome::Failure { status_code: 502 });
@@ -8713,6 +8758,9 @@ async fn forward_with_attempt_inner(
         };
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = status;
+        if let Some(signal) = policy_signal {
+            response.extensions_mut().insert(signal);
+        }
         if let Some(content_type) = content_type {
             if let Ok(value) = HeaderValue::from_str(&content_type) {
                 response.headers_mut().insert(CONTENT_TYPE, value);
@@ -10727,11 +10775,16 @@ async fn forward_grok_media_with_execution_inner(
             return Err(error);
         }
     };
-    maybe_mark_grok_cooldown(&state, &execution, status, &response_headers, &decoded.body).await;
-    if method != Method::GET
-        && !(status == StatusCode::FORBIDDEN
+    let policy_signal = super::policy::Signal::http_error(status, &decoded.body).or_else(|| {
+        (status == StatusCode::FORBIDDEN
             && super::grok::is_content_refusal(&response_headers, &decoded.body))
-    {
+        .then_some(super::policy::Signal::Grok)
+    });
+    if policy_signal.is_none() {
+        maybe_mark_grok_cooldown(&state, &execution, status, &response_headers, &decoded.body)
+            .await;
+    }
+    if method != Method::GET && policy_signal.is_none() {
         record_grok_media_capability_observation(
             &state,
             &execution,
@@ -10944,16 +10997,24 @@ async fn forward_grok_media_with_execution_inner(
     let outcome_status = download_error.map_or(if task_failed { 502 } else { status_code }, |e| {
         e.status.as_u16()
     });
-    record_grok_media_terminal(
-        &state,
-        &stored,
-        share_id.as_deref(),
-        user_email.as_deref(),
-        request_context.is_health_check,
-        request_context.started_at_ms,
-        provider_outcome_from_status(outcome_status),
-    )
-    .await;
+    if policy_signal.is_none() {
+        record_provider_outcome(
+            &state,
+            &stored,
+            provider_outcome_from_status(outcome_status),
+        )
+        .await;
+    }
+    if !request_context.is_health_check {
+        record_share_invocation_result(
+            &state,
+            share_id.as_deref(),
+            user_email.as_deref(),
+            request_context.started_at_ms,
+            TokenUsage::default(),
+        )
+        .await;
+    }
     request_context.stream_status = request_context.media_status.clone();
     request_context.error_message = download_error.map(|e| e.message.clone()).or_else(|| {
         if task_failed {
@@ -10978,6 +11039,9 @@ async fn forward_grok_media_with_execution_inner(
     }
     let mut response = Response::new(Body::from(response_body));
     *response.status_mut() = status;
+    if let Some(signal) = policy_signal {
+        response.extensions_mut().insert(signal);
+    }
     if let Some(content_type) = content_type {
         if let Ok(value) = HeaderValue::from_str(&content_type) {
             response.headers_mut().insert(CONTENT_TYPE, value);
@@ -21812,7 +21876,7 @@ async fn relay_codex_http_fallback_semantic_event(
             "invalid Responses event: {error}"
         )))
     })?;
-    let observation = response_semantics::classify_value(&value);
+    let observation = response_semantics::classify_ws_turn(&value);
     crate::metrics::record_proxy_semantic_guard(
         "websocket_http_fallback",
         observation.metric_kind(),
@@ -21900,7 +21964,7 @@ fn buffer_codex_http_fallback_semantic_prelude(
 
 fn responses_payload_terminal(payload: &str) -> Option<SemanticTerminal> {
     let value = serde_json::from_str::<Value>(payload).ok()?;
-    match response_semantics::classify_value(&value) {
+    match response_semantics::classify_ws_turn(&value) {
         SemanticObservation::SuccessTerminal => Some(SemanticTerminal::Success),
         SemanticObservation::IncompleteTerminal => Some(SemanticTerminal::Incomplete),
         SemanticObservation::Failure(failure) => Some(SemanticTerminal::Failure(failure)),
@@ -21921,7 +21985,7 @@ fn last_responses_error_from_payloads(payloads: &[String]) -> Option<SemanticFai
 
 fn responses_error_from_payload(payload: &str) -> Option<SemanticFailure> {
     let value = serde_json::from_str::<Value>(payload).ok()?;
-    match response_semantics::classify_value(&value) {
+    match response_semantics::classify_ws_turn(&value) {
         SemanticObservation::ErrorFrame(failure) | SemanticObservation::Failure(failure) => {
             Some(failure)
         }
@@ -22355,7 +22419,7 @@ fn classify_responses_websocket_message_with_timing(
             "Responses WebSocket payload must be a JSON object",
         ));
     }
-    let observation = response_semantics::classify_value(&value);
+    let observation = response_semantics::classify_ws_turn(&value);
     if let Some(timing) = timing.filter(|timing| timing.is_grok()) {
         timing.observe_responses_value(&value, None, &observation);
     }
@@ -32155,6 +32219,9 @@ fn claude_sse_error_outcome(error_type: &str) -> Option<ProviderOutcome> {
 }
 
 fn claude_semantic_error_status(error_type: &str) -> StatusCode {
+    if super::policy::Signal::failure(error_type).is_some() {
+        return StatusCode::BAD_REQUEST;
+    }
     match error_type {
         "invalid_request_error" => StatusCode::BAD_REQUEST,
         "authentication_error" => StatusCode::UNAUTHORIZED,
@@ -33777,10 +33844,12 @@ impl OpenAiResponsesAggregationFailure {
             ),
         };
         Self {
-            error: ProxyError {
-                status,
-                message: failure.display_message(),
-            },
+            error: super::policy::Signal::failure(&failure.code)
+                .map(super::policy::Signal::into_error)
+                .unwrap_or_else(|| ProxyError {
+                    status,
+                    message: failure.display_message(),
+                }),
             usage,
             usage_state: observed_or_missing_usage_state(usage),
             stream_status,
@@ -33808,6 +33877,9 @@ impl OpenAiResponsesAggregationFailure {
             Some(SemanticTerminal::Failure(failure)) => match failure.origin {
                 FailureOrigin::Client => {
                     proxy_error.status = StatusCode::BAD_REQUEST;
+                    if let Some(signal) = super::policy::Signal::failure(&failure.code) {
+                        proxy_error = signal.into_error();
+                    }
                     ("client_error", None, Some(failure))
                 }
                 FailureOrigin::Provider => {
@@ -36361,6 +36433,11 @@ impl StreamForwardState {
             });
         }
         let terminal_status_code = match (&anthropic_terminal, &semantic_terminal) {
+            (Some(AnthropicTerminal::Error(error)), _)
+                if super::policy::Signal::failure(&error.error_type).is_some() =>
+            {
+                StatusCode::BAD_REQUEST.as_u16()
+            }
             (Some(AnthropicTerminal::Error(_)), _) => StatusCode::BAD_GATEWAY.as_u16(),
             (_, Some(SemanticTerminal::Failure(failure)))
                 if is_openai_rate_limit_failure(failure) && self.codex_rate_limit.is_some() =>
@@ -36404,6 +36481,8 @@ impl StreamForwardState {
             crate::metrics::record_claude_stream_duration(stream_status, self.started.elapsed());
         }
         match anthropic_terminal {
+            Some(AnthropicTerminal::Error(error))
+                if super::policy::Signal::failure(&error.error_type).is_some() => {}
             Some(AnthropicTerminal::Error(_)) => {
                 if !self.sse_error_outcome_recorded {
                     record_provider_outcome(
@@ -48750,6 +48829,14 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (
+                "policy",
+                "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"maximum context length exceeded\"},\"usage\":{\"input_tokens\":9,\"output_tokens\":0,\"total_tokens\":9}}}\n\n",
+                crate::domain::usage::store::UsageState::Observed,
+                "client_error",
+                Some(9),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
                 "client-failed",
                 "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp-client-failed\",\"status\":\"failed\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad tool\"}}}\n\n",
                 crate::domain::usage::store::UsageState::Missing,
@@ -48798,6 +48885,13 @@ mod tests {
 
             assert_eq!(error.status, expected_status, "case {suffix}");
             let usage = state.usage_snapshot().await;
+            if suffix == "policy" {
+                assert_eq!(error.error_code(), "cyber_policy");
+                assert_eq!(error.error_scope(), Some("request"));
+                assert!(!error.retryable());
+                assert!(!error.client_message().contains("context"));
+                assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+            }
             let log = usage.logs.last().expect("terminal aggregation failure log");
             assert_eq!(log.status_code, expected_status.as_u16());
             assert_eq!(log.usage_state, expected_state, "case {suffix}");
@@ -48879,6 +48973,55 @@ mod tests {
             .all(|log| log.stream_status.as_deref() != Some("client_error")));
         assert_eq!(usage.logs.last().unwrap().total_tokens, Some(7));
 
+        upstream.server.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_http_rejection_preserves_usage_and_stops_compaction() {
+        let upstream = spawn_test_overflow_upstream(vec![TestOverflowReply {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json",
+            body:
+                json!({"error":{"code":"cyber_policy","message":"maximum context length exceeded"},
+                "usage":{"input_tokens":7,"output_tokens":0,"total_tokens":7}})
+                .to_string(),
+        }])
+        .await;
+        let (state, mut execution) =
+            codex_bridge_test_context("policy-overflow", format!("http://{}", upstream.address))
+                .await;
+        set_test_overflow_compact(&mut execution, true);
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = forward_with_attempt(
+            state.clone(),
+            ProxyRoute::CodexResponses,
+            None,
+            headers,
+            test_overflow_request_body(false),
+            ForwardAttemptContext {
+                execution: Some(execution),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.extensions().get::<super::super::policy::Signal>(),
+            Some(&super::super::policy::Signal::Cyber)
+        );
+        assert_eq!(upstream.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            state
+                .usage_snapshot()
+                .await
+                .logs
+                .last()
+                .unwrap()
+                .total_tokens,
+            Some(7)
+        );
         upstream.server.abort();
     }
 
@@ -53021,6 +53164,28 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn policy_websocket_error_ends_turn_without_transport_replay() {
+        for event in [
+            json!({"type":"error","error":{"code":"cyber_policy"}}),
+            json!({"type":"response.failed","response":{"error":{"code":"safety_violation"}}}),
+        ] {
+            let data = TungsteniteMessage::Text(event.to_string());
+            let Some(SemanticObservation::Failure(failure)) =
+                classify_responses_websocket_message(&data, None).unwrap()
+            else {
+                panic!("expected policy terminal")
+            };
+            assert_eq!(failure.origin, FailureOrigin::Client);
+            assert!(!is_openai_rate_limit_failure(&failure));
+            assert!(!is_openai_capacity_shed_failure(&failure));
+            assert!(!super::super::overflow_compact::is_context_length_failure(
+                &failure.code,
+                "maximum context length exceeded"
+            ));
+        }
     }
 
     #[test]

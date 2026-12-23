@@ -135,6 +135,9 @@ impl AnthropicTerminal {
         match self {
             Self::Success => "completed",
             Self::SchemaIncomplete => "incomplete",
+            Self::Error(error) if super::policy::Signal::failure(&error.error_type).is_some() => {
+                "client_error"
+            }
             Self::Error(_) => "provider_failed",
         }
     }
@@ -767,6 +770,12 @@ fn validate_stop_fields<'a>(
 
 fn anthropic_error(value: &Value) -> AnthropicError {
     let error = value.get("error").unwrap_or(value);
+    if let Some(signal) = super::policy::Signal::from_envelope(error) {
+        return AnthropicError {
+            error_type: signal.reason().to_owned(),
+            message: None,
+        };
+    }
     AnthropicError {
         error_type: error
             .get("type")
@@ -887,6 +896,18 @@ mod tests {
             inspector.finish().unwrap();
             assert_eq!(inspector.terminal(), Some(&AnthropicTerminal::Success));
         }
+    }
+
+    #[test]
+    fn policy_error_is_not_an_anthropic_provider_failure() {
+        let mut inspector = AnthropicSseInspector::default();
+        inspector.push(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"cyber_policy\",\"message\":\"private\"}}\n\n").unwrap();
+        inspector.finish().unwrap();
+        let terminal = inspector.terminal().unwrap();
+        assert_eq!(terminal.stream_status(), "client_error");
+        assert!(
+            matches!(terminal, AnthropicTerminal::Error(error) if error.message.is_none() && error.error_type=="ambiguous_rejection")
+        );
     }
 
     #[test]
