@@ -44,9 +44,20 @@ async fn codex_images_policy_fixture(
                         .and_then(|value| value.to_str().ok())
                         == Some(token)
                 });
-                let is_driver = payload == "bridge_fixture" && !shared.lock().unwrap().is_empty();
+                let request_index = shared.lock().unwrap().len();
+                let is_driver = payload == "bridge_fixture" && request_index == 1;
                 let payload = if is_driver {
                     codex_images_policy_response()
+                } else if payload == "bridge_fixture" && request_index > 1 {
+                    let text=json!({"id":"msg_next","type":"message","status":"completed",
+                        "role":"assistant","content":[{"type":"output_text","text":"plain answer","annotations":[]}]});
+                    [
+                        json!({"type":"response.created","response":{"id":"resp_next","status":"in_progress","output":[]}}),
+                        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_next","type":"message","role":"assistant","status":"in_progress","content":[]}}),
+                        json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                        json!({"type":"response.completed","response":{"id":"resp_next","status":"completed","output":[text],
+                            "usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+                    ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
                 } else if payload == "bridge_fixture" {
                     let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
                         .as_str()
@@ -1792,8 +1803,31 @@ fn chat_bridge_fixture() -> String {
         json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"tokenswitch_generate_image","id":"fc_123","call_id":"call_one","arguments":""}}),
         json!({"type":"response.function_call_arguments.delta","item_id":"fc_123","output_index":0,"delta":"private_fragment"}),
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
-        json!({"type":"response.completed","response":{"id":"resp_text","object":"response","status":"completed","model":"gpt-6.2-sol","output":[item],"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+        json!({"type":"response.completed","response":{"id":"resp_text","object":"response","status":"completed","model":"gpt-6.2-sol","output":[item],"tool_usage":{"image_gen":{"input_tokens":0,"output_tokens":0}},"usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
     ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
+}
+
+fn chat_image_incidents(state: &ServerState) -> Vec<Value> {
+    crate::repository::server_sqlite::capability_context::incidents(
+        &state.config_dir,
+        "http://127.0.0.1:9",
+        "codex-image-fixture",
+        "hosted-image-share",
+    )
+    .unwrap()
+}
+
+async fn assert_chat_image_followup(state: &ServerState) {
+    let response = codex_hosted_image_request(state, "/v1/responses",
+        json!({"model":"gpt-6.3-astra","input":[{"role":"user","content":"say hello"}],"stream":false}), true).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("plain answer"), "{text}");
+    assert!(chat_image_incidents(state).is_empty());
 }
 
 #[tokio::test]
@@ -1855,6 +1889,7 @@ async fn codex_chat_bridge_lite_executes_one_paid_stage_without_exposing_private
         assert_eq!(summary.status, "completed", "{summary:?} {report}");
         assert_eq!(summary.execution_mode.as_deref(), Some("bridge"));
         assert_eq!(summary.output_count, Some(1));
+        assert!(chat_image_incidents(&state).is_empty());
         assert_eq!(state.previous_response_cache_stats().current_entries, 0);
         let synced = crate::state::share_request_log_entry(&state, &log)
             .await
@@ -2036,11 +2071,182 @@ async fn codex_chat_bridge_lite_accepts_fragmented_large_image_and_settles_once(
         assert_eq!(row["conservativePicos"], "0");
     }
     assert_eq!(report["status"]["usedPicos"], "180020000000");
+    assert_chat_image_followup(&state).await;
     let captures = upstream.captures.lock().unwrap();
-    assert_eq!(captures.len(), 2);
+    assert_eq!(captures.len(), 3);
     assert_eq!(captures[0].body["model"], "gpt-6.3-astra");
     assert_eq!(captures[1].body["model"], "gpt-6.2-sol");
+    assert_eq!(captures[2].body["model"], "gpt-6.3-astra");
     upstream.task.abort();
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_capability_rechecks_only_proven_legacy_image_echoes() {
+    use crate::repository::server_sqlite;
+    for case in [
+        "verified",
+        "foreign_binding",
+        "foreign_scope",
+        "no_grant",
+        "no_receipt",
+        "pending_stage",
+        "wrong_window",
+        "extra_image",
+        "wrong_result",
+        "other_incident",
+    ] {
+        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("bridge-legacy-{case}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let response = codex_hosted_image_request(
+            &state,
+            "/v1/responses",
+            json!({"model":"gpt-6.3-astra","input":"draw a moon","stream":true}),
+            true,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut log = state.usage.read().await.logs.last().unwrap().clone();
+        assert!(chat_image_incidents(&state).is_empty());
+        if matches!(case, "extra_image" | "wrong_result") {
+            let usage = log.value_resources.as_mut().unwrap();
+            if case == "extra_image" {
+                usage.quantities.insert("image.output".into(), 2);
+            } else {
+                usage
+                    .codex_receipt
+                    .as_mut()
+                    .unwrap()
+                    .image_result
+                    .as_mut()
+                    .unwrap()
+                    .bytes += 1;
+            }
+            log.usage_revision += 1;
+            server_sqlite::upsert_usage_log(&state.config_dir, &log, None, None).unwrap();
+            assert_eq!(
+                chat_image_incidents(&state)[0]["resource"],
+                "image.output",
+                "{case}"
+            );
+            upstream.task.abort();
+            continue;
+        }
+        let db =
+            rusqlite::Connection::open(server_sqlite::database_path(&state.config_dir)).unwrap();
+        // Recreate the old Client's incident, without changing the paid request.
+        db.execute(
+            "DELETE FROM meta WHERE key='codex_chat_image_review_v1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(db.execute(
+            "INSERT INTO share_capability_incidents
+             SELECT scope,binding,request_id,'image.output',?1 FROM share_capability_admissions WHERE attempt=1",
+            [log.created_at_ms as i64]).unwrap(), 1);
+        match case {
+            "foreign_binding" => db.execute("UPDATE share_capability_admissions SET binding='other' WHERE attempt=?1", [u32::MAX]).unwrap(),
+            "foreign_scope" => db.execute("UPDATE share_capability_admissions SET scope=json_set(scope,'$[3]','other@example.test') WHERE attempt=?1", [u32::MAX]).unwrap(),
+            "no_grant" => db.execute("UPDATE share_capability_admissions SET plan_json=json_remove(plan_json,'$.operations') WHERE attempt=?1", [u32::MAX]).unwrap(),
+            "no_receipt" => db.execute("DELETE FROM value_quota_revisions WHERE attempt_id=?1", [u32::MAX.to_string()]).unwrap(),
+            "pending_stage" => db.execute("UPDATE value_quota_attempts SET metering_status='pending' WHERE attempt_id=?1", [u32::MAX.to_string()]).unwrap(),
+            "wrong_window" => db.execute("UPDATE value_quota_attempts SET window_id='other' WHERE attempt_id=?1", [u32::MAX.to_string()]).unwrap(),
+            "other_incident" => db.execute("INSERT INTO share_capability_incidents SELECT scope,binding,request_id,'tool.web_search',detected_at_ms FROM share_capability_incidents", []).unwrap(),
+            _ => 0,
+        };
+        assert!(!chat_image_incidents(&state).is_empty());
+        let before: i64 = db
+            .query_row(
+                "SELECT sum(usage_picos) FROM value_quota_attempts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        server_sqlite::load_runtime(&state.config_dir).unwrap();
+        server_sqlite::load_runtime(&state.config_dir).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT sum(usage_picos) FROM value_quota_attempts",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            before
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM share_capability_incidents WHERE resource='image.output'",
+                [],
+                |row| row.get::<_, u32>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let active = chat_image_incidents(&state);
+        if case == "verified" {
+            assert!(active.is_empty(), "{active:?}");
+            let saved: String = db
+                .query_row(
+                    "SELECT plan_json FROM share_capability_contexts WHERE response_id='resp_text'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let context: crate::domain::usage::value_pricing::ResourcePlan =
+                serde_json::from_str(&saved).unwrap();
+            assert!(context.operations.is_empty() && context.quantities.is_empty());
+            server_sqlite::upsert_usage_log(&state.config_dir, &log, None, None).unwrap();
+            assert_chat_image_followup(&state).await;
+            // A new genuine violation in a revision of the same request wins.
+            log.usage_revision += 1;
+            log.value_resources
+                .as_mut()
+                .unwrap()
+                .codex_receipt
+                .as_mut()
+                .unwrap()
+                .image_tokens = Some((1, 0));
+            server_sqlite::upsert_usage_log(&state.config_dir, &log, None, None).unwrap();
+            server_sqlite::load_runtime(&state.config_dir).unwrap();
+            assert_eq!(chat_image_incidents(&state).len(), 1);
+        } else {
+            assert_eq!(active.len(), 1, "{case}: {active:?}");
+            assert_eq!(
+                active[0]["resource"],
+                if case == "other_incident" {
+                    "tool.web_search"
+                } else {
+                    "image.output"
+                }
+            );
+            let response = codex_hosted_image_request(
+                &state,
+                "/v1/responses",
+                json!({"model":"gpt-6.3-astra","input":"hello"}),
+                true,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("CAPABILITY_EXECUTION_QUARANTINED"),
+                "{case}"
+            );
+            assert_eq!(upstream.captures.lock().unwrap().len(), 2);
+        }
+        upstream.task.abort();
+    }
 }
 
 // Opt-in offline smoke test. The CLI is given a clean home and a fake API
@@ -2122,6 +2328,7 @@ stream_max_retries = 0
         .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(chat_image_incidents(&state).is_empty());
         server.abort();
         upstream.task.abort();
         let captures = upstream.captures.lock().unwrap();
@@ -2204,6 +2411,7 @@ async fn codex_chat_bridge_unverified_chat_and_responses_handle_text_and_failure
                 assert_eq!(document["output"][0]["result"], CODEX_IMAGES_POLICY_PNG);
             }
             assert_eq!(log.resolved_image_summary().unwrap().status, "completed");
+            assert!(chat_image_incidents(&state).is_empty());
         }
         assert_eq!(
             upstream.captures.lock().unwrap().len(),
@@ -2390,6 +2598,7 @@ async fn codex_chat_bridge_signed_websocket_lite_returns_standard_events() {
     let summary = log.resolved_image_summary().unwrap();
     assert_eq!(summary.transport, "ws");
     assert_eq!(summary.status, "completed");
+    assert!(chat_image_incidents(&state).is_empty());
     assert_eq!(
         report["rows"][0]["confirmedPicos"], "180020000000",
         "{report}"

@@ -3,6 +3,9 @@ use super::*;
 use crate::domain::usage::value_pricing::ResourcePlan;
 use rusqlite::OptionalExtension;
 
+mod chat_image;
+pub(super) use chat_image::review_legacy_incidents;
+
 #[derive(Clone)]
 pub(crate) struct SettingsReceipt {
     pub router_url: String,
@@ -75,7 +78,10 @@ pub(crate) fn admit(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure!(
         !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM share_capability_incidents WHERE scope=?1 AND binding=?2)",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM ({}) WHERE scope=?1 AND binding=?2)",
+                chat_image::ACTIVE_INCIDENTS
+            ),
             params![scope, binding],
             |r| r.get::<_, bool>(0)
         )?,
@@ -217,6 +223,14 @@ pub(super) fn observe(tx: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()
                     .keys()
                     .any(|key| key.split('/').next() == Some(base))
         {
+            if resource == "image.output" {
+                // The driver has its own admission. Never copy its permissions
+                // into the conversation or its continuation context.
+                if chat_image::verified_echo(tx, log, &scope, &binding, &plan)? {
+                    continue;
+                }
+                chat_image::revoke_review(tx, &log.request_id)?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO share_capability_incidents VALUES(?1,?2,?3,?4,?5)",
                 params![
@@ -244,7 +258,12 @@ pub(crate) fn incidents(
         return Ok(vec![]);
     }
     let conn = open_database(&database_path(dir), true)?;
-    let mut statement = conn.prepare("SELECT scope,binding,request_id,resource,detected_at_ms FROM share_capability_incidents WHERE json_extract(scope,'$[0]')=?1 AND json_extract(scope,'$[1]')=?2 AND json_extract(scope,'$[2]')=?3 ORDER BY detected_at_ms DESC LIMIT 50")?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT scope,binding,request_id,resource,detected_at_ms FROM ({})
+         WHERE json_extract(scope,'$[0]')=?1 AND json_extract(scope,'$[1]')=?2
+           AND json_extract(scope,'$[2]')=?3 ORDER BY detected_at_ms DESC LIMIT 50",
+        chat_image::ACTIVE_INCIDENTS
+    ))?;
     let rows = statement.query_map(params![router, installation, share], |r| {
         Ok((
             r.get::<_, String>(0)?,

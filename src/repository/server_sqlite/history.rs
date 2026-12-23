@@ -476,6 +476,7 @@ pub(super) fn recover_interrupted(
     recovery: &UsageRecovery,
 ) -> anyhow::Result<()> {
     let mut connection = open_database(&database_path(config_dir), false)?;
+    capability_context::review_legacy_incidents(&mut connection)?;
     // The startup directory lock excludes competing Client writers. If a
     // repository generation was missing or changed, take the full path.
     let verified = recovery.is_current(&connection)?;
