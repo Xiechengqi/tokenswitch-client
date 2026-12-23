@@ -10,11 +10,13 @@ use axum::http::HeaderMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 mod socket;
+mod tools;
 pub(super) use socket::Socket;
+use tools::Step;
 
 const SAVE_TTL: Duration = Duration::from_secs(300);
 const HISTORY_TTL: Duration = Duration::from_secs(3600);
@@ -153,7 +155,9 @@ struct Receipt {
     request: String,
     download: bool,
     started: Instant,
-    claimed: bool,
+    // None until first handoff. Only a matched tool return can replace a
+    // claimed step. A dropped response without a completed call is terminal.
+    step: Option<Arc<Step>>,
 }
 
 pub(super) struct Original {
@@ -216,7 +220,7 @@ impl Candidate {
             request: request.to_owned(),
             download,
             started: Instant::now(),
-            claimed: false,
+            step: None,
         };
         let mut all = state.codex_image_saves.0.lock().ok()?;
         all.retain(|v| v.started.elapsed() < HISTORY_TTL);
@@ -227,9 +231,12 @@ impl Candidate {
             return None;
         }
         if all.len() >= MAX_RECEIPTS {
-            let disposable = all
-                .iter()
-                .position(|r| r.claimed || r.started.elapsed() >= SAVE_TTL)?;
+            let disposable = all.iter().position(|r| {
+                r.started.elapsed() >= SAVE_TTL
+                    || r.step
+                        .as_ref()
+                        .is_some_and(|s| Arc::strong_count(s) == 1 && !s.waiting())
+            })?;
             all.remove(disposable);
         }
         let progress = entry.progress();
@@ -262,23 +269,48 @@ impl Receipt {
         )
     }
 
-    fn claim(&mut self, cli: Cli) -> Delivery {
-        self.claimed = true;
-        tracing::info!(
-            target: "tokenswitch_client::request_audit",
-            event = "codex.image_save.prepared",
-            image_request_id = %self.request,
-            "prepared local image delivery for this CLI turn"
-        );
-        Delivery {
+    fn handoff(&mut self, cli: Cli, tail: &[Value]) -> Option<(String, Option<Delivery>)> {
+        if self.turn != cli.turn || self.started.elapsed() >= SAVE_TTL {
+            return None;
+        }
+        let (step, mode) = match &self.step {
+            None if tail.is_empty() => {
+                tracing::info!(
+                    target: "tokenswitch_client::request_audit",
+                    event = "codex.image_save.prepared",
+                    image_request_id = %self.request,
+                    "prepared local image delivery for this CLI turn"
+                );
+                (Step::default(), Summary::Pending)
+            }
+            Some(prior) => {
+                let (step, mode) = prior.advance(tail, &self.original)?;
+                tracing::info!(
+                    target: "tokenswitch_client::request_audit",
+                    event = "codex.image_save.tool_return",
+                    image_request_id = %self.request,
+                    tool_returns = step.returns(),
+                    readback_report = mode == Summary::Reported,
+                    tool_failed = mode == Summary::Stopped,
+                    "matched CLI tool result for this image delivery"
+                );
+                (step, mode)
+            }
+            _ => return None,
+        };
+        let step = Arc::new(step);
+        self.step = Some(step.clone());
+        let delivery = (mode == Summary::Pending).then(|| Delivery {
+            step,
             request: self.request.clone(),
             // A second assistant message would replace the model's answer
             // in codex exec --output-last-message. Only the TUI renders both.
             fallback: cli.tui.then(|| self.fallback()),
-        }
+        });
+        Some((self.summary(mode), delivery))
     }
 
-    fn summary(&self, save: bool) -> String {
+    fn summary(&self, mode: Summary) -> String {
         let file = &self.original;
         let info = format!(
             "Image generated (id {}, {} bytes, SHA-256 {}, format {}).",
@@ -287,7 +319,20 @@ impl Receipt {
             hex::encode(file.sha256),
             file.extension
         );
-        if !save {
+        if mode == Summary::Stopped {
+            return format!(
+                "{info} A CLI tool failed or was declined. Do not retry, write or regenerate. \
+                 Report that local saving could not be verified. {}",
+                self.fallback()
+            );
+        }
+        if mode == Summary::Reported {
+            return format!(
+                "{info} Check the CLI tool's read-back report below against the original. \
+                Do not write or regenerate again. Report the actual file path only if verified."
+            );
+        }
+        if mode == Summary::History {
             // A later user may explicitly request another destination. Keep
             // the provenance and fallback, without repeating the save task.
             return format!(
@@ -307,6 +352,9 @@ impl Receipt {
              the original with the CLI's declared local file tools, if authorized. Respect the \
              user's instructions, sandbox and approvals. If local tools, code or file access are \
              prohibited or permission is unclear, skip the operation and explain why. \
+             This is a single delivery. Check the following tool results before acting. \
+             Listing tools or inspecting files alone does not save the image. If a write was \
+             already attempted, only verify its result. Never write twice or retry a denial. \
              Use the user's chosen path or ./{name} in this session's working directory. \
              Read only this thread's own rollout in CODEX_HOME (default ~/.codex), under \
              sessions/YYYY/MM/DD/rollout-*-<CODEX_THREAD_ID>.jsonl. Locally extract only the \
@@ -316,16 +364,32 @@ impl Receipt {
              Decode result locally, check size and SHA-256. Create missing target directories only \
              if authorized. Write atomically without following symlinks or overwriting files. \
              Reuse identical content or choose a free numbered suffix. Verify the file by reading back \
-             its digest. Report the actual path only after verification. Otherwise explicitly \
+             its digest. Have the tool print a single JSON line with path, bytes (number) and \
+             sha256 (lowercase hex) from that read-back. Report the actual path only after \
+             verification. Otherwise explicitly \
              report that local saving did not finish and why. Never claim success from a text reply."
         )
     }
 }
 
-/// Tracks the first verified handoff only. A tool request is never evidence
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Summary {
+    History,
+    Pending,
+    Reported,
+    Stopped,
+}
+
+fn commentary(text: String) -> Value {
+    serde_json::json!({"type":"message","role":"assistant","phase":"commentary",
+        "content":[{"type":"output_text","text":text}]})
+}
+
+/// Tracks one response in a verified handoff. A tool request is never evidence
 /// of a successful local write. Do not synthesize a call or retry sampling.
 #[derive(Debug)]
 pub(super) struct Delivery {
+    step: Arc<Step>,
     request: String,
     fallback: Option<String>,
 }
@@ -335,13 +399,16 @@ impl Delivery {
         let response = &terminal["response"];
         if terminal["type"] != "response.completed"
             || response["status"] != "completed"
-            || response["end_turn"] == false
             || !response["error"].is_null()
         {
             return None;
         }
         let output = response["output"].as_array()?;
         if output.len() < streamed.len() {
+            return None;
+        }
+        self.step.observe(response, output, streamed);
+        if response["end_turn"] == false {
             return None;
         }
         let mut text = false;
@@ -364,12 +431,15 @@ impl Delivery {
             target: "tokenswitch_client::request_audit",
             event = "codex.image_save.text_only",
             image_request_id = %self.request,
-            "image delivery turn ended without a local tool request"
+            tool_returns = self.step.returns(),
+            "image delivery ended without a matching read-back report"
         );
-        Some(format!(
-            "本地保存未执行。模型仅返回文字，未调用 CLI 文件工具。{}",
-            self.fallback?
-        ))
+        let reason = if self.step.returns() == 0 {
+            "本地保存未执行。模型仅返回文字，未调用 CLI 文件工具。"
+        } else {
+            "本地保存未核验。未收到路径、大小和 SHA-256 匹配的文件回读结果，请先检查本地文件。"
+        };
+        Some(format!("{reason}{}", self.fallback?))
     }
 }
 
@@ -420,7 +490,13 @@ pub(super) fn prepare(
         cli.thread.as_bytes(),
         cli.tui,
     ));
-    let tools = local_file_tools(body);
+    let tools = local_file_tools(body)
+        && body.get("tool_choice").is_none_or(|v| v == "auto")
+        && body["generate"] != false
+        && body["background"] != true
+        && body["store"] != true
+        && body["conversation"].is_null()
+        && body["prompt"].is_null();
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
         return result;
     };
@@ -431,8 +507,8 @@ pub(super) fn prepare(
         all.iter()
             .any(|e| e.scope == scope && e.turn == cli.turn && e.started.elapsed() < HISTORY_TTL)
     });
-    // Only the immediately preceding, unambiguous outcome can start delivery.
-    // Later tool returns and new user messages can still compact earlier images.
+    // Only an unambiguous outcome can start delivery. A tool return can
+    // continue an existing handoff, never start a new one.
     let mut current_images = 0;
     let mut i = 0;
     while i < input.len() {
@@ -469,12 +545,10 @@ pub(super) fn prepare(
             continue;
         };
         let progress = input.get(i + 1).is_some_and(|p| progress_matches(p, entry));
-        let current = entry.turn == cli.turn;
-        let save = current
-            && current_images == 1
+        let eligible = current_images == 1
             && tools
             && Some(entry.user) == user
-            && i + 2 == input.len()
+            && progress
             && input[..i]
                 .iter()
                 .rev()
@@ -482,18 +556,19 @@ pub(super) fn prepare(
                 .all(|v| {
                     v["type"] == "reasoning"
                         || (v["role"] == "assistant" && v["phase"] == "commentary")
-                })
-            && progress
-            && !entry.claimed
-            && entry.started.elapsed() < SAVE_TTL;
-        if save {
-            result.delivery = Some(entry.claim(cli));
-        }
-        let summary = entry.summary(save);
+                });
+        let summary = match eligible
+            .then(|| entry.handoff(cli, &input[i + 2..]))
+            .flatten()
+        {
+            Some((summary, delivery)) => {
+                result.delivery = delivery;
+                summary
+            }
+            None => entry.summary(Summary::History),
+        };
         drop(all);
-        let message = serde_json::json!({"type":"message","role":"assistant","phase":"commentary",
-            "content":[{"type":"output_text","text":summary}]});
-        input[i] = message;
+        input[i] = commentary(summary);
         if progress {
             input.remove(i + 1);
         }
@@ -520,8 +595,61 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn codex_chat_bridge_image_save_ends_on_denial_expiry_or_interruption() {
+        let cli = Cli {
+            session: Uuid::new_v4(),
+            thread: Uuid::new_v4(),
+            turn: Uuid::new_v4(),
+            tui: true,
+        };
+        let call = json!({"type":"custom_tool_call","name":"exec","input":"text(ALL_TOOLS.map(t=>t.name))","call_id":"c1"});
+        let mut result = json!({"type":"custom_tool_call_output","call_id":"c1","output":"ok"});
+        let event =
+            json!({"type":"response.completed","response":{"status":"completed","output":[call]}});
+        for case in ["interrupted", "expired", "denied"] {
+            let mut receipt = Receipt {
+                scope: Hash::default(),
+                user: Hash::default(),
+                turn: cli.turn,
+                image: format!("ig_{}", Uuid::new_v4().simple()),
+                encoded: Hash::default(),
+                original: Original::new(b"test", "image/png"),
+                request: "req_fixture".into(),
+                download: true,
+                started: Instant::now(),
+                step: None,
+            };
+            let (_, delivery) = receipt.handoff(cli, &[]).unwrap();
+            assert!(receipt.handoff(cli, &[]).is_none());
+            if case != "interrupted" {
+                assert!(delivery.unwrap().notice(&event, &[]).is_none());
+            }
+            if case == "expired" {
+                receipt.started -= SAVE_TTL;
+            }
+            if case == "denied" {
+                result["is_error"] = json!(true);
+                let (message, next) = receipt
+                    .handoff(cli, &[call.clone(), result.clone()])
+                    .unwrap();
+                assert!(next.is_none());
+                assert!(message.contains("Do not retry"));
+                assert!(!message.contains("CODEX_THREAD_ID"));
+                result.as_object_mut().unwrap().remove("is_error");
+            }
+            assert!(
+                receipt
+                    .handoff(cli, &[call.clone(), result.clone()])
+                    .is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn codex_chat_bridge_no_notice_for_calls_incomplete_or_ambiguous_turns() {
         let delivery = || Delivery {
+            step: Arc::default(),
             request: "req_fixture".into(),
             fallback: Some("未保留下载副本。".into()),
         };

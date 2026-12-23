@@ -1,7 +1,7 @@
 //! Stock CLI WS continuations carry only a parent id and an input delta.
 //! Never send a synthetic picture id to the upstream or teach the shared
 //! previous_response_id cache that a private function is a public tool.
-use super::{Candidate, Cli, Delivery, Hash, Peer, SAVE_TTL};
+use super::{commentary, Candidate, Cli, Delivery, Hash, Peer, Prepared, Step, SAVE_TTL};
 use crate::domain::sharing::previous_response_cache::PreviousResponseCacheScope;
 use crate::proxy::request_memory::{
     serialized_json_bytes, RequestMemoryBudget, RequestMemoryComponent,
@@ -9,7 +9,8 @@ use crate::proxy::request_memory::{
 use crate::state::ServerState;
 use axum::extract::ws::Message;
 use bytes::Bytes;
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_INPUT: usize = 512 * 1024;
@@ -35,6 +36,7 @@ struct Picture {
     scope: Hash,
     input: Bytes,
     image_id: String,
+    step: Option<Arc<Step>>,
 }
 
 impl Socket {
@@ -54,7 +56,13 @@ impl Socket {
     }
 
     pub(in crate::proxy) fn discard_unconfirmed(&mut self) {
-        if self.pending.as_ref().is_some_and(|p| p.parent.is_empty()) {
+        if self.pending.as_ref().is_some_and(|p| {
+            p.parent.is_empty()
+                || p.image
+                    .as_ref()
+                    .and_then(|picture| picture.step.as_ref())
+                    .is_some_and(|step| !step.waiting())
+        }) {
             self.pending = None;
         }
     }
@@ -138,6 +146,7 @@ impl Socket {
                 scope: candidate.scope,
                 input,
                 image_id: String::new(),
+                step: None,
             }),
         });
         Some(())
@@ -181,7 +190,7 @@ impl Socket {
         binding: Option<&PreviousResponseCacheScope>,
         message: &Message,
     ) -> Option<(Message, Option<Delivery>)> {
-        let pending = self.pending.take()?;
+        let mut pending = self.pending.take()?;
         if pending.parent.is_empty()
             || pending.at.elapsed() >= SAVE_TTL
             || Some(&pending.binding) != binding
@@ -196,7 +205,6 @@ impl Socket {
         let mut frame: Value = serde_json::from_slice(raw).ok()?;
         if frame["type"] != "response.create"
             || frame.get("response").is_some()
-            || frame["previous_response_id"] != pending.parent
             || frame["model"] != pending.model
             || frame["generate"] == false
             || frame["store"] == true
@@ -210,12 +218,26 @@ impl Socket {
         }
         let cli = self.cli(&frame)?;
         let delta = frame["input"].as_array()?;
+        if let Some(picture) = &pending.image {
+            if picture.cli != cli || !frame["tools"].is_null() && !super::local_file_tools(&frame) {
+                return None;
+            }
+            if let Some(step) = &picture.step {
+                // This parent belongs to a real upstream tool call. Leave it
+                // intact for the normal cache, ACL and tool-pair checks.
+                if delta.len() == 1 && step.matches_parent(frame["previous_response_id"].as_str()?)
+                {
+                    self.pending = Some(pending);
+                }
+                return None;
+            }
+        }
+        if frame["previous_response_id"] != pending.parent {
+            return None;
+        }
         let mut delivery = None;
-        if let Some(picture) = pending.image {
-            if !delta.is_empty()
-                || picture.cli != cli
-                || !frame["tools"].is_null() && !super::local_file_tools(&frame)
-            {
+        if let Some(picture) = &mut pending.image {
+            if !delta.is_empty() {
                 return None;
             }
             let mut input: Vec<Value> = serde_json::from_slice(&picture.input).ok()?;
@@ -224,14 +246,15 @@ impl Socket {
                 e.scope == picture.scope
                     && e.turn == cli.turn
                     && e.image == picture.image_id
-                    && !e.claimed
-                    && e.started.elapsed() < SAVE_TTL
+                    && e.step.is_none()
             })?;
-            let summary = entry.summary(true);
-            delivery = Some(entry.claim(cli));
+            let (summary, first) = entry.handoff(cli, &[])?;
+            delivery = first;
+            picture.step = entry.step.clone();
             drop(receipts);
-            input.push(json!({"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":summary}]}));
+            input.push(commentary(summary));
             frame["input"] = Value::Array(input);
+            self.pending = Some(pending);
         } else if !delta.last().is_some_and(|m| m["role"] == "user")
             || !super::local_file_tools(&frame)
         {
@@ -244,5 +267,59 @@ impl Socket {
             Message::Text(frame.to_string())
         };
         Some((message, delivery))
+    }
+
+    /// The shared previous-response cache deliberately keeps only tool pairs.
+    /// Restore the original user context on this socket *after* that cache
+    /// validated the parent. Never put the private handoff in the shared cache.
+    pub(in crate::proxy) fn resume_tools(
+        &mut self,
+        state: &ServerState,
+        binding: &PreviousResponseCacheScope,
+        original: &Value,
+        body: &mut Value,
+    ) -> Option<Prepared> {
+        let mut pending = self.pending.take()?;
+        let picture = pending.image.as_mut()?;
+        let step = picture.step.as_ref()?;
+        if &pending.binding != binding
+            || pending.at.elapsed() >= SAVE_TTL
+            || self.cli(original)? != picture.cli
+            || !step.matches_parent(original["previous_response_id"].as_str()?)
+            || original["input"].as_array()?.len() != 1
+        {
+            return None;
+        }
+        let items = body["input"].as_array_mut()?;
+        let start = items.len().checked_sub((step.returns() + 1) * 2)?;
+        let mut input: Vec<Value> = serde_json::from_slice(&picture.input).ok()?;
+        // The cache may also contain tools from earlier turns. The original
+        // input already has those items in their original positions.
+        let mut prefix = input.iter();
+        for item in &items[..start] {
+            let id = item["call_id"].as_str()?;
+            prefix.find(|v| v["type"] == item["type"] && v["call_id"] == id)?;
+        }
+        let mut receipts = state.codex_image_saves.0.lock().ok()?;
+        let entry = receipts.iter_mut().find(|e| {
+            e.scope == picture.scope
+                && e.image == picture.image_id
+                && e.step.as_ref().is_some_and(|s| Arc::ptr_eq(s, step))
+        })?;
+        let (summary, delivery) = entry.handoff(picture.cli, &items[start..])?;
+        picture.step = entry.step.clone();
+        drop(receipts);
+        input.push(commentary(summary));
+        input.extend(items.drain(start..));
+        *items = input;
+        if delivery.is_some() {
+            self.pending = Some(pending);
+        }
+        Some(Prepared {
+            delivery,
+            continuation: true,
+            changed: true,
+            ..Prepared::default()
+        })
     }
 }

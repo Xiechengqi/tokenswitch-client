@@ -16385,14 +16385,14 @@ async fn bridge_responses_websocket_inner(
                                 stream_idle_timeout=timeouts.idle;
                             }
                             let accounts = state.accounts_snapshot().await;
-                            let auto_image_eligible = billed_turn
+                            let image_policy_enabled = billed_turn
                                 && !session_image_controls
-                                && !intent.parent_present
                                 && capability_session_operations.is_empty()
                                 && !intent.strict_compatibility
                                 && !original_response_body.as_ref().is_some_and(super::codex_hosted_images::has_image_tool)
                                 && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
                                 && codex_image_tool_strip_policy(&execution.stored) != CodexImageToolStripPolicy::Always;
+                            let auto_image_eligible = image_policy_enabled && !intent.parent_present;
                             let mut auto_image_patch = None;
                             let mut chat_bridge = None;
                             let mut bridge_summary=None;
@@ -16406,13 +16406,18 @@ async fn bridge_responses_websocket_inner(
                                 if let Some(cli)=original_response_body.as_ref().and_then(|b|image_socket.cli(b)){
                                     save=codex_image_save::prepare(state,&execution,&request_context,cli,&mut effective_response_body,
                                         state.request_body_limits.default_bytes.saturating_sub(inbound_message_bytes));
-                                    if save.changed {
-                                        message=codex_update_tool_frame(message,|wire|{
-                                            wire["input"]=effective_response_body["input"].clone();
-                                            true
-                                        })?;
-                                    }
                                 }
+                            } else if image_policy_enabled && intent.parent_present {
+                                if let (Some(binding),Some(original)) =
+                                    (previous_response_cache_scope.as_ref(),original_response_body.as_ref()) {
+                                    save=image_socket.resume_tools(state,binding,original,&mut effective_response_body).unwrap_or_default();
+                                }
+                            }
+                            if save.changed {
+                                message=codex_update_tool_frame(message,|wire|{
+                                    wire["input"]=effective_response_body["input"].clone();
+                                    true
+                                })?;
                             }
                             let auto_image_eligible=auto_image_eligible && !save.continuation;
                             if auto_image_eligible && !super::codex_hosted_images::requested(&effective_response_body) {

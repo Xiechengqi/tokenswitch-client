@@ -45,10 +45,16 @@ async fn codex_images_policy_fixture(
                         == Some(token)
                 });
                 let request_index = shared.lock().unwrap().len();
-                let is_driver = payload == "bridge_fixture" && request_index == 1;
+                let discovery = matches!(payload.as_str(), "bridge_discovery" | "bridge_local_copy");
+                let bridge = payload == "bridge_fixture" || discovery;
+                let is_driver = bridge && request_index == 1;
                 let payload = if is_driver {
                     codex_images_policy_response()
-                } else if payload == "bridge_fixture" && request_index > 1 {
+                } else if discovery && request_index == 2 {
+                    image_tool_fixture(false)
+                } else if payload == "bridge_local_copy" && request_index == 3 {
+                    image_tool_fixture(true)
+                } else if bridge && request_index > 1 {
                     let text=json!({"id":"msg_next","type":"message","status":"completed",
                         "role":"assistant","content":[{"type":"output_text","text":"plain answer","annotations":[]}]});
                     [
@@ -58,7 +64,7 @@ async fn codex_images_policy_fixture(
                         json!({"type":"response.completed","response":{"id":"resp_next","status":"completed","output":[text],
                             "usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
                     ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
-                } else if payload == "bridge_fixture" {
+                } else if bridge {
                     let model = serde_json::from_slice::<Value>(&body).unwrap()["model"]
                         .as_str()
                         .unwrap_or_default()
@@ -2274,14 +2280,20 @@ async fn codex_chat_bridge_capability_rechecks_only_proven_legacy_image_echoes()
 // Opt-in offline smoke test. The CLI is given a clean home and a fake API
 // token. Both the Share ingress and the upstream are local test fixtures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a local official Codex CLI executable in TOKENSWITCH_TEST_CODEX"]
+#[ignore = "requires python3 and a local official Codex CLI in TOKENSWITCH_TEST_CODEX"]
 async fn codex_chat_bridge_stock_cli_lite() {
     for (model, effort, sandbox) in [
         ("gpt-6.2-sol", "max", "workspace-write"),
         ("gpt-6.3-astra", "medium", "workspace-write"),
         ("gpt-6.3-astra", "medium", "read-only"),
     ] {
-        let upstream = codex_images_policy_upstream(StatusCode::OK, "bridge_fixture".into()).await;
+        let discover = model == "gpt-6.3-astra" && sandbox == "workspace-write";
+        let fixture = if discover {
+            "bridge_local_copy"
+        } else {
+            "bridge_fixture"
+        };
+        let upstream = codex_images_policy_upstream(StatusCode::OK, fixture.into()).await;
         let state = codex_hosted_image_share(
             &format!("stock-cli-{effort}-{sandbox}"),
             upstream.endpoint.clone(),
@@ -2290,6 +2302,32 @@ async fn codex_chat_bridge_stock_cli_lite() {
         .await;
         let dir = state.config_dir.join("test-cli-home");
         std::fs::create_dir_all(&dir).unwrap();
+        if discover {
+            // The simulated upstream below asks the *test* CLI to copy its
+            // own one-pixel fixture. No model commands exist in the proxy.
+            std::fs::write(dir.join("fixture_copy.py"), r#"import base64, hashlib, json, os, pathlib, time, uuid
+cwd = pathlib.Path.cwd()
+assert cwd == pathlib.Path(os.environ["CODEX_HOME"]).resolve()
+thread = uuid.UUID(os.environ["CODEX_THREAD_ID"])
+for _ in range(30):
+    files = list(cwd.glob(f"sessions/*/*/*/rollout-*-{thread}.jsonl"))
+    if len(files) == 1:
+        rows = map(json.loads, files[0].read_text().splitlines())
+        images = [v["payload"] for v in rows if v["type"] == "response_item" and
+                  v["payload"]["type"] == "image_generation_call" and v["payload"]["status"] == "completed"]
+        if images:
+            break
+    time.sleep(0.1)
+else:
+    raise RuntimeError("Missing completed test image")
+image, = images
+target = cwd / ("image-" + uuid.UUID(image["id"].removeprefix("ig_")).hex[:12] + ".png")
+with target.open("xb") as f:
+    f.write(base64.b64decode(image["result"], validate=True))
+data = target.read_bytes()
+print(json.dumps(dict(path=str(target), bytes=len(data), sha256=hashlib.sha256(data).hexdigest())))
+"#).unwrap();
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         std::fs::write(
@@ -2369,7 +2407,35 @@ stream_max_retries = 0
             captures.len()
         );
         let save = sandbox == "workspace-write";
-        assert_eq!(captures.len(), if save { 3 } else { 2 }, "{stdout}");
+        assert_eq!(
+            captures.len(),
+            2 + usize::from(save) + 2 * usize::from(discover),
+            "{stdout}"
+        );
+        if discover {
+            let resumed = captures[3].body["input"].to_string();
+            assert!(resumed.contains("custom_tool_call_output"));
+            assert!(resumed.contains("Local file delivery is still pending"));
+            assert!(!resumed.contains("Router 的 Share"));
+            assert!(!stdout.contains("本地保存未核验"));
+            let done = captures[4].body["input"].to_string();
+            assert!(done.contains("read-back report below"), "{stdout}");
+            assert!(!done.contains("CODEX_THREAD_ID"));
+            assert!(!done.contains("Local file delivery is still pending"));
+            let images = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|p| {
+                    let p = p.unwrap().path();
+                    (p.extension()?.to_str()? == "png").then_some(p)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(images.len(), 1);
+            assert!(resumed.contains(images[0].file_name().unwrap().to_str().unwrap()));
+            assert_eq!(
+                STANDARD.encode(std::fs::read(&images[0]).unwrap()),
+                CODEX_IMAGES_POLICY_PNG
+            );
+        }
         if save {
             let continuation = captures[2].body.to_string();
             assert!(continuation.contains("CODEX_THREAD_ID"));
@@ -2403,7 +2469,7 @@ stream_max_retries = 0
 }
 
 // Read only the isolated fixture's current thread, never the developer's real
-// Codex home. The mock model returns plain text, not a simulated tool call.
+// Codex home.
 fn verify_cli_rollout_image(home: &std::path::Path, stdout: &str, continuation: &str) {
     use sha2::{Digest, Sha256};
     let thread = stdout
@@ -2582,6 +2648,11 @@ async fn codex_chat_bridge_image_save_socket_resumes_empty_delta() {
 }
 
 #[tokio::test]
+async fn codex_chat_bridge_image_save_socket_keeps_task_across_real_tool_parent() {
+    run_codex_image_socket(SocketDelivery::Discovery).await;
+}
+
+#[tokio::test]
 async fn codex_chat_bridge_image_save_socket_respects_revoked_parent_access() {
     run_codex_image_socket(SocketDelivery::Revoked).await;
 }
@@ -2589,12 +2660,14 @@ async fn codex_chat_bridge_image_save_socket_respects_revoked_parent_access() {
 enum SocketDelivery {
     Standard,
     Resume,
+    Discovery,
     Revoked,
 }
 
 async fn run_codex_image_socket(delivery: SocketDelivery) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let save = !matches!(delivery, SocketDelivery::Standard);
+    let discovery = matches!(delivery, SocketDelivery::Discovery);
     let revoke = matches!(delivery, SocketDelivery::Revoked);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -2608,8 +2681,9 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
                     let Ok(v)=serde_json::from_slice::<Value>(&message.into_data()) else{break};
                     let gen=v.to_string().contains("tokenswitch_generate_image");
                     let id=if v["generate"]==false{"resp_warm"}else{"resp_saved"};
+                    let probe=discovery && id=="resp_saved" && !v.to_string().contains("custom_tool_call_output");
                     sender.send(v).unwrap();
-                    let payload=if gen{chat_bridge_fixture()}else if id=="resp_saved" {
+                    let payload=if gen{chat_bridge_fixture()}else if probe {image_tool_fixture(false)}else if id=="resp_saved" {
                         let text=json!({"id":"msg_ws","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"plain answer"}]});
                         [
                             json!({"type":"response.created","response":{"id":id,"status":"in_progress","output":[]}}),
@@ -2651,6 +2725,7 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
         match delivery {
             SocketDelivery::Standard => "bridge-ws",
             SocketDelivery::Resume => "bridge-ws-save",
+            SocketDelivery::Discovery => "bridge-ws-discovery",
             SocketDelivery::Revoked => "bridge-ws-revoked",
         },
         endpoint,
@@ -2752,6 +2827,7 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
         ws.send(TungsteniteMessage::Text(body.to_string()))
             .await
             .unwrap();
+        let mut returned = false;
         loop {
             let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
                 .await
@@ -2769,6 +2845,17 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
                 "{v}"
             );
             if v["type"] == "response.completed" {
+                if discovery && !returned {
+                    assert_eq!(v["response"]["id"], "resp_probe");
+                    assert_eq!(v["response"]["output"][0]["type"], "custom_tool_call");
+                    body["previous_response_id"] = json!("resp_probe");
+                    body["input"] = json!([image_tool_listing()]);
+                    ws.send(TungsteniteMessage::Text(body.to_string()))
+                        .await
+                        .unwrap();
+                    returned = true;
+                    continue;
+                }
                 assert_eq!(v["response"]["id"], "resp_saved");
                 assert_eq!(
                     v["response"]["output"][0]["content"][0]["text"],
@@ -2777,7 +2864,11 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
                 assert!(
                     v["response"]["output"][1]
                         .to_string()
-                        .contains("本地保存未执行"),
+                        .contains(if discovery {
+                            "本地保存未核验"
+                        } else {
+                            "本地保存未执行"
+                        }),
                     "{v}"
                 );
                 break;
@@ -2805,6 +2896,16 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
         assert!(follow.to_string().contains("./moon.png"));
         assert!(!follow.to_string().contains("tokenswitch_generate_image"));
         assert!(!follow.to_string().contains(CODEX_IMAGES_POLICY_PNG));
+        if discovery {
+            let resumed = rx.try_recv().unwrap();
+            let context = resumed["input"].to_string();
+            assert_eq!(context.matches("CODEX_THREAD_ID").count(), 1, "{context}");
+            assert_eq!(context.matches("./moon.png").count(), 1);
+            assert_eq!(context.matches("call_probe").count(), 2);
+            assert!(!context.contains("tokenswitch_generate_image"));
+            assert!(!context.contains(CODEX_IMAGES_POLICY_PNG));
+            assert!(!context.contains("下载原图"));
+        }
         assert!(chat_image_incidents(&state).is_empty());
         assert!(rx.try_recv().is_err());
         upstream.abort();
@@ -2833,6 +2934,38 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
     );
     upstream.abort();
     server.abort();
+}
+
+fn image_tool_fixture(copy: bool) -> String {
+    let (id, input) = if copy {
+        (
+            "copy",
+            "text(await tools.exec_command({cmd:\"python3 -I fixture_copy.py\",login:false}))\n",
+        )
+    } else {
+        ("probe", "text(ALL_TOOLS.map(t=>t.name))\n")
+    };
+    let response = format!("resp_{id}");
+    let call = json!({"id":format!("ctc_{id}"),"type":"custom_tool_call","status":"completed",
+        "name":"exec","call_id":format!("call_{id}"),"input":input});
+    let mut added = call.clone();
+    added["status"] = json!("in_progress");
+    added["input"] = json!("");
+    [
+        json!({"type":"response.created","response":{"id":response,"status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":added}),
+        json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":call["id"],"delta":input}),
+        json!({"type":"response.custom_tool_call_input.done","output_index":0,"item_id":call["id"],"input":input}),
+        json!({"type":"response.output_item.done","output_index":0,"item":call}),
+        json!({"type":"response.completed","response":{"id":response,"status":"completed","output":[call],
+            "usage":{"input_tokens":7,"output_tokens":5,"total_tokens":12}}})
+    ].into_iter().map(|v|format!("data: {v}\n\n")).collect()
+}
+
+fn image_tool_listing() -> Value {
+    json!({"type":"custom_tool_call_output","call_id":"call_probe","id":"ctco_probe",
+        "output":[{"type":"input_text","text":"Script completed\nWall time 0.0 seconds\nOutput:\n"},
+                  {"type":"input_text","text":"[\"apply_patch\",\"exec_command\",\"view_image\"]"}]})
 }
 
 fn image_save_cli_headers(sandbox: &str) -> HeaderMap {
@@ -2884,6 +3017,79 @@ async fn image_save_turn(
         .find(|v| v["type"] == "response.completed")
         .unwrap_or_else(|| panic!("missing terminal {text}"))["response"]
         .take()
+}
+
+#[tokio::test]
+async fn codex_chat_bridge_image_save_survives_tool_discovery_once() {
+    for lite in [true, false] {
+        let upstream =
+            codex_images_policy_upstream(StatusCode::OK, "bridge_discovery".into()).await;
+        let state = codex_hosted_image_share(
+            &format!("image-discovery-{lite}"),
+            upstream.endpoint.clone(),
+            HostedImageAccess::AutoInject,
+        )
+        .await;
+        let headers = image_save_cli_headers("danger-full-access");
+        let mut request = image_save_body();
+        request["input"][1]["content"][0]["text"] = json!("Generate a blue moon.");
+        let image = image_save_turn(&state, request.clone(), &headers, lite).await;
+        assert_eq!(image["end_turn"], false);
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend(image["output"].as_array().unwrap().iter().cloned());
+        let probe = image_save_turn(&state, request.clone(), &headers, lite).await;
+        assert_eq!(probe["output"][0]["type"], "custom_tool_call");
+        assert!(!probe.to_string().contains("本地保存未执行"));
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .extend(probe["output"].as_array().unwrap().iter().cloned());
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(image_tool_listing());
+        let answer = image_save_turn(&state, request.clone(), &headers, lite).await;
+        let replay = image_save_turn(&state, request, &headers, lite).await;
+        assert!(chat_image_incidents(&state).is_empty());
+        assert_eq!(
+            state
+                .usage
+                .read()
+                .await
+                .logs
+                .iter()
+                .filter(|l| l.has_observed_image())
+                .count(),
+            1
+        );
+        let captures = upstream.captures.lock().unwrap();
+        assert_eq!(captures.len(), 5);
+        for capture in &captures[2..=3] {
+            let wire = capture.body["input"].to_string();
+            assert!(wire.contains("CODEX_THREAD_ID"), "{lite} {wire}");
+            assert_eq!(
+                wire.matches("Local file delivery is still pending").count(),
+                1
+            );
+            assert!(!wire.contains("下载原图"));
+            assert!(!wire.contains("tokenswitch_generate_image"));
+            assert!(!wire.contains(CODEX_IMAGES_POLICY_PNG));
+        }
+        let items = captures[3].body["input"].as_array().unwrap();
+        assert_eq!(items[items.len() - 2]["input"], probe["output"][0]["input"]);
+        assert_eq!(
+            items.last().unwrap()["output"],
+            image_tool_listing()["output"]
+        );
+        assert_eq!(answer["output"][0]["content"][0]["text"], "plain answer");
+        assert!(answer.to_string().contains("本地保存未核验"));
+        assert!(answer.to_string().contains("下载原图"));
+        assert!(!captures[4].body.to_string().contains("CODEX_THREAD_ID"));
+        assert!(!replay.to_string().contains("本地保存未执行"));
+        upstream.task.abort();
+    }
 }
 
 #[tokio::test]
