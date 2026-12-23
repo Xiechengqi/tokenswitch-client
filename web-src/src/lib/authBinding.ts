@@ -1,5 +1,5 @@
 import type { ProviderMeta } from "@/types";
-import type { ManagedAuthAccount } from "@/lib/api/auth";
+import type { CodeBuddySite, ManagedAuthAccount } from "@/lib/api/auth";
 
 export function managedAuthAccountLabel(
   account: Pick<ManagedAuthAccount, "id" | "displayName" | "email" | "login">,
@@ -11,6 +11,25 @@ export function managedAuthAccountLabel(
 export interface ManagedAccountIdentity {
   accountId: string;
   authIdentityGeneration: number;
+}
+
+export interface BuddyReauthorizationOptions extends ManagedAccountIdentity {
+  codeBuddySite: CodeBuddySite;
+}
+
+export function buddyReauthorizationOptions(
+  account: ManagedAuthAccount,
+): BuddyReauthorizationOptions | null {
+  const { provider, id, authIdentityGeneration, buddy } = account;
+  const site = buddy?.site;
+  if (
+    (provider !== "codebuddy_oauth" && provider !== "workbuddy_oauth") ||
+    (site !== "cn" && site !== "intl") ||
+    !id?.trim() ||
+    !Number.isSafeInteger(authIdentityGeneration) ||
+    authIdentityGeneration < 0
+  ) return null;
+  return { codeBuddySite: site, accountId: id, authIdentityGeneration };
 }
 
 export function normalizeManagedAuthProvider(authProvider: string): string {

@@ -1,7 +1,12 @@
 import { useProviderDetails } from "@/components/providers/providerDisclosures";
 import React from "react";
+import { RefreshCw } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { authImportBuddyCredentials } from "@/lib/api/auth";
+import {
+  buddyReauthorizationOptions,
+  managedAuthAccountLabel,
+} from "@/lib/authBinding";
 import { oauthQuotaRootKey } from "@/lib/query/oauthQuotaKeys";
 import { useManagedAccountsQuery } from "@/lib/query/accounts";
 import { Button } from "@/components/ui/button";
@@ -231,12 +236,44 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
         loginOptions={{ codeBuddySite: site }}
         loginDisabled={importBusy}
         onLoginBusyChange={onLoginBusyChange}
-        renderAccountMetadata={(account) => {
+        renderAccountMetadata={(account, login) => {
           const actualSite = account.buddy?.site;
+          const siteLabel = t(
+            `${locale}.${actualSite === "cn" || actualSite === "intl" ? `${actualSite}Site` : "unknownSite"}`,
+          );
+          const label = account.requiresReauthorization
+            ? `${t("buddyAuth.required")} · ${siteLabel}`
+            : siteLabel;
+          const options =
+            context === "auth-center" &&
+            account.requiresReauthorization &&
+            account.provider === authProvider
+              ? buddyReauthorizationOptions(account)
+              : null;
+          if (options) {
+            const name = managedAuthAccountLabel(account);
+            return (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-auto min-h-7 whitespace-normal border-amber-500/50 bg-amber-500/5 px-2 py-1 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300"
+                title={t("buddyAuth.reauthorize")}
+                aria-label={`${label} · ${name}`}
+                disabled={login.disabled}
+                onClick={() => login.reauthorize({
+                  options,
+                  hint: t("buddyAuth.repairHint", { account: name, site: siteLabel }),
+                })}
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                {label}
+              </Button>
+            );
+          }
           return (
-            <Badge variant="outline" className="shrink-0 text-xs">
-              {account.requiresReauthorization ? `${t("buddyAuth.required")} · ` : ""}
-              {t(`${locale}.${actualSite === "cn" || actualSite === "intl" ? `${actualSite}Site` : "unknownSite"}`)}
+            <Badge variant="outline" className="text-xs">
+              {label}
             </Badge>
           );
         }}

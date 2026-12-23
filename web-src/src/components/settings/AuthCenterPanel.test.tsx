@@ -113,6 +113,10 @@ function trigger(product: BuddyProviderType) {
 function panel(product: BuddyProviderType) {
   return trigger(product).closest<HTMLDivElement>("div[data-state]")!;
 }
+function accountRow(section: HTMLElement, name: string) {
+  return Array.from(section.querySelectorAll("span"))
+    .find((span) => span.textContent === name)!.parentElement!.parentElement!;
+}
 function buttonWithin(element: HTMLElement, text: string) {
   const button = Array.from(element.querySelectorAll<HTMLButtonElement>("button"))
     .find((button) => button.textContent === text);
@@ -223,6 +227,110 @@ describe.each(products)("%s in AuthCenter", (product) => {
     expect(client.getQueryState(quotaKey)?.isInvalidated).toBe(true);
   });
 
+  it.each(["cn", "intl"] as const)("repairs the clicked %s account in place without changing the new-login site", async (site) => {
+    const preferred = site === "cn" ? "intl" : "cn";
+    const target = { ...account(product, site, "target"), authIdentityGeneration: 9, is_default: false };
+    const other = { ...account(product, site, "default"), is_default: true, requiresReauthorization: true };
+    const healthy = account(product, "intl", "healthy");
+    mocks.accounts = [other, { ...target, requiresReauthorization: true }, healthy];
+    const quotaKey = oauthQuotaAccountKey(product, target.id, target.authIdentityGeneration);
+    client.setQueryData(quotaKey, { remaining: 10 });
+    let finish!: (account: ManagedAuthAccount) => void;
+    mocks.poll.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await mount(); await click(trigger(product)); await choose(product, preferred);
+    const section = panel(product);
+    const row = accountRow(section, target.displayName!);
+    const otherRow = accountRow(section, other.displayName!);
+    const siteName = i18n.t(`${namespace(product)}.${site}Site`);
+    const warning = `${i18n.t("buddyAuth.required")} · ${siteName}`;
+    const siteSelect = section.querySelector<HTMLSelectElement>("select")!;
+    await fill(section.querySelector("textarea")!, "{}");
+    await click(buttonWithin(row, warning));
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith(product, undefined, undefined, undefined, undefined, site, target.id, 9);
+    expect(mocks.poll).toHaveBeenCalledWith(product, `${product}-flow`, undefined, undefined);
+    expect(row.textContent).toContain(i18n.t("buddyAuth.repairHint", { account: target.displayName, site: siteName }));
+    expect(row.querySelector("a")?.href).toBe("https://example.com/oauth");
+    expect(document.activeElement).toBe(row.querySelector(`a[title="${i18n.t("accountAuth.openManually")}"]`));
+    expect(otherRow.querySelector("a")).toBeNull();
+    expect(buttonWithin(otherRow, warning).disabled).toBe(true);
+    expect(buttonWithin(row, warning).disabled).toBe(true);
+    expect(row.querySelector<HTMLButtonElement>(`button[title="${i18n.t("accountAuth.removeAccount")}"]`)!.disabled).toBe(true);
+    expect(siteSelect.value).toBe(preferred);
+    expect(siteSelect.disabled).toBe(true);
+    expect(section.querySelector<HTMLButtonElement>("details button")!.disabled).toBe(true);
+    mocks.accounts = [other, target, healthy];
+    await act(async () => finish(target)); await settle();
+    expect(row.textContent).not.toContain(i18n.t("buddyAuth.required"));
+    expect(row.textContent).toContain(siteName);
+    expect(row.querySelector("a")).toBeNull();
+    expect(buttonWithin(otherRow, warning).disabled).toBe(false);
+    expect(siteSelect.disabled).toBe(false);
+    expect(siteSelect.value).toBe(preferred);
+    expect(section.querySelector("textarea")!.value).toBe("{}");
+    expect(client.getQueryState(quotaKey)?.isInvalidated).toBe(true);
+    expect(mocks.setDefault).not.toHaveBeenCalled();
+    expect(mocks.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("supports cancellation and retry on the same row and keeps ordinary login independent", async () => {
+    const target = { ...account(product, "cn"), requiresReauthorization: true };
+    mocks.accounts = [target];
+    await mount(); await click(trigger(product));
+    const section = panel(product);
+    const row = accountRow(section, target.displayName!);
+    const warning = `${i18n.t("buddyAuth.required")} · ${i18n.t(`${namespace(product)}.cnSite`)}`;
+    await click(buttonWithin(row, warning));
+    await click(buttonWithin(row, i18n.t("common.cancel")));
+    expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith(product, `${product}-flow`);
+    expect(row.querySelector("a")).toBeNull();
+    mocks.poll.mockRejectedValueOnce(new Error(i18n.t("buddyAuth.mismatch")));
+    await click(buttonWithin(row, warning));
+    expect(row.querySelector('[role="alert"]')?.textContent).toContain(i18n.t("buddyAuth.mismatch"));
+    expect(buttonWithin(row, warning).disabled).toBe(false);
+    await click(buttonWithin(section, i18n.t("accountAuth.addAnotherAccount")));
+    expect(mocks.start).toHaveBeenLastCalledWith(product, undefined, undefined, undefined, undefined, "intl", undefined);
+    expect(row.querySelector("a")).toBeNull();
+    expect(row.querySelector('[role="alert"]')).toBeNull();
+    expect(buttonWithin(row, warning).disabled).toBe(true);
+    await click(buttonWithin(section, i18n.t("common.cancel")));
+  });
+
+  it("disables repair during import and cancels the pending flow when the section closes", async () => {
+    const target = { ...account(product, "cn"), requiresReauthorization: true };
+    mocks.accounts = [target];
+    let preview!: (result: object) => void;
+    mocks.importCredentials.mockReturnValueOnce(new Promise((resolve) => { preview = resolve; }));
+    await mount(); await click(trigger(product));
+    const section = panel(product);
+    const warning = `${i18n.t("buddyAuth.required")} · ${i18n.t(`${namespace(product)}.cnSite`)}`;
+    await fill(section.querySelector("textarea")!, "{}");
+    await click(section.querySelector<HTMLButtonElement>("details button")!);
+    expect(buttonWithin(section, warning).disabled).toBe(true);
+    await act(async () => preview({ preview: true, accounts: [target] })); await settle();
+    await click(buttonWithin(section, warning));
+    expect(mocks.poll).toHaveBeenCalledTimes(1);
+    await click(trigger(product));
+    expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith(product, `${product}-flow`);
+    await click(trigger(product));
+    expect(buttonWithin(panel(product), warning).disabled).toBe(false);
+    expect(panel(product).querySelector("a")).toBeNull();
+  });
+
+  it("does not guess a site or identity when the account cannot be safely reauthorized", async () => {
+    const unknown = { ...account(product, "cn"), buddy: null, requiresReauthorization: true };
+    const invalid = { ...account(product, "intl"), authIdentityGeneration: -1, requiresReauthorization: true };
+    mocks.accounts = [unknown, invalid];
+    await mount(); await click(trigger(product));
+    const section = panel(product);
+    for (const record of mocks.accounts) {
+      const row = accountRow(section, record.displayName!);
+      expect(row.textContent).toContain(i18n.t("buddyAuth.required"));
+      expect(Array.from(row.querySelectorAll("button")).some((button) =>
+        !button.disabled && button.textContent?.includes(i18n.t("buddyAuth.required")))).toBe(false);
+    }
+    expect(mocks.start).not.toHaveBeenCalled();
+  });
+
   it("shows each account's actual site and isolates default/remove/logout operations", async () => {
     const other = products.find((item) => item !== product)!;
     const cn = account(product, "cn"); const intl = account(product, "intl");
@@ -240,8 +348,7 @@ describe.each(products)("%s in AuthCenter", (product) => {
     });
     await mount(); await click(trigger(product));
     const section = panel(product);
-    const row = (name: string) => Array.from(section.querySelectorAll("span"))
-      .find((span) => span.textContent === name)!.parentElement!.parentElement!;
+    const row = (name: string) => accountRow(section, name);
     expect(row(cn.displayName!).textContent).toContain(i18n.t(`${namespace(product)}.cnSite`));
     expect(row(intl.displayName!).textContent).toContain(i18n.t(`${namespace(product)}.intlSite`));
     expect(row(unknown.displayName!).textContent).toContain(i18n.t(`${namespace(product)}.unknownSite`));

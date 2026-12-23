@@ -25,7 +25,10 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { copyText } from "@/lib/clipboard";
-import { managedAuthAccountLabel } from "@/lib/authBinding";
+import {
+  managedAuthAccountLabel,
+  type BuddyReauthorizationOptions,
+} from "@/lib/authBinding";
 import type { CodeBuddySite, ManagedAuthAccount, ManagedAuthProvider } from "@/lib/api";
 import {
   logoutAccountsAndClearSelection,
@@ -42,11 +45,19 @@ interface KimiOAuthSectionProps {
   allowDefaultAccountOption?: boolean;
 }
 
+interface RowLogin {
+  options: BuddyReauthorizationOptions;
+  hint: string;
+}
+
 interface DeviceCodeManagedAccountSectionProps extends KimiOAuthSectionProps {
   authProvider: ManagedAuthProvider;
   authStatusLabel: string;
   loginLabel: string;
-  renderAccountMetadata?: (account: ManagedAuthAccount) => React.ReactNode;
+  renderAccountMetadata?: (
+    account: ManagedAuthAccount,
+    login: { disabled: boolean; reauthorize: (target: RowLogin) => void },
+  ) => React.ReactNode;
   renderAccountDetails?: (account: ManagedAuthAccount) => React.ReactNode;
   reauthorizationOnly?: boolean;
   loginDisabled?: boolean;
@@ -91,6 +102,8 @@ export const DeviceCodeManagedAccountSection: React.FC<
   const [copiedCode, setCopiedCode] = React.useState(false);
   const [copiedLink, setCopiedLink] = React.useState(false);
   const [callbackUrl, setCallbackUrl] = React.useState("");
+  const [rowLogin, setRowLogin] = React.useState<RowLogin>();
+  const openLinkRef = React.useRef<HTMLAnchorElement>(null);
   const {
     accounts,
     hasAnyAccount,
@@ -100,8 +113,10 @@ export const DeviceCodeManagedAccountSection: React.FC<
     deviceCode,
     error,
     isPolling,
+    pollingState,
     isAddingAccount,
     isRemovingAccount,
+    isLoggingOut,
     isSettingDefaultAccount,
     isSubmittingOauthCallback,
     defaultAccountId,
@@ -113,10 +128,13 @@ export const DeviceCodeManagedAccountSection: React.FC<
     submitOauthCallback,
     refetchStatus,
   } = useManagedAuth(authProvider);
+  const loginBusy = isAddingAccount || pollingState === "success";
+  const loginBlocked =
+    loginBusy || loginDisabled || isRemovingAccount || isLoggingOut || isSettingDefaultAccount;
   const loginSiteRef = React.useRef<CodeBuddySite | null | undefined>();
   React.useEffect(() => {
-    onLoginBusyChange?.(isAddingAccount, loginSiteRef.current);
-  }, [isAddingAccount, onLoginBusyChange]);
+    onLoginBusyChange?.(loginBusy, loginSiteRef.current);
+  }, [loginBusy, onLoginBusyChange]);
 
   React.useEffect(() => {
     if (!selectedAccountId && accounts.length === 1) {
@@ -127,6 +145,10 @@ export const DeviceCodeManagedAccountSection: React.FC<
   React.useEffect(() => {
     setCallbackUrl("");
   }, [deviceCode?.device_code]);
+
+  React.useEffect(() => {
+    if (rowLogin && isPolling) openLinkRef.current?.focus();
+  }, [rowLogin, isPolling]);
 
   const copyUserCode = async () => {
     if (!deviceCode?.user_code) return;
@@ -144,11 +166,13 @@ export const DeviceCodeManagedAccountSection: React.FC<
     setTimeout(() => setCopiedLink(false), 2_000);
   };
 
-  const startLogin = () => {
-    if (isAddingAccount || loginDisabled) return;
+  const startLogin = (target?: RowLogin) => {
+    if (loginBlocked) return;
+    setRowLogin(target);
+    // Keep the new-login/import form pinned to its own site during account repair.
     loginSiteRef.current = loginOptions?.codeBuddySite;
     onLoginBusyChange?.(true, loginSiteRef.current);
-    addAccountWithMode(undefined, loginOptions);
+    addAccountWithMode(undefined, target?.options ?? loginOptions);
   };
 
   const submitManualCallback = async () => {
@@ -174,6 +198,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
   ) => {
     event.preventDefault();
     event.stopPropagation();
+    setRowLogin(undefined);
     try {
       await removeAccountAndUpdateSelection({
         accountId,
@@ -187,6 +212,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
   };
 
   const handleLogout = async () => {
+    setRowLogin(undefined);
     try {
       await logoutAccountsAndClearSelection({
         logout: logoutAsync,
@@ -210,136 +236,22 @@ export const DeviceCodeManagedAccountSection: React.FC<
     );
   }
 
-  return (
-    <div className={`space-y-4 ${className || ""}`}>
-      {!reauthorizationOnly && <div className="flex items-center justify-between gap-3">
-        <Label>{authStatusLabel}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
-          {hasAnyAccount
-            ? t("accountAuth.accountCount", { count: accounts.length })
-            : t("accountAuth.notAuthenticated")}
-        </Badge>
-      </div>}
-
-      {hasAnyAccount && showLoggedInAccounts ? (
-        <div className="space-y-2">
-          <Label className="text-sm text-muted-foreground">
-            {t("accountAuth.loggedInAccounts")}
-          </Label>
-          <div className="space-y-1">
-            {accounts.map((account) => (
-              <div
-                key={account.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 p-2"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <User className="h-5 w-5 shrink-0 text-muted-foreground" />
-                  <span className="truncate text-sm font-medium">
-                    {managedAuthAccountLabel(account)}
-                  </span>
-                  {renderAccountMetadata?.(account)}
-                  {defaultAccountId === account.id ? (
-                    <Badge variant="secondary" className="text-xs">
-                      {t("accountAuth.defaultAccount")}
-                    </Badge>
-                  ) : null}
-                  {selectedAccountId === account.id ? (
-                    <Badge variant="outline" className="text-xs">
-                      {t("accountAuth.selected")}
-                    </Badge>
-                  ) : null}
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {defaultAccountId !== account.id ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 px-2 text-xs text-muted-foreground"
-                      onClick={() => setDefaultAccount(account.id)}
-                      disabled={isSettingDefaultAccount}
-                    >
-                      {t("accountAuth.setAsDefault")}
-                    </Button>
-                  ) : null}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(event) =>
-                      void handleRemoveAccount(account.id, event)
-                    }
-                    disabled={isRemovingAccount}
-                    title={t("accountAuth.removeAccount")}
-                  >
-                    <X className="h-4 w-4" />
-                  </Button>
-                </div>
-                {renderAccountDetails ? <div className="basis-full">{renderAccountDetails(account)}</div> : null}
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {hasAnyAccount && onAccountSelect ? (
-        <div className="space-y-2">
-          <Label className="text-sm text-muted-foreground">
-            {t("accountAuth.selectAccount")}
-          </Label>
-          <Select
-            value={
-              selectedAccountId ??
-              (allowDefaultAccountOption ? "none" : undefined)
-            }
-            onValueChange={(value) =>
-              onAccountSelect(value === "none" ? null : value)
-            }
-          >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t("accountAuth.selectAccountPlaceholder")}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {allowDefaultAccountOption ? (
-                <SelectItem value="none">
-                  {t("accountAuth.useDefaultAccount")}
-                </SelectItem>
-              ) : null}
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  {managedAuthAccountLabel(account)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      ) : null}
-
-      {!isPolling ? (
-        <Button
-          type="button"
-          variant="outline"
-          className="w-full"
-          onClick={startLogin}
-          disabled={isAddingAccount || loginDisabled}
-        >
-          {isAddingAccount ? (
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-          ) : hasAnyAccount ? (
-            <Plus className="mr-2 h-4 w-4" />
-          ) : (
-            <Sparkles className="mr-2 h-4 w-4" />
-          )}
-          {hasAnyAccount && !reauthorizationOnly ? t("accountAuth.addAnotherAccount") : loginLabel}
-        </Button>
-      ) : null}
-
+  const loginRow =
+    rowLogin && showLoggedInAccounts && (loginBusy || pollingState === "error")
+      ? accounts.find(
+          (account) =>
+            account.id === rowLogin.options.accountId &&
+            account.authIdentityGeneration === rowLogin.options.authIdentityGeneration,
+        )
+      : undefined;
+  const loginFeedback = (
+    <>
+      {rowLogin && loginBusy && (
+        <p role="status" className="flex items-center gap-2 break-words text-sm">
+          {!isPolling && <Loader2 className="h-4 w-4 shrink-0 animate-spin" />}
+          {rowLogin.hint}
+        </p>
+      )}
       {isPolling && deviceCode ? (
         <div
           className="space-y-3 rounded-md border border-border bg-muted/50 p-4"
@@ -412,6 +324,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
               </Button>
               <Button asChild type="button" variant="outline" size="icon">
                 <a
+                  ref={openLinkRef}
                   href={
                     deviceCode.verification_uri_complete ||
                     deviceCode.verification_uri
@@ -419,6 +332,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
                   target="_blank"
                   rel="noopener noreferrer"
                   title={t("accountAuth.openManually")}
+                  aria-label={t("accountAuth.openManually")}
                 >
                   <ExternalLink className="h-4 w-4" />
                 </a>
@@ -467,7 +381,150 @@ export const DeviceCodeManagedAccountSection: React.FC<
         </div>
       ) : null}
 
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+    </>
+  );
+
+  return (
+    <div className={`space-y-4 ${className || ""}`}>
+      {!reauthorizationOnly && <div className="flex items-center justify-between gap-3">
+        <Label>{authStatusLabel}</Label>
+        <Badge
+          variant={hasAnyAccount ? "default" : "secondary"}
+          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
+        >
+          {hasAnyAccount
+            ? t("accountAuth.accountCount", { count: accounts.length })
+            : t("accountAuth.notAuthenticated")}
+        </Badge>
+      </div>}
+
+      {hasAnyAccount && showLoggedInAccounts ? (
+        <div className="space-y-2">
+          <Label className="text-sm text-muted-foreground">
+            {t("accountAuth.loggedInAccounts")}
+          </Label>
+          <div className="space-y-1">
+            {accounts.map((account) => (
+              <div
+                key={account.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 p-2"
+              >
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                  <User className="h-5 w-5 shrink-0 text-muted-foreground" />
+                  <span className="max-w-full truncate text-sm font-medium">
+                    {managedAuthAccountLabel(account)}
+                  </span>
+                  {renderAccountMetadata?.(account, {
+                    disabled: loginBlocked,
+                    reauthorize: startLogin,
+                  })}
+                  {defaultAccountId === account.id ? (
+                    <Badge variant="secondary" className="text-xs">
+                      {t("accountAuth.defaultAccount")}
+                    </Badge>
+                  ) : null}
+                  {selectedAccountId === account.id ? (
+                    <Badge variant="outline" className="text-xs">
+                      {t("accountAuth.selected")}
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  {defaultAccountId !== account.id ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 px-2 text-xs text-muted-foreground"
+                      onClick={() => {
+                        setRowLogin(undefined);
+                        setDefaultAccount(account.id);
+                      }}
+                      disabled={isSettingDefaultAccount || loginBusy}
+                    >
+                      {t("accountAuth.setAsDefault")}
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    onClick={(event) =>
+                      void handleRemoveAccount(account.id, event)
+                    }
+                    disabled={isRemovingAccount || loginBusy}
+                    title={t("accountAuth.removeAccount")}
+                  >
+                    <X className="h-4 w-4" />
+                  </Button>
+                </div>
+                {renderAccountDetails ? <div className="basis-full">{renderAccountDetails(account)}</div> : null}
+                {loginRow === account && (
+                  <div className="min-w-0 basis-full space-y-2">{loginFeedback}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {hasAnyAccount && onAccountSelect ? (
+        <div className="space-y-2">
+          <Label className="text-sm text-muted-foreground">
+            {t("accountAuth.selectAccount")}
+          </Label>
+          <Select
+            value={
+              selectedAccountId ??
+              (allowDefaultAccountOption ? "none" : undefined)
+            }
+            onValueChange={(value) =>
+              onAccountSelect(value === "none" ? null : value)
+            }
+          >
+            <SelectTrigger>
+              <SelectValue
+                placeholder={t("accountAuth.selectAccountPlaceholder")}
+              />
+            </SelectTrigger>
+            <SelectContent>
+              {allowDefaultAccountOption ? (
+                <SelectItem value="none">
+                  {t("accountAuth.useDefaultAccount")}
+                </SelectItem>
+              ) : null}
+              {accounts.map((account) => (
+                <SelectItem key={account.id} value={account.id}>
+                  {managedAuthAccountLabel(account)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
+
+      {!isPolling ? (
+        <Button
+          type="button"
+          variant="outline"
+          className="w-full"
+          onClick={() => startLogin()}
+          disabled={loginBlocked}
+        >
+          {loginBusy && !rowLogin ? (
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+          ) : hasAnyAccount ? (
+            <Plus className="mr-2 h-4 w-4" />
+          ) : (
+            <Sparkles className="mr-2 h-4 w-4" />
+          )}
+          {hasAnyAccount && !reauthorizationOnly ? t("accountAuth.addAnotherAccount") : loginLabel}
+        </Button>
+      ) : null}
+
+      {!loginRow && loginFeedback}
 
       {hasAnyAccount && !reauthorizationOnly ? (
         <Button
@@ -475,7 +532,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
           variant="outline"
           className="w-full"
           onClick={() => void handleLogout()}
-          disabled={isAddingAccount || isRemovingAccount}
+          disabled={loginBlocked}
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("accountAuth.logoutAll")}

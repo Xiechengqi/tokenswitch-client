@@ -53,6 +53,7 @@ export function useManagedAuth(
   const pollingGenerationRef = useRef(0);
   const resumePollingRef = useRef<(() => void) | null>(null);
   const pollRequestRef = useRef<Promise<ManagedAuthAccount | null> | null>(null);
+  const buddyRepairFlowRef = useRef<string | null>(null);
 
   const {
     data: authStatus,
@@ -85,6 +86,7 @@ export function useManagedAuth(
 
   const stopPolling = useCallback(() => {
     pollingGenerationRef.current += 1;
+    buddyRepairFlowRef.current = null;
     resumePollingRef.current = null;
     pollRequestRef.current = null;
     if (pollingIntervalRef.current) {
@@ -127,9 +129,11 @@ export function useManagedAuth(
   useEffect(() => {
     return () => {
       operationGenerationRef.current += 1;
+      const repairFlow = buddyRepairFlowRef.current;
       stopPolling();
+      if (repairFlow) void cancelRemoteLogin(repairFlow);
     };
-  }, [stopPolling]);
+  }, [cancelRemoteLogin, stopPolling]);
 
   const startLoginMutation = useMutation({
     mutationFn: (params: ManagedAuthStartParams) => {
@@ -146,6 +150,9 @@ export function useManagedAuth(
       if (!isCurrentOperation(generation)) {
         void cancelRemoteLogin(response.device_code);
         return;
+      }
+      if (params.codeBuddySite && params.accountId) {
+        buddyRepairFlowRef.current = response.device_code;
       }
       setDeviceCode(response);
       setPollingState("polling");
@@ -551,6 +558,7 @@ export function useManagedAuth(
     isPolling: pollingState === "polling",
     isAddingAccount: startLoginMutation.isPending || pollingState === "polling",
     isRemovingAccount: removeAccountMutation.isPending,
+    isLoggingOut: logoutMutation.isPending,
     isSettingDefaultAccount: setDefaultAccountMutation.isPending,
     isSettingWorkspace: setWorkspaceMutation.isPending,
     isSubmittingOauthCallback: submitOauthCallbackMutation.isPending,
