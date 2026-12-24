@@ -137,8 +137,9 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
     : view.pending ? "pending" : undated ? "undated"
     : confirmed || (timeZone && !statusToday) || recovered ? "unconfirmed"
     : view.lastResult?.status ?? "unconfirmed";
-  const format = (at: number) => new Intl.DateTimeFormat(i18n.language, {
-    timeZone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+  const format = (at: number, showSeconds = false) => new Intl.DateTimeFormat(i18n.language, {
+    timeZone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    second: showSeconds ? "2-digit" : undefined, hourCycle: "h23",
   }).format(at);
   const schedule = !view.enabled ? "disabled" : needsLogin ? "pausedAuth"
     : view.pauseReason === "unbound" ? "pausedBinding" : "scheduled";
@@ -206,7 +207,7 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <Label htmlFor={`${id}-time`} className="text-xs font-normal leading-5">{t("workBuddyCheckin.time")}</Label>
-              <Input id={`${id}-time`} type="time" value={time} onChange={(event) => setDraft({
+              <Input id={`${id}-time`} type="time" value={time} aria-describedby={`${id}-delay`} onChange={(event) => setDraft({
                 time: event.target.value, revision: draft?.revision ?? view.revision,
               })} disabled={busy || blocked} className="h-8 min-h-8 w-28 px-2 text-sm" />
               <span className="text-muted-foreground">{zoneLabel}</span>
@@ -220,13 +221,14 @@ export function BuddyCheckinControl({ account, editable = false, reauthorize, ch
                 onClick={() => run.mutate(false)}>{t("workBuddyCheckin.now")}</Button>
             </div>
           </div>
+          <p id={`${id}-delay`} className="text-muted-foreground">{t("workBuddyCheckin.delay")}</p>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2 tabular-nums text-muted-foreground empty:hidden">
             {schedule !== "scheduled" && <span>{scheduleLabel}</span>}
             {view.effectiveEnabled && view.nextScheduledAt != null && !needsLogin && !discovering && (
               <span className="inline-flex items-center gap-1.5">
                 <Clock3 className="size-3.5 shrink-0" aria-hidden />
                 {view.nextScheduledAt <= Date.now() ? t("workBuddyCheckin.due")
-                  : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt) })}
+                  : t("workBuddyCheckin.next", { time: format(view.nextScheduledAt, true) })}
               </span>
             )}
             {view.lastConfirmedAt != null && <span>{t("workBuddyCheckin.lastConfirmed", { time: format(view.lastConfirmedAt) })}</span>}

@@ -44,6 +44,29 @@ describe("WorkBuddy account check-in", () => {
     expect(container.querySelector('[role="switch"]')?.getAttribute("aria-checked")).toBe("false");
     expect(container.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
   });
+  it.each([
+    ["workbuddy_oauth", "cn", "Asia/Shanghai"],
+    ["workbuddy_oauth", "intl", "Asia/Tokyo"],
+    ["codebuddy_oauth", "intl", "America/New_York"],
+  ] as const)("keeps the configured time and shows the server's exact next run for %s %s", async (provider, site, timezone) => {
+    const nextScheduledAt = Date.parse("2099-01-15T01:07:43Z");
+    const format = (at: number) => new Intl.DateTimeFormat(i18n.language, {
+      timeZone: timezone, hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    }).format(at);
+    const time = format(nextScheduledAt - 463_000).slice(0, 5);
+    mocks.get.mockResolvedValue({
+      ...initial, enabled: true, effectiveEnabled: true, automaticSupported: true,
+      bound: true, international: site === "intl", timezone, time, nextScheduledAt,
+    });
+    await mount(true, { ...a, provider, buddy: { site, checkinSupported: true } });
+    const input = container.querySelector<HTMLInputElement>('input[type="time"]')!;
+    expect(input.value).toBe(time);
+    expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent)
+      .toBe(i18n.t("workBuddyCheckin.delay"));
+    expect(container.textContent).toContain(format(nextScheduledAt));
+    expect(mocks.set).not.toHaveBeenCalled();
+    expect(mocks.run).not.toHaveBeenCalled();
+  });
   it("omits check-in history while keeping today’s result and the saved schedule", async () => {
     mocks.get.mockResolvedValue({
       ...initial, todayCheckedIn: true, enabled: true, effectiveEnabled: true,
