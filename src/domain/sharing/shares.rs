@@ -4883,6 +4883,7 @@ fn canonical_user_policy_expiry(expires_at: Option<i64>) -> Option<i64> {
 
 fn default_user_policy(share: &Share) -> ShareUserPolicy {
     ShareUserPolicy {
+        daily_quota: false,
         parallel_limit: share.parallel_limit,
         token_limit: share.token_limit,
         value_quota: None,
@@ -5641,6 +5642,7 @@ mod tests {
             action,
             email: email.to_string(),
             policy: (action == ShareManagedGrantAction::Upsert).then_some(ShareUserPolicy {
+                daily_quota: false,
                 allowed_operations: None,
                 value_quota: None,
                 parallel_limit: Some(2),
@@ -8332,6 +8334,7 @@ mod tests {
                 role: "shareto".to_string(),
                 active: true,
                 policy: ShareUserPolicy {
+                    daily_quota: false,
                     allowed_operations: None,
                     value_quota: None,
                     parallel_limit: input.parallel_limit,
@@ -8459,6 +8462,7 @@ mod tests {
         input.parallel_limit = Some(7);
         input.expires_at = Some(expires_at);
         let expected = ShareUserPolicy {
+            daily_quota: false,
             allowed_operations: None,
             value_quota: None,
             parallel_limit: Some(7),

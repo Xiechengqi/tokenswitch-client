@@ -1061,6 +1061,12 @@ impl RouterShareCapabilities {
             .iter()
             .any(|c| c == "valueQuotaWatermarkBatchV1")
     }
+    /// The Router sells daily USD-equivalent quota: it understands
+    /// `policy.dailyQuota`, lists owner-priced models and settles from signed
+    /// daily usage statements.
+    pub fn daily_quota(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "dailyQuotaV1")
+    }
     /// Share request logs may carry the recognised `clientFamily` and
     /// `clientVersion`.
     pub fn request_client_identity(&self) -> bool {

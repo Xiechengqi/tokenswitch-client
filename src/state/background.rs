@@ -1131,6 +1131,19 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
             }
         }
     });
+    let statements = state.clone();
+    tokio::spawn(async move {
+        let mut shutdown = statements.subscribe_shutdown();
+        while !statements.is_shutting_down() {
+            tokio::select! {
+                _=sleep(Duration::from_secs(60))=>{},
+                _=shutdown.changed()=>break,
+            }
+            if let Err(error) = statements.send_daily_statements().await {
+                tracing::debug!(%error, "daily quota statements pending");
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut next_full_sweep = tokio::time::Instant::now();
         loop {

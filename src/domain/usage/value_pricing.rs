@@ -46,6 +46,7 @@ impl PriceRejection {
             "tier_unknown" => "The execution service tier is not supported for USD-equivalent pricing.",
             "tier_unpriced" => "The execution service tier has no verified price in the active tariff.",
             "model_unresolved" => "Resolve the execution model or configure an explicit pricing alias in Router settings before using USD-equivalent quotas.",
+            "owner_priced" => "Daily quota only covers models with a platform price; this model's price was set by the Share owner. Choose another model.",
             "resource_unpriced" => "This operation has no resource price in the active tariff; configure its model and resource prices in Router settings.",
             _ => "The execution model has no verified price in the active tariff; configure its price in Router settings.",
         }
@@ -575,6 +576,9 @@ pub struct PricingManifest {
     pub revision: String,
     pub effective_from_ms: i64,
     pub snapshot: PricingSnapshot,
+    /// Models priced by this Server's owner alone (`dailyQuotaV1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_priced_models: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1083,6 +1087,15 @@ impl PricingSnapshot {
     /// date stamps), each candidate matched as an exact alias or model key.
     /// Shared vectors: `tests/fixtures/share-value-model-identity-v1.json`.
     pub fn model(&self, effective_model: &str) -> Result<&ExecutionModelPrice, ValueError> {
+        self.priced_model(effective_model)
+            .map(|(_, price)| price)
+            .ok_or(ValueError::PriceUnavailable)
+    }
+    /// The model key whose price `model` charges.
+    pub fn model_key(&self, effective_model: &str) -> Option<&str> {
+        self.priced_model(effective_model).map(|(key, _)| key)
+    }
+    fn priced_model(&self, effective_model: &str) -> Option<(&str, &ExecutionModelPrice)> {
         std::iter::once(effective_model.to_string())
             .chain(identity_candidates(effective_model))
             .find_map(|candidate| {
@@ -1091,9 +1104,10 @@ impl PricingSnapshot {
                     .get(&candidate)
                     .map(String::as_str)
                     .unwrap_or(&candidate);
-                self.models.get(key).map(|price| price.0.as_ref())
+                self.models
+                    .get_key_value(key)
+                    .map(|(key, price)| (key.as_str(), price.0.as_ref()))
             })
-            .ok_or(ValueError::PriceUnavailable)
     }
 }
 

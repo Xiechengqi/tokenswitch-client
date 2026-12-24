@@ -30,6 +30,7 @@ pub(crate) const MARKET_TRIAL_VALUE_CHECK: &str = "market_trial_value";
 /// attempt counts as stuck (sweeper and `set` reconcile share it).
 const STALE_ATTEMPT_MARGIN_MS: i64 = 5 * 60 * 1000;
 mod conversion;
+mod daily;
 mod initialization;
 mod tariff;
 pub(crate) use initialization::{InitializedShareSnapshot, ValueUsageInitializationRequest};
@@ -1331,6 +1332,22 @@ impl ServerStateInner {
                         .is_some_and(|identity| identity.installation_id == *id)
             })
     }
+    /// The Router sells and settles daily quota on this Server.
+    pub(crate) async fn daily_quota_router_negotiated(&self) -> bool {
+        let config = self.config_snapshot().await;
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, id, at, supported)| {
+                supported.daily_quota
+                    && at.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|identity| identity.installation_id == *id)
+            })
+    }
     pub(crate) async fn resource_value_router_negotiated(&self) -> bool {
         let config = self.config_snapshot().await;
         self.router_quota_capability
@@ -1902,14 +1919,20 @@ impl ServerStateInner {
             Some(revision) => serde_json::json!({"knownRevision":revision}),
             None => serde_json::json!({}),
         };
+        let mut policies = Vec::new();
         if self.resource_value_router_negotiated().await {
-            let mut policies = vec!["api-equivalent-v1", "api-equivalent-v2"];
+            policies.extend(["api-equivalent-v1", "api-equivalent-v2"]);
             if self
                 .codex_tools_negotiated(&self.config_snapshot().await)
                 .await
             {
                 policies.push(crate::domain::usage::value_pricing::codex_tools::POLICY);
             }
+        }
+        if self.daily_quota_router_negotiated().await {
+            policies.push(daily::CAPABILITY);
+        }
+        if !policies.is_empty() {
             payload["supportedTariffPolicies"] = serde_json::json!(policies);
         }
         let request =
@@ -2070,17 +2093,25 @@ impl ServerStateInner {
         };
         let binding = identity.installation_id.clone();
         let expected = known.map(str::to_owned);
+        let (config_dir, model_scope) = (self.config_dir.clone(), pricing_scope.clone());
         let parsed = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
             struct Status {
                 #[serde(default)]
                 unchanged: bool,
                 revision: Option<String>,
+                owner_priced_models: Option<Vec<String>>,
             }
             // Skip nested values without constructing a serde_json::Value
             // tree. Deserializing the original bytes also preserves duplicate
             // keys for the snapshot's strict reader.
             if let Some(status) = serde_json::from_slice::<Option<Status>>(&bytes)? {
+                // Before any new price can be used, so a model the owner just
+                // priced is never open to daily quota.
+                if let Some(models) = &status.owner_priced_models {
+                    ledger::daily::remember_owner_priced(&config_dir, &model_scope, models)?;
+                }
                 if status.unchanged {
                     anyhow::ensure!(
                         expected.is_some() && status.revision == expected,
@@ -2980,6 +3011,7 @@ impl ServerStateInner {
                 .context("value quota request identity missing")?;
             let attempt_id = context.attempt_count.unwrap_or(1).max(1).to_string();
             let parallel_limit = grant.effective_parallel_limit();
+            let daily_quota = grant.is_daily_quota();
             let config_dir = self.config_dir.clone();
             let model = effective_model.to_owned();
             let attribution = context.quota_attribution.clone();
@@ -2991,6 +3023,15 @@ impl ServerStateInner {
                 } else {
                     String::new()
                 };
+                if enforce && daily_quota {
+                    ledger::daily::refuse_owner_priced(
+                        &config_dir,
+                        &identity,
+                        &revision,
+                        &model,
+                        tier,
+                    )?;
+                }
                 let admission = ledger::Admission {
                     attribution,
                     resource_plan,

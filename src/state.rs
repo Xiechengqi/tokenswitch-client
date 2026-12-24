@@ -1037,6 +1037,7 @@ struct NegotiatedShareCapabilities {
     token_market_listing: bool,
     token_market_execution: bool,
     watermark_batch: bool,
+    daily_quota: bool,
     unpriced_policy: bool,
     client_identity: bool,
 }
@@ -21641,6 +21642,7 @@ impl ServerStateInner {
                                 .iter()
                                 .any(|c| c == "shareGrantCapabilitiesV1"),
                         watermark_batch: capability.value_quota_watermark_batch(),
+                        daily_quota: capability.daily_quota(),
                         unpriced_policy: capability.value_quota_unpriced_policy(),
                         client_identity: capability.request_client_identity(),
                     },
@@ -27333,6 +27335,7 @@ mod tests {
     include!("state/copilot_inference_tests.rs");
     include!("state/share_value_quota/tariff_state_tests.rs");
     include!("state/share_value_quota/watermark_tests.rs");
+    include!("state/share_value_quota/daily_tests.rs");
     include!("state/share_value_quota/initialization_tests.rs");
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};

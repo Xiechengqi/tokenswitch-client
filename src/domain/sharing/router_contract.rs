@@ -412,6 +412,11 @@ pub struct ShareUserPolicy {
     pub allowed_apps: Vec<AppKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_operations: Option<Vec<super::capabilities::ShareOperation>>,
+    /// A block of daily USD-equivalent quota bought on the Router. Its amount
+    /// decides how many requests may run at once, and the seller settles it
+    /// from this Server's signed daily usage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub daily_quota: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,13 +594,27 @@ pub struct ShareUserGrant {
     pub entitlement_id: Option<String>,
 }
 
+/// The most requests one buyer of daily quota may run at once.
+pub(crate) const MAX_DAILY_QUOTA_PARALLEL: u32 = 10;
+
 impl ShareUserGrant {
     pub(crate) fn effective_parallel_limit(&self) -> Option<u32> {
         if self.manager == ShareGrantManager::RouterShareMarket && self.policy.value_quota.is_some()
         {
-            return Some(self.policy.parallel_limit.unwrap_or(4).clamp(1, 4));
+            let most = if self.policy.daily_quota {
+                MAX_DAILY_QUOTA_PARALLEL
+            } else {
+                4
+            };
+            return Some(self.policy.parallel_limit.unwrap_or(4).clamp(1, most));
         }
         self.policy.parallel_limit
+    }
+    /// An active block of daily quota bought on the Router.
+    pub(crate) fn is_daily_quota(&self) -> bool {
+        self.manager == ShareGrantManager::RouterShareMarket
+            && self.policy.daily_quota
+            && self.policy.value_quota.is_some()
     }
 }
 

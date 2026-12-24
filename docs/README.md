@@ -141,6 +141,7 @@
 | [quota-unit-conversions.md](share/quota-unit-conversions.md) | 权威 | 普通授权 Token / USD 即时切换、历史证据、签名预览、校准、原子回执与恢复 |
 | [extended-capabilities.md](share/extended-capabilities.md) | 权威 | v14 个人媒体与工具权限、Token 与美元计量、请求详情及升级恢复 |
 | [value-quotas.md](share/value-quotas.md) | 权威 | v10 双口径额度、有界预占与结果分类结算、作用域阻断与对账、生效规则、错误码、规范签名与 knownRevision、就绪诊断和 live_pending 门槛 |
+| [daily-quota.md](share/daily-quota.md) | 权威 | 按每日美元额度出售的授权：能力协商、并发、平台价限制与签名日报 |
 | [universal-value-metering.md](share/universal-value-metering.md) | 权威 | 全供应商美元等值额度、统一准入与终结、传输及资源计量覆盖和验收边界 |
 
 ## 验收 `docs/acceptance/`

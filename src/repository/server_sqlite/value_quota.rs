@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod breakdown;
 pub(crate) mod conversion;
+pub(crate) mod daily;
 pub(crate) mod evidence;
 pub(crate) mod legacy_credit;
 mod reprice;
