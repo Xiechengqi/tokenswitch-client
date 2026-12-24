@@ -178,7 +178,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
         source: draft.userGrants,
         ownerEmail: normalizedOwnerEmail,
         aclEmails: Object.values(draft.userGrants)
-          .filter((grant) => grant.active !== false && grant.role === "shareto")
+          .filter((grant) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")))
           .map((grant) => grant.email),
         defaultPolicy: defaultUserPolicy,
       }),
@@ -219,7 +219,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
               (draft.enabled || draft.baseline) &&
                 t("providerEdit.grants", {
                   count: Object.values(displayedUserGrants).filter(
-                    (g) => g.active !== false && g.role === "shareto",
+                    (g) => g.active !== false && (g.role === "shareto" || g.role?.startsWith("token_market")),
                   ).length,
                 }),
               (draft.enabled || draft.baseline) &&

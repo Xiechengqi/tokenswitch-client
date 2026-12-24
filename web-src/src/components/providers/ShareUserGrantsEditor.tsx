@@ -1,3 +1,4 @@
+import { invokeCommand } from "@/lib/runtime";
 import { useProviderDetails, useProviderDisclosures } from "@/components/providers/providerDisclosures";
 import { preservesCapabilitySchedule, type ShareOperation } from "@/lib/share-capabilities";
 import { GrantCapabilityFields } from "./GrantCapabilityFields";
@@ -336,6 +337,45 @@ function batchPatchFor(draft: BatchPolicyDraft): ShareUserPolicyBatchPatch {
   };
 }
 
+function admissionMessage(reason: string | undefined, zh: boolean) {
+  const words = (cn: string, en: string) => zh ? cn : en;
+  switch (reason) {
+    case "verification_required":
+      return words("等待本站核验，核验通过并开放后自动参与接单。", "Pending site review. Selling starts when verified and published.");
+    case "verification_revoked":
+      return words("本站已撤销官验。保留卖家授权，重新核验前不能通过官验来源接单。", "Site review revoked. Your grant is intact. A new review is required.");
+    case "verification_expired":
+      return words("本站官验已到期，等待重新核验。", "Site review expired. A new review is required.");
+    case "market_waiting":
+      return words("等待市场开放，符合条件后自动参与。", "Awaiting publication. Matching sources join automatically.");
+    case "ready":
+      return words("已接收，可接单。", "Accepted and ready.");
+    case "schedule_waiting":
+      return words("已接收，等待接单时段。", "Accepted, outside selling hours.");
+    case "schedule_ended":
+      return words("接单时段已结束，请到 Router 更新时段。", "Selling window ended. Update your selling hours on the Router.");
+    case "grant_expired":
+    case "grant_limit":
+      return words("请核对授权期限和剩余额度。", "Check your grant expiry and available quota.");
+    case "reconfirm":
+      return words("当前绑定需要重新确认授权。", "Confirm your grant again for the current binding.");
+    case "paused":
+    case "suspended":
+    case "stopped":
+      return words("当前已暂停接单，请到 Router 查看原因。", "Sales paused. Check the reason on the Router.");
+    case "source_required":
+    case "source_mismatch":
+    case "binding_missing":
+    case "upgrade_required":
+      return words("请检查 Client 版本和 Codex 绑定，重新同步 Share。", "Check the Client version and Codex binding, then sync this Share.");
+    case undefined:
+    case "eligible":
+      return words("授权后符合接收规则的模型会自动参与接单。", "Authorized models join automatically when eligible.");
+    default:
+      return words("请到 Router 查看当前准入状态。", "Check admission on the Router.");
+  }
+}
+
 export function ShareUserGrantsEditor({
   grantCapabilities,
   shareTokenLimit = -1,
@@ -493,7 +533,7 @@ export function ShareUserGrantsEditor({
     const search = filters.email.trim().toLowerCase();
     const now = Date.now();
     return grants.filter((grant) => {
-      const role = grant.manager === "routerShareMarket" ? "market" : grant.role;
+      const role = grant.manager === "routerShareMarket" || grant.role?.startsWith("token_market") ? "market" : grant.role;
       const unit = grant.valueQuotaMalformed ? "unknown" : grant.policy.valueQuota ? "usd" : "token";
       const expiry = grant.policy.expiresAt != null && grant.policy.expiresAt <= now ? "expired" : "active";
       return (
@@ -609,6 +649,30 @@ export function ShareUserGrantsEditor({
   }, [defaultPolicy, normalizedOwner, onChange, value]);
 
   const editedEmail = draft?.email.trim().toLowerCase() ?? "";
+  const zh = i18n.language.startsWith("zh");
+  const lookupMarket = editedEmail.startsWith("token@");
+  const [market, setMarket] = useState<{
+    email: string;
+    supported: boolean;
+    open?: boolean;
+    models?: string[];
+    prices?: { model: string; supplier: string; coefficientPpm: number; priced: boolean }[];
+    coefficientPpm?: number | null;
+    commissionBps?: number;
+    scheduleUrl?: string;
+    admissionReason?: string;
+  } | null>();
+  useEffect(() => {
+    setMarket(undefined);
+    if (!lookupMarket) return;
+    const c = new AbortController();
+    void invokeCommand<NonNullable<typeof market> | null>("get_token_market_preview", {shareId}, {signal:c.signal,cache:"no-store"})
+      .then(result => { if (!c.signal.aborted) setMarket(result) })
+      .catch(() => { if (!c.signal.aborted) setMarket(null) });
+    return () => c.abort();
+  }, [lookupMarket,shareId]);
+  const marketGrant = !!editedEmail && editedEmail === market?.email;
+  const marketWarning = zh ? "请先确认 Router 绑定、连接与版本" : "Check the Router binding, connection and version first";
   const savedGrant = savedGrants[editedEmail];
   // A user already on the account cycle may keep it (or return to it) even
   // while new users cannot pick it; the original grant decides, not the draft.
@@ -682,6 +746,10 @@ export function ShareUserGrantsEditor({
     const parallelLimit = parseUserParallelLimit(draft.parallel);
     if (Number.isNaN(parallelLimit)) {
       setDraftError(t("share.userLimit.parallelInvalid"));
+      return;
+    }
+    if (lookupMarket && (!market || (marketGrant && !market.supported))) {
+      setDraftError(marketWarning);
       return;
     }
     if (draft.quotaUnit === "usdEquivalent" && !shareSaved) {
@@ -774,10 +842,11 @@ export function ShareUserGrantsEditor({
       tokenPeriodAnchorAtMs,
       expiresAt,
     };
+    if (marketGrant) requested.allowedOperations = [];
     const base: ShareUserGrant = {
       ...(reuseMarketTombstone ? undefined : previous),
       email,
-      role: email === normalizedOwner ? "owner" : "shareto",
+      role: email === normalizedOwner ? "owner" : marketGrant ? "token_market" : "shareto",
       active: true,
       manager: email === normalizedOwner ? "owner" : "manual",
       entitlementId: undefined,
@@ -790,7 +859,7 @@ export function ShareUserGrantsEditor({
     };
     const next = stageGrantPolicy(base, requested);
     if (grantCapabilities) {
-      next.reconfirmOperations = draft.reconfirmOperations;
+      next.reconfirmOperations = marketGrant ? undefined : draft.reconfirmOperations;
       if (previous?.pendingValueQuota && preservesCapabilitySchedule(previous, requested)) {
         next.policy = { ...previous.policy, allowedOperations: requested.allowedOperations };
         next.pendingValueQuota = previous.pendingValueQuota;
@@ -1256,6 +1325,7 @@ export function ShareUserGrantsEditor({
                         {t("share.grantMedia.selectedCount", { count: grant.policy.allowedOperations.length })}
                       </span>
                     ) : null}
+                    {grant.role?.startsWith("token_market") ? <Badge variant="secondary">{zh ? "Token 市场" : "Token Market"}</Badge> : null}
                     {grant.role === "owner" ? <Badge variant="secondary">{t("share.userLimit.role.owner")}</Badge> : null}
                     {grant.manager === "routerShareMarket" && grant.active !== false ? (
                       <Badge variant="secondary">{t("share.userLimit.role.market")}</Badge>
@@ -1354,6 +1424,50 @@ export function ShareUserGrantsEditor({
               <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="share-user-email">{t("share.userLimit.email")}</Label>
                 <Input id="share-user-email" type="email" disabled={editingEmail != null} value={draft.email} onChange={(event) => setDraft({ ...draft, email: event.target.value })} />
+                {lookupMarket && market === null ? <p role="alert" className="text-xs text-destructive">{marketWarning}</p> : null}
+                {marketGrant && market ? <div role="status" className="grid gap-1 rounded-md bg-muted p-3 text-xs leading-5">
+                  <strong>
+                    {zh ? "Token 市场" : "Token Market"}
+                    {market.commissionBps != null && ` · ${zh ? "服务费" : "Fee"} ${market.commissionBps / 100}%`}
+                  </strong>
+                  <span>{zh ? "直接授权默认全天接单。已设置的时段由 Router 继续执行，修改额度不会清除时段。如需限制时间，请先在 Router 挂售。" : "Direct grants default to all day. Existing Router hours still apply after quota edits. For limited hours, list on the Router first."}</span>
+                  <span>{admissionMessage(market.admissionReason, zh)}</span>
+                  {market.scheduleUrl && shareSaved && (
+                    <a href={market.scheduleUrl} target="_blank" rel="noreferrer" className="w-fit font-medium text-primary underline">
+                      {zh ? "按时段挂售 · 前往 Router" : "Set selling hours on the Router"}
+                    </a>
+                  )}
+                  {!market.supported ? marketWarning : !shareSaved ? (
+                    <span>{zh ? "保存时按绑定匹配模型" : "Models will be matched on save"}</span>
+                  ) : market.prices?.length ? (
+                    <>
+                      <span>{zh ? "每 $1 官方用量的预计售价与到手金额" : "Estimated sale and net per $1 at list price"}</span>
+                      <dl className="grid min-w-0 gap-1 tabular-nums">
+                        {market.prices.map(({ model, supplier, coefficientPpm, priced }) => (
+                          <div key={supplier + "/" + model} className="flex flex-wrap justify-between gap-x-2">
+                            <dt className="min-w-0 break-all">{model}</dt>
+                            <dd>
+                              {!priced ? (zh ? "暂无定价" : "Unpriced") : (
+                                <>
+                                  ${coefficientPpm / 1_000_000}
+                                  {market.commissionBps != null && (
+                                    <b>{zh ? " · 到手 " : " · Net "}${((coefficientPpm * (10_000 - market.commissionBps)) / 1e10).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 10 })}</b>
+                                  )}
+                                </>
+                              )}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </>
+                  ) : (
+                    <span>
+                      {market.models?.join(" · ") || (!market.admissionReason && (zh ? "等待模型匹配" : "Awaiting a model match"))}
+                      {market.coefficientPpm != null && ` · ${market.coefficientPpm / 1_000_000}× ${zh ? "官方价" : "list"}`}
+                    </span>
+                  )}
+                  <span>{zh ? "保存即挂售，请先确认上游允许转售。现在和以后符合的模型共用下面的额度与并发。" : "Saving lists this Share. Verify resale rights first. All eligible models, now and later, share the limits below."}</span>
+                </div> : null}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="share-user-parallel">{t("share.parallelLimit")}</Label>
@@ -1389,7 +1503,7 @@ export function ShareUserGrantsEditor({
                   error={limitError(draft.quotaUnit, draft.tokenLimit)} onChange={(tokenLimit) => setDraft({ ...draft, tokenLimit })} />
                 {singleUsdPolicies ? <ShareValuePreviewLine state={singlePreview} calibrations={{[editedEmail]:{amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason}}} /> : null}
               </div>
-              {grantCapabilities && <GrantCapabilityFields shareId={shareId} revision={configRevision}
+              {grantCapabilities && !marketGrant && <GrantCapabilityFields shareId={shareId} revision={configRevision}
                 activePricingRevision={readiness.preview?.activePricingRevision}
                 email={draft.email.trim().toLowerCase()} operations={draft.allowedOperations ?? []} reconfirm={draft.reconfirmOperations ?? []}
                 quota={draft.quotaUnit === "usdEquivalent" ? "usd" : draft.tokenLimit.trim() || shareTokenLimit >= 0 ? "tokens" : "unlimited"}

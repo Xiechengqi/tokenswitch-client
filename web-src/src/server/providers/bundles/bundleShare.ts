@@ -190,7 +190,7 @@ export function createBundleShareDraft(
   const canonicalUserGrants = share?.userGrants ?? {};
   const shareToEmails = normalizeShareEmails(
     Object.values(canonicalUserGrants)
-      .filter((grant) => grant.active !== false && grant.role === "shareto")
+      .filter((grant) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")))
       .map((grant) => grant.email),
   );
   const defaultPolicy: ShareUserPolicy = {

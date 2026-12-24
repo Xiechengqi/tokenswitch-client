@@ -283,7 +283,7 @@ function normalizeShareUserGrants(input: unknown): ShareUserGrantMap {
       accountQuotaCycle: normalizeAccountCycle(raw.accountQuotaCycle),
       accountResetCapability: normalizeAccountCapability(raw.accountResetCapability),
       email,
-      role: raw.role === "owner" ? "owner" : "shareto",
+      role: raw.role === "owner" || raw.role === "token_market" || raw.role === "token_market_paused" ? raw.role : "shareto",
       active: readBool(raw, "active") ?? true,
       policy: normalizePolicy(policyRaw, email, flag),
       usage: normalizeUserUsage(raw.usage),

@@ -450,7 +450,7 @@ function shareToGrantSummary(share: ShareRecord) {
     new Set(
       Object.entries(share.userGrants ?? {})
         .filter(
-          ([, grant]) => grant.active !== false && grant.role === "shareto",
+          ([, grant]) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")),
         )
         .map(([key, grant]) => (grant.email || key).trim().toLowerCase())
         .filter(Boolean),

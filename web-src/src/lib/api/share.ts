@@ -180,7 +180,7 @@ export type ShareUserGrant = {
   accountUsageBaseline?: { sourceRef: string; cycleId: string; targetTokens: number;
     usageWatermark: number; appliedAtMs: number; appliedBy?: string | null };
   email: string;
-  role: "owner" | "shareto";
+  role: "owner" | "shareto" | "token_market" | "token_market_paused";
   active: boolean;
   policy: ShareUserPolicy;
   usage?: ShareUserUsage;

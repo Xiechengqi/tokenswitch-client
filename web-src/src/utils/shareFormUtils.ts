@@ -5,7 +5,7 @@ import type { ShareUserGrant, ShareUserGrantMap, ShareUserPolicy } from "@/lib/a
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function isValidShareEmail(value: string): boolean {
-  return EMAIL_PATTERN.test(value);
+  return value === "token@localhost" || EMAIL_PATTERN.test(value);
 }
 
 /** Every policy field the Server enforces, the USD quota included. */
@@ -82,7 +82,7 @@ export function buildShareUserGrants({
     next[email] = {
       ...(reuseMarketTombstone ? undefined : previous),
       email,
-      role: email === normalizedOwnerEmail ? "owner" : "shareto",
+      role: email === normalizedOwnerEmail ? "owner" : previous?.role?.startsWith("token_market") ? previous.role : "shareto",
       active: true,
       manager: email === normalizedOwnerEmail ? "owner" : "manual",
       entitlementId: undefined,

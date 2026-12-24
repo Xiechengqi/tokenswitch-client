@@ -151,7 +151,7 @@ export function ProviderBundleCard({
   const sharePhase = getProviderSharePhase(share);
   const isSharing = sharePhase === "sharing";
   const authorized = Object.values(share?.userGrants ?? {}).filter(
-    (grant) => grant.role === "shareto" && grant.active !== false,
+    (grant) => (grant.role === "shareto" || grant.role?.startsWith("token_market")) && grant.active !== false,
   );
   const seats = authorized.filter(g => g.manager === "routerShareMarket").length;
   const canPrepare = !share || share.status === "paused";

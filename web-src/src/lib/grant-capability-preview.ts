@@ -76,7 +76,7 @@ export function grantQuotaTerms(policy: ShareUserPolicy): ShareUserPolicy {
 export function grantCapabilityEdits(saved: ShareUserGrantMap, drafts: ShareUserGrantMap) {
   const edits: Record<string, GrantCapabilityEdit> = {};
   for (const [email, grant] of Object.entries(drafts)) {
-    if (grant.active === false || grant.manager === "routerShareMarket") continue;
+    if (grant.active === false || grant.role?.startsWith("token_market") || grant.manager === "routerShareMarket") continue;
     const previous = saved[email];
     const old = previous?.active !== false && previous?.manager !== "routerShareMarket"
       ? previous?.policy.allowedOperations ?? [] : [];

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ShareUserGrantMap } from "@/lib/api/share";
@@ -175,6 +175,43 @@ describe("Provider Bundle share user grants", () => {
     } finally {
       await act(async () => { root.unmount(); });
       container.remove();
+    }
+  });
+
+  it("shows the fee and model-specific earnings even when there is no single discount", async () => {
+    const runtime = await import("@/lib/runtime");
+    const invoke = vi.spyOn(runtime, "invokeCommand").mockImplementation(async (command) => {
+      if (command !== "get_token_market_preview") return null;
+      return {
+        email: "token@example.com", supported: true, commissionBps: 1000, coefficientPpm: null, admissionReason: "schedule_waiting",
+        scheduleUrl: "https://example.com/token-market/?view=selling&share=s",
+        prices: [
+          { model: "first", supplier: "codex", coefficientPpm: 100000, priced: true },
+          { model: "second", supplier: "codex", coefficientPpm: 250000, priced: true },
+        ],
+      };
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<ShareUserGrantsEditor value={{}} shareId="s" configRevision={1}
+          grantCapabilities ownerEmail="owner@example.com" defaultPolicy={{ tokenPeriod: "lifetime" }}
+          onChange={() => {}} />);
+      });
+      await act(async () => findButton(i18n.t("share.userLimit.add")).click());
+      await act(async () => typeInto(document.querySelector<HTMLInputElement>("#share-user-email")!, "token@example.com"));
+      const status = document.querySelector('[role="dialog"] [role="status"]');
+      expect(status?.textContent).toContain("10%");
+      expect(status?.textContent).toMatch(/等待接单时段|outside selling hours/);
+      expect(status?.querySelector("a")?.getAttribute("href")).toBe("https://example.com/token-market/?view=selling&share=s");
+      const rows = Array.from(status!.querySelectorAll("dl > div"), (r) => r.textContent);
+      expect(rows[0]).toMatch(/first.*\$0\.09/);
+      expect(rows[1]).toMatch(/second.*\$0\.225/);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      invoke.mockRestore();
     }
   });
 
