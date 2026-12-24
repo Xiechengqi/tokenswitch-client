@@ -584,7 +584,7 @@ async fn checkin_recreation_or_disabled_policy_prevents_stale_post() {
             .set_account_checkin_policy(&a.id, 1, 0, true, "00:00")
             .await
             .unwrap();
-        // Force an elapsed lease even during the first jittered minute after midnight.
+        // Force an elapsed lease even during the first ten minutes after midnight.
         state
             .mutate_accounts_immediate(|s| {
                 let r = s.buddy_checkins.get_mut(&a.id).unwrap();
@@ -1151,13 +1151,48 @@ async fn codebuddy_default_discovery_cannot_undo_a_concurrent_disable() {
 }
 
 #[tokio::test]
+async fn checkin_worker_wakes_at_a_subminute_deadline_without_waiting_for_the_next_scan() {
+    let (url, observed, task) = mock(vec![(STATUS, 429, json!({"code":429}))], false).await;
+    let a = codebuddy_account(&url);
+    let state = state_with(&a).await;
+    bind_product(&state, AppKind::Claude, "codebuddy_oauth").await;
+    // A delayed clock discovery gives the real worker a short, exact deadline
+    // regardless of the current time of day or today's per-account offset.
+    let deadline = now_ms_i64() + 1_000;
+    state
+        .mutate_accounts_immediate(|s| {
+            s.buddy_checkins.get_mut(&a.id).unwrap().next_retry_at = Some(deadline);
+        })
+        .await
+        .unwrap();
+    let view = state.account_checkin_view(&a.id, 1).await.unwrap();
+    assert_eq!(view.next_scheduled_at, Some(deadline));
+    spawn_account_checkin(state.clone());
+    let attempt = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let view = state.account_checkin_view(&a.id, 1).await.unwrap();
+            if view.last_result.is_some() {
+                break view.last_attempt_at.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    state.begin_shutdown();
+    assert!(attempt >= deadline);
+    assert_eq!(*observed.paths.lock().unwrap(), [STATUS]);
+    task.abort();
+}
+
+#[tokio::test]
 async fn checkin_codebuddy_international_default_discovers_clock_submits_once_and_refreshes_real_quota(
 ) {
     use crate::domain::codebuddy::{
         CODEBUDDY_RESOURCE_FREE_PACKAGES_PATH, CODEBUDDY_RESOURCE_PAID_PACKAGES_PATH,
         CODEBUDDY_RESOURCE_PATH, CODEBUDDY_RESOURCE_SUMMARY_PATH,
     };
-    // Keep the fixture away from midnight and its one-minute schedule jitter.
+    // Keep the fixture away from midnight and the ten-minute scheduling window.
     let now = now_ms_i64();
     let zone = if checkin::local_day(now + 3_600_000) == checkin::local_day(now - 3_600_000) {
         "Asia/Shanghai"

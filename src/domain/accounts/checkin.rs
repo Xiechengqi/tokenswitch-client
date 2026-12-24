@@ -1,6 +1,7 @@
 //! Buddy check-in belongs to one account, independent of inference and usage.
-use chrono::TimeZone;
+use chrono::{Datelike, TimeZone};
 use serde::{Deserialize, Serialize};
+use twox_hash::XxHash64;
 
 use super::store::Account;
 use crate::domain::codebuddy::{buddy_account_id, CodeBuddyAccountProfile, CodeBuddySite};
@@ -9,6 +10,7 @@ use crate::domain::providers::model::ProviderType;
 pub const CHECKIN_TIMEZONE: &str = "Asia/Shanghai";
 pub const DEFAULT_CHECKIN_TIME: &str = "09:00";
 pub const CHECKIN_DAILY_ATTEMPTS: u32 = 6;
+const MAX_CHECKIN_DELAY_SECS: u64 = 600;
 
 pub fn international(a: &Account) -> bool {
     CodeBuddyAccountProfile::parse_for(a.provider_type, a.profile.as_ref())
@@ -81,21 +83,27 @@ fn schedule_in(zone: chrono_tz::Tz, now_ms: i64, time: &str, account_id: &str) -
     if !valid_time(time) {
         return None;
     }
-    let now = zone.timestamp_millis_opt(now_ms).single()?;
-    // Explicit stable FNV, independent of process seeds and Rust DefaultHasher.
-    let jitter = account_id.bytes().fold(2_166_136_261_u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(16_777_619)
-    }) % 60;
-    let at =
-        now.date_naive()
-            .and_hms_opt(time[..2].parse().ok()?, time[3..].parse().ok()?, jitter)?;
-    // Pick the first occurrence on fall-back, the first existing minute on spring-forward.
-    (0..=180).find_map(|minutes| {
-        let shifted = at.checked_add_signed(chrono::Duration::minutes(minutes))?;
-        zone.from_local_datetime(&shifted)
+    let day = zone.timestamp_millis_opt(now_ms).single()?.date_naive();
+    let at = day.and_hms_opt(time[..2].parse().ok()?, time[3..].parse().ok()?, 0)?;
+    // Resolve both boundaries on the local clock. DST can skip or repeat
+    // even the last hour of the day, or skip midnight itself.
+    let resolve = |local: &chrono::NaiveDateTime| {
+        zone.from_local_datetime(local)
             .earliest()
-            .map(|d| d.timestamp_millis())
-    })
+            .or_else(|| chrono_tz::GapInfo::new(local, &zone)?.end)
+    };
+    let base = resolve(&at)?;
+    let end = resolve(&day.succ_opt()?.and_hms_opt(0, 0, 0)?)?;
+    let seconds_left = (end - base).num_seconds();
+    if seconds_left <= 0 {
+        return None;
+    }
+    // A stable draw per account and civil day keeps the UI, worker and restarts
+    // in sync. Sample a shorter window near midnight instead of bunching at 23:59:59.
+    let slots = (MAX_CHECKIN_DELAY_SECS + 1).min(seconds_left as u64);
+    let draw = XxHash64::oneshot(day.num_days_from_ce() as u64, account_id.as_bytes());
+    let delay = draw % slots;
+    Some(base.timestamp_millis() + delay as i64 * 1_000)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,9 +507,140 @@ mod tests {
     }
 
     #[test]
+    fn checkin_daily_delay_is_stable_and_spreads_accounts_across_the_inclusive_window() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+        let mut seen = std::collections::BTreeSet::new();
+        for n in 0..10_000 {
+            let id = format!("account-{n}");
+            let at = scheduled_at(base, "09:00", &id).unwrap();
+            assert!((base..=base + 600_000).contains(&at));
+            assert_eq!(at % 1_000, 0);
+            seen.insert(at);
+        }
+        assert_eq!(seen.len(), 601);
+        let id = "workbuddy-cn";
+        let at = scheduled_at(base, "09:00", id).unwrap();
+        assert_eq!(scheduled_at(base - 1, "09:00", id), Some(at));
+        assert_eq!(scheduled_at(at + 1, "09:00", id), Some(at));
+        assert_ne!(
+            scheduled_at(base + 86_400_000, "09:00", id),
+            Some(at + 86_400_000)
+        );
+    }
+
+    #[test]
+    fn checkin_delay_stays_in_the_schedule_day_and_respects_dst() {
+        let ms = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis()
+        };
+        use chrono_tz::America::{New_York, Nuuk, Santiago};
+        for (zone, time, first, seconds) in [
+            (New_York, "23:55", "2026-12-23T23:55:00-05:00", 299),
+            (New_York, "23:59", "2026-12-23T23:59:00-05:00", 59),
+            (New_York, "02:30", "2026-03-08T03:00:00-04:00", 600),
+            (New_York, "01:50", "2026-11-01T01:50:00-04:00", 600),
+            (Nuuk, "22:55", "2026-03-28T22:55:00-02:00", 299),
+            (Nuuk, "23:55", "2026-10-24T23:55:00-01:00", 600),
+            (Santiago, "23:59", "2026-09-05T23:59:00-04:00", 59),
+        ] {
+            let base = ms(first);
+            for n in 0..100 {
+                let at = schedule_in(zone, base, time, &format!("acct-{n}")).unwrap();
+                assert!((base..=base + seconds * 1_000).contains(&at));
+                assert_eq!(date_in(zone, at), date_in(zone, base));
+            }
+        }
+    }
+
+    #[test]
+    fn checkin_view_and_worker_share_the_daily_deadline_before_and_after_restart() {
+        let mut a = account();
+        for (provider, site, platform, domain, zone, base) in [
+            (
+                ProviderType::WorkBuddyOAuth,
+                "cn",
+                "workbuddy",
+                "www.codebuddy.cn",
+                None,
+                "2026-12-24T09:00:00+08:00",
+            ),
+            (
+                ProviderType::WorkBuddyOAuth,
+                "intl",
+                "workbuddy-ai",
+                "www.workbuddy.ai",
+                Some("America/New_York"),
+                "2026-12-24T09:00:00-05:00",
+            ),
+            (
+                ProviderType::CodeBuddyOAuth,
+                "intl",
+                "CLI",
+                "www.codebuddy.ai",
+                Some("Asia/Tokyo"),
+                "2026-12-24T09:00:00+09:00",
+            ),
+            (
+                ProviderType::CodeBuddyOAuth,
+                "intl",
+                "CLI",
+                "www.codebuddy.ai",
+                None,
+                "2026-12-24T09:00:00+08:00",
+            ),
+        ] {
+            a.provider_type = provider;
+            a.profile = Some(
+                json!({"uid":"fixture", "enterpriseId":"", "site":site, "domain":domain, "productPlatform":platform}),
+            );
+            let base = chrono::DateTime::parse_from_rfc3339(base)
+                .unwrap()
+                .timestamp_millis();
+            let mut record = AccountCheckin {
+                principal: principal(&a).unwrap(),
+                enabled: true,
+                international: site == "intl",
+                observed_zone: zone.map(str::to_owned),
+                beijing_schedule: site == "intl" && zone.is_none(),
+                ..Default::default()
+            };
+            let view = |record: &AccountCheckin, now| CheckinView::new(&a, Some(record), true, now);
+            let before = view(&record, base - 1);
+            assert_eq!(before.time, "09:00");
+            let at = before.next_scheduled_at.unwrap();
+            assert!((base..=base + 600_000).contains(&at));
+            record = serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+            assert_eq!(view(&record, at - 1).next_scheduled_at, Some(at));
+            assert!(!record.due(&a, at - 1));
+            assert!(record.due(&a, at));
+            record.begin(at);
+            record.finish(
+                CheckinOutcome {
+                    status: CheckinStatus::Success,
+                    receipt: None,
+                    at_ms: at,
+                    message: "checked_in".into(),
+                },
+                None,
+            );
+            let tomorrow = view(&record, at).next_scheduled_at.unwrap();
+            assert_eq!(
+                view(&record, base + 86_400_000).next_scheduled_at,
+                Some(tomorrow)
+            );
+            assert!(!record.due(&a, tomorrow - 1));
+            assert!(record.due(&a, tomorrow));
+        }
+    }
+
+    #[test]
     fn checkin_day_schedule_and_restart_use_shanghai() {
         let a = account();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T01:02:00Z")
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T01:10:00Z")
             .unwrap()
             .timestamp_millis();
         let mut r = AccountCheckin {
@@ -510,7 +649,7 @@ mod tests {
             ..Default::default()
         };
         assert!(r.due(&a, now));
-        assert!(!r.due(&a, now - 5 * 60_000));
+        assert!(!r.due(&a, now - 11 * 60_000));
         assert_eq!(local_day(now - 10 * 60 * 60_000), "2026-11-03");
         r.begin(now);
         let restored: AccountCheckin =

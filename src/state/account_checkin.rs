@@ -867,6 +867,14 @@ pub fn spawn_account_checkin(state: ServerState) {
                 }
             }
             let now = now_ms_i64();
+            // Keep the minute reconciliation pass, but wake at the first future
+            // check-in so different seconds don't get batched on the same tick.
+            let mut wake_at = now.saturating_add(60_000);
+            let mut consider = |view: &CheckinView| {
+                if let Some(at) = view.next_scheduled_at.filter(|&at| at > now) {
+                    wake_at = wake_at.min(at);
+                }
+            };
             let (due, quotas) = {
                 let providers = state.providers.read().await;
                 let bound: BTreeSet<_> = enabled_bindings(&providers)
@@ -887,6 +895,7 @@ pub fn spawn_account_checkin(state: ServerState) {
                         a.auth_identity_generation,
                     ));
                     let view = CheckinView::new(a, Some(r), active, now);
+                    consider(&view);
                     let schedule = (view.pause_reason, view.next_scheduled_at);
                     if observed.get(&key) != Some(&schedule) {
                         let event = checkin_event(
@@ -924,8 +933,12 @@ pub fn spawn_account_checkin(state: ServerState) {
                 if state.is_shutting_down() {
                     return;
                 }
-                if let Err(error) = state.execute_account_checkin(&id, generation, true).await {
-                    tracing::debug!(account_ref = %opaque_ref("account", &id), error = %error, "Buddy automatic check-in deferred");
+                match state.execute_account_checkin(&id, generation, true).await {
+                    // A clock discovery can establish a schedule within this minute.
+                    Ok(view) => consider(&view),
+                    Err(error) => {
+                        tracing::debug!(account_ref = %opaque_ref("account", &id), error = %error, "Buddy automatic check-in deferred");
+                    }
                 }
             }
             for (id, generation) in quotas {
@@ -942,7 +955,7 @@ pub fn spawn_account_checkin(state: ServerState) {
                 }
             }
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+                _ = sleep_until_wall_clock_ms(wake_at) => {},
                 _ = shutdown.changed() => break,
             }
         }
