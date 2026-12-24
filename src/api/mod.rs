@@ -7263,7 +7263,13 @@ async fn web_invoke_http(
     // Image tests return either a single-use ticket or a private image.
     let no_store = matches!(
         command.as_str(),
-        "test_codex_image" | "get_codex_image_models"
+        "test_codex_image"
+            | "get_codex_image_models"
+            | "claude_limit_reset_status"
+            | "claude_limit_reset_consume"
+            | "get_claude_limit_reset_operation"
+            | "list_claude_limit_reset_operations"
+            | "recheck_claude_limit_reset_operation"
     );
     let mut response = web_invoke_compat(state, headers, command, body)
         .await

@@ -255,6 +255,14 @@ pub(in crate::api) fn account_quota_public_view(
         }
     }
     if let Some(extra_usage) = quota.extra_usage.as_mut() {
+        if account.provider_type == ProviderType::ClaudeOAuth {
+            if let Some(raw) = extra_usage.get_mut("raw").and_then(Value::as_object_mut) {
+                raw.remove("cedar_ember");
+            }
+            if let Some(obj) = extra_usage.as_object_mut() {
+                obj.remove("claudeLimitResets");
+            }
+        }
         redact_account_public_value(extra_usage, &secrets);
     }
     Some(quota)

@@ -162,6 +162,8 @@ pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
+mod claude_limit_resets;
+pub(crate) use claude_limit_resets::ClaudeResetCommand;
 mod codex_banked_reset;
 pub use codex_banked_reset::spawn_codex_banked_resets;
 pub(crate) use codex_banked_reset::{ResetControl, ResetPolicyChange};
@@ -371,6 +373,7 @@ pub(crate) struct CurrentAccountCapabilityObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShareModelCooldown {
+    claude: Option<(String, u64, i64)>,
     pub until_ms: i64,
     pub reason: String,
 }
@@ -412,6 +415,7 @@ impl ShareModelCooldownTracker {
         self.entries.insert(
             key,
             ShareModelCooldown {
+                claude: None,
                 until_ms,
                 reason: reason.to_string(),
             },
@@ -444,6 +448,23 @@ fn share_model_cooldown_key(
         share_id: share_id.trim().to_string(),
         runtime_fingerprint: runtime_fingerprint.trim().to_string(),
         model: model.trim().to_ascii_lowercase(),
+    }
+}
+
+/// Only a classified Claude shared window can be lifted by a later healthy
+/// usage observation. A plain 429 or authentication cooldown keeps its deadline.
+pub enum AccountRateLimitReason {
+    Other(Option<String>),
+    ClaudeSharedWindow {
+        observed: i64,
+        five_hour: bool,
+        seven_day: bool,
+    },
+}
+
+impl From<Option<String>> for AccountRateLimitReason {
+    fn from(message: Option<String>) -> Self {
+        Self::Other(message)
     }
 }
 
@@ -981,6 +1002,7 @@ impl DeviceFlowPrincipalStore {
 struct QuotaPresentationCapabilities {
     buddy: bool,
     buddy_credit_boundary: bool,
+    claude_limit_resets: bool,
     devin: bool,
 }
 
@@ -1163,6 +1185,7 @@ pub struct ServerStateInner {
     web_session_http_client: RwLock<reqwest::Client>,
     managed_account_refreshes: ManagedAccountRefreshCoordinator,
     pub account_refresh_locks: AccountRefreshLocks,
+    claude_resets: claude_limit_resets::Runtime,
     codex_banked_reset_locks: AccountRefreshLocks,
     codex_reset_runtime: codex_banked_reset::ResetRuntime,
     buddy_checkin_locks: AccountRefreshLocks,
@@ -2838,6 +2861,7 @@ fn ollama_cloud_share_projection(
             blocked_reason: None,
             blocked_scope: None,
             banked_reset: None,
+            claude_limit_resets: Vec::new(),
             provider_usage: None,
             tiers,
             unobserved_tiers: Vec::new(),
@@ -7146,12 +7170,14 @@ impl ServerStateInner {
     pub(crate) async fn quota_account_snapshot(&self, id: &str) -> Option<(Account, Option<u64>)> {
         let accounts = self.accounts.read().await;
         let account = accounts.accounts.iter().find(|account| account.id == id)?;
-        let incarnation =
-            if account.provider_type.is_trae() || account.provider_type.is_buddy_oauth() {
-                Some(accounts.account_incarnation(id)?)
-            } else {
-                None
-            };
+        let incarnation = if account.provider_type.is_trae()
+            || account.provider_type.is_buddy_oauth()
+            || account.provider_type == ProviderType::ClaudeOAuth
+        {
+            Some(accounts.account_incarnation(id)?)
+        } else {
+            None
+        };
         Some((account.clone(), incarnation))
     }
 
@@ -7301,7 +7327,9 @@ impl ServerStateInner {
                 })?;
             active_account = recovered;
             if active_account.auth_identity_generation != auth_identity_generation
-                || ((provider_type.is_trae() || provider_type.is_buddy_oauth())
+                || ((provider_type.is_trae()
+                    || provider_type.is_buddy_oauth()
+                    || provider_type == ProviderType::ClaudeOAuth)
                     && current_incarnation != quota_incarnation)
             {
                 anyhow::bail!(
@@ -7325,7 +7353,9 @@ impl ServerStateInner {
                     .commit_account_quota_refresh_with_incarnation(
                         &active_account,
                         update,
-                        (provider_type.is_trae() || provider_type.is_buddy_oauth())
+                        (provider_type.is_trae()
+                            || provider_type.is_buddy_oauth()
+                            || provider_type == ProviderType::ClaudeOAuth)
                             .then_some(quota_incarnation),
                         false,
                     )
@@ -7378,7 +7408,9 @@ impl ServerStateInner {
                     .commit_quota_observation(
                         &active_account,
                         update,
-                        (provider_type.is_trae() || provider_type.is_buddy_oauth())
+                        (provider_type.is_trae()
+                            || provider_type.is_buddy_oauth()
+                            || provider_type == ProviderType::ClaudeOAuth)
                             .then_some(quota_incarnation),
                         error.upstream_status,
                     )
@@ -8040,6 +8072,7 @@ impl ServerStateInner {
             web_session_http_client: RwLock::new(web_session_http_client),
             managed_account_refreshes: ManagedAccountRefreshCoordinator::default(),
             account_refresh_locks: AccountRefreshLocks::default(),
+            claude_resets: Default::default(),
             codex_banked_reset_locks: AccountRefreshLocks::default(),
             codex_reset_runtime: Default::default(),
             buddy_checkin_locks: AccountRefreshLocks::default(),
@@ -14233,7 +14266,16 @@ impl ServerStateInner {
             != crate::domain::accounts::buddy_quota::buddy_quota_visual(after);
         let devin_plan_period_changed = crate::domain::devin::plan_period_end_at(before)
             != crate::domain::devin::plan_period_end_at(after);
-        let quota_presentation_changed = buddy_quota_changed || devin_plan_period_changed;
+        if after.provider_type == ProviderType::ClaudeOAuth
+            && before.quota_refreshed_at != after.quota_refreshed_at
+        {
+            self.recover_claude_model_cooldowns(after);
+        }
+        let claude_resets_changed = after.provider_type == ProviderType::ClaudeOAuth
+            && crate::domain::accounts::claude_limit_resets::share(before, now_ms)
+                != crate::domain::accounts::claude_limit_resets::share(after, now_ms);
+        let quota_presentation_changed =
+            buddy_quota_changed || devin_plan_period_changed || claude_resets_changed;
         if !expiry_changed
             && !usage_block_changed
             && !quota_visual_changed
@@ -16203,6 +16245,7 @@ impl ServerStateInner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -16213,8 +16256,28 @@ impl ServerStateInner {
         provider_type: ProviderType,
         auth_identity_generation: u64,
         rate_limited_until: i64,
-        message: Option<String>,
+        reason: impl Into<AccountRateLimitReason>,
     ) -> Option<Account> {
+        let (message, claude) = match reason.into() {
+            AccountRateLimitReason::Other(message) => (message, None),
+            AccountRateLimitReason::ClaudeSharedWindow {
+                observed,
+                five_hour,
+                seven_day,
+            } => {
+                if provider_type != ProviderType::ClaudeOAuth || !(five_hour || seven_day) {
+                    return None;
+                }
+                let marker = crate::domain::accounts::claude_limit_resets::SharedLimit {
+                    generation: auth_identity_generation,
+                    until: rate_limited_until,
+                    observed,
+                    five_hour,
+                    seven_day,
+                };
+                (Some(format!("Anthropic shared subscription window is rate limited until {rate_limited_until}")),Some(marker))
+            }
+        };
         self.mark_account_rate_limited_until_matching(
             account_id,
             rate_limited_until,
@@ -16222,6 +16285,7 @@ impl ServerStateInner {
             Some((provider_type, auth_identity_generation, None)),
             None,
             None,
+            claude,
         )
         .await
     }
@@ -16241,6 +16305,7 @@ impl ServerStateInner {
             message,
             Some((provider_type, auth_identity_generation, None)),
             Some(rejected_access_token),
+            None,
             None,
         )
         .await
@@ -16264,6 +16329,7 @@ impl ServerStateInner {
             )),
             None,
             None,
+            None,
         )
         .await
     }
@@ -16283,10 +16349,12 @@ impl ServerStateInner {
             Some((ProviderType::KiroOAuth, fence.identity_generation, None)),
             rejected_token,
             Some(fence.account_incarnation),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn mark_account_rate_limited_until_matching(
         self: &Arc<Self>,
         account_id: &str,
@@ -16295,6 +16363,7 @@ impl ServerStateInner {
         expected_identity: Option<(ProviderType, u64, Option<GrokWireCredential>)>,
         rejected_access_token: Option<&str>,
         expected_incarnation: Option<u64>,
+        claude: Option<crate::domain::accounts::claude_limit_resets::SharedLimit>,
     ) -> Option<Account> {
         let (before, account) = self
             .mutate_accounts(|accounts| {
@@ -16324,7 +16393,31 @@ impl ServerStateInner {
                     && expected_incarnation.is_none_or(|expected| {
                         accounts.account_incarnation(account_id) == Some(expected)
                     }))
-                .then(|| accounts.mark_rate_limited_until(account_id, rate_limited_until))
+                .then(|| {
+                    let prior = accounts.claude_shared_limits.get(account_id).cloned();
+                    let result =
+                        accounts.mark_rate_limited_until(account_id, rate_limited_until)?;
+                    if let Some(mut marker) = claude {
+                        let old = before
+                            .as_ref()?
+                            .rate_limited_until
+                            .filter(|v| *v > marker.observed);
+                        if let Some(l) = prior
+                            .filter(|l| Some(l.until) == old && l.generation == marker.generation)
+                        {
+                            marker.five_hour |= l.five_hour;
+                            marker.seven_day |= l.seven_day;
+                        } else if old.is_some() {
+                            // An auth or unclassified cooldown cannot be cleared by a usage query.
+                            return Some(result);
+                        }
+                        marker.until = result.rate_limited_until?;
+                        accounts
+                            .claude_shared_limits
+                            .insert(account_id.to_owned(), marker);
+                    }
+                    Some(result)
+                })
                 .flatten();
                 (before, account)
             })
@@ -21445,6 +21538,11 @@ impl ServerStateInner {
                         quota_presentation: QuotaPresentationCapabilities {
                             buddy: capability.buddy_quota_presentation(),
                             buddy_credit_boundary: capability.buddy_credit_boundary(),
+                            claude_limit_resets: capability.share_contract_version >= 7
+                                && capability
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c == "claudeLimitResetsV1"),
                             devin: capability.devin_plan_period(),
                         },
                         resource_value_quotas: capability.resource_value_quotas(),
@@ -24031,7 +24129,11 @@ fn project_share_quota_capabilities(
     descriptor: &mut ShareDescriptor,
     supported: QuotaPresentationCapabilities,
 ) {
-    if supported.buddy && supported.buddy_credit_boundary && supported.devin {
+    if supported.buddy
+        && supported.buddy_credit_boundary
+        && supported.devin
+        && supported.claude_limit_resets
+    {
         return;
     }
     let strip = |quota: &mut Option<ShareUpstreamQuota>| {
@@ -24046,6 +24148,9 @@ fn project_share_quota_capabilities(
                 if !supported.buddy || !supported.buddy_credit_boundary {
                     tier.buddy_credit_boundary = None;
                 }
+            }
+            if !supported.claude_limit_resets {
+                quota.claude_limit_resets.clear();
             }
             if !supported.devin {
                 quota.plan_period_end_at = None;
@@ -26756,6 +26861,7 @@ mod tests {
         QuotaPresentationCapabilities {
             buddy,
             buddy_credit_boundary,
+            claude_limit_resets: false,
             devin,
         }
     }
@@ -26973,6 +27079,10 @@ mod tests {
         ))
         .unwrap();
         quota.tiers.extend(intl.tiers);
+        quota.claude_limit_resets = serde_json::from_value(serde_json::json!([{
+            "kind":"full","remaining":1,"state":"ready","freshUntilMs":1893456000000_i64
+        }]))
+        .unwrap();
         quota.plan_period_end_at = Some("2035-03-01T00:00:00Z".into());
         let runtime = ShareUpstreamProvider {
             quota: Some(quota.clone()),
@@ -26999,7 +27109,10 @@ mod tests {
         let original = serde_json::to_value(&descriptor).unwrap();
         let static_before =
             static_descriptor_fingerprint(&descriptor, &ProviderStore::default()).unwrap();
-        project_share_quota_capabilities(&mut descriptor, quota_caps(true, true, true));
+        let mut modern = quota_caps(true, true, true);
+        modern.claude_limit_resets = true;
+        project_share_quota_capabilities(&mut descriptor, modern);
+        assert_eq!(original.to_string().matches("claudeLimitResets").count(), 7);
         assert_eq!(serde_json::to_value(&descriptor).unwrap(), original);
         let mut buddy_only = descriptor.clone();
         project_share_quota_capabilities(&mut buddy_only, quota_caps(true, false, false));
@@ -27009,6 +27122,7 @@ mod tests {
             7
         );
         assert!(!buddy_wire.contains("buddyCreditBoundary"));
+        assert!(!buddy_wire.contains("claudeLimitResets"));
         assert!(buddy_wire.contains("2035-02-04"));
         assert!(buddy_wire.contains("providerUsage"));
         assert!(!buddy_wire.contains("planPeriodEndAt"));
@@ -27207,7 +27321,7 @@ mod tests {
         );
     }
 
-    fn router_sync_share_input(share_id: &str, provider_id: &str) -> UpsertShareInput {
+    pub(super) fn router_sync_share_input(share_id: &str, provider_id: &str) -> UpsertShareInput {
         UpsertShareInput {
             id: Some(share_id.to_string()),
             owner_email: Some("owner@example.com".to_string()),
@@ -42258,6 +42372,7 @@ mod tests {
         assert_eq!(
             tracker.get("share-a", "runtime-a", "gpt-5.4", 1_500),
             Some(ShareModelCooldown {
+                claude: None,
                 until_ms: 2_000,
                 reason: "model_capacity".to_string(),
             })

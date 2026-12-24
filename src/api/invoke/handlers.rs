@@ -4077,6 +4077,12 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
+    if account.provider_type == ProviderType::ClaudeOAuth {
+        summary["requiresReauthorization"] = json!(account.needs_relogin);
+        summary["limitResetsSupported"] = json!(
+            crate::domain::accounts::claude_limit_resets::supported(account)
+        );
+    }
     if account.provider_type == ProviderType::KiroOAuth {
         summary["kiroOrganization"] =
             json!(crate::domain::providers::kiro::is_enterprise_auth_method(

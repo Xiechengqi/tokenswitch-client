@@ -265,3 +265,9 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 - [ ] 常规抽奖和限时活动分别设置上限与保留次数。手动操作只在对应卡片内二次确认。确认时快照或策略变更会阻止提交，收起卡片再开需要重新选择。活动记录中仍可核对奖励和未决结果。重复点击、响应丢失、客户端断开和重启不触发重复扣减。恢复旧备份后自动策略暂停，未决记录保留。
 - [ ] 两类 Buddy 的管理员可展开套餐、资源包和最近 7 天或 30 天官方用量。核对部分结果、零倍率、优惠时区及失效时间，确认 Share 未收到活动、报价或账单明细。
 - [ ] 在授权真实账号上另行核对实际资源包奖励与周期，并记录真实回执。本轮离线测试不勾选该项。
+
+## Claude OAuth manual limit resets
+
+- Use a loopback fixture with an eligible saved Claude account. Check the subscription summary and the Router Share account line for remaining resets, limit requirements, cache state and UTC expiry. Expired grants disappear without reload. Older Router peers omit the field.
+- Open account operations and refresh. Check that draft rebinds, setup tokens, paused grants, cooldown and missing eligibility cannot spend. A ready grant requires explicit confirmation showing the account and its affected windows. Cancel and verify no redemption request.
+- With the fixture only, confirm once and simulate a lost response. Verify the receipt lookup, restart replay, and read-only recheck send no second redemption. Check that a five-hour reset leaves the shared weekly metering boundary unchanged.

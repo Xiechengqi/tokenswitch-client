@@ -43,6 +43,31 @@ export interface ExtraUsage {
   currency: string | null;
 }
 
+export type ClaudeResetState = "ready" | "needsLimit" | "cooldown" | "blocked" | "scheduled" | "paused" | "ineligible" | "stale";
+export interface ClaudeResetGrant {
+  kind: "full" | "fiveHour" | "weekly" | "fable" | "other";
+  resetsLeft: number;
+  resetsTotal?: number | null;
+  startsAtMs?: number | null;
+  expiresAtMs?: number | null;
+  clears: string[];
+  percentUsed: Record<string, number>;
+  useRequiresLimit: boolean;
+  state: ClaudeResetState;
+}
+export interface ClaudeLimitResets {
+  eligible: boolean | null;
+  atLimit: boolean | null;
+  cooldownUntilMs?: number | null;
+  weeklyResetsAtMs?: number | null;
+  fetchedAtMs: number;
+  retryAtMs?: number | null;
+  stale: boolean;
+  remainingCount: number;
+  redeemableCount: number;
+  grants: ClaudeResetGrant[];
+}
+
 export interface CodexBankedResetQuotaCredit {
   id?: string | null;
   idAvailable?: boolean | null;
@@ -134,6 +159,7 @@ export interface SubscriptionQuota {
     collectedAt?: number;
     error?: string;
   } | null;
+  claudeLimitResets?: ClaudeLimitResets | null;
   bankedReset?: CodexBankedResetQuotaSummary | null;
   error: string | null;
   queriedAt: number | null;

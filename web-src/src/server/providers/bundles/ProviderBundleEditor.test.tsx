@@ -7,6 +7,7 @@ import type { ProviderBundleView, ProviderBundleWriteDraft } from "@/lib/api/pro
 import type { ManagedAuthAccount } from "@/lib/api/auth";
 import { familyById } from "@/server/providerRegistry";
 import i18n from "@/i18n";
+import * as runtime from "@/lib/runtime";
 import { HttpResponseError } from "@/lib/runtime";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
@@ -170,6 +171,64 @@ describe("Provider editor disclosures", () => {
   };
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  it("only spends a Claude reset after live confirmation and looks up a lost response", async () => {
+    const view = editorFixture();
+    const family = familyById("family.claude_oauth")!;
+    const bundle = fixture();
+    bundle.familyId = family.familyId;
+    bundle.enabledApps = family.surfaces.map(({ app }) => app);
+    bundle.surfaces = Object.fromEntries(family.surfaces.map(({ app, profileId }) => [app, {
+      app, profileId, revision: bundle.revision, providerType: "claude_oauth", providerTypeId: "claude_oauth",
+      provider: { id: bundle.id, name: family.label, settingsConfig: {},
+        meta: { providerType: "claude_oauth", authBinding: { source: "managed_account",
+          authProvider: "claude_oauth", accountId: "claude-a", authIdentityGeneration: 3 } } },
+      identity: { status: "bound" }, credentialConfigured: false, credentialSlots: [],
+    }]));
+    mocks.accounts = [{ provider: "claude_oauth", id: "claude-a", login: "test@example.org",
+      email: "test@example.org", authIdentityGeneration: 3 } as ManagedAuthAccount];
+    const invoke = vi.spyOn(runtime, "invokeCommand").mockImplementation(async (name, args) => {
+      if (name === "claude_limit_reset_status") return {
+        status: { eligible: true, fetchedAtMs: Date.now(), grants: [{ kind: "full", resetsLeft: 1,
+          state: "ready", clears: ["five_hour", "seven_day"], percentUsed: {} }] },
+        confirmationToken: args?.force && args?.prepare ? "one-use" : undefined,
+      };
+      if (name === "claude_limit_reset_consume") throw new Error("lost response");
+      if (name === "get_claude_limit_reset_operation") return { outcome: "unknown" };
+      if (name === "list_claude_limit_reset_operations") return { operations: [] };
+      return {};
+    });
+    const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    const posts = () => invoke.mock.calls.filter(([name]) => name === "claude_limit_reset_consume");
+    try {
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-account-ops");
+      await settle();
+      expect(view.container.textContent).toContain("Full reset ×1");
+      expect(posts()).toHaveLength(0);
+      await act(async () => control("claudeReset.use", view.container).click());
+      await settle();
+      expect(document.body.textContent).toContain(i18n.t("claudeReset.irreversible"));
+      expect(posts()).toHaveLength(0);
+      const dialog = document.querySelector('[role="dialog"]')!;
+      await act(async () => control("claudeReset.use", dialog).click());
+      await settle();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0][1]).toMatchObject({ accountId: "claude-a", authIdentityGeneration: 3, confirmationToken: "one-use" });
+      const lookup = invoke.mock.calls.find(([name]) => name === "get_claude_limit_reset_operation");
+      expect(lookup?.[1]?.operationId).toEqual(posts()[0][1]?.operationId);
+      expect(lookup?.[1]).not.toHaveProperty("confirmationToken");
+      expect(view.container.textContent).toContain(i18n.t("claudeReset.unknown"));
+      mocks.accounts[0].limitResetsSupported = false;
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-account-ops");
+      expect(view.container.textContent).toContain(i18n.t("claudeReset.unsupported"));
+      expect(control("claudeReset.use", view.container)).toBeUndefined();
+    } finally {
+      await view.close();
+      invoke.mockRestore();
+    }
+  });
 
   it.each([
     { imageOption: undefined, singleApp: false },

@@ -43,6 +43,15 @@ if (profile.profileId !== expectedProfileId) {
 if (Number.isNaN(Date.parse(profile.capturedAt))) {
   fail("capturedAt must be an RFC3339 timestamp");
 }
+const resetSource = fs.readFileSync(path.join(repoRoot, "src/clients/oauth/claude_limit_resets.rs"), "utf8");
+if (profile.endpointIdentities?.limitResets !== `claude-cli/${version} (external, cli)` ||
+    !resetSource.includes('"/api/oauth/usage?cedar_ember=1&skip_spend=1"') ||
+    !resetSource.includes('"/api/organizations/{org}/reset_rate_limits"') ||
+    !resetSource.includes('claude_cli_user_agent()') ||
+    !resetSource.includes('reqwest::retry::never()') ||
+    !resetSource.includes('reqwest::redirect::Policy::none()')) {
+  fail("Claude limit reset identity, routes or single-dispatch transport drifted");
+}
 if (profile.endpointIdentities?.usage !== `claude-code/${version}`) {
   fail("usage identity is not paired with versions.claudeCode");
 }

@@ -21,6 +21,7 @@ import {
   perAppModelPoliciesDiffer,
   providerBundleIdentityEditable,
   requiresPerAppModelPolicy,
+  resolvePersistedClaudeControlTarget,
   resolvePersistedCodexControlTarget,
   supportsPerAppModelPolicy,
   toProviderBundleWriteDraft,
@@ -258,6 +259,25 @@ describe("Provider Bundle drafts", () => {
       const written = toProviderBundleWriteDraft(draft);
       expect(written.surfaces.every(surface => surface.driverOptions?.codexServiceTier === tier)).toBe(true);
     }
+  });
+
+  it("binds Claude manual resets to every saved surface, generation and revision", () => {
+    const bundle = { ...openAiOAuthBundle(), familyId: "family.claude_oauth" };
+    for (const resource of Object.values(bundle.surfaces)) {
+      if (resource) resource.provider.meta = { authBinding: { source: "managed_account",
+        authProvider: "claude_oauth", accountId: "claude-a", authIdentityGeneration: 3 } };
+    }
+    const draft = { id: bundle.id, familyId: bundle.familyId, accountId: "claude-a", accountGeneration: 3,
+      expectedRevision: bundle.revision };
+    expect(resolvePersistedClaudeControlTarget(bundle, draft)).toEqual({ providerId: bundle.id,
+      accountId: draft.accountId, expectedRevision: bundle.revision, authIdentityGeneration: 3 });
+    for (const change of [{ id: "copy" }, { accountGeneration: 2 }, { accountId: "other" },
+        { expectedRevision: bundle.revision + 1 }]) {
+      expect(resolvePersistedClaudeControlTarget(bundle, { ...draft, ...change })).toBeNull();
+    }
+    const first = Object.values(bundle.surfaces).find(Boolean)!;
+    first.provider.meta!.authBinding!.accountId = "different";
+    expect(resolvePersistedClaudeControlTarget(bundle, draft)).toBeNull();
   });
 
   it("only exposes Codex controls for the persisted bound account", () => {

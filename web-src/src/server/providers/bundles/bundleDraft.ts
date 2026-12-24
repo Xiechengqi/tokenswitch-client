@@ -210,6 +210,23 @@ export function excludedProbeModel(draft: ProviderBundleEditorDraft, app: CorePr
   return rule.models.includes(wire) === (rule.mode === "allowlist") ? undefined : wire;
 }
 
+export function resolvePersistedClaudeControlTarget(
+  bundle: ProviderBundleView | undefined,
+  draft: Pick<ProviderBundleEditorDraft, "accountId" | "accountGeneration" | "expectedRevision" | "familyId" | "id">,
+) {
+  if (!bundle || bundle.id !== draft.id || bundle.familyId !== "family.claude_oauth" ||
+      bundle.familyId !== draft.familyId || !draft.accountId || draft.accountGeneration == null ||
+      draft.expectedRevision !== bundle.revision) return null;
+  const surfaces = Object.values(bundle.surfaces).filter(Boolean);
+  if (!surfaces.length || !surfaces.every(resource => {
+    const binding = resource?.provider.meta?.authBinding;
+    return binding?.authProvider === "claude_oauth" && binding.accountId === draft.accountId &&
+      binding.authIdentityGeneration === draft.accountGeneration;
+  })) return null;
+  return { providerId: bundle.id, expectedRevision: bundle.revision,
+    accountId: draft.accountId, authIdentityGeneration: draft.accountGeneration };
+}
+
 export function resolvePersistedCodexControlTarget(
   bundle: ProviderBundleView | undefined,
   draft: Pick<ProviderBundleEditorDraft, "accountId" | "expectedRevision">,

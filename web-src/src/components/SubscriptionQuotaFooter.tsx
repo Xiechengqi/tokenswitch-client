@@ -17,6 +17,7 @@ import type {
   SubscriptionQuota,
 } from "@/types/subscription";
 import { cn } from "@/lib/utils";
+import { formatClaudeResets, resetDeadlines } from "@/utils/claudeLimitResets";
 import { buildBuddyQuotaSummary } from "@/utils/buddyQuotaSummary";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
@@ -479,6 +480,7 @@ export function formatQuotaSummary(
     ...tiers.map((tier) => formatCompactTier(tier, t, nowMs, quota.tool === "kimi_code" ? 2 : 0)),
     ...unobservedTiers.map((tier) => formatUnobservedQuotaTier(tier, t)),
     formatBankedResetSummary(quota.bankedReset, t, nowMs),
+    (quota.tool === "claude_oauth" || quota.tool === "claude") && formatClaudeResets(quota.claudeLimitResets, nowMs, t),
     quota.quotaStatus === "valid_non_numeric"
       ? t
         ? t("subscription.numericQuotaNotExposed")
@@ -567,13 +569,15 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       !displayQueriedAt &&
       !quota?.subscription?.expiresAt &&
       !quota?.subscription?.periodEndAt &&
+      !quota?.claudeLimitResets?.grants.length &&
       !quota?.tiers?.some((tier) => tier.resetsAt || tier.expiresAt || tier.buddyCreditBoundary) &&
       !quota?.nextRefreshAt
     ) {
       return;
     }
     const tiers = quota?.tiers;
-    const monthly = tiers?.some((tier) => tier.buddyCreditBoundary);
+    const resetTimes = resetDeadlines(quota?.claudeLimitResets);
+    const monthly = tiers?.some((tier) => tier.buddyCreditBoundary) || resetTimes.length > 0;
     let boundaryTimer: number | undefined;
     const tick = () => {
       const current = Date.now();
@@ -581,6 +585,9 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       if (!monthly) return;
       window.clearTimeout(boundaryTimer);
       let delay = Infinity;
+      for (const at of resetTimes) {
+        if (at > current) delay = Math.min(delay, at - current);
+      }
       for (const tier of tiers ?? []) {
         for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt]) {
           const left = value ? Date.parse(value) - current : NaN;
@@ -605,6 +612,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     quota?.nextRefreshAt,
     quota?.subscription?.expiresAt,
     quota?.subscription?.periodEndAt,
+    quota?.claudeLimitResets,
     quota?.tiers,
   ]);
 
@@ -689,7 +697,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
           ? quota.error || t("subscription.queryFailed")
           : quota.error;
     // A legacy Buddy plan label can be the first package, possibly spent.
-    const subscriptionSummary = !buddy && quota.subscription
+    const subscriptionSummary = !buddy && (quota.subscription || quota.claudeLimitResets?.grants.length)
       ? formatQuotaSummary(quota, [], t, now)
       : null;
     const hasQueryError = Boolean(credentialError) || !subscriptionSummary;

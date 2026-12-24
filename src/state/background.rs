@@ -1708,15 +1708,17 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
     }
     let success_cooldown_ms = state.oauth_quota_refresh_interval_ms().await;
     let account_before_refresh = account.clone();
-    let quota_incarnation =
-        if account.provider_type.is_trae() || account.provider_type.is_buddy_oauth() {
-            let Some(incarnation) = accounts.account_incarnation(&account.id) else {
-                return;
-            };
-            Some(incarnation)
-        } else {
-            None
+    let quota_incarnation = if account.provider_type.is_trae()
+        || account.provider_type.is_buddy_oauth()
+        || account.provider_type == ProviderType::ClaudeOAuth
+    {
+        let Some(incarnation) = accounts.account_incarnation(&account.id) else {
+            return;
         };
+        Some(incarnation)
+    } else {
+        None
+    };
     let mut active_account = account;
     let native_refresh_attempted = (
         active_account.auth_identity_generation,

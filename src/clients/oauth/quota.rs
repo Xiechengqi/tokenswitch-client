@@ -228,8 +228,15 @@ pub async fn refresh_account_quota(
             refresh_codex_quota(http, account, now_ms, success_cooldown_ms, request_timeout).await?
         }
         ProviderType::ClaudeOAuth => {
-            refresh_claude_quota(http, account, now_ms, success_cooldown_ms, request_timeout)
-                .await?
+            refresh_claude_quota(
+                http,
+                account,
+                now_ms,
+                success_cooldown_ms,
+                request_timeout,
+                force,
+            )
+            .await?
         }
         ProviderType::KiroOAuth => {
             refresh_kiro_quota(http, account, now_ms, success_cooldown_ms, request_timeout).await?
@@ -2325,6 +2332,7 @@ async fn refresh_claude_quota(
     now_ms: i64,
     success_cooldown_ms: i64,
     request_timeout: Duration,
+    force: bool,
 ) -> Result<AccountRefreshUpdate, QuotaRefreshFailure> {
     let access_token = required_access_token(account)?;
     let usage_request = http
@@ -2336,7 +2344,14 @@ async fn refresh_claude_quota(
         .header(USER_AGENT, claude_code_user_agent())
         .header("x-app", "cli")
         .timeout(request_timeout);
-    let (body, profile_lookup, bootstrap_profile, roles_profile) = tokio::join!(
+    let (resets, body, profile_lookup, bootstrap_profile, roles_profile) = tokio::join!(
+        super::claude_limit_resets::enrichment(
+            account,
+            access_token,
+            now_ms,
+            request_timeout,
+            force
+        ),
         request_json(account.provider_type, usage_request, now_ms),
         fetch_claude_profile_lookup(http, access_token, request_timeout, now_ms),
         fetch_claude_bootstrap_profile_with_timeout(http, access_token, request_timeout, now_ms,),
@@ -2350,7 +2365,10 @@ async fn refresh_claude_quota(
         bootstrap_profile.as_ref(),
         now_ms,
     );
-    let quota = parse_claude_quota(&body, subscription.as_ref(), now_ms);
+    let mut quota = parse_claude_quota(&body, subscription.as_ref(), now_ms);
+    if let Some(status) = resets {
+        crate::domain::accounts::claude_limit_resets::attach(&mut quota, &status);
+    }
     let profile = merge_claude_profile_enrichments(
         account.profile.as_ref(),
         roles_profile,
@@ -4641,6 +4659,11 @@ fn parse_claude_quota(
             vec!["Conflicting Claude subscription plan evidence was returned; the highest-authority source was used."]
         })
         .unwrap_or_default();
+    // Even an unflagged usage endpoint may include private redemption identifiers.
+    let mut body = body.clone();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("cedar_ember");
+    }
     let mut quota = AccountQuota {
         success: true,
         credential_message: plan_label,

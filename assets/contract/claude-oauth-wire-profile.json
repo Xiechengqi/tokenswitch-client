@@ -11,6 +11,7 @@
   },
   "endpointIdentities": {
     "usage": "claude-code/2.1.354",
+    "limitResets": "claude-cli/2.1.354 (external, cli)",
     "bootstrap": "claude-cli/2.1.354 (external, cli)",
     "profile": "axios/1.15.2",
     "roles": "axios/1.15.2",

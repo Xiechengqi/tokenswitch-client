@@ -271,3 +271,11 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 账号周期所需的审计版本断言为Server普通v7/显式v8扩展、Router v8 reader。当时另有3处旧Token Market审计规则与Router基线不一致；Token Market已退役，这些规则不再适用。完整发布门禁通过前不声称release-ready。
 
 本地证据目录为`/tmp/tokenswitch-account-reset-verify.bQ9Mx0`，包含隔离smoke输出、offline-readiness.json、static-checks.log和Server前端构建。目录不含真实供应商输入；smoke日志含仅用于该临时目录的dummy登录令牌，不作为公开附件或提交材料。Server发布流程会从web-src重新构建资源，本轮没有覆盖已跟踪web-dist；Router未执行完整Next构建、浏览器或部署验收。
+
+## Claude OAuth 手动重置与计量
+
+Claude 重置操作有独立的持久化回执。上游确认消费与 Share 计量开启新周期分别记录为 `outcome` 和 `cycleAdvanced`。既有自然周窗口的处理保持不变。
+
+默认 `TOKENSWITCH_CLAUDE_WEEKLY_RESET_CYCLE=0`。如部署方已经核实共享周窗口的回执，可显式设为 `1`。仅当预检权益包含 `seven_day`、上游明确返回 `result=reset` 且 `cleared` 包含该窗口、身份和来源仍匹配且当前周期未越过自然边界时，才会以收到确认的时刻为界更新关联的按账号计量 Share。原自然周到期时间保持不变。保存回执、应用计量事件和重新投影使用同一事务。重读回执不再次切账。
+
+仅清除 5 小时、Fable、Opus 或 Sonnet 窗口、余额下降、周期到期、账号换绑、拒绝和结果未知都不会据此触发手动切账。此开关不授予自动消费权限。

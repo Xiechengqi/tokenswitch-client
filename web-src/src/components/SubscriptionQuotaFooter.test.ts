@@ -8,6 +8,23 @@ import {
 import type { SubscriptionQuota } from "@/types/subscription";
 
 describe("SubscriptionQuotaFooter summaries", () => {
+  it("distinguishes remaining Claude resets from ready ones and expires them without a fetch", () => {
+    const now = Date.parse("2026-12-24T12:00:00Z");
+    const quota: SubscriptionQuota = {
+      tool: "claude_oauth", success: true, credentialStatus: "valid", credentialMessage: "Claude Pro",
+      tiers: [], extraUsage: null, error: null, queriedAt: now,
+      claudeLimitResets: {
+        fetchedAtMs: now, stale: false, eligible: true, atLimit: false, remainingCount: 1, redeemableCount: 0,
+        grants: [{ kind: "full", state: "needsLimit", resetsLeft: 1, expiresAtMs: Date.parse("2026-12-25T07:59:00Z"),
+          clears: ["five_hour", "seven_day"], useRequiresLimit: true, percentUsed: {} }],
+      },
+    };
+    expect(formatQuotaSummary(quota, [], undefined, now)).toBe("Claude Pro · Full reset ×1 at limit only expires 2026-12-25 07:59 UTC");
+    expect(formatQuotaSummary(quota, [], undefined, now + 300000)).toContain("cached");
+    expect(formatQuotaSummary(quota, [], undefined, Date.parse("2026-12-25T07:59:00Z"))).toBe("Claude Pro");
+    expect(formatQuotaSummary({ ...quota, tool: "codex_oauth" }, [], undefined, now)).toBe("Claude Pro");
+  });
+
   it("keeps Codex subscription probe failures actionable", () => {
     expect(
       formatSubscriptionExpirySummary({

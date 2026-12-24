@@ -396,7 +396,7 @@ fn persist_credit_outcome(
 }
 
 impl ServerStateInner {
-    async fn verify_reset_restore_fence(&self) -> anyhow::Result<()> {
+    pub(super) async fn verify_reset_restore_fence(&self) -> anyhow::Result<()> {
         // A restore may have stopped after writing its independent fence but
         // before publishing the reloaded ShareStore. Such an in-process retry
         // must be as conservative as the next startup.

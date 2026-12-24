@@ -26,6 +26,7 @@ import {
   useDisclosurePreferences,
   type ProviderDisclosureValues,
 } from "@/components/providers/providerDisclosures";
+import { ClaudeLimitResetPanel } from "@/components/providers/forms/ClaudeLimitResetPanel";
 import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedResetPanel";
 import { CodexReferralPanel } from "@/components/providers/forms/CodexReferralPanel";
 import { Badge } from "@/components/ui/badge";
@@ -66,6 +67,7 @@ import {
   editProviderBundleDraft,
   normalizeRequestFilter,
   providerBundleIdentityEditable,
+  resolvePersistedClaudeControlTarget,
   resolvePersistedCodexControlTarget,
   type BundleValidationField,
   type BundleValidationIssue,
@@ -380,6 +382,7 @@ function ActiveProviderBundleEditor({
   );
   const { accounts } = modelCatalogs;
   const driverMenu = driverFieldOpen ? modelCatalogs.oauthCatalog(["codex"], "fixed")?.control.data : undefined;
+  const claudeTarget = resolvePersistedClaudeControlTarget(savedBundle, draft);
   const codexControlTarget = codexDriverOptions
     ? resolvePersistedCodexControlTarget(savedBundle, draft, !savedBundle)
     : null;
@@ -967,6 +970,17 @@ function ActiveProviderBundleEditor({
                 bound={boundBuddy}
                 catalogError={modelCatalogs.buddyCatalog.error}
               />
+            ) : draft.familyId === "family.claude_oauth" ? (
+              <ProviderAccountOpsCard summary={t("claudeReset.title")}
+                accountLabel={claudeTarget && selectedAccount ? managedAuthAccountLabel(selectedAccount) : undefined}>
+                {claudeTarget && !accountsQuery.isError && selectedAccount?.provider === "claude_oauth" &&
+                  selectedAccount.authIdentityGeneration === claudeTarget.authIdentityGeneration ? (
+                    selectedAccount.requiresReauthorization || selectedAccount.limitResetsSupported === false
+                      ? <p className="text-sm text-muted-foreground">{t("claudeReset.unsupported")}</p>
+                      : <ClaudeLimitResetPanel key={JSON.stringify(claudeTarget)} target={claudeTarget}
+                          accountLabel={managedAuthAccountLabel(selectedAccount)} />
+                  ) : <p className="text-sm text-muted-foreground">{t("claudeReset.saveFirst")}</p>}
+              </ProviderAccountOpsCard>
             ) : codexControlTarget ? (
               <ProviderAccountOpsCard
                 summary={t("providerBundle.cardAccountOpsSummary")}

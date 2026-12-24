@@ -45,6 +45,8 @@ pub struct AccountStore {
     #[serde(default)]
     pub accounts: Vec<Account>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) claude_shared_limits: BTreeMap<String, super::claude_limit_resets::SharedLimit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) codex_reset_policies: BTreeMap<String, super::banked_reset::ResetPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) buddy_checkins: BTreeMap<String, super::checkin::AccountCheckin>,
@@ -1532,6 +1534,7 @@ impl AccountStore {
         self.accounts.retain(|item| item.id != account_id);
         let deleted = self.accounts.len() != before;
         if deleted {
+            self.claude_shared_limits.remove(account_id);
             self.account_incarnations.remove(account_id);
             self.codex_quota_owner_ids.remove(account_id);
             self.codex_reset_policies.remove(account_id);
@@ -1671,6 +1674,10 @@ impl AccountStore {
         {
             account.quota_percent = update.quota_percent;
         }
+        let claude_observation = (account.provider_type == ProviderType::ClaudeOAuth
+            && update.quota.as_ref().is_some_and(|q| q.success))
+        .then_some(update.quota_refreshed_at)
+        .flatten();
         if let Some(value) = update.quota {
             account.quota = Some(value);
         }
@@ -1705,6 +1712,16 @@ impl AccountStore {
             &mut self.codex_quota_owner_ids,
             &mut self.codex_reset_policies,
         );
+        if let Some(at) = claude_observation {
+            super::claude_limit_resets::recover(
+                account,
+                self.claude_shared_limits.get(account_id),
+                at,
+            );
+            if account.rate_limited_until.is_none() {
+                self.claude_shared_limits.remove(account_id);
+            }
+        }
         record_observation_drafts(account, update.capability_observations);
         let account = account.clone();
         if account.provider_type == ProviderType::ClaudeOAuth {
@@ -1753,6 +1770,9 @@ impl AccountStore {
         let extends_cooldown = account
             .rate_limited_until
             .is_none_or(|current| rate_limited_until >= current);
+        // Even a shorter overlapping auth hold makes the deadline ambiguous.
+        // A classified caller merges and restores its own marker after this write.
+        self.claude_shared_limits.remove(account_id);
         if extends_cooldown {
             account.rate_limited_until = Some(rate_limited_until);
         }

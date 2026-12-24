@@ -149,7 +149,8 @@ async fn apply_rate_limit_decision(
                 share_id.map(str::trim).filter(|value| !value.is_empty()),
                 model.map(str::trim).filter(|value| !value.is_empty()),
             ) {
-                state.mark_share_model_cooldown(
+                state.mark_claude_model_cooldown(
+                    identity,
                     share_id,
                     &execution.plan.runtime_fingerprint,
                     model,
@@ -163,16 +164,29 @@ async fn apply_rate_limit_decision(
             let Some(until) = decision.until else {
                 return;
             };
-            if let Some((provider_type, account_id, auth_identity_generation)) = identity {
+            if let Some((provider_type, account_id, generation)) = identity {
+                let (five_hour, seven_day) = match decision.reason {
+                    "anthropic_shared_5h_rejected" => (true, false),
+                    "anthropic_shared_7d_rejected" => (false, true),
+                    "anthropic_shared_5h_7d_rejected" => (true, true),
+                    _ => (false, false),
+                };
+                let reason = if five_hour || seven_day {
+                    crate::state::AccountRateLimitReason::ClaudeSharedWindow {
+                        observed: now,
+                        five_hour,
+                        seven_day,
+                    }
+                } else {
+                    crate::state::AccountRateLimitReason::Other(Some(decision.reason.to_owned()))
+                };
                 state
                     .mark_account_rate_limited_until_if_current(
                         account_id,
                         provider_type,
-                        auth_identity_generation,
+                        generation,
                         until,
-                        Some(format!(
-                            "Anthropic shared subscription window is rate limited until {until}"
-                        )),
+                        reason,
                     )
                     .await;
             }
@@ -185,7 +199,8 @@ async fn apply_rate_limit_decision(
                 share_id.map(str::trim).filter(|value| !value.is_empty()),
                 model.map(str::trim).filter(|value| !value.is_empty()),
             ) {
-                state.mark_share_model_cooldown(
+                state.mark_claude_model_cooldown(
+                    identity,
                     share_id,
                     &execution.plan.runtime_fingerprint,
                     model,

@@ -82,6 +82,7 @@ export interface DeepSeekAccountStatus {
 }
 
 export interface ManagedAuthAccount {
+  limitResetsSupported?: boolean;
   kiroOrganization?: boolean;
   entitlementStatus?: string | null;
   museCredentials?: {

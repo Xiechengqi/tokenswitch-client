@@ -46,6 +46,12 @@ Buddy 复核以 `cli2api@7c19a0827156` 的 CLI 名单与启用过滤、`workbudd
 
 AWS 以 [ListFoundationModels](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_ListFoundationModels.html) 与 [Bedrock 服务描述](https://github.com/boto/botocore/blob/develop/botocore/data/bedrock/2023-04-20/service-2.json) 为依据。区域控制面使用 HTTPS、固定路径、SigV4 或已绑定的 Bearer。只读响应与推理权限分开。Kimi API Key 仅对相同专属产品路径按 Profile 凭据取数，其他 9 个套餐保留有来源日期的内置项。[逐套餐判断](api-key-coding-plans.md#模型目录来源) 只记录静态证据与离线回环边界。真实账号、区域可用性和计费均未验收。
 
+## 2026-12-24 Claude OAuth 手动重置
+
+一次性只读检查 CLIProxyAPI `8dbe34fb595ef135f4b025807eb35d9c857e0dba`，其自然限流恢复逻辑未提供手动兑换流程。另核对 sub2api `54ca3c435980eafc2c1e26ef4753a512b2262b79` 的 Claude 重置查询与兑换服务，以及 9router `e6214d74f5830fb8f2301cdf449d471031f0e154` 的 Claude 用量代码。本地 Claude Code 可执行文件中的用量参数、下一项权益、兑换路径及原周重置日保持不变的提示与这些线索一致。
+
+这些证据支持将查询和消费分开，按组织串行处理，在消费前重新确认上游指定的下一项权益。实现只依赖本仓的协议合同和离线回环测试。未使用真实权益，未验证所有套餐、活动、窗口名称和周额度重置语义。普通 usage 继续使用其原有身份，重置相关命令使用独立的 CLI 身份。详见 [Claude OAuth](claude-oauth.md#手动重置)。
+
 ## 2026-12-22 Claude OAuth 与 Opus / Sonnet 5.6
 
 一次性只读核对 CLIProxyAPI 的已提交对象 `9163c0f07b07df2ae1b926ce0b3e5f4459528711`，涵盖 5.6 能力、带 Provider 前缀的工具请求、模型目录和 Web Search。文件摘要固定于 `assets/contract/claude-reference-delta.json` 的 `claude56Extension`。外部仓库不参与构建、日常测试、发布或运行。Claude Code 2.1.354 官方 Linux x64 包的完整性与静态标识见 `assets/contract/claude-oauth-wire-profile.json`。静态核对没有运行官方二进制或调用真实订阅。

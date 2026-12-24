@@ -102,6 +102,17 @@ OAuth endpoint fallback 只用于明确的 connect-stage 网络失败（请求�
 
 所有生产 token rotation 路径，包括请求前预刷新、`401` 强制刷新、后台 warm refresh 和控制面手动刷新，都进入同一个 detached owner 协调器。等待同一次 refresh 的请求被取消时不会取消真正持有 token rotation 的 owner。owner 有独立的 30 秒 deadline；panic、超时以及 token endpoint 已可能接收请求但 Server 未得到完整 receipt 的情况都收敛为 unknown outcome，立即隔离旧 refresh token 并要求重新登录，不会盲目重试。panic 恢复提交使用 refresh generation CAS，旧 owner 不能覆盖更新一代的成功 token 或失败隔离。进程收到退出信号后先停止接受新的 managed refresh，并最多等待 35 秒排空既有 owner。
 
+## 手动重置
+
+在已保存的 Claude OAuth 供应商中打开「账号运维 → 手动重置」。选择「刷新权益」可查看次数、适用窗口、资格、冷却和到期时间。选择「使用一次重置」会重新查询，确认框会标明目标账号和影响范围。取消不会消费。所有共享该账号的供应商和 Share 都可能受到上游额度变化影响。重置机会的到期日、用量窗口的自然重置时间和订阅结束时间是三个独立概念。
+
+- 仅接受已保存的同一账号绑定、身份代次和供应商修订号。只允许当前工作区管理员操作。API Key、仅推理的 setup token 和需要重新授权的账号不可兑换。没有定时消费、达限自动消费或推理触发消费。
+- 普通额度刷新并行读取 `GET /api/oauth/usage?cedar_ember=1&skip_spend=1`。单独的权益缓存有效期为 5 分钟。辅助查询失败会标记缓存并遵守 Retry-After，普通用量和推理不依赖此查询。剩余次数包含未达限但仍持有的机会。只有上游明确指定下一项、可用、无阻断、已达必要上限且处于有效期时才允许确认。
+- `claude_limit_reset_status` 默认读缓存。带 `force` 和 `prepare` 的实时核对可生成两分钟内有效的一次性确认。提交 `claude_limit_reset_consume` 需携带该确认及客户端生成的操作 UUID。服务端使用同一凭据重新读取权益与 `/api/oauth/profile`，校验上游组织和已知账号身份。写入持久化意图后，向 `POST /api/organizations/{uuid}/reset_rate_limits` 发送单次请求，禁止重定向和自动重试。
+- `get_claude_limit_reset_operation` 和 `list_claude_limit_reset_operations` 只读本地回执。`recheck_claude_limit_reset_operation` 重新查询当前权益，不重发请求，不会仅凭余额下降推断成功。网络中断或无法确认的响应会标为结果未知，组织保护期为 24 小时。保护期后也需人工重新发起并通过实时核对。恢复备份后沿用账号重置恢复保护。
+- 订阅卡片和 Router Share 主行只读展示。旧 Router 未宣告 `claudeLimitResetsV1` 时省略字段。传送的摘要只含分类、剩余、状态和时间，不含凭据、组织、权益标识、操作号、确认令牌或原始响应。
+- 上游确认成功后刷新普通用量。只按同身份、晚于拒绝时间的对应健康窗口解除已有冷却。Fable 的独立池不能通过共享周额度恢复。Share 的计量周期联动默认关闭，详见 [账号重置周期](../share/account-reset.md#claude-oauth-手动重置与计量)。
+
 ## Wire profile、控制面与模型目录
 
 Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire-profile.json`，当前 profile 为 `claude-code-2.1.354-audited-2026-12-22`。它使用 Claude Code `2.1.354`、Stainless `0.128.0`、Node `v26.12.1` 和 Axios `1.15.2`。2026-12-22 核对官方 npm Linux x64 archive integrity、binary SHA-256 和公开静态标识；请求顺序语义另由冻结的只读参考捕获测试交叉印证，不宣称完成二进制协议反编译或新的真实捕获。审计没有使用真实凭据或访问 Anthropic；合同不保存真实账号标识或原始请求正文，真实订阅账号验证仍为 pending。usage 使用 `claude-code/2.1.354`，bootstrap/inference 使用 CLI identity，profile、roles 和 token endpoint 使用 Axios identity。默认身份可用 `TOKENSWITCH_CLI_UA_VERSION` 或完整 `TOKENSWITCH_CLI_UA` 紧急覆盖；候选版本必须不低于内建 profile，合法完整 UA 优先，旧值或无效值会被拒绝并 fail closed 到固定 profile。启动日志与 profile gauge 会显示最终版本、来源和是否拒绝了旧覆盖。
@@ -110,7 +121,7 @@ Claude OAuth wire 身份固定在脱敏合同 `assets/contract/claude-oauth-wire
 
 Billing 的 `cc_version` 使用 `<公开版本>.<三位 prompt fingerprint>`。fingerprint 在任何 system→message 迁移前从原始请求第一条真实 user text 取样，按 JavaScript UTF-16 code unit 索引 4、7、20（缺位补 `0`），拼接 salt `59cf53e54c78` 和有效 CLI version 后计算 SHA-256，取前三位 hex；2.1.354 的 `ping` 值为 `023`、`say ok` 值为 `7b7`，2.1.321 对应值为 `cf7`、`20d`，历史 2.1.280/2.1.258 的 `d7b`/`1e2` 继续保留。billing block 不带 `cache_control`，后续 identity/prompt block 继续承担缓存断点。CCH 按 `cch=00000` 占位生成，seed 为 `0x4D659218E32A3268`；签名在日期、工具别名恢复、thinking、cache-control 等 body rewrite 全部完成后计算，所有 `model` 字符串递归置空，并递归排除 `max_tokens`、`fallbacks`、`fallback_credit_token`。2.1.321 合成 golden CCH 为 `a7426`，历史 `daec4`/`8d393` 继续保留；这不是新真实捕获。紧急回滚可设置 `TOKENSWITCH_CLAUDE_CCH_POLICY=disabled`，此时 billing block 中的 CCH 成员会被移除，不会回退到旧 seed。
 
-quota refresh 并行获取 usage、profile、bootstrap 和 `/api/oauth/claude_cli/roles`。四路 enrichment 都有超时和有界响应读取；roles/profile/bootstrap 失败只影响辅助证据，不覆盖已经成功的 token 或 usage quota，也不在日志、指标或公开 API 中暴露原始 OAuth body。
+quota refresh 并行获取 usage、profile、bootstrap 和 `/api/oauth/claude_cli/roles`，符合条件的账号另行读取重置权益。各请求均有超时和有界响应读取。roles/profile/bootstrap 失败只影响辅助证据，不覆盖已经成功的 token 或 usage quota，也不在日志、指标或公开 API 中暴露原始 OAuth body。
 
 Claude Max 倍率按 usage、bootstrap、profile 和 canonical cache 的固定权威顺序解析。实时 `default_claude_max_5x` / `default_claude_max_20x` 会发布 `planType`、`planLabel`、`planSource`、`planStale` 和 `planObservedAt`。缓存倍率只可在同一 Max family 内细化实时 generic `Claude Max`，最多复用 24 小时；缓存回填继承原 `planObservedAt`，不会用本次 `queriedAt` 续命。超龄倍率退出候选，存在实时 generic Max 时立即降级显示为 `Claude Max`；quota 成功但实时响应没有任何有效计划证据、兼容缓存也已超龄时，refresh 会显式清除账号持久化的旧 `subscriptionLevel`，避免账号列表永久残留 5x/20x 标签。UI 对仍在有效窗口内的缓存计划显示缓存标识，真实 5x/20x smoke gate 则只接受非 stale 证据。
 

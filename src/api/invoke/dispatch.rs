@@ -2502,6 +2502,23 @@ async fn web_invoke_dispatch(
             })
             .await
         }
+        "claude_limit_reset_status"
+        | "claude_limit_reset_consume"
+        | "get_claude_limit_reset_operation"
+        | "list_claude_limit_reset_operations"
+        | "recheck_claude_limit_reset_operation" => {
+            Box::pin(async {
+                require_web_admin_session(state, headers).await?;
+                let request: crate::state::ClaudeResetCommand =
+                    serde_json::from_value(args.clone())
+                        .map_err(|_| ApiError::bad_request("invalid_claude_limit_reset_request"))?;
+                state
+                    .claude_reset(command, request)
+                    .await
+                    .map_err(ApiError::conflict)
+            })
+            .await
+        }
         "get_codex_banked_reset_policy" | "set_codex_banked_reset_policy" => {
             Box::pin(async {
                 require_web_admin_session(state, headers).await?;

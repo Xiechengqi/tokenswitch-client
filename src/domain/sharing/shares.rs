@@ -615,6 +615,9 @@ pub struct ShareStore {
     pub manual_total_baselines: BTreeMap<String, (u128, u64)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub counter_repair_receipts: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) claude_reset_operations:
+        BTreeMap<String, crate::domain::accounts::claude_limit_resets::Operation>,
     #[serde(default)]
     pub quota_cycle_ledger: super::quota_cycle::QuotaCycleLedger,
     #[serde(default)]

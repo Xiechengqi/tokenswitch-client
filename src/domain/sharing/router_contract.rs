@@ -836,6 +836,9 @@ pub struct ShareUpstreamQuota {
     pub unobserved_tiers: Vec<ShareUpstreamQuotaTierHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banked_reset: Option<ShareBankedResetSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_limit_resets:
+        Vec<crate::domain::accounts::claude_limit_resets::ClaudeLimitResetSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_usage: Option<BuddyOfficialUsageSummary>,
 }
@@ -2102,6 +2105,7 @@ fn upstream_quota_from_account_at(
     share: &Share,
     now_ms: i64,
 ) -> Option<ShareUpstreamQuota> {
+    let claude_limit_resets = crate::domain::accounts::claude_limit_resets::share(account, now_ms);
     let banked_reset = codex_banked_reset_share_summary(account, now_ms);
     let provider_usage = buddy_official_usage_summary_at(account, account.quota.as_ref(), now_ms);
     let subscription_period_end = account_subscription_expires_at(account);
@@ -2126,6 +2130,7 @@ fn upstream_quota_from_account_at(
         if subscription_period_end.is_none()
             && block.is_none()
             && banked_reset.is_none()
+            && claude_limit_resets.is_empty()
             && provider_usage.is_none()
         {
             return None;
@@ -2147,6 +2152,7 @@ fn upstream_quota_from_account_at(
             tiers: Vec::new(),
             unobserved_tiers,
             banked_reset,
+            claude_limit_resets,
             provider_usage,
         });
     };
@@ -2156,6 +2162,7 @@ fn upstream_quota_from_account_at(
         && subscription_period_end.is_none()
         && block.is_none()
         && banked_reset.is_none()
+        && claude_limit_resets.is_empty()
         && provider_usage.is_none()
     {
         return None;
@@ -2208,6 +2215,7 @@ fn upstream_quota_from_account_at(
             .collect(),
         unobserved_tiers,
         banked_reset,
+        claude_limit_resets,
         provider_usage,
     })
 }

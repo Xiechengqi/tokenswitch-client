@@ -826,6 +826,51 @@
       "notes": "Server-native Web compatibility command."
     },
     {
+      "name": "claude_limit_reset_status",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/claude_limit_reset_status",
+      "notes": "Inspect the saved Claude account and prepare a short-lived confirmation on explicit refresh."
+    },
+    {
+      "name": "claude_limit_reset_consume",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/claude_limit_reset_consume",
+      "notes": "Redeem one manually confirmed Claude reset without retries."
+    },
+    {
+      "name": "get_claude_limit_reset_operation",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/get_claude_limit_reset_operation",
+      "notes": "Read a sanitized Claude reset receipt."
+    },
+    {
+      "name": "list_claude_limit_reset_operations",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/list_claude_limit_reset_operations",
+      "notes": "Read recent Claude reset receipts for the saved account."
+    },
+    {
+      "name": "recheck_claude_limit_reset_operation",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "settings",
+      "endpoint": "POST /web-api/invoke/recheck_claude_limit_reset_operation",
+      "notes": "Refresh current Claude benefits without replaying a reset."
+    },
+    {
       "name": "codex_banked_reset_consume",
       "workspaceAccess": "tenant",
       "support": "shim",
