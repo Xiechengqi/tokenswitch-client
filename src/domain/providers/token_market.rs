@@ -25,17 +25,27 @@ pub(crate) enum Wire {
     Kiro,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Metering {
+    Text,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Contract {
     revision: u32,
     protocol: UpstreamProtocol,
     #[serde(default)]
-    legacy_apis: Vec<String>,
-    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))]
     custom_providers: BTreeMap<registry::AuthScheme, super::model::ProviderType>,
     custom_app: Option<AppKind>,
     blocked: Option<String>,
+    /// The upstream reports no tokens. The Router counts the text instead.
+    /// The Router imports this field. Here it only has to be reviewed.
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    metering: Option<Metering>,
     routes: BTreeMap<String, Wire>,
 }
 fn contracts() -> &'static BTreeMap<String, Contract> {
@@ -57,22 +67,16 @@ pub(crate) fn app(api: &str) -> Option<AppKind> {
     }
 }
 
-pub(crate) fn route(plan: &ProviderRuntimePlan, api: &str, expanded: bool) -> Option<Wire> {
+pub(crate) fn route(plan: &ProviderRuntimePlan, api: &str) -> Option<Wire> {
     let c = contracts().get(plan.driver_id.as_str())?;
     if c.blocked.is_some()
         || app(api)? != plan.provider_key.app
         || c.revision != plan.driver_contract_revision
         || c.protocol != plan.upstream_protocol
-        || (!expanded && !c.legacy_apis.iter().any(|v| v == api))
     {
         return None;
     }
     let profile = registry::profile_by_id(plan.profile_id.as_str())?;
-    if !expanded
-        && matches!(&plan.auth_ref,super::runtime::RuntimeAuthRef::CustomCredential { auth_scheme,.. } if c.custom_providers.contains_key(auth_scheme))
-    {
-        return None;
-    }
     if profile.app != plan.provider_key.app
         || profile.creation_policy != CreationPolicy::CreateAllowed
         || profile.visibility != ProfileVisibility::Visible
@@ -97,10 +101,10 @@ pub(crate) fn route(plan: &ProviderRuntimePlan, api: &str, expanded: bool) -> Op
     }
     c.routes.get(api).copied()
 }
-pub(crate) fn apis(plan: &ProviderRuntimePlan, expanded: bool) -> Vec<String> {
+pub(crate) fn apis(plan: &ProviderRuntimePlan) -> Vec<String> {
     ["messages", "responses", "chat", "gemini"]
         .into_iter()
-        .filter(|api| route(plan, api, expanded).is_some())
+        .filter(|api| route(plan, api).is_some())
         .map(String::from)
         .collect()
 }
@@ -118,12 +122,11 @@ mod tests {
                 .iter()
                 .find(|d| d.driver_id.as_str() == id)
                 .unwrap();
-            assert!(contract
-                .legacy_apis
-                .iter()
-                .all(|api| contract.routes.contains_key(api)));
             assert_eq!(d.upstream_protocol, contract.protocol);
             assert_eq!(d.driver_contract_revision, contract.revision);
+            assert_eq!(contract.metering.is_some(), id == "special.muse_web");
+            assert!(contract.custom_providers.is_empty() || contract.custom_app.is_some());
+            assert!(contract.blocked.is_none(), "{id}");
             assert!(
                 !contract.routes.is_empty() && contract.routes.keys().all(|a| app(a).is_some())
             );

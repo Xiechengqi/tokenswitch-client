@@ -1034,7 +1034,6 @@ struct NegotiatedShareCapabilities {
     grant_capabilities: bool,
     token_market: bool,
     token_market_v2: bool,
-    token_market_source: bool,
     token_market_listing: bool,
     token_market_execution: bool,
     watermark_batch: bool,
@@ -14527,6 +14526,65 @@ impl ServerStateInner {
         Ok(Some(snapshot))
     }
 
+    /// The Router skips its probes while real requests succeed. Without this,
+    /// one failed probe would keep a working Provider unavailable, and its
+    /// Shares unsold, until the probe expired an hour later. Sign-in and rate
+    /// limit failures stay: `record_health_with_policy` refuses to clear them.
+    async fn recover_provider_health_from_traffic(&self, log: &UsageLog) {
+        use crate::domain::health::{
+            ObservationPolicy, ProviderHealthObservation, ProviderHealthStatus,
+        };
+        if !log.served_by_upstream() {
+            return;
+        }
+        let Some(failed) = self
+            .usage
+            .read()
+            .await
+            .provider_health
+            .get(log.app, &log.provider_id)
+            .filter(|old| old.status == ProviderHealthStatus::Unhealthy)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(plan) = self.provider_runtime_plan(log.app, &log.provider_id).await else {
+            return;
+        };
+        // OpenCode Zen records its own, stricter evidence for each model.
+        if plan.driver_id.as_str() == "special.opencode_zen" {
+            return;
+        }
+        let observation = ProviderHealthObservation {
+            app: log.app,
+            provider_id: log.provider_id.clone(),
+            provider_revision: plan.provider_revision,
+            runtime_fingerprint: plan.health_fingerprint(),
+            status: ProviderHealthStatus::Healthy,
+            checked_at_ms: log.completed_at_ms,
+            source: "live-traffic".into(),
+            status_code: Some(log.status_code),
+            latency_ms: None,
+            // Any served model proves the Provider works, as on the Router.
+            model: failed.model,
+            error_category: None,
+            error_message: None,
+            transient_failure: false,
+        };
+        match self
+            .record_health_with_policy(observation, ObservationPolicy::LiveRecovery)
+            .await
+        {
+            Ok(Some(_)) => {
+                if let Some((state, share)) = self.self_weak.upgrade().zip(log.share_id.as_ref()) {
+                    state.queue_router_model_health_refresh(share).await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "traffic health recovery failed"),
+        }
+    }
+
     pub async fn prune_provider_health_snapshots(&self) -> anyhow::Result<bool> {
         let _commit = self.usage_persistence.gate.lock().await;
         let mut candidate = self.usage.read().await.provider_health.clone();
@@ -15028,7 +15086,7 @@ impl ServerStateInner {
             })
             .await
         {
-            Ok(Some(_)) => {
+            Ok(Some(log)) => {
                 self.notify_router_share_log_sync();
                 self.emit_event(
                     ServerEvent::new("usage.updated", "usage")
@@ -15036,6 +15094,7 @@ impl ServerStateInner {
                         .app(app)
                         .message("request_finalized"),
                 );
+                self.recover_provider_health_from_traffic(&log).await;
                 return;
             }
             Ok(None) => {}
@@ -21572,10 +21631,6 @@ impl ServerStateInner {
                             .capabilities
                             .iter()
                             .any(|c| c == "tokenMarketListingV1"),
-                        token_market_source: capability
-                            .capabilities
-                            .iter()
-                            .any(|c| c == "tokenMarketSourceV1"),
                         token_market_v2: capability.share_contract_version >= 16
                             && capability.capabilities.iter().any(|c| c == "tokenMarketV2"),
                         token_market: capability.share_contract_version >= 15
@@ -33635,6 +33690,67 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.checked_at_ms, 1_000);
         assert_eq!(snapshot.provider_revision, created.resource.revision);
+    }
+
+    #[tokio::test]
+    async fn a_served_request_clears_a_failed_probe_but_not_a_rejected_login() {
+        let state = test_state();
+        let provider = state
+            .upsert_provider_command(
+                AppKind::Codex,
+                test_provider("recovering-provider", "Recovering"),
+                Some(ProfileId::parse("codex.openai_api_key").unwrap()),
+                None,
+                Some("recovering-provider-create".to_string()),
+                test_api_key_credential(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let id = provider.provider.id.clone();
+        let fingerprint = state
+            .provider_runtime_plan(AppKind::Codex, &id)
+            .await
+            .unwrap()
+            .health_fingerprint();
+        let now = crate::infra::time::now_ms();
+        for (round, status, recovers) in [(0, 404, true), (1, 401, false)] {
+            let mut failed =
+                healthy_provider_observation(&provider, &fingerprint, now + round * 10);
+            failed.status = ProviderHealthStatus::Unhealthy;
+            failed.status_code = Some(status);
+            state
+                .record_provider_health_observation(failed)
+                .await
+                .unwrap()
+                .unwrap();
+            let request = format!("req_recovery_{status}");
+            let mut log = router_share_usage_log(&request, "recovering-share");
+            log.provider_id = id.clone();
+            state.push_usage_log(log).await.unwrap();
+            state
+                .finalize_usage_request_lifecycle(
+                    AppKind::Codex,
+                    request,
+                    Some("recovering-share".to_string()),
+                    None,
+                    200,
+                    now - 1_000,
+                    now + round * 10 + 5,
+                    1,
+                    false,
+                    None,
+                )
+                .await;
+            let snapshot = state
+                .usage_snapshot()
+                .await
+                .provider_health
+                .get(AppKind::Codex, &id)
+                .cloned()
+                .unwrap();
+            assert_eq!(snapshot.effective_available, recovers, "{status}");
+        }
     }
 
     #[tokio::test]

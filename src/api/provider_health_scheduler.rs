@@ -468,26 +468,8 @@ fn recent_upstream_success_covers_provider(
     found
 }
 
-/// Mirrors the Router's successful service terminal: a user request (local
-/// answers such as count_tokens are never logged) whose 2xx response finished
-/// normally, with no interrupted, cancelled, failed or undelivered stream.
 fn is_successful_upstream_request(log: &UsageLog, from: u128) -> bool {
-    use crate::domain::usage::store::{UsageOutcome, UsageRecordKind, UsageState};
-    !log.is_health_check
-        && log.record_kind != UsageRecordKind::HealthProbe
-        && log.created_at_ms >= from
-        && log.completed_at_ms > 0
-        && (200..300).contains(&log.status_code)
-        && log.outcome == UsageOutcome::Success
-        && !matches!(
-            log.usage_state,
-            UsageState::Pending | UsageState::Interrupted
-        )
-        && log.delivery_failure.is_none()
-        && log
-            .stream_status
-            .as_deref()
-            .is_none_or(|status| status == "completed")
+    log.created_at_ms >= from && log.served_by_upstream()
 }
 
 async fn confirm_health_target(

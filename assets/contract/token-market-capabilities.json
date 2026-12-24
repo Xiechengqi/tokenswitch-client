@@ -7,12 +7,7 @@
       "responses": "responses",
       "chat": "responses"
     },
-    "customApp": "codex",
-    "legacyApis": [
-      "messages",
-      "responses",
-      "chat"
-    ]
+    "customApp": "codex"
   },
   "oauth.openai_codex": {
     "revision": 2,
@@ -21,12 +16,7 @@
       "messages": "responses",
       "responses": "responses",
       "chat": "responses"
-    },
-    "legacyApis": [
-      "messages",
-      "responses",
-      "chat"
-    ]
+    }
   },
   "oauth.grok_responses": {
     "revision": 3,
@@ -35,12 +25,7 @@
       "messages": "responses",
       "responses": "responses",
       "chat": "responses"
-    },
-    "legacyApis": [
-      "messages",
-      "responses",
-      "chat"
-    ]
+    }
   },
   "http.openai_chat": {
     "revision": 2,
@@ -50,11 +35,7 @@
       "chat": "chat",
       "responses": "chat"
     },
-    "customApp": "codex",
-    "legacyApis": [
-      "messages",
-      "chat"
-    ]
+    "customApp": "codex"
   },
   "http.anthropic_messages": {
     "revision": 2,
@@ -63,9 +44,6 @@
       "messages": "messages"
     },
     "customApp": "claude",
-    "legacyApis": [
-      "messages"
-    ],
     "customProviders": {
       "bearer": "claude_auth"
     }
@@ -76,10 +54,7 @@
     "routes": {
       "gemini": "gemini"
     },
-    "customApp": "gemini",
-    "legacyApis": [
-      "gemini"
-    ]
+    "customApp": "gemini"
   },
   "oauth.claude_messages": {
     "revision": 3,
@@ -115,7 +90,7 @@
       "responses": "chat",
       "chat": "chat"
     },
-    "blocked": "no_token_receipt"
+    "metering": "text"
   },
   "special.copilot": {
     "revision": 3,

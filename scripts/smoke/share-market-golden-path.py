@@ -507,19 +507,17 @@ def main():
     parser.add_argument("--token-market-soak-seconds", type=int, default=0,
                         help="Exercise the disposable Token Market stack at 45 requests/min, then twice that for a minute")
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--token-market-api", choices=["messages", "chat", "gemini", "chat-bridge", "responses-bridge"],
-                       help="Test a buyer API or either direction of Client Chat/Responses adaptation with synthetic payments")
-    modes.add_argument("--token-market-shadow", action="store_true",
-                       help="Require old and new charges to agree on a repeatable stream and document sample")
+    modes.add_argument("--token-market-api", choices=["messages", "chat", "gemini", "chat-bridge", "responses-bridge", "messages-bridge"],
+                       help="Test a buyer API or a Client protocol conversion with synthetic payments "
+                            "(messages-bridge needs token-market-multi-supplier.sh)")
     modes.add_argument("--token-market-recovery", action="store_true",
                        help="Crash only the disposable Router and verify recovery, then withdraw offline")
     modes.add_argument("--token-market-legacy-client", action="store_true",
                        help="Require ordinary Share success and exclusion of a pre-v16 client")
     args = parser.parse_args()
-    if (args.token_market_api or args.token_market_shadow or args.token_market_recovery
-            or args.token_market_legacy_client) and (
+    if (args.token_market_api or args.token_market_recovery or args.token_market_legacy_client) and (
             not args.token_market or args.moderation_feedback or args.token_market_soak_seconds):
-        parser.error("Shadow, recovery and legacy checks require --token-market alone")
+        parser.error("API, recovery and legacy checks require --token-market alone")
     if args.token_market_soak_seconds and (not args.token_market or args.moderation_feedback
                                           or not 10 <= args.token_market_soak_seconds <= 7200):
         parser.error("Token Market soak requires --token-market alone and a duration of 10..7200 seconds")
@@ -602,8 +600,6 @@ def main():
             "HTTPS_PROXY": f"http://127.0.0.1:{egress_blackhole_port}",
             "https_proxy": f"http://127.0.0.1:{egress_blackhole_port}",
         })
-        if args.token_market:
-            env_router["TOKENSWITCH_MARKET_EVIDENCE"] = "shadow" if args.token_market_shadow else "strict"
         api_socket.close()
         ssh_socket.close()
         router = Proc([str(args.router_bin)], env_router, tmp, tmp / "router.log")
@@ -714,7 +710,7 @@ def main():
             "parallelLimit": 2,
         }
         if args.token_market_api:
-            share_body.update(app=provider_body["app"], providerType=provider_body["app"])
+            share_body.update(app=provider_body["app"], providerType=upstream.standard or provider_body["app"])
         status, share, _ = client_http.post("/api/shares", share_body, token=client_token, ok=(200, 201))
         evidence.step("share_created", shareId=share_id)
         status, tunnel, _ = client_http.post(f"/api/shares/{share_id}/tunnel/start", {}, token=client_token, ok=(200, 201, 202, 409))
@@ -760,7 +756,7 @@ def main():
             market.verify(router_http, db, users, share_row, upstream, evidence, client_http, client_token,
                           moderation_only=args.moderation_feedback, soak_seconds=args.token_market_soak_seconds,
                           recover=recover if args.token_market_recovery else None, finance=finance,
-                          legacy=args.token_market_legacy_client, shadow=args.token_market_shadow)
+                          legacy=args.token_market_legacy_client)
             evidence.write("passed")
             return 0
         listing_body = {"shareId": share_id, "seats": [

@@ -16,14 +16,26 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "gpt-6.3-astra"
+# One transparent pixel. Agents send screenshots this way.
+IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+SESSION = "buyer-private-session"
 
 
 class ResponsesFixture:
     api = None
+    # A standard supplier on the loopback TLS origin, instead of a custom source.
+    standard = None
 
     def configure(self, provider, mode):
         self.api = mode.split("-")[0]
-        self.upstream_api = {"chat-bridge":"responses","responses-bridge":"chat"}.get(mode,mode)
+        self.upstream_api = {"chat-bridge":"responses","responses-bridge":"chat","messages-bridge":"chat"}.get(mode,mode)
+        if mode == "messages-bridge":
+            check(self.tls, "messages-bridge runs under token-market-multi-supplier.sh")
+            self.standard = "nvidia"
+            provider.update(app="claude", profileId="claude.nvidia")
+            del provider["customBinding"]
+            provider["provider"]["settingsConfig"] = {"modelMapping": {"mode": "single", "upstreamModel": MODEL}}
+            return
         if self.upstream_api == "responses":
             return
         app, protocol, env = {
@@ -35,14 +47,85 @@ class ResponsesFixture:
                         customBinding=dict(upstreamProtocol=protocol, authScheme="bearer" if app=="codex" else "api_key"))
         provider["provider"]["settingsConfig"]["env"] = {env: f"http://127.0.0.1:{self.port}"}
 
-    def sample(self, stream):
-        if self.api=="responses":
-            return "/v1/responses", dict(model=MODEL, input="fixture", max_output_tokens=2048, stream=stream, store=False)
+    def plain(self):
         if self.api == "gemini":
+            return f"/v1beta/models/{MODEL}:generateContent", dict(contents=[dict(role="user", parts=[dict(text="fixture")])])
+        return ("/v1/messages" if self.api == "messages" else "/v1/chat/completions" if self.api == "chat" else "/v1/responses",
+                dict(model=MODEL, input="fixture", stream=False) if self.api in (None, "responses") else
+                dict(model=MODEL, messages=[dict(role="user",content="fixture")], max_tokens=2048, stream=False))
+
+    def sample(self, stream, api=None):
+        """The second turn of a coding agent, as its current client sends it."""
+        api = api or self.api
+        schema = dict(type="object", properties=dict(command=dict(type="string")), required=["command"])
+        if api == "messages":
+            # Claude Code
+            return "/v1/messages?beta=true", dict(
+                model=MODEL, max_tokens=32000, stream=stream, temperature=1,
+                system=[dict(type="text", text="You are an agent.", cache_control=dict(type="ephemeral"))],
+                metadata=dict(user_id=json.dumps(dict(device_id="d", account_uuid="", session_id=SESSION))),
+                thinking=dict(type="adaptive"), output_config=dict(effort="high"),
+                context_management=dict(edits=[dict(type="clear_thinking_20251015", keep="all")]),
+                tools=[dict(name="Bash", description="Run a command", input_schema=schema),
+                       dict(type="web_search_20250305", name="web_search", max_uses=8)],
+                messages=[
+                    dict(role="user", content=[dict(type="text", text="fixture"), dict(
+                        type="image", source=dict(type="base64", media_type="image/png", data=IMAGE))]),
+                    dict(role="assistant", content=[
+                        dict(type="thinking", thinking="look", signature="c2lnbmF0dXJl"),
+                        dict(type="tool_use", id="toolu_1", name="Bash", input=dict(command="ls"))]),
+                    dict(role="user", content=[dict(type="tool_result", tool_use_id="toolu_1", content=[
+                        dict(type="text", text="a.txt"), dict(type="image", source=dict(
+                            type="base64", media_type="image/png", data=IMAGE))], cache_control=dict(type="ephemeral"))])])
+        if api == "gemini":
+            # Gemini CLI
             action = "streamGenerateContent?alt=sse" if stream else "generateContent"
-            return f"/v1beta/models/{MODEL}:{action}", dict(contents=[dict(role="user", parts=[dict(text="fixture")])])
-        return ("/v1/messages" if self.api == "messages" else "/v1/chat/completions",
-                dict(model=MODEL, messages=[dict(role="user",content="fixture")], max_tokens=2048, stream=stream))
+            return f"/v1beta/models/{MODEL}:{action}", dict(
+                systemInstruction=dict(role="user", parts=[dict(text="You are an agent.")]),
+                generationConfig=dict(temperature=1, topP=0.95, topK=64, thinkingConfig=dict(includeThoughts=True)),
+                tools=[dict(functionDeclarations=[dict(name="shell", description="Run", parametersJsonSchema=schema)])],
+                contents=[
+                    dict(role="user", parts=[dict(text="fixture"), dict(inlineData=dict(mimeType="image/png", data=IMAGE))]),
+                    dict(role="model", parts=[dict(functionCall=dict(name="shell", args=dict(command="ls")),
+                                                   thoughtSignature="c2lnbmF0dXJl")]),
+                    dict(role="user", parts=[dict(functionResponse=dict(name="shell", response=dict(output="a.txt")))])])
+        if api == "chat":
+            # An OpenAI SDK client that echoes the previous answer unchanged.
+            doc = dict(model=MODEL, max_tokens=2048, stream=stream, temperature=0.2, user=SESSION,
+                       tools=[dict(type="function", function=dict(name="shell", description="Run", parameters=schema))],
+                       tool_choice="auto", messages=[
+                dict(role="system", content="You are an agent."),
+                dict(role="user", content=[dict(type="text", text="fixture"), dict(
+                    type="image_url", image_url=dict(url="data:image/png;base64,"+IMAGE))]),
+                dict(role="assistant", content=None, refusal=None, annotations=[], audio=None, tool_calls=[
+                    dict(id="call_1", type="function", function=dict(name="shell", arguments='{"command":"ls"}'))]),
+                dict(role="tool", tool_call_id="call_1", content="a.txt")])
+            if stream:
+                doc["stream_options"] = dict(include_usage=True)
+            return "/v1/chat/completions", doc
+        # Codex
+        return "/v1/responses", dict(
+            model=MODEL, instructions="You are an agent.", stream=stream, store=False,
+            include=["reasoning.encrypted_content"], reasoning=dict(effort="medium", summary="auto"),
+            parallel_tool_calls=True, tool_choice="auto", prompt_cache_key=SESSION,
+            text=dict(verbosity="low"), client_metadata={"x-codex-installation-id": SESSION},
+            tools=[dict(type="function", name="exec_command", description="Run", strict=False, parameters=schema),
+                   dict(type="web_search", external_web_access=False)],
+            input=[dict(type="message", role="developer", content=[dict(type="input_text", text="rules")]),
+                   dict(type="message", role="user", content=[dict(type="input_text", text="fixture"), dict(
+                       type="input_image", image_url="data:image/png;base64,"+IMAGE)]),
+                   dict(type="function_call", name="exec_command", arguments='{"command":"ls"}', call_id="call_1"),
+                   dict(type="function_call_output", call_id="call_1", output="a.txt")])
+
+    def check_sample(self, headers):
+        """The upstream saw the image and the buyer's tool, and nothing that identifies the buyer."""
+        sent = json.dumps(self.requests[-1])
+        check(IMAGE in sent, "image did not reach the supplier")
+        check("a.txt" in sent and "command" in sent, "tool turn did not reach the supplier")
+        check(SESSION not in sent, "buyer session sent to supplier")
+        removed = {k.lower(): v for k, v in headers.items()}.get("x-tokenswitch-removed-tools")
+        check("web_search" not in sent, "hosted tool sent to supplier")
+        check(self.api in ("chat", "gemini") or (removed or "").startswith("web_search"), "removed tool was not reported")
 
     def respond(self, handler, doc):
         self.requests.append((doc, dict(handler.headers)))
@@ -93,7 +176,8 @@ class ResponsesFixture:
         self.before_decline = None
         certs = os.environ.get("TOKENSWITCH_TEST_LOOPBACK_TLS")
         if certs:
-            if {name for _, name in socket.if_nameindex()} != {"lo"} or socket.gethostbyname("openrouter.ai") != "127.0.0.1":
+            if {name for _, name in socket.if_nameindex()} != {"lo"} or any(
+                    socket.gethostbyname(name) != "127.0.0.1" for name in ("openrouter.ai", "integrate.api.nvidia.com")):
                 raise RuntimeError("multiple suppliers require an isolated loopback network")
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(certs + "/server.crt", certs + "/server.key")
@@ -308,7 +392,7 @@ class FixtureOwner:
 
 
 def verify(http, db, users, share, fixture, evidence, client_http, client_token, *, moderation_only=False, soak_seconds=0,
-           recover=None, finance=None, legacy=False, shadow=False):
+           recover=None, finance=None, legacy=False):
     root = f"localhost:{http.port}"
     host = "token." + root
     seller = dict(host=root, token=users["seller"]["accessToken"], headers={"Origin": "http://" + root})
@@ -359,7 +443,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
     check(not http.get(path, **buyer)[1]["items"], "non-owner supply leak")
     http.get("/v1/admin/token-market/orders", **buyer, ok=(403,))
-    probe = fixture.sample(False) if fixture.api else ("/v1/responses", normal)
+    probe = fixture.plain()
     wait_for(lambda: http.post(*probe, host=share["subdomain"]+"."+root,
                                token=users["seller"]["apiToken"], ok=(200, 404, 503))[0],
              lambda status: status == 200, "ordinary Share tunnel")
@@ -373,7 +457,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         return
     owner = dict(host=root, token=users["owner"]["accessToken"])
     admin = "/v1/admin/token-market/"
-    supplier = "router_verified"
+    supplier = fixture.standard or "router_verified"
     shared_codex = fixture.api == "chat" and fixture.upstream_api=="responses"
     http.get(admin+"verifications/"+sid, **buyer, ok=(403,))
     # No manual authorization and no standing application from an unknown source.
@@ -418,7 +502,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
             pending = http.get(admin+"verifications/"+share_id,**owner)[1]
             check(not pending["current"] and pending["version"]==detail["version"],"stale price accepted")
         receipt = finance.decide(http,owner,cfg,path=admin+"settings")
-        if first and not recover and not shadow and not moderation_only and not soak_seconds:
+        if first and not recover and not moderation_only and not soak_seconds:
             check(receipt == finance.decide(http,owner,cfg,path=admin+"settings"),"idempotent approval receipt")
             finance.decide(http,owner,dict(cfg,enabled=False),409,path=admin+"settings")
             reviewed=http.get(admin+"verifications/"+share_id,**owner)[1]
@@ -435,7 +519,15 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         check(http.get(admin+"verifications/"+share_id,**owner)[1]["current"]["models"]==[MODEL],"verification scope")
         evidence.step("verified_one_bound_source")
 
-    verify_source(sid, first=not fixture.api)
+    if fixture.standard:
+        saved = http.get(admin+"settings", **owner)[1]
+        cfg = dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
+                   confirmPause=True, apiRules={supplier: {fixture.api: "both"}}, suppliers={supplier: 100000},
+                   products=[dict(model=MODEL, priceKey=MODEL, enabled=True, sources={supplier: None})])
+        cfg["priceStamp"] = http.post(admin+"preview", cfg, **owner)[1]["priceStamp"]
+        finance.decide(http, owner, cfg, path=admin+"settings")
+    else:
+        verify_source(sid, first=not fixture.api)
     def eligible_row(rows):
         return next((r for r in rows if r.get("api") == (fixture.api or "responses") and r.get("eligible")), None)
     row = eligible_row(wait_for(supply, eligible_row, "eligible Share"))
@@ -452,6 +544,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
                 auth = {}
             _, body, response = http.post(target, doc, host=host, headers=headers, **auth)
             check("fixture-ok" in json.dumps(body), "missing delivered text")
+            fixture.check_sample(response)
             oid = {k.lower(): v for k, v in response.items()}["x-tokenswitch-order-id"]
             receipt = settled(oid)
             # Fractional units are carried into the next purchase.
@@ -576,31 +669,6 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     check(preview.get("email")=="token@localhost" and not preview.get("prices"),"reserved role read-only hint")
     check(preview["scheduleUrl"].endswith("/token-market/?view=selling&share="+sid),"wrong seller link")
     evidence.step("eligibility_and_grant_replay")
-    if shadow:
-        count = 12
-        before = len(fixture.requests)
-        paid = 0
-        for i in range(count):
-            _, _, headers = http.post("/v1/responses", normal if i % 2 else stream, host=host, token=key)
-            oid = {k.lower(): v for k, v in headers.items()}["x-tokenswitch-order-id"]
-            paid += int(settled(oid)["paidUnits"])
-            check(paid == (i+1)*511488//10, "unexpected shadow transaction")
-        with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as c:
-            def summary():
-                return c.execute("SELECT count(*), sum(CAST(json_extract(decision_json,'$.shadowDueUnits') AS INT)),"
-                                 "sum(CAST(json_extract(decision_json,'$.deltaUnits') AS INT)<>0) "
-                                 "FROM token_market_contracts WHERE version=1 AND due_ms IS NULL "
-                                 "AND json_extract(decision_json,'$.shadow')=1").fetchone()
-            decisions, projected, differences = wait_for(summary, lambda x: x[0] == count, "shadow comparison")
-            check((paid, 0) == (projected, differences), "unexplained difference in shadow billing")
-            check(c.execute("SELECT count(*) FROM token_market_audit WHERE action='settle'").fetchone()[0] == count,
-                  "shadow charged twice")
-            check(c.execute("SELECT count(*) FROM token_market_verified_orders").fetchone()[0] == count,
-                  "shadow journal count")
-        check(len(fixture.requests) == before+count, "shadow executed twice")
-        evidence.step("shadow_pricing_agrees", decisions=decisions, totalPaidUnits=paid,
-                      projectedUnits=projected, differences=differences)
-        return
     if recover:
         owner = dict(host=root, token=users["owner"]["accessToken"])
         headers = {"Idempotency-Key": str(uuid.uuid4())}
@@ -798,8 +866,8 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         if stop:
             with sqlite3.connect(db) as c:
                 info=json.loads(c.execute("SELECT stop_json FROM token_market_contracts WHERE order_id=?",(stopped,)).fetchone()[0])
-            check(info["basis"]=="stop_reference" and info["reference"]==ref and
-                  int(result["paidUnits"])==min(info["estimate"],int(previous["paidUnits"]),864000),
+            check(info["basis"]=="stop_estimate" and not info["reference"] and
+                  0 < int(result["paidUnits"])==min(info["gross"],864000),
                   "wrong stop basis or charge")
         else:
             check(result["paidUnits"]=="0","passive disconnect charged")
@@ -809,7 +877,6 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     check(len(earnings["items"]) == 4 and uid not in json.dumps(earnings), "seller history leaks buyer or lost orders")
     spending = http.get("/v1/token-market/me/orders", **buyer)[1]
     check(spending["wallet"]["heldUnits"] == "0", "unreleased wallet hold")
-    check(any(o.get("referenceId") == ref for o in spending["items"]), "missing reference")
     check(not http.get("/v1/token-market/me/orders", **seller)[1]["items"], "cross-user read")
     with sqlite3.connect(db) as c:
         check(c.execute("SELECT count(*) FROM token_market_verified_orders").fetchone()[0] == 4, "unverified postings")
@@ -883,15 +950,16 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     check(len(own) == 2 and all(o["keyLabel"] == "managed" for o in own), "orders of one key")
     evidence.step("managed_key_models_limit_pause_expiry")
 
-    tools = [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
-             {"type": "web_search"}]
-    _, _, h = http.post("/v1/responses", dict(normal, input="tools-fixture", tools=tools,
-                        include=["reasoning.encrypted_content"]), host=host, token=key)
-    h = {k.lower(): v for k, v in h.items()}
-    check(h.get("x-tokenswitch-removed-tools") == "web_search", "removed tool was not reported")
-    check([t["type"] for t in fixture.requests[-1][0].get("tools", [])] == ["function"],
-          "only the buyer's own tools may reach a supplier")
-    settled(h["x-tokenswitch-order-id"])
+    for streaming in (False, True):
+        target, doc = fixture.sample(streaming, "responses")
+        _, body, h = http.post(target, doc, host=host, token=key)
+        check("fixture-ok" in json.dumps(body), "Codex request was not answered")
+        fixture.check_sample(h)
+        h = {k.lower(): v for k, v in h.items()}
+        check(h.get("x-tokenswitch-removed-tools") == "web_search", "removed tool was not reported")
+        check([t["type"] for t in fixture.requests[-1][0].get("tools", [])] == ["function"],
+              "only the buyer's own tools may reach a supplier")
+        check(int(settled(h["x-tokenswitch-order-id"])["paidUnits"]) > 0, "Codex request did not settle")
     evidence.step("buyer_tools_forwarded_hosted_tools_removed")
 
     for name, reason in (("truncate-fixture", "truncated"), ("linger-fixture", "completed")):
@@ -1102,14 +1170,15 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     retired = wait_for(current_grant, removed, "revocation and durable cleanup")
     http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
     evidence.step("revocation_fences_new_orders")
-    verify_source(sid)
+    review=http.get(admin+"verifications/"+sid,**owner)[1]
+    check(review["current"]["models"]==[MODEL],"withdrawal ended the source verification")
     retired=wait_for(current_grant,lambda r:r.get("eligible"),"relisting eligibility")
     edit(retired)
     fresh = wait_for(current_grant, lambda r: r.get("authorized") and not r.get("stopped")
                      and r.get("syncState") is None, "new consent after removal")
     http.request("DELETE", path + "/" + sid, operation, **seller, ok=(409,))
     check(current_grant()["authorized"], "old removal affected newer consent")
-    check(fresh.get("verification"),"new designation missing")
+    check(fresh.get("verification"),"lost verification after relisting")
     if scheduled:
         prior=http.get(path, **seller)[1]["schedules"][sid]
         check(prior["scheduleRevision"] == 4 and prior["plan"] == opened, "withdrawal/reset cleared selling hours")

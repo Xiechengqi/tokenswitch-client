@@ -130,9 +130,9 @@ Contract v2 是访问模型的收口边界，不承诺回滚到仍依赖 v1 sale
 
 使用 `python3 -B scripts/smoke/share-market-golden-path.py --token-market --evidence /tmp/token-market-evidence.json`，在独立进程、回环 Responses 供应商和临时钱包中验证授权、撤销、专用 Key、买家隔离、按量扣款、主动中断、断连免单、失败降级及三方对账。测试不使用真实供应商和支付渠道。运行 `RUN_TOKEN_MARKET_GOLDEN_PATH=1 scripts/release-readiness.sh` 可将这项检查并入发布门禁，独立记录结果。
 
-可分别追加 `--token-market-api chat`、`--token-market-api messages`、`--token-market-api gemini`、`--token-market-api chat-bridge` 和 `--token-market-api responses-bridge` 检查普通与流式交付、精确计费和幂等。`chat-bridge` 检查 Client 的 Chat 至 Responses 适配、同一绑定按 API 隔离卖家同意、账号池去重和发布预览对 Key 的影响。`responses-bridge` 检查反向适配时的执行许可、回执和计量。
+可分别追加 `--token-market-api chat`、`--token-market-api messages`、`--token-market-api gemini`、`--token-market-api chat-bridge` 和 `--token-market-api responses-bridge` 检查普通与流式交付、精确计费和幂等。`chat-bridge` 检查 Client 的 Chat 至 Responses 适配、同一绑定按 API 隔离卖家同意、账号池去重和发布预览对 Key 的影响。`responses-bridge` 检查反向适配时的执行许可、回执和计量。`messages-bridge` 检查 Claude Messages 转 Chat 上游，其中用量在结束标记之后到达，需用下面的跨供应商脚本运行。
 
-为上述命令另加 `--token-market-recovery` 时，会在临时 Router 交付后、结算前中止并恢复，核对单次执行、复核可见性和离线撤销。准入及恢复测试均需 Python `cryptography` 与系统 `libargon2`。使用临时 Owner 账号经设备签名和密码确认执行冻结、驳回、退款与重试，核对原订单及 Key 账期的退款。用 `--token-market-shadow` 独立验证新旧计费，用 `--token-market-soak-seconds 3600` 运行 1 小时稳态和 1 分钟双倍负载。使用 `--token-market-legacy-client` 并指定旧 Client 时，只验证普通 Share 可用且市场拒绝派单。各场景单独运行，保留脱敏汇总，避免外发临时目录、测试账号与凭证。新版执行要求 v16 及 `tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1`，旧版本间的兼容验收不能作为绕过执行检查的依据。
+为上述命令另加 `--token-market-recovery` 时，会在临时 Router 交付后、结算前中止并恢复，核对单次执行、复核可见性和离线撤销。准入及恢复测试均需 Python `cryptography` 与系统 `libargon2`。使用临时 Owner 账号经设备签名和密码确认执行冻结、驳回、退款与重试，核对原订单及 Key 账期的退款。用 `--token-market-soak-seconds 3600` 运行 1 小时稳态和 1 分钟双倍负载。使用 `--token-market-legacy-client` 并指定旧 Client 时，只验证普通 Share 可用且市场拒绝派单。各场景单独运行，保留脱敏汇总，避免外发临时目录、测试账号与凭证。新版执行要求 v16 及 `tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1`，旧版本间的兼容验收不能作为绕过执行检查的依据。
 
 跨供应商验收使用 Linux 网络和挂载命名空间，需要 `unshare`、`ip`、`mount`、OpenSSL 和相应系统权限。先在独立源码副本中执行 `cargo build --features reqwest/rustls-tls-native-roots --bin tokenswitch-client` 构建可识别临时 CA 的测试 Client。此特性可能改变副本内的依赖锁文件，验收产物仅用于本地测试。回到 Client 仓库执行以下命令。
 

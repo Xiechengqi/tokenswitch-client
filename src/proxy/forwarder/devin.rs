@@ -199,13 +199,28 @@ async fn forward_captured(
         && !options.request_context.is_health_check
         && prepared.guide_codebuddy(&source);
     let actual_uid = prepared.wire.model_uid.clone();
+    // A market order buys a model by its catalog name. The UID only adds the
+    // effort the buyer asked for, so it is the same product, not another one.
+    let sold = crate::state::token_market::active()
+        && account
+            .catalog
+            .resolve(&requested)
+            .is_ok_and(|(sold, _)| sold.id == prepared.model);
+    if sold {
+        prepared.model = requested.clone();
+    }
+    let billed_model = if sold {
+        requested.clone()
+    } else {
+        actual_uid.clone()
+    };
     let turn = prepared.wire.session.turn;
     super::observe_provider_test_model(&actual_uid);
     let stream = prepared.stream;
     let compact = prepared.compact;
     let include_usage = prepared.include_usage;
     let model_metadata =
-        routed_model_metadata(&requested, &actual_uid, None, "devin_model_catalog");
+        routed_model_metadata(&requested, &billed_model, None, "devin_model_catalog");
     if capture.enabled() {
         capture.event(
             "provider",
@@ -307,7 +322,7 @@ async fn forward_captured(
             &options.state,
             &options.execution,
             MarketWire::Devin,
-            Some(&actual_uid),
+            Some(&billed_model),
         )
         .await?;
         let start = transport::send(

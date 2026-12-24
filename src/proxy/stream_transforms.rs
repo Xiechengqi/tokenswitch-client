@@ -4191,8 +4191,7 @@ impl ChatAnthropicState {
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty);
         let Some(choice) = input.pointer("/choices/0") else {
-            if self.defer_terminal
-                && self.finish_on_usage_tail
+            if (!self.defer_terminal || self.finish_on_usage_tail)
                 && self
                     .pending_finish_reason
                     .as_deref()
@@ -4243,15 +4242,18 @@ impl ChatAnthropicState {
             .or_else(|| choice.get("finish_reason").and_then(Value::as_str))
         {
             self.pending_finish_reason = Some(reason.to_owned());
-            if !self.defer_terminal
-                && self
-                    .pending_finish_reason
-                    .as_deref()
-                    .and_then(transforms::chat_failure_reason)
-                    .is_none()
-            {
-                frames.extend(self.finish_pending());
-            }
+        }
+        // Standard Chat streams report usage in a chunk after finish_reason.
+        // `message_delta` carries the usage, so it waits for that chunk, for
+        // [DONE] or for the end of the stream.
+        if !self.defer_terminal
+            && has_usage
+            && self
+                .pending_finish_reason
+                .as_deref()
+                .is_some_and(|reason| transforms::chat_failure_reason(reason).is_none())
+        {
+            frames.extend(self.finish_pending());
         }
         Ok(frames)
     }
@@ -10328,13 +10330,14 @@ mod tests {
         );
 
         let mut chat = ChatAnthropicState::default();
-        let frames = chat
+        let mut frames = chat
             .transform(&json!({
                 "id": "chatcmpl-empty",
                 "model": "empty-model",
                 "choices": [{"delta": {}, "finish_reason": "stop"}]
             }))
             .unwrap();
+        frames.extend(chat.finish_stream().unwrap());
         assert_eq!(
             frames[0].payload_json()["message"]["stop_reason"],
             Value::Null
@@ -11831,11 +11834,12 @@ mod tests {
                 == Some("thinking_delta")
         }));
 
-        let text = state
+        let mut text = state
             .transform(&json!({
                 "choices": [{"delta": {"content": "answer"}, "finish_reason": "length"}]
             }))
             .unwrap();
+        text.extend(state.finish_stream().unwrap());
         let reasoning_stop = text
             .iter()
             .position(|frame| frame.payload_json()["type"] == "content_block_stop")
@@ -11855,6 +11859,45 @@ mod tests {
                 .and_then(Value::as_str)
                 == Some("max_tokens")
         }));
+    }
+
+    #[test]
+    fn chat_messages_wait_for_the_usage_that_follows_the_finish_reason() {
+        let usage = json!({"prompt_tokens":10,"completion_tokens":3,
+            "prompt_tokens_details":{"cached_tokens":4}});
+        let finish = |usage: Value| {
+            json!({"id":"c","model":"m","usage":usage,
+            "choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]})
+        };
+        let closing = |frames: &[StreamFrame]| {
+            frames
+                .iter()
+                .map(|frame| frame.payload_json())
+                .find(|payload| payload["type"] == "message_delta")
+                .cloned()
+        };
+        for tail in [
+            json!({"choices":[],"usage":usage}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":usage}),
+        ] {
+            let mut state = ChatAnthropicState::default();
+            let frames = state.transform(&finish(Value::Null)).unwrap();
+            assert!(closing(&frames).is_none() && !state.completed);
+            let closed = closing(&state.transform(&tail).unwrap()).unwrap();
+            assert_eq!(closed["delta"]["stop_reason"], "end_turn");
+            assert_eq!(closed["usage"]["input_tokens"], 6);
+            assert_eq!(closed["usage"]["cache_read_input_tokens"], 4);
+            assert_eq!(closed["usage"]["output_tokens"], 3);
+            assert!(state.finish_stream().unwrap().is_empty());
+        }
+        // Usage in the closing chunk ends the message at once.
+        let mut state = ChatAnthropicState::default();
+        let frames = state.transform(&finish(usage)).unwrap();
+        assert!(closing(&frames).is_some() && state.completed);
+        // An upstream without usage ends with the stream.
+        let mut state = ChatAnthropicState::default();
+        state.transform(&finish(Value::Null)).unwrap();
+        assert!(closing(&state.finish_stream().unwrap()).is_some());
     }
 
     #[test]
@@ -12076,11 +12119,12 @@ mod tests {
                 }))
                 .unwrap();
 
-            let terminal = state
+            let mut terminal = state
                 .transform(&json!({
                     "choices": [{"delta": {}, "finish_reason": finish_reason}]
                 }))
                 .unwrap();
+            terminal.extend(state.finish_stream().unwrap());
             assert!(terminal.iter().any(|frame| {
                 frame
                     .payload_json()

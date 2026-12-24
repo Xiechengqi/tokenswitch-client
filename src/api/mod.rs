@@ -1456,7 +1456,7 @@ async fn verify_router_ingress(
             }
         }
         if let Some(code) = gate.as_ref().filter(|g| !g.sent()).and_then(|g| {
-            g.time_rejection().or_else(|| {
+            g.refusal().or_else(|| {
                 response
                     .extensions()
                     .get::<error::LocalInferenceCode>()

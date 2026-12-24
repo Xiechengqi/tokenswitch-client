@@ -538,6 +538,26 @@ pub struct UsageLog {
 }
 
 impl UsageLog {
+    /// Mirrors the Router's successful service terminal: a user request (local
+    /// answers such as count_tokens are never logged) whose 2xx response finished
+    /// normally, with no interrupted, cancelled, failed or undelivered stream.
+    pub(crate) fn served_by_upstream(&self) -> bool {
+        !self.is_health_check
+            && self.record_kind != UsageRecordKind::HealthProbe
+            && self.completed_at_ms > 0
+            && (200..300).contains(&self.status_code)
+            && self.outcome == UsageOutcome::Success
+            && !matches!(
+                self.usage_state,
+                UsageState::Pending | UsageState::Interrupted
+            )
+            && self.delivery_failure.is_none()
+            && self
+                .stream_status
+                .as_deref()
+                .is_none_or(|status| status == "completed")
+    }
+
     /// Exact accounting evidence excludes transport timings, delivery errors,
     /// local projection metadata and Router ACKs. A cache hit and a fresh
     /// input token must never compare equal simply because totals match.

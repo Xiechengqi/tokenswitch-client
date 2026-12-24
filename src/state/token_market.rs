@@ -13,6 +13,10 @@ use crate::domain::sharing::{
 };
 use anyhow::{ensure, Context};
 
+/// The negotiated level at which this Client sells. A lower one is a released
+/// Router without listings: grants stay readable, but nothing is for sale.
+const LISTING: u16 = 19;
+
 pub(crate) fn identity(config: &ServerConfig) -> Option<(String, String)> {
     let installation = &config.registered_router_identity()?.installation_id;
     let host = config
@@ -34,18 +38,36 @@ pub(crate) fn identity(config: &ServerConfig) -> Option<(String, String)> {
     Some((format!("token@{host}"), installation.clone()))
 }
 
+/// What the seller agreed to sell: this account, at this endpoint, with this
+/// kind of model policy. Software revisions, proxy settings and request
+/// filters are left out, so an upgrade never ends a listing.
+fn target(p: &crate::domain::providers::runtime::ProviderRuntimePlan) -> serde_json::Value {
+    use crate::domain::providers::runtime::RuntimeModelPolicy as Policy;
+    serde_json::json!([
+        p.provider_key,
+        p.profile_id,
+        p.driver_id,
+        p.upstream_protocol,
+        p.coding_plan,
+        p.auth_ref,
+        p.endpoint,
+        p.extra_headers,
+        match &p.model_policy {
+            Policy::Passthrough { .. } => serde_json::json!("passthrough"),
+            Policy::Single { upstream_model } => serde_json::json!(["single", upstream_model]),
+        }
+    ])
+}
+
 /// Bind the effective target and credential lineage without publishing
 /// endpoint, secret slots, headers or a guessable digest of a credential.
 fn source(
-    expanded: bool,
     app: AppKind,
     s: &Share,
     cfg: &ServerConfig,
     providers: &crate::domain::providers::store::ProviderStore,
 ) -> Option<crate::domain::sharing::router_contract::MarketSource> {
-    use crate::domain::sharing::{
-        capability_intent::grant_binding_fingerprint, router_contract::MarketSource,
-    };
+    use crate::domain::sharing::router_contract::MarketSource;
     use hmac::{Hmac, Mac};
     let key = &cfg.registered_router_identity()?.private_key;
     let (email, installation) = identity(cfg)?;
@@ -68,10 +90,8 @@ fn source(
             &s.id,
             &s.owner_email,
             &s.capacity_pool_id,
-            grant_binding_fingerprint(s, app, &p),
-            &p.extra_headers,
-            &p.transport_policy.redirect_policy,
-            p.transport_policy.direct_connection,
+            target(&p),
+            s.binding_history.iter().rev().find(|x| x.app == app),
         ))
         .ok()?,
     )?;
@@ -93,9 +113,9 @@ fn source(
         .and_then(|_| s.token_market.as_ref())
         .map(|x| x.lifecycle.clone());
     Some(MarketSource {
-        execution: expanded.then(|| MarketExecution {
+        execution: Some(MarketExecution {
             revision: p.driver_contract_revision,
-            apis: contract::apis(&p, true),
+            apis: contract::apis(&p),
         }),
         interfaces: Default::default(),
         listing,
@@ -122,19 +142,16 @@ pub(super) fn project(
     let enabled = version >= 15 && s.grant_capabilities.is_some();
     if enabled {
         let safe = s.bindings.iter().any(|b| {
-            (version >= 18 || b.app == AppKind::Codex)
-                && providers
-                    .runtime_plan(b.app, &b.provider_id)
-                    .is_some_and(|p| !contract::apis(&p, version >= 19).is_empty())
+            providers
+                .runtime_plan(b.app, &b.provider_id)
+                .is_some_and(|p| !contract::apis(&p).is_empty())
         });
-        // Negotiated feature levels above 16 use the v16 wire contract.
         d.contract_version = if safe { version.min(16) } else { 15 };
-        if version >= 18 {
+        if version >= LISTING {
             let mut all = [AppKind::Codex, AppKind::Claude, AppKind::Gemini]
                 .into_iter()
                 .filter_map(|a| {
-                    source(version >= 19, a, s, cfg, providers)
-                        .map(|source| (a.as_str().to_string(), source))
+                    source(a, s, cfg, providers).map(|source| (a.as_str().to_string(), source))
                 });
             if let Some((_, mut root)) = all.next() {
                 root.interfaces = all.collect();
@@ -180,14 +197,8 @@ impl ServerStateInner {
                         .is_some_and(|i| i.installation_id == *id)
             })
             .map_or(0, |(_, _, _, c)| {
-                if c.token_market_v2 && c.token_market_source {
-                    if c.token_market_listing && c.token_market_execution {
-                        19
-                    } else if c.token_market_listing {
-                        18
-                    } else {
-                        17
-                    }
+                if c.token_market_v2 && c.token_market_listing && c.token_market_execution {
+                    LISTING
                 } else if c.token_market_v2 {
                     16
                 } else {
@@ -245,10 +256,9 @@ impl ServerStateInner {
                 .is_some_and(|e| e.keys().any(reserved)),
             "TOKEN_MARKET_TEXT_ONLY"
         );
-        if !p
-            .edit_context
+        if p.edit_context
             .as_ref()
-            .is_some_and(|ctx| ctx.token_market_email.as_deref() == Some(&email))
+            .is_none_or(|ctx| ctx.token_market_email.as_deref() != Some(&email))
         {
             ensure!(
                 !p.user_usage_edits
@@ -308,8 +318,10 @@ impl ServerStateInner {
                     && uuid::Uuid::parse_str(&x.operation_id).is_ok()
             })
             .context("TOKEN_MARKET_LISTING_REQUIRED")?;
-        let version = self.token_market_version().await;
-        ensure!(version >= 18, "TOKEN_MARKET_ROUTER_UPGRADE_REQUIRED");
+        ensure!(
+            self.token_market_version().await >= LISTING,
+            "TOKEN_MARKET_ROUTER_UPGRADE_REQUIRED"
+        );
         let cfg = self.config_snapshot().await;
         let providers = self.providers.read().await;
         let descriptor = descriptor_for_share(s, &providers);
@@ -318,15 +330,14 @@ impl ServerStateInner {
         });
         for t in &ctx.market_targets {
             let app = market_app(&t.api).context("TOKEN_MARKET_API_UNSUPPORTED")?;
-            let src = source(version >= 19, app, s, &cfg, &providers)
-                .context("TOKEN_MARKET_SOURCE_CHANGED")?;
+            let src = source(app, s, &cfg, &providers).context("TOKEN_MARKET_SOURCE_CHANGED")?;
             ensure!(
                 src.binding == t.binding
                     && !t.supplier.is_empty()
                     && !t.model.is_empty()
                     && providers
                         .runtime_plan(app, &src.provider)
-                        .is_some_and(|plan| contract::route(&plan, &t.api, version >= 19).is_some())
+                        .is_some_and(|plan| contract::route(&plan, &t.api).is_some())
                     && (unchanged || callable(&descriptor, app, &src.provider, None, &t.model)),
                 "TOKEN_MARKET_SOURCE_CHANGED"
             );
@@ -384,7 +395,7 @@ impl ServerStateInner {
             || !meta.buyer_scope.bytes().all(|b| b.is_ascii_hexdigit())
             || !self.token_market_supported().await
             || meta.execution_version != Some(3)
-            || self.token_market_version().await < 18
+            || self.token_market_version().await < LISTING
         {
             return false;
         }
@@ -436,7 +447,7 @@ impl ServerStateInner {
         };
         if *email != market
             || installation != ctx.installation_id
-            || version < 18
+            || version < LISTING
             || meta.execution_version != Some(3)
             || meta.expires_at_ms <= chrono::Utc::now().timestamp_millis()
         {
@@ -482,7 +493,7 @@ impl ServerStateInner {
         {
             return false;
         }
-        let Some(actual) = source(version >= 19, app, s, &cfg, &providers) else {
+        let Some(actual) = source(app, s, &cfg, &providers) else {
             return false;
         };
         let Some(a) = meta.admission.as_ref() else {
@@ -500,7 +511,7 @@ impl ServerStateInner {
             || actual.provider != meta.provider_id
             || providers
                 .runtime_plan(app, &actual.provider)
-                .is_none_or(|plan| contract::route(&plan, api, version >= 19).is_none())
+                .is_none_or(|plan| contract::route(&plan, api).is_none())
             || a.supplier.is_empty()
             || (a.supplier == "router_verified") != a.verification.is_some()
             || (actual.profile.ends_with(".custom_http") && a.verification.is_none())
@@ -672,7 +683,7 @@ impl ServerStateInner {
         let Some((email, _)) = identity(&config) else {
             return serde_json::Value::Null;
         };
-        let supported = self.token_market_version().await >= 18;
+        let supported = self.token_market_version().await >= LISTING;
         let mut view = json!({"email":email,"supported":supported});
         let Some(base) = config.router_api_base().filter(|_| supported) else {
             return view;
@@ -752,6 +763,7 @@ pub(crate) struct ExecutionGate {
     fingerprint: String,
     wire: Wire,
     sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 tokio::task_local! { pub(crate) static EXECUTION: ExecutionGate; }
 pub(crate) fn active() -> bool {
@@ -863,6 +875,17 @@ impl ExecutionGate {
     pub(crate) fn time_rejection(&self) -> Option<&'static str> {
         permit_rejection(&self.ctx, self.received)
     }
+    /// Why nothing left this Client. The Router may then try another seller.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        if self.sent() {
+            return None;
+        }
+        self.time_rejection().or_else(|| {
+            self.refused
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then_some("token_market_refused")
+        })
+    }
     pub(crate) fn sent(&self) -> bool {
         self.sent.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -879,13 +902,14 @@ impl ServerStateInner {
             .read()
             .await
             .runtime_plan(market_app(buyer_api(ctx)?)?, &meta.provider_id)?;
-        let wire = contract::route(&p, buyer_api(ctx)?, self.token_market_version().await >= 19)?;
+        let wire = contract::route(&p, buyer_api(ctx)?)?;
         Some(ExecutionGate {
             received,
             ctx: ctx.clone(),
             fingerprint: p.runtime_fingerprint.clone(),
             wire,
             sent: Default::default(),
+            refused: Default::default(),
         })
     }
     pub(crate) async fn market_permit(
@@ -898,6 +922,24 @@ impl ServerStateInner {
         let Ok(gate) = EXECUTION.try_with(Clone::clone) else {
             return true;
         };
+        let allowed = self
+            .market_allows(&gate, provider, fingerprint, model, outgoing)
+            .await;
+        if !allowed {
+            gate.refused
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        allowed
+    }
+
+    async fn market_allows(
+        &self,
+        gate: &ExecutionGate,
+        provider: &str,
+        fingerprint: &str,
+        model: Option<&str>,
+        outgoing: MarketSend<'_>,
+    ) -> bool {
         let Some(meta) = gate.ctx.token_market.as_ref() else {
             return false;
         };
