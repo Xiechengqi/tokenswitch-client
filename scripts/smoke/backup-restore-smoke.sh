@@ -15,7 +15,7 @@ json_header=(-H "Content-Type: application/json")
 
 echo "== create backup =="
 create_response="$(
-  curl -sS -X POST "$SERVER_URL/api/backup" \
+  curl -fsS -X POST "$SERVER_URL/api/backup" \
     "${auth_header[@]}" "${json_header[@]}" \
     -d '{"reason":"smoke"}'
 )"
@@ -32,12 +32,12 @@ NODE
 
 echo
 echo "== list backups =="
-curl -sS "$SERVER_URL/api/backup" "${auth_header[@]}"
+curl -fsS "$SERVER_URL/api/backup" "${auth_header[@]}"
 echo
 
 if [[ "$RESTORE" == "1" ]]; then
   echo "== restore backup $backup_id =="
-  curl -sS -X POST "$SERVER_URL/api/backup/$backup_id/restore" "${auth_header[@]}"
+  curl -fsS -X POST "$SERVER_URL/api/backup/$backup_id/restore" "${auth_header[@]}"
   echo
 else
   echo "restore skipped; set RESTORE=1 to restore $backup_id"

@@ -9,6 +9,8 @@ export RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}"
 RUN_TESTS="${RUN_TESTS:-1}"
 RUN_REAL="${RUN_REAL:-0}"
 RUN_DEPLOYMENT_TESTS="${RUN_DEPLOYMENT_TESTS:-0}"
+RUN_TOKEN_MARKET_GOLDEN_PATH="${RUN_TOKEN_MARKET_GOLDEN_PATH:-0}"
+TOKEN_MARKET_GOLDEN_EVIDENCE="${TOKEN_MARKET_GOLDEN_EVIDENCE:-/tmp/token-market-golden-path-evidence.json}"
 RUN_SHARE_MARKET_GOLDEN_PATH="${RUN_SHARE_MARKET_GOLDEN_PATH:-0}"
 SHARE_MARKET_GOLDEN_EVIDENCE="${SHARE_MARKET_GOLDEN_EVIDENCE:-/tmp/share-market-golden-path-evidence.json}"
 SHARE_MARKET_GOLDEN_ROUTER_BIN="${SHARE_MARKET_GOLDEN_ROUTER_BIN:-}"
@@ -62,29 +64,38 @@ else
   internal_block "local-contracts-unverified"
 fi
 
-echo "== Share Market golden path =="
-case "$RUN_SHARE_MARKET_GOLDEN_PATH" in
-  1)
-    golden_args=(--evidence "$SHARE_MARKET_GOLDEN_EVIDENCE")
-    if [[ -n "$SHARE_MARKET_GOLDEN_ROUTER_BIN" ]]; then
-      golden_args+=(--router-bin "$SHARE_MARKET_GOLDEN_ROUTER_BIN")
-    fi
-    if [[ -n "$SHARE_MARKET_GOLDEN_CLIENT_BIN" ]]; then
-      golden_args+=(--client-bin "$SHARE_MARKET_GOLDEN_CLIENT_BIN")
-    fi
-    if python3 scripts/smoke/share-market-golden-path.py "${golden_args[@]}"; then
-      pass "Share Market golden-path contract evidence passed: $SHARE_MARKET_GOLDEN_EVIDENCE"
-    else
-      fail "Share Market golden-path contract evidence failed"
-    fi
-    ;;
-  0)
-    echo "[SKIP] Share Market golden path disabled; set RUN_SHARE_MARKET_GOLDEN_PATH=1 to run it"
-    ;;
-  *)
-    fail "RUN_SHARE_MARKET_GOLDEN_PATH must be 0 or 1"
-    ;;
-esac
+# The two contracts use the same binary pair but independent users, wallets,
+# supply and evidence. A seat-rental pass cannot certify metered generation.
+market_golden_path() {
+  local market="$1" enabled="$2" evidence="$3"
+  local flag="RUN_SHARE_MARKET_GOLDEN_PATH"
+  if [[ "$market" == "Token" ]]; then
+    flag="RUN_TOKEN_MARKET_GOLDEN_PATH"
+  fi
+  local -a golden_args=(--evidence "$evidence")
+  echo "== $market Market golden path =="
+  case "$enabled" in
+    0) echo "[SKIP] $market Market golden path disabled; set $flag=1 to run it"; return 0 ;;
+    1) ;;
+    *) fail "$flag must be 0 or 1"; return 0 ;;
+  esac
+  if [[ "$market" == "Token" ]]; then
+    golden_args+=(--token-market)
+  fi
+  if [[ -n "$SHARE_MARKET_GOLDEN_ROUTER_BIN" ]]; then
+    golden_args+=(--router-bin "$SHARE_MARKET_GOLDEN_ROUTER_BIN")
+  fi
+  if [[ -n "$SHARE_MARKET_GOLDEN_CLIENT_BIN" ]]; then
+    golden_args+=(--client-bin "$SHARE_MARKET_GOLDEN_CLIENT_BIN")
+  fi
+  if python3 -B scripts/smoke/share-market-golden-path.py "${golden_args[@]}"; then
+    pass "$market Market golden-path contract evidence passed: $evidence"
+  else
+    fail "$market Market golden-path contract evidence failed"
+  fi
+}
+market_golden_path Share "$RUN_SHARE_MARKET_GOLDEN_PATH" "$SHARE_MARKET_GOLDEN_EVIDENCE"
+market_golden_path Token "$RUN_TOKEN_MARKET_GOLDEN_PATH" "$TOKEN_MARKET_GOLDEN_EVIDENCE"
 
 echo "== AB env gates =="
 need_var TOKENSWITCH_CLIENT_TOKEN
@@ -130,8 +141,11 @@ fi
 
 echo "== deployment boundary =="
 if [[ "$RUN_DEPLOYMENT_TESTS" == "1" ]]; then
-  scripts/smoke/deployment-smoke.sh || FAILURES=$((FAILURES + 1))
-  pass "deployment smoke executed"
+  if scripts/smoke/deployment-smoke.sh; then
+    pass "deployment smoke executed"
+  else
+    fail "deployment smoke failed"
+  fi
 else
   DEPLOYMENT_NOT_TESTED=true
   block "deployment-not-tested"

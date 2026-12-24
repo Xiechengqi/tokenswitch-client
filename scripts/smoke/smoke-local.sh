@@ -148,3 +148,17 @@ curl -fsS -X POST \
   -d "{\"id\":\"smoke-share\",\"app\":\"codex\",\"providerId\":\"$PROVIDER_ID\",\"providerType\":\"codex\",\"displayName\":\"Smoke Share\"}" \
   "$SERVER_URL/api/shares"
 echo
+
+if [[ "${1:-}" == "--backup-restart" ]]; then
+  # This is a fresh scratch directory. The health check above verifies the
+  # instance owns it before sending any mutating requests.
+  RESTORE=1 SERVER_URL="$SERVER_URL" SERVER_TOKEN="$TOKEN" scripts/smoke/backup-restore-smoke.sh
+  stop_server
+  start_server
+  TOKEN="$(login_with_api_token)"
+  curl -fsS -H "Authorization: Bearer $TOKEN" "$SERVER_URL/api/shares" |
+    python3 -c 'import json,sys
+shares=json.load(sys.stdin)["shares"]
+assert any(s["id"]=="smoke-share" and s["providerId"]==sys.argv[1] for s in (shares.values() if isinstance(shares,dict) else shares))' "$PROVIDER_ID"
+  echo "binary backup, restore and restart preserved Share binding"
+fi

@@ -6,18 +6,18 @@ MODE="${MODE:-binary}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-18083}"
 SERVER_URL="http://${HOST}:${PORT}"
+if [[ "$MODE" == "binary" ]]; then
+  # The offline Client no longer issues password sessions during setup.
+  # Use the same disposable, loopback-only fixture as the local Share tests.
+  export PORT HOST
+  exec scripts/smoke/smoke-local.sh --backup-restart
+fi
 CONFIG_DIR="${CONFIG_DIR:-$(mktemp -d /tmp/tokenswitch-client-deploy.XXXXXX)}"
 KEEP_CONFIG_DIR="${KEEP_CONFIG_DIR:-0}"
 LOG_DIR="${CONFIG_DIR}/log"
 
 cleanup() {
   case "${MODE}" in
-    binary)
-      if [[ -n "${PID:-}" ]]; then
-        kill "$PID" 2>/dev/null || true
-        wait "$PID" 2>/dev/null || true
-      fi
-      ;;
     docker)
       docker rm -f tokenswitch-client-smoke >/dev/null 2>&1 || true
       ;;
@@ -64,24 +64,6 @@ backup_restore_smoke() {
 }
 
 case "$MODE" in
-  binary)
-    cargo build
-    mkdir -p "$LOG_DIR"
-    target/debug/tokenswitch-client --host "$HOST" --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_DIR/server.log" 2>&1 &
-    PID=$!
-    wait_health
-    curl -fsS "$SERVER_URL/version"
-    echo
-    setup_and_login
-    backup_restore_smoke
-    kill "$PID"
-    wait "$PID" 2>/dev/null || true
-    unset PID
-    target/debug/tokenswitch-client --host "$HOST" --port "$PORT" --config-dir "$CONFIG_DIR" >"$LOG_DIR/server-restart.log" 2>&1 &
-    PID=$!
-    wait_health
-    echo "binary restart preserved config"
-    ;;
   docker)
     if ! command -v docker >/dev/null 2>&1; then
       echo "docker is not installed" >&2

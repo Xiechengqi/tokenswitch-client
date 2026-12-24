@@ -95,8 +95,9 @@ def raise_harness_terminated(signum, _frame):
 
 
 class Evidence:
-    def __init__(self, path, moderation=False):
+    def __init__(self, path, token_market=False, moderation=False):
         self.path = Path(path)
+        self.token_market = token_market
         self.moderation = moderation
         self.started_at = rfc3339_now()
         self.steps = []
@@ -105,7 +106,7 @@ class Evidence:
             "processTopology": "live_two_process_ssh_reverse_tunnel",
             "provider": "contract_only_loopback_fixture",
             "paymentFunding": "contract_only_direct_database_seed",
-            "timeControl": "direct_database_fixture_time_adjustment",
+            "timeControl": "wall_clock" if token_market else "direct_database_fixture_time_adjustment",
         }
 
     def step(self, name, status="passed", **details):
@@ -119,7 +120,8 @@ class Evidence:
 
     def write(self, outcome, error=None):
         doc = {
-            "schema": "tokenswitch.share-market-golden-path.v1",
+            "schema": ("tokenswitch.token-market-golden-path.v1" if self.token_market
+                       else "tokenswitch.share-market-golden-path.v1"),
             "startedAt": self.started_at,
             "finishedAt": rfc3339_now(),
             "outcome": outcome,
@@ -129,7 +131,7 @@ class Evidence:
         }
         if self.moderation:
             doc["schema"] = "tokenswitch.moderation-feedback.v1"
-            doc["classification"]["ingress"] = "share"
+            doc["classification"]["ingress"] = "token" if self.token_market else "share"
             doc["classification"]["timeControl"] = "wall_clock"
         if error:
             doc["error"] = str(error)
@@ -299,7 +301,7 @@ def insert_dynamic(conn, table, values):
     )
 
 
-def seed_router_users(db_path, seller_email, buyer_email, include_owner=False):
+def seed_router_users(db_path, seller_email, buyer_email, include_owner=False, finance=None):
     now = rfc3339_now()
     result = {}
     with connect_db(db_path) as conn:
@@ -322,9 +324,12 @@ def seed_router_users(db_path, seller_email, buyer_email, include_owner=False):
                 "auth_version": 1,
             })
             device = str(uuid.uuid5(uuid.NAMESPACE_URL, f"golden-device:{email}"))
+            public_key = base64.b64encode(hashlib.sha256(device.encode()).digest()).decode()
+            if label == "owner" and finance is not None:
+                public_key = finance.register(conn, user_id, device, now)
             insert_dynamic(conn, "auth_devices", {
                 "id": device,
-                "public_key": base64.b64encode(hashlib.sha256(device.encode()).digest()).decode(),
+                "public_key": public_key,
                 "kind": "service",
                 "platform": "golden-path-fixture",
                 "app_version": "0",
@@ -492,19 +497,45 @@ def main():
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--moderation-feedback", action="store_true",
-                        help="Run the isolated policy scenario on the Share and write separate evidence")
+                        help="Run the isolated policy scenario on the selected market and write separate evidence")
+    parser.add_argument("--token-market", action="store_true",
+                        help="Run the metered Responses scenario instead of the seat rental scenario")
+    parser.add_argument("--token-market-soak-seconds", type=int, default=0,
+                        help="Exercise the disposable Token Market stack at 45 requests/min, then twice that for a minute")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--token-market-shadow", action="store_true",
+                       help="Require old and new charges to agree on a repeatable stream and document sample")
+    modes.add_argument("--token-market-recovery", action="store_true",
+                       help="Crash only the disposable Router and verify recovery, then withdraw offline")
+    modes.add_argument("--token-market-legacy-router", action="store_true",
+                       help="Check the previous market Router with a new Client in a disposable database")
+    modes.add_argument("--token-market-legacy-client", action="store_true",
+                       help="Require ordinary Share success and exclusion of a pre-v16 client")
     args = parser.parse_args()
+    if (args.token_market_shadow or args.token_market_recovery
+            or args.token_market_legacy_router or args.token_market_legacy_client) and (
+            not args.token_market or args.moderation_feedback or args.token_market_soak_seconds):
+        parser.error("Shadow, recovery and legacy checks require --token-market alone")
+    if args.token_market_soak_seconds and (not args.token_market or args.moderation_feedback
+                                          or not 10 <= args.token_market_soak_seconds <= 7200):
+        parser.error("Token Market soak requires --token-market alone and a duration of 10..7200 seconds")
     signal.signal(signal.SIGTERM, raise_harness_terminated)
     signal.signal(signal.SIGINT, raise_harness_terminated)
     if args.evidence is None:
+        kind = "token" if args.token_market else "share"
         scenario = "moderation-feedback" if args.moderation_feedback else "market-golden-path"
-        args.evidence = Path(f"/tmp/share-{scenario}-evidence.json")
-    evidence = Evidence(args.evidence, moderation=args.moderation_feedback)
+        args.evidence = Path(f"/tmp/{kind}-{scenario}-evidence.json")
+    evidence = Evidence(args.evidence, args.token_market, args.moderation_feedback)
     if args.moderation_feedback:
         import moderation_feedback
         evidence.artifact("moderation", executable_evidence(Path(moderation_feedback.__file__)))
     procs = []
-    upstream = MockUpstream()
+    if args.token_market:
+        import token_market_scenario as market
+        evidence.artifact("scenario", executable_evidence(Path(market.__file__)))
+        upstream = market.ResponsesFixture()
+    else:
+        upstream = MockUpstream()
     tmp = Path(tempfile.mkdtemp(prefix="share-market-golden-"))
     try:
         if not args.router_bin.exists() or not args.client_bin.exists():
@@ -566,6 +597,8 @@ def main():
             "HTTPS_PROXY": f"http://127.0.0.1:{egress_blackhole_port}",
             "https_proxy": f"http://127.0.0.1:{egress_blackhole_port}",
         })
+        if args.token_market:
+            env_router["TOKENSWITCH_MARKET_EVIDENCE"] = "shadow" if args.token_market_shadow else "strict"
         router = Proc([str(args.router_bin)], env_router, tmp, tmp / "router.log")
         procs.append(router)
         router_http = Http(api_port)
@@ -575,9 +608,14 @@ def main():
 
         seller_email = "seller@example.test"
         buyer_email = "buyer@example.test"
-        users = seed_router_users(db, seller_email, buyer_email, include_owner=args.moderation_feedback)
+        finance = market.FixtureOwner() if args.token_market and not args.token_market_legacy_router else None
+        users = seed_router_users(db, seller_email, buyer_email,
+                                  include_owner=args.moderation_feedback or args.token_market, finance=finance)
         with connect_db(db) as conn:
-            seed_wallet(conn, users["buyer"]["userId"], 150, "golden-buyer-funding")
+            seed_wallet(conn, users["buyer"]["userId"], 5000 if args.token_market_soak_seconds else 150,
+                        "golden-buyer-funding")
+            if args.token_market:
+                seed_wallet(conn, users["seller"]["userId"], 20, "secondary-buyer-funding")
             now = rfc3339_now()
             seller_user = users["seller"]["userId"]
             provider_profile = "mp_golden_seller"
@@ -597,7 +635,7 @@ def main():
 
         client_env = dict(os.environ)
         client_env.update({"HOME": str(client_home), "RUST_LOG": "info"})
-        if args.moderation_feedback:
+        if args.token_market or args.moderation_feedback:
             client_env.update({"HTTPS_PROXY": env_router["HTTPS_PROXY"], "https_proxy": env_router["https_proxy"]})
         init_log = (tmp / "client-init.log").open("ab")
         init_cmd = [str(args.client_bin), "init", "--router-url", f"http://localhost:{api_port}",
@@ -649,6 +687,10 @@ def main():
             },
             "credentialPatches": {"/settingsConfig/apiKey": {"action": "replace", "value": "loopback-provider-key"}},
         }
+        if args.token_market:
+            provider_body["customBinding"]["upstreamProtocol"] = "open_ai_responses"
+            settings = provider_body["provider"]["settingsConfig"]
+            settings["env"]["OPENAI_MODEL"] = settings["modelMapping"]["upstreamModel"] = market.MODEL
         status, provider, _ = client_http.post("/api/providers", provider_body, token=client_token, ok=(200, 201))
         stored = provider.get("stored", provider)
         provider_id = stored.get("id") or stored.get("provider", {}).get("id") or "golden-provider"
@@ -681,6 +723,35 @@ def main():
 
         seller_access = users["seller"]["accessToken"]
         buyer_access = users["buyer"]["accessToken"]
+        if args.token_market:
+            def recover(step):
+                nonlocal router, client
+                if step == "client_offline":
+                    client.stop()
+                elif step == "client_online":
+                    client = Proc([str(args.client_bin), "--host", "127.0.0.1", "--port", str(client_port)],
+                                  client_env, tmp, tmp / "client.log")
+                    procs.append(client)
+                    wait_http(client_http, "/ready", client)
+                elif step == "router_crash":
+                    # Exact child handle, fresh temporary data directory. Never
+                    # look up a PID by command name or touch a system service.
+                    router.proc.kill()
+                    router.proc.wait(timeout=8)
+                    router.stop()
+                    router = Proc([str(args.router_bin)], env_router, tmp, tmp / "router.log")
+                    procs.append(router)
+                    wait_http(router_http, "/v1/healthz", router, host=f"localhost:{api_port}")
+                else:
+                    raise ValueError("invalid recovery step")
+
+            market.verify(router_http, db, users, share_row, upstream, evidence, client_http, client_token,
+                          moderation_only=args.moderation_feedback, soak_seconds=args.token_market_soak_seconds,
+                          recover=recover if args.token_market_recovery else None, finance=finance,
+                          legacy=args.token_market_legacy_client, shadow=args.token_market_shadow,
+                          legacy_router=args.token_market_legacy_router)
+            evidence.write("passed")
+            return 0
         listing_body = {"shareId": share_id, "seats": [
             {
                 "parallelLimit": 1, "tokenLimit": 100000, "tokenPeriod": "lifetime",
