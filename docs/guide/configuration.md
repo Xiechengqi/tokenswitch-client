@@ -80,6 +80,7 @@
 | stream 验收 | `STREAM_PROBE`、`REQUIRE_STREAM_USAGE` |
 | release readiness | `RUN_TESTS`、`RUN_REAL`、`RUN_DEPLOYMENT_TESTS` |
 | Share Market golden path | `RUN_SHARE_MARKET_GOLDEN_PATH`、`SHARE_MARKET_GOLDEN_EVIDENCE`、`SHARE_MARKET_GOLDEN_ROUTER_BIN`、`SHARE_MARKET_GOLDEN_CLIENT_BIN`；默认不并入 release readiness，设为 `1` 后失败会使 release gate 失败 |
+| 站内 Token 市场联调 | `RUN_TOKEN_MARKET_GOLDEN_PATH=1` 将按量交易回环验收加入发布检查。`TOKEN_MARKET_GOLDEN_EVIDENCE` 指定独立证据文件。两项市场验收共用上行的二进制路径 |
 | 回归矩阵路径 | `MATRIX_PATH`，默认 `docs/provider/regression-matrix.json` |
 
 占位符清单见仓库根目录 `.env.example`。**真实值不得提交。**

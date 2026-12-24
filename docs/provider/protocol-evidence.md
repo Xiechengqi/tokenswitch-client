@@ -12,9 +12,10 @@ Router 负责统一请求审核、身份绑定和复核。Server 不保存新的
 
 ```bash
 python3 -B scripts/smoke/share-market-golden-path.py --moderation-feedback
+python3 -B scripts/smoke/share-market-golden-path.py --moderation-feedback --token-market
 ```
 
-通过实际租赁授权验证观察、过滤、拒答、冷却、申诉和排除误判。钱包资金由测试库预置，测不到真实渠道的扣费。结果写入 `/tmp/share-moderation-feedback-evidence.json`，独立于市场发布验收。
+首条通过实际租赁授权验证观察、过滤、拒答、冷却、申诉和排除误判。第二条在两个独立池可用时验证同一订单的尝试次数、买家预留释放、后付金额、流式输出后失败和后续请求。钱包资金由测试库预置，测不到真实渠道的扣费。两条命令分别生成 `/tmp/share-moderation-feedback-evidence.json` 和 `/tmp/token-moderation-feedback-evidence.json`，独立于市场发布验收。
 
 ## 2026-12-23 · Codex CLI 兼容生图续接
 

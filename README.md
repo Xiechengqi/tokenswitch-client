@@ -38,16 +38,18 @@ cargo run -- --host 0.0.0.0 --port 15721
 - [配置参考](docs/guide/configuration.md)
 - [部署](docs/guide/deployment.md)
 - [Router 联调](docs/guide/router-integration.md)
+- [Token Market 挂售与时段](https://docs.tokenswitch.org/token-market/selling/) · [授权与执行检查](docs/share/access-policy.md)
 
 ## 核心能力
 
 | 能力 | 说明 |
 | --- | --- |
-| 管理面 | setup、密码/API token/Router SSO 登录；Web UI 管理 provider、account、share、usage、router、backup、diagnostics |
+| 管理面 | 初始化、Router 账号登录与 API Token；Web UI 管理 provider、account、share、usage、router、backup、diagnostics |
 | 多协议反代 | Claude Messages、Codex Responses/Chat/WebSocket、Gemini `/v1beta/*`、OpenAI-compatible models |
 | Server-native OAuth | Claude、Codex、Copilot、Kiro、Grok、Kimi、Qoder、Buddy、Trae、Devin 等账号生命周期 |
 | 固定绑定 | Share 精确绑定 Provider 与账号；不做账号池或跨账号 failover |
 | Router 集成 | installation register、client/share tunnel、descriptor sync、pending edit、usage/log sync |
+| 站内 Token Market | 通过绑定 Router 的市场邮箱授权私有 Share，按签名订单执行文本 Responses。定价、时段、准入和钱包由 Router 管理 |
 | 用量计量 | 记录 request lifecycle、surface、share/user、实际模型、重试、延迟与 token 观测 |
 | 安全持久化 | SQLite 权威库、JSON 原子写入、XChaCha20-Poly1305 凭据加密、备份恢复前快照 |
 | 可观测 | 认证 SSE、`/metrics`、`/version`、request audit 与 release readiness 脚本 |

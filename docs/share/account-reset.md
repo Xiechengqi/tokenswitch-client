@@ -121,7 +121,7 @@ Codex WS当前只接受WHAM风格明确周窗，不声称覆盖全部真实WS sc
 
 ## Router、API和两端UI
 
-Router reader v2..v14（账号周期最低v8），市场最低v5不变。Server普通未协商payload保持v7，显式accountResetV1后才发v8字段。能力缓存绑定Router URL/installation、300秒过期；能力丢失不静默降级。
+Router reader v2..v16（账号周期最低 v8），拼车市场最低 v5，站内 Token 市场新单需 v16。Server普通未协商payload保持v7，显式accountResetV1后才发v8字段。能力缓存绑定Router URL/installation、300秒过期；能力丢失不静默降级。
 
 动态投影不纳入静态fingerprint/configRevision/generation。此版复用完整descriptor持久同步和ACK：Notify主动唤醒+30秒重放；不是独立dynamic envelope，也没有精确usageWatermark ACK。按stream→source/epoch→cycleSequence→cycleRevision/usageWatermark合并，合法校正可以下降，旧周期不靠max复活。新stream全量descriptor作为恢复握手，Share级retired stream落盘，删除/新增用户也不能复活旧流。
 

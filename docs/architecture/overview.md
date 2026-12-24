@@ -16,18 +16,24 @@ Token 路由交易系统由**三个角色**构成，运行时只有**两个进�
 | --- | --- | --- | --- |
 | Client | `tokenswitch-client` | 本仓库 | 持有 Provider 账号与凭据，执行反代转发，向 Router 注册并维护隧道，管理 Share 与用量 |
 | Router | `tokenswitch-router` | `/data/projects/tokenswitch-router` | 公网入口、签名校验、IngressContext 注入、SSH 反向隧道终结、区域调度 |
-| Client / Share Market | `tokenswitch-router`（内置） | 同上 | Share Market（拼车位挂牌、租用与授权下发）、Client Market（在线 Client 出租、开通与租约），以及两者共用的准入与资金 |
+| Client / Share / Token Market | `tokenswitch-router`（内置） | 同上 | Share Market（拼车位挂牌、租用与授权下发）、Client Market（在线 Client 出租、开通与租约），站内 Token 市场（按模型调度与计费）及共用的准入与资金 |
 
-> Router 同时承担 Router 与 Client/Share Market 两个角色，二者在同一进程内实现，不是独立服务。
+> Router 同时承担路由和市场两个角色。站内 Token 市场使用现有 Share 反向隧道。Client 在市场入口剥除上游内部响应头，只把本地生成的推理错误码和受管账号的并发占用、上限送回 Router。调度提示不包含账号凭据。Client 仍在出站前核验授权和实际并发。
+
+Client 在绑定的 Router 支持 `tokenMarketV1` 和 `shareGrantCapabilitiesV1` 时可发布 v15 市场授权。支持执行检查的 Share 协商 `tokenMarketV2` 后发布 v16，本站新单要求 v16。协商 `tokenMarketSourceV1` 后通过静态 `marketSource` 证明实际来源、绑定和授权生命周期。自定义 Responses 需本站 Owner 按 Share 和模型核验，不能依靠兼容类型进入标准来源。
+
+授权表中的 `token@<Router 规范域名>` 是按量市场角色。授权绑定安装、Owner 与容量池，撤销时保留历史用量。Client 在发往上游前核对签名、模型、配置、授权与执行期限，使用共用授权额度处理文本 Responses。Router 决定接单时段、定价和分账，买家的市场 Key 留在 Router。先升级 Router 再升级 Client，切换前盘点旧混合来源。详见[控制契约](router-contract.md)与[访问策略](../share/access-policy.md)。
+
+联调可运行 `scripts/smoke/share-market-golden-path.py --token-market`，使用临时数据库和回环供应商。
 
 以下组件已下线，**不得**被描述为当前运行时组成：
 
-- 旧 Token Market 集成。Router 上 `/v1/markets*`、`/v1/market/*`、`/_market/proxy/*` 一律返回 `410 Gone`。
+- 旧独立 Token Market 集成。原注册、出售和代理接口返回 `410 Gone`。
 - 任何 Tauri 桌面端或外部 Provider 仓库。Server 的 Provider 产品范围由本仓库 requirements/Registry 决定，证据边界见 [`docs/provider/protocol-evidence.md`](../provider/protocol-evidence.md)。
 
 ### 1.1 资金边界
 
-Server 不参与资金计费：不保存余额、应付账单或结算。所有 Share 生成持久记录不含正文的用量事实，Token 模式缺价不阻断；Share v10 显式协商后可保存 Router 已确认的冻结价目，用于普通 Share 的纯 USD API 标价等值配额，不代表钱包消费或 Provider 成本，详见 [双口径额度](../share/value-quotas.md)。Share Market 与 Client Market 的付费发布、报价和购买均使用 Router 的平台余额；Router 的 `disabled` / `shadow` / `enabled` 财务模式只控制新的官方渠道充值，不切换到旧的 Provider 资金轨道。`shadow` 只允许 Owner 测试充值；开放或重新开放普通用户充值须通过当前渠道及账本验收门槛。关闭充值或退回影子测试不影响既有余额的消费、转账、已发起订单的核对或成熟收益的结算，也不会恢复旧资金写入口。
+Server 不参与资金计费：不保存余额、应付账单或结算。所有 Share 生成持久记录不含正文的用量事实，Token 模式缺价不阻断；Share v10 显式协商后可保存 Router 已确认的冻结价目，用于普通 Share 的纯 USD API 标价等值配额，不代表钱包消费或 Provider 成本，详见 [双口径额度](../share/value-quotas.md)。站内按量订单、拼车和在线 Client 租用共用 Router 的平台余额；Router 的 `disabled` / `shadow` / `enabled` 财务模式只控制新的官方渠道充值，不切换到旧的 Provider 资金轨道。`shadow` 只允许 Owner 测试充值；开放或重新开放普通用户充值须通过当前渠道及账本验收门槛。关闭充值或退回影子测试不影响既有余额的消费、转账、已发起订单的核对或成熟收益的结算，也不会恢复旧资金写入口。
 
 Provider 的净收益完成七天沉淀后由 Router 自动计入其平台余额，可用于消费或按 Router 的规则流转；外部提现、提现地址和手动「收益转入余额」均已退役。对 Server 而言，Share Market 的租用、恢复和欠费暂停体现为 Router 经 pending Share edit 下发的 `managedGrant` `upsert`（授予/恢复）与 `revoke`（回收/暂停）；Server 落库为 `manager=routerShareMarket` 的授权并据此执行访问与限额。Client Market 通过租约状态、租户路由与工作区授权控制访问，installation 反向隧道继续承载状态核对与清理。当前资金契约以 `tokenswitch-router/docs/wallet/market-platform-wallet.md` 和 `tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` 为准；`tokenswitch-router/docs/history/market-platform-wallet-implementation.md` 只保留实施过程，不能当作当前实现。
 

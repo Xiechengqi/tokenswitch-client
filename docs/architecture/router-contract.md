@@ -88,9 +88,9 @@ Server 侧校验（`src/clients/router/ingress.rs`）：
 
 Router 通过**未签名**头 `x-tokenswitch-ingress-body-limit` 声明其上限；Server 的生效值为 `min(本地 requestBodyLimits, Router 声明)`。本地值存于 `server.json` 的 `requestBodyLimits`。
 
-## 7. Share 契约 v7 兼容与 v8–v14 协商
+## 7. Share 契约 v7 兼容与 v8–v16 协商
 
-Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v14，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力；`shareRequestClientIdentityV1` 也是独立日志能力，协商后请求日志才附 `clientFamily` / `clientVersion`（见 `docs/provider/agent-client-compatibility.md`）。各版本在 v2 的统一 Share 访问边界上逐步追加：
+Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v16，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力；`shareRequestClientIdentityV1` 也是独立日志能力，协商后请求日志才附 `clientFamily` / `clientVersion`（见 `docs/provider/agent-client-compatibility.md`）。各版本在 v2 的统一 Share 访问边界上逐步追加：
 
 - v2：`freeAccess`（默认 `false`，即私有）、`userGrants`、`tokenLimit`、`parallelLimit`。
 - v4：不含凭据的 Provider 运行时探针描述 `appRuntimes.*.modelProbe` / `appProviders.*.modelProbe`。它包含 Server 权威测试模型、wire model、结构化请求、响应完成模式、payload revision 和 health fingerprint。Router 的 Curl、端到端测试、半小时定时探针不得另行维护硬编码模型或请求模板。
@@ -104,6 +104,8 @@ Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其
 - v12：`quotaUnitConversionV1`，Server-owned `quotaConversionId`、签名即时转换、独立历史准备与永久回执；转换后的 Token binding 保留，旧 reader 能力丢失时隔离相关 Share。见 [即时单位转换](../share/quota-unit-conversions.md)。
 - v13：`shareCapabilityPolicyV1`，独立扩展能力策略（`share-operations-v1` 目录）。
 - v14：`shareGrantCapabilitiesV1`，按 grant 的扩展能力授权。
+- v15 支持 `tokenMarketV1` 市场角色和授权。新版 Router 允许查看、撤销，不能给 v15 派新单。
+- v16 在 `tokenMarketV2` 下执行签名订单，另行协商 `tokenMarketSourceV1` 发布精确来源、绑定和授权生命周期。见[站内按量市场](../share/access-policy.md)。
 
 账号周期动态视图不进入静态fingerprint/configRevision/generation；当前复用完整descriptor同步/ACK，Notify及30秒周期持续重放，并非独立精确quota水位ACK。Router按stream、source/epoch、cycle顺序/修订与usage水位合并，允许合法下降修正，不用历史max复活旧周期；恢复换stream全量握手并退休旧流。详情和运维限制见[账号重置周期](../share/account-reset.md)。
 
@@ -149,9 +151,21 @@ credits 和范围请求数。缺失或畸形数据降为 unavailable，不填零
 保留官方明细既有 30 分钟成功缓存及手动强刷。两套账号账本与 Share 的 Token/USD 配额分开，
 不要求金额相等，不参与调度、限流或容量评分。详见 [Buddy 展示合同](../provider/codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)。
 
+### 站内 Token 市场接单时段
+
+协商 `tokenMarketSourceV1` 后，在 v16 基础上发布静态 `marketSource`。实际 Profile、Driver、协议和 Provider 由运行计划确定。Client 用安装私钥材料生成域隔离的 HMAC，分别约束上游绑定和授权生命周期。撤销后重新授权会更换生命周期，同一授权调整额度时保留。未协商的旧 Router 收不到新增字段。禁止把端点、原始头、可枚举密钥摘要或 OAuth 令牌放入该对象。
+
+签名上下文 `tokenMarket.admission` 包含交易来源、绑定、授权及可选官验版本和有效期，发送前重新验证。授权行通过安装签名动作 `token_market_supply` 查询 `POST /v1/token-market/installation/supply`，核对安装、单张 Share 的来源和配置版本。验证失败时引导用户到已绑定的 Router，避免把兼容类型推断成可售来源。查询不转发 Client Web 会话。
+
+`tokenMarketV2` 对应 Share v16。Router 保存每张 Share 的私有时段。Client Web 在市场授权行展示前往已绑定 Router 的链接 `/token-market/?view=selling&share=<shareId>`，打开链接不授权。首次本地直接授权默认全天，已有 Router 时段继续生效。普通 Share、授权额度和周期均不随时段开关变化。
+
+签名入口 v2 的 `tokenMarket.expiresAtMs` 是这次尝试最晚可开始执行的排他截止点，Router 取订单、时段和已知授权期限中最早者。读取请求体后和真实发送前均需复核时间与授权。取本机 UTC 和签发时刻加接收后单调耗时的较大值。到点拒绝，发现本机时钟落后下界超过一秒也拒绝。请求已开始时不因该期限中断。
+
+只有未向上游发送时才能生成内部 `x-tokenswitch-internal-market-error` 头，过期使用 `token_market_permit_expired`，时钟偏差使用 `token_market_clock_skew`。上游同名响应头先剥离。未知执行结果不能作为换池依据。升级顺序为 Router、Client。降级前确认仍有 Router 执行保存的限制，无法保证时暂停相关派单并完成在途核验。
+
 ## 8. 已下线接口
 
-Router 上的独立 Token Market 接口 `/v1/markets*`、`/v1/market/*`、`/_market/proxy/*` 一律返回 `410 Gone`（Router migration 19 归档、21 物理删除）。Server 侧对应的迁移代码保留在 `src/domain/sharing/legacy_token_market_migration.rs`，仅用于一次性历史数据清理，**不是**可用能力。
+Router 上的旧独立 Token Market 接口（如 `/v1/markets`、`/v1/market/shares`、`/_market/proxy/*`）返回 `410 Gone`（Router migration 19 归档、21 物理删除）。Server 侧对应的迁移代码保留在 `src/domain/sharing/legacy_token_market_migration.rs`，仅用于一次性历史数据清理，**不是**可用能力。
 
 ## 9. 联调与验收
 

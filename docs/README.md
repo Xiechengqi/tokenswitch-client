@@ -29,7 +29,7 @@
 | --- | --- | --- |
 | [overview.md](architecture/overview.md) | 权威 | 三角色拓扑、资金边界、两条链路、模块分层与强约束。**架构叙述的真值来源** |
 | [request-debug.md](architecture/request-debug.md) | 权威 | Owner 联动调试、协议采集与离线重放 |
-| [router-contract.md](architecture/router-contract.md) | 权威 | Server 侧 Router 协议：控制面、探针、IngressContext、Share v7 兼容与 v8–v14 独立能力协商 |
+| [router-contract.md](architecture/router-contract.md) | 权威 | Server 侧 Router 协议：控制面、探针、IngressContext、Share v7 兼容、v8–v16 能力协商与按量市场来源 |
 | [storage.md](architecture/storage.md) | 权威 | 数据目录、文件清单、凭据加密、用量存储、备份、写入锁序 |
 | [usage-accounting.md](architecture/usage-accounting.md) | 权威 | Usage token 计量口径 |
 | [startup-recovery.md](architecture/startup-recovery.md) | 权威 | 流式启动恢复、有界历史缓存、增量请求恢复与升级就绪判定 |
@@ -133,7 +133,7 @@
 
 | 文档 | 状态 | 说明 |
 | --- | --- | --- |
-| [access-policy.md](share/access-policy.md) | 权威 | Share 访问模型（Contract v2）与一次性持久化迁移 |
+| [access-policy.md](share/access-policy.md) | 权威 | Share 授权、站内 Token 市场挂售与官验、执行限制及一次性迁移 |
 | [user-usage-rebase.md](share/user-usage-rebase.md) | 权威 | Share 用户用量重基线 |
 | [account-reset.md](share/account-reset.md) | 权威 | 账号重置周期实现、全供应商门槛、53项离线映射、存储恢复和review；真实验收独立live_pending |
 | [market-trials.md](share/market-trials.md) | 权威 | v9 一次性市场试用、请求阶段归属、迟到用量、重启隔离与正式授权确认 |
@@ -209,6 +209,7 @@
 | --- | --- |
 | Router 内部架构与术语表 | `tokenswitch-router/docs/architecture/overview.md`（§0 术语表为词汇标准） |
 | Router ↔ Server 协议线格式 | `tokenswitch-router/docs/architecture/protocol.md` |
+| 站内按量市场准入、调度与结算 | `tokenswitch-router/docs/architecture/token-market.md`，卖家操作见[挂售与时段](https://docs.tokenswitch.org/token-market/selling/) |
 | Market 资金模型（平台钱包、充值与 Provider 收益自动到账） | `tokenswitch-router/docs/wallet/market-platform-wallet.md`、`tokenswitch-router/docs/wallet/market-earnings-automatic-credit.md` |
 | Router UI 测试计划 | `tokenswitch-router/docs/ui/ui-test-plan.md` |
 | Router 文档索引 | `tokenswitch-router/docs/README.md` |
@@ -264,7 +265,7 @@
 
 以下历史设计**不得**在权威文档中被描述为当前可用功能；权威文档可说明其退役边界，完整过程仅在 `docs/history/` 中作为历史记录：
 
-- 旧 Token Market 集成：Market host、`market-http` tunnel、Market proxy 与 Share 出售字段；Router 上 `/v1/markets*`、`/v1/market/*`、`/_market/proxy/*` 统一返回 `410 Gone`
+- 旧 Token Market 集成：Market host、`market-http` tunnel、Market proxy 与 Share 出售字段；Router 上的旧注册、出售和代理接口返回 `410 Gone`
 - Tauri 桌面端作为 Router 客户端
-- Server 内的价格、余额、账单或结算逻辑。资金只存在于 Router：Share Market / Client Market 的计费、平台钱包、充值与 Provider 收益自动到账见外部真值来源；Server 只执行 Router 下发的 `routerShareMarket` 授权并统计 Token
+- Server 内的价格、余额、账单或结算逻辑。资金只存在于 Router：Token Market / Share Market / Client Market 的计费、平台钱包、充值与 Provider 收益自动到账见外部真值来源；Server 执行拼车授权和按量订单的本地校验，回传用量事实
 - Share Contract v1 字段：`acl`、`forSale`/`for_sale`、`officialPricePercent`、`forSaleOfficialPricePercentByApp`、`sharedWithEmails`、`marketAccessMode`、`accessByApp`、`appSettings`

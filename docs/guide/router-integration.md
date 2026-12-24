@@ -4,7 +4,7 @@
 >
 > 协议与契约细节见 [`../architecture/router-contract.md`](../architecture/router-contract.md)；验收剧本见 [`../acceptance/router-share-acceptance.md`](../acceptance/router-share-acceptance.md)。
 >
-> 本文只涉及 Router 与 Router 内建的 Client / Share Market。独立 Token Market 服务已下线，Router 上 `/v1/markets*`、`/v1/market/*`、`/_market/proxy/*` 一律返回 `410 Gone`。
+> Router 内建 Token Market、Share Market 与 Client Market。旧独立市场的注册、出售与代理接口仍返回 `410 Gone`。
 
 ## 1. 联调步骤
 
@@ -28,6 +28,14 @@
 - Router 内建 Share Market entitlement add/revoke 能通过 pending share edit 幂等应用到 Server Share。
 - Router 每个 UTC 半小时只为 Share 选择一个带可执行 `modelProbe` 的已启用 App（Codex → Claude → Gemini；不可测试项顺延），Server 按 Provider runtime 去重探测；v2 重试返回相同 `observationId` 和稳定结果，不重复消耗模型请求。
 - Client 与 Share Market 侧边栏热力图只使用半小时 Provider 模型探针，不混入每 30 秒一次的 tunnel 连通性结果。
+
+### 站内 Token 市场
+
+1. 先升级 Router 再升级 Client，使用隔离站点和可丢弃的测试钱包。核对 v16、`tokenMarketV2` 和 `tokenMarketSourceV1`，在私有 Share 授权表添加绑定站点的市场地址。
+2. 在「Token 市场 → 挂售」核对当前授权、价格和时段。尚未开放的来源应在 Owner 的「管理 → 供给准入」出现。标准组合保存后可自动匹配，自定义 Responses 需要逐张核验。
+3. 用专用 Key 核对 `/v1/models` 与授权范围。确认在允许时段内完成受控的付费请求，超出时段或撤销后不再获取新许可。核对用量、订单与钱包凭证，勿在日志中记录凭据。
+
+回环联调命令和恢复场景见[站内 Token 市场联调](../share/access-policy.md#站内-token-市场联调)。
 
 ## 3. 相关 API
 
