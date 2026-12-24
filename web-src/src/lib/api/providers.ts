@@ -624,6 +624,31 @@ export interface ProviderBundleRebindPreview {
   shareIds: string[];
 }
 
+export type ProviderDraftProbe = "models" | "request";
+export type ProviderCheckOutcome =
+  | "success" | "unsupported" | "invalid_config" | "missing_credential" | "auth"
+  | "rate_limit" | "quota" | "timeout" | "network" | "upstream" | "protocol";
+export interface ProviderDraftCheckModel {
+  id: string;
+  upstreamModel: string;
+  displayName?: string;
+}
+export interface ProviderDraftSurfaceCheck {
+  app: CoreProviderApp;
+  outcome: ProviderCheckOutcome;
+  /** False when nothing upstream answered, e.g. a directory built into the Client. */
+  upstreamChecked: boolean;
+  statusCode?: number;
+  latencyMs: number;
+  message?: string;
+  model?: string;
+  models: ProviderDraftCheckModel[];
+}
+export interface ProviderBundleDraftCheck {
+  probe: ProviderDraftProbe;
+  results: ProviderDraftSurfaceCheck[];
+}
+
 export interface ProviderBundleDraftValidation {
   bundleId: string;
   sourceRevision: number;
@@ -825,6 +850,19 @@ export const providersApi = {
       "validate_provider_bundle_draft",
       { bundle, shareEnabled },
       { cache: "no-store" },
+    );
+  },
+
+  /** Contacts the upstream with an unsaved draft. Nothing is stored. */
+  async checkBundleDraft(
+    bundle: ProviderBundleWriteDraft,
+    options: { app?: CoreProviderApp; probe: ProviderDraftProbe; model?: string },
+    signal?: AbortSignal,
+  ): Promise<ProviderBundleDraftCheck> {
+    return await invokeCommand(
+      "check_provider_bundle_draft",
+      { bundle, ...options },
+      { cache: "no-store", signal },
     );
   },
 

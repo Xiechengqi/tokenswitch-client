@@ -398,6 +398,7 @@ fn tenant_path(route: &str, path: &str) -> bool {
             | "/api/provider-bundles"
             | "/api/provider-bundles/order"
             | "/api/provider-bundles/validate-draft"
+            | "/api/provider-bundles/check-draft"
             | "/api/provider-bundles/:id"
             | "/api/provider-bundles/:id/delete-preview"
             | "/api/provider-bundles/:id/rebind-custom"

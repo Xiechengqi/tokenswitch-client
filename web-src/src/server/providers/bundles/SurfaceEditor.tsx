@@ -11,7 +11,6 @@ import type { TFunction } from "i18next";
 import { ChevronDown, Copy, Plus, Trash2 } from "lucide-react";
 
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -20,6 +19,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { ProviderCustomBinding } from "@/lib/api/providers";
 import { copyText } from "@/lib/clipboard";
 import { customPolicyForProfile, customAuthSchemesForProtocol, profileById } from "@/server/providerRegistry";
+import { Switch } from "@/components/ui/switch";
 import { SecretInput } from "@/server/ui/SecretInput";
 import { cn } from "@/lib/utils";
 import {
@@ -62,12 +62,15 @@ export function SurfaceEditor({
   surface,
   validation,
   onChange,
+  onFollowsChange,
 }: {
   saved?: ProviderBundleView;
   error?: string;
   surface: BundleSurfaceEditorDraft;
   validation: BundleValidationIssue | null;
   onChange: (surface: BundleSurfaceEditorDraft) => void;
+  /** Switches between the Provider's shared connection and one of its own. */
+  onFollowsChange: (follows: boolean) => void;
 }) {
   const { t } = useTranslation();
   const advanced = useProviderPanel(`advanced.${surface.app}`);
@@ -90,10 +93,51 @@ export function SurfaceEditor({
 
   return (
     <div className="space-y-5 pt-3">
-      <Badge variant="outline">{profile.label}</Badge>
       {profile.formComposition === "custom" && customPolicy ? (
         <div className="space-y-4">
           <div className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor={"bundle-protocol-" + surface.app}>
+                {t("serverProviderForm.binding.upstreamProtocol")}
+              </Label>
+              <Select
+                value={surface.customBinding?.upstreamProtocol}
+                onValueChange={(upstreamProtocol) =>
+                  onChange({
+                    ...updateCustomProtocol(
+                      surface,
+                      upstreamProtocol as ProviderCustomBinding["upstreamProtocol"],
+                    ),
+                    protocolMode: undefined,
+                  })
+                }
+              >
+                <SelectTrigger id={"bundle-protocol-" + surface.app}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {customPolicy.protocols.map((protocol) => (
+                    <SelectItem key={protocol} value={protocol}>
+                      {protocolLabel(protocol)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <label className="flex min-w-0 items-start gap-3 self-end rounded-md border px-3 py-2 md:min-h-10">
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm">{t("providerSetup.ownConnection")}</span>
+                <span className="block text-xs text-muted-foreground">
+                  {t("providerSetup.ownConnectionHint")}
+                </span>
+              </span>
+              <Switch
+                id={`surface-${surface.app}-own-connection`}
+                checked={!surface.follows}
+                onCheckedChange={(own) => onFollowsChange(!own)}
+              />
+            </label>
+            {!surface.follows && <>
             <div className="space-y-2 md:col-span-2">
               <Label htmlFor={`bundle-field-endpoint-${surface.app}`}>
                 {t("serverProviderForm.endpoint.url")}
@@ -113,41 +157,7 @@ export function SurfaceEditor({
                 onChange={(event) => onChange(updateSurfaceEndpoint(surface, event.target.value))}
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor={"bundle-protocol-" + surface.app}>
-                {t("serverProviderForm.binding.upstreamProtocol")}
-              </Label>
-              <Select
-                value={surface.customBinding?.upstreamProtocol}
-                onValueChange={(upstreamProtocol) =>
-                  onChange(
-                    updateCustomProtocol(
-                      surface,
-                      upstreamProtocol as ProviderCustomBinding["upstreamProtocol"],
-                    ),
-                  )
-                }
-              >
-                <SelectTrigger id={"bundle-protocol-" + surface.app}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {customPolicy.protocols.map((protocol) => (
-                    <SelectItem key={protocol} value={protocol}>
-                      {protocolLabel(protocol)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div
-              className={cn(
-                "space-y-2",
-                surface.customBinding?.authScheme !== "custom_header" &&
-                  surface.customBinding?.authScheme !== "query" &&
-                  "md:col-span-2",
-              )}
-            >
+            <div className="space-y-2 md:col-span-2">
               <BundleCredentialField
                 key={[surface.app, saved?.revision].join(":")}
                 fieldId={bundleValidationFieldId({ field: "surfaceSecret", surface: surface.app })}
@@ -167,6 +177,7 @@ export function SurfaceEditor({
                 onChange={(secret) => onChange({ ...surface, secret })}
               />
             </div>
+            </>}
           </div>
 
           <p className="text-xs text-muted-foreground">

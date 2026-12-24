@@ -404,6 +404,10 @@ pub fn app_router(state: ServerState) -> Router {
             post(validate_provider_bundle_draft),
         )
         .route(
+            "/api/provider-bundles/check-draft",
+            post(providers::draft_check::check_provider_bundle_draft),
+        )
+        .route(
             "/api/provider-bundles/:id",
             get(get_provider_bundle)
                 .patch(update_provider_bundle)

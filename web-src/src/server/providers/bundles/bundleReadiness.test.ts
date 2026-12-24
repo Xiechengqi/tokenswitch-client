@@ -66,8 +66,13 @@ describe("bundleReadiness", () => {
     expect(bundleReadiness(filled).ready).toBe(true);
   });
 
-  it("reports per-Surface gaps for Surface-scoped endpoints", () => {
-    const draft = createProviderBundleDraft(familyById("family.custom_http")!);
+  it("reports one shared gap for Custom, and per-Surface gaps for its own connections", () => {
+    const shared = createProviderBundleDraft(familyById("family.custom_http")!);
+    expect(bundleReadiness(shared)).toMatchObject({ connection: "endpoint", surfaceGaps: 0 });
+    const draft = {
+      ...shared,
+      surfaces: shared.surfaces.map((surface) => ({ ...surface, follows: false })),
+    };
     const readiness = bundleReadiness(draft);
     expect(readiness.connection).toBeNull();
     expect(

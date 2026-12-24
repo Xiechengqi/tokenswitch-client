@@ -1,6 +1,6 @@
 import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { providersApi, type SavedModelScope, type SavedProviderModels } from "@/lib/api/providers";
+import { providersApi, type ProviderDraftCheckModel, type SavedModelScope, type SavedProviderModels } from "@/lib/api/providers";
 import { managedAccountKeys } from "@/lib/query/accounts";
 import { EditableModelInput, type ModelInputProps } from "./EditableModelInput";
 
@@ -31,7 +31,11 @@ export function SavedModelSource({ catalog }: { catalog: SavedProviderModels }) 
   </span>;
 }
 
-export function SavedUpstreamModelInput({ scopes, ...input }: ModelInputProps & { scopes: SavedModelScope[] }) {
+export function SavedUpstreamModelInput({ scopes, checked, ...input }: ModelInputProps & {
+  scopes: SavedModelScope[];
+  /** From a check of the unsaved connection, used until there is a saved one. */
+  checked?: ProviderDraftCheckModel[];
+}) {
   const { t } = useTranslation();
   const queries = useSavedModelQueries(scopes, !input.disabled);
   const error = queries.find((q) => q.error)?.error;
@@ -42,18 +46,22 @@ export function SavedUpstreamModelInput({ scopes, ...input }: ModelInputProps & 
   // A global fixed value must be the same wire ID on every enabled Surface.
   const other = catalogs.slice(1).map((c) => new Map(c.models.map((row) => [row.upstreamModel, row])));
   const models = complete ? catalogs[0].models.filter((m) => other.every((rows) => rows.has(m.upstreamModel))) : [];
+  const fromCheck = !scopes.length && !!checked?.length;
   const status = !input.disabled && <div role="status" className="text-xs text-muted-foreground">
-    {!scopes.length ? t("savedModels.saveBinding") : fetching ? t("buddyModels.loading")
+    {fromCheck ? t("providerSetup.fromCheck", { count: checked!.length }) : !scopes.length ? t("savedModels.saveBinding") : fetching ? t("buddyModels.loading")
       : error ? t("buddyModels.failed", { message: error.message })
       : complete && <>
         {catalogs.map((c, i) => <SavedModelSource key={scopes[i].app} catalog={c} />)}
         {!models.length && t(catalogs.length > 1 ? "oauthModelMenu.noCandidate" : "savedModels.empty")}
       </>}
   </div>;
-  return <EditableModelInput {...input} ready={Boolean(scopes.length)} isFetching={fetching}
-    refresh={() => Promise.all(queries.map((q) => q.refetch()))}
+  return <EditableModelInput {...input} ready={Boolean(scopes.length) || fromCheck} isFetching={fetching}
+    refresh={fromCheck ? undefined : () => Promise.all(queries.map((q) => q.refetch()))}
     labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
-    options={models.map((model) => ({
+    options={fromCheck ? checked!.map((model) => ({
+      id: model.id, value: model.upstreamModel, name: model.displayName || model.id,
+      detail: model.id !== model.upstreamModel ? t("savedModels.route", { model: model.upstreamModel }) : undefined,
+    })) : models.map((model) => ({
       id: model.id, value: model.upstreamModel, name: model.displayName || model.id,
       disabled: stale || fetching,
       detail: [model.id !== model.upstreamModel && t("savedModels.route", { model: model.upstreamModel }),

@@ -139,14 +139,7 @@ impl ProviderExecution {
                     .collect();
                 ModelMenuCatalog::observed(items, "upstream_coding_plan")
             };
-            if !state
-                .provider_runtime_plan(self.stored.app, &self.stored.provider.id)
-                .await
-                .is_some_and(|p| {
-                    p.provider_revision == self.plan.provider_revision
-                        && p.runtime_fingerprint == self.plan.runtime_fingerprint
-                })
-            {
+            if !self.is_current(state).await {
                 return Err(ProxyError {
                     status: StatusCode::CONFLICT,
                     message: "Coding plan binding changed during model discovery".into(),

@@ -1,3 +1,8 @@
+import {
+  readSharedConnection,
+  startSharedConnection,
+  type SharedConnectionDraft,
+} from "./customConnection";
 import { resolveBundleIcon } from "./bundleIcon";
 import type {
   ProviderBundleSurfaceWriteDraft,
@@ -128,6 +133,10 @@ export interface BundleSurfaceEditorDraft {
   customBinding?: ProviderCustomBinding;
   // Editing intent only. Persisted bindings stay concrete and pinned on reload.
   authMode?: "recommended" | "preserve" | "manual";
+  /** "auto" lets the editor pick the protocol until the user chooses one. */
+  protocolMode?: "auto";
+  /** Custom only: uses the address and Key filled in once for the Provider. */
+  follows?: boolean;
   secret: BundleSecretDraft;
   headers: BundleHeaderDraft[];
   runtime?: ProviderRuntimePlan;
@@ -161,6 +170,8 @@ export interface ProviderBundleEditorDraft {
     streamIdleTimeoutSeconds: string;
   };
   secrets: Record<string, BundleSecretDraft>;
+  /** Custom only. Editing aid; every Surface still holds its own values. */
+  shared?: SharedConnectionDraft;
   surfaces: BundleSurfaceEditorDraft[];
 }
 
@@ -732,7 +743,7 @@ export function createProviderBundleDraft(
       { configured: false, value: "", clear: false },
     ]),
   );
-  return {
+  const draft: ProviderBundleEditorDraft = {
     id,
     familyId: family.familyId,
     name: providerBundleIdentityEditable(family)
@@ -765,6 +776,7 @@ export function createProviderBundleDraft(
     secrets,
     surfaces,
   };
+  return family.endpointScope === "surface" ? startSharedConnection(draft) : draft;
 }
 
 export function editProviderBundleDraft(
@@ -801,7 +813,7 @@ export function editProviderBundleDraft(
       ];
     }),
   );
-  return {
+  const draft: ProviderBundleEditorDraft = {
     id: bundle.id,
     familyId: bundle.familyId,
     name: identity.name,
@@ -854,6 +866,7 @@ export function editProviderBundleDraft(
     secrets,
     surfaces,
   };
+  return family.endpointScope === "surface" ? readSharedConnection(draft) : draft;
 }
 
 export function duplicateProviderBundleDraft(
@@ -869,6 +882,10 @@ export function duplicateProviderBundleDraft(
     name: providerBundleIdentityEditable(family) ? `${source.name} copy` : source.name,
     expectedRevision: undefined,
     clientRequestId: crypto.randomUUID(),
+    shared: source.shared && {
+      ...source.shared,
+      secret: { configured: false, value: "", clear: false },
+    },
     secrets: Object.fromEntries(
       Object.entries(source.secrets).map(([slot, secret]) => [
         slot,
@@ -1409,6 +1426,8 @@ export function* bundleValidationIssues(
       "This Provider does not support independent App model policies",
     );
   }
+  // Interfaces that follow the shared connection report one problem, not one each.
+  const reported = new Set<string>();
   for (const surface of draft.surfaces) {
     const profile = profileById(surface.profileId);
     if (!profile) {
@@ -1450,12 +1469,13 @@ export function* bundleValidationIssues(
           profile.endpointPolicy === "custom" && surface.enabled,
         )
       ) {
-        yield issue(
-          "endpointInvalid",
-          "endpoint",
-          `${surface.app} endpoint is invalid`,
-          family.endpointScope === "bundle" ? undefined : surface.app,
-        );
+        const own = family.endpointScope === "surface" && !surface.follows;
+        if (own) {
+          yield issue("endpointInvalid", "endpoint", `${surface.app} endpoint is invalid`, surface.app);
+        } else if (!reported.has("endpoint")) {
+          reported.add("endpoint");
+          yield issue("sharedEndpointInvalid", "endpoint", "Enter a valid API address");
+        }
       }
     }
     if (profile.formComposition === "custom") {
@@ -1506,12 +1526,20 @@ export function* bundleValidationIssues(
         !surface.secret.configured &&
         !surface.secret.value.trim()
       ) {
-        yield issue(
-          "surfaceCredentialRequired",
-          "surfaceSecret",
-          `${surface.app} authentication credential is required`,
-          surface.app,
-        );
+        if (!surface.follows) {
+          yield issue(
+            "surfaceCredentialRequired",
+            "surfaceSecret",
+            `${surface.app} authentication credential is required`,
+            surface.app,
+          );
+        } else if (!reported.has("secret")) {
+          reported.add("secret");
+          // A stored Key is write-only, so it cannot be copied to a new interface.
+          yield draft.shared?.secret.configured
+            ? issue("sharedCredentialReenter", "surfaceSecret", "Enter the Key again for the new interface")
+            : issue("sharedCredentialRequired", "surfaceSecret", "Enter the API Key");
+        }
       }
       const names = new Set<string>();
       for (const header of surface.headers.filter((item) => !item.removed)) {

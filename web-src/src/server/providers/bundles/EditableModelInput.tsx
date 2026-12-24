@@ -31,7 +31,8 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
   options: ModelOption[];
   ready: boolean;
   isFetching: boolean;
-  refresh: () => Promise<unknown>;
+  /** Absent when the options come from somewhere this input cannot reload. */
+  refresh?: () => Promise<unknown>;
   labels: { choose: string; search: string; refresh: string; noMatch: string };
   children?: ReactNode;
   details?: ReactNode;
@@ -77,7 +78,7 @@ export function EditableModelInput({ options, ready, isFetching, refresh, labels
           </div>
         </PopoverContent>
       </Popover>
-      <Button type="button" variant="ghost" size="sm" disabled={disabled || !ready || isFetching} aria-label={labels.refresh} onClick={() => void refresh()}>
+      <Button type="button" variant="ghost" size="sm" disabled={disabled || !ready || isFetching || !refresh} aria-label={labels.refresh} onClick={() => void refresh?.()}>
         <RefreshCw className="h-4 w-4" />
       </Button>
       {details && (open ? <span className="h-8 w-8 shrink-0" /> : <DetailPopover label={t("providerBundle.modelDetails")}>

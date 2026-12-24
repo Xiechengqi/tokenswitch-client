@@ -1,6 +1,7 @@
 import { useMemo } from "react";
+import type { TFunction } from "i18next";
 import type { ManagedAuthAccount } from "@/lib/api/auth";
-import type { ProviderBundleView, SavedModelScope } from "@/lib/api/providers";
+import type { ProviderBundleView, ProviderDraftSurfaceCheck, SavedModelScope } from "@/lib/api/providers";
 import { normalizeManagedAuthProvider } from "@/lib/authBinding";
 import { stableStringify } from "@/lib/stableStringify";
 import { profileById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
@@ -16,6 +17,7 @@ export function useBundleModelCatalogs(
   bundle: ProviderBundleView | undefined,
   managedAccounts: ManagedAuthAccount[] | undefined,
   active: boolean,
+  checked: ProviderDraftSurfaceCheck[] = [],
 ) {
   const credentialProfile = profileById(family.credentialProfileId);
   const managedProviderType =
@@ -98,7 +100,42 @@ export function useBundleModelCatalogs(
     return [...buddyModels, ...(devinCatalog.data?.models ?? []),
       ...(zenCatalog.data?.models ?? []),
       ...apps.flatMap((app) => oauthModelMenu.data?.status === "ready" ? oauthModelMenu.data.apps[app]?.request ?? [] : []),
+      ...checked.filter((result) => apps.includes(result.app)).flatMap((result) => result.models),
       ...(oauthModelMenu.data?.suggestions ?? [])].map((row) => row.id);
+  }
+  /** Models the unsaved connection listed for every one of these Apps. */
+  function checkedModels(apps: CoreProviderApp[]) {
+    const lists = apps.map((app) => checked.find((result) => result.app === app)?.models ?? []);
+    const [first = [], ...rest] = lists;
+    return first.filter((model) =>
+      rest.every((list) => list.some((other) => other.upstreamModel === model.upstreamModel)));
+  }
+  /** Account Providers are checked by reading the account's own model list. */
+  function accountCheck(t: TFunction) {
+    if (!managedProviderType) return;
+    const buddy = buddyCatalog.supported && buddyCatalog;
+    const direct = buddy || (devinCatalog.supported && devinCatalog);
+    if (direct) {
+      const count = direct.data?.models.length ?? 0;
+      return {
+        fetching: direct.isFetching,
+        refresh: direct.refresh,
+        ok: !direct.error && !!direct.data && !direct.data.stale && count > 0,
+        message: direct.error ? direct.error.message
+          : direct.data && t(direct.data.stale ? "oauthModelMenu.stale" : "providerSetup.accountReady", { count }),
+      };
+    }
+    if (!usesSharedOAuthMenu) return;
+    const { data, error, isFetching, refresh } = oauthModelMenu;
+    const count = new Set(draft.surfaces.filter((surface) => surface.enabled)
+      .flatMap(({ app }) => data?.apps[app]?.fixed ?? []).map((row) => row.upstreamModel)).size;
+    const ok = data?.status === "ready" && count > 0;
+    return {
+      fetching: isFetching, refresh, ok,
+      message: error ? t("oauthModelMenu.unavailable")
+        : data && (ok ? t("providerSetup.accountReady", { count })
+          : t(data.status === "ready" ? "oauthModelMenu.noCandidate" : "oauthModelMenu." + data.status)),
+    };
   }
   function requestSavedScopes(apps: CoreProviderApp[]) {
     return usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported ? []
@@ -109,5 +146,6 @@ export function useBundleModelCatalogs(
     const scopes = requestSavedScopes(apps);
     return scopes.length === apps.length ? scopes : [];
   }
-  return { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes, fixedSavedScopes };
+  return { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes, fixedSavedScopes,
+    checkedModels, accountCheck };
 }

@@ -1257,7 +1257,7 @@
     "upstream": "Upstream catalog",
     "unknown": "Model ID only. Capabilities unverified",
     "reference": "Reference model. Account access unverified",
-    "saveBinding": "Save the account or credential binding to read its models.",
+    "saveBinding": "Run Check under Connection to list models, or type one.",
     "source": "Catalog source: {{source}}",
     "route": "Upstream model: {{model}}",
     "empty": "The saved binding returned an empty catalog."
@@ -1491,7 +1491,10 @@
       "testAppDisabled": "Test App must be enabled",
       "testModelTooLong": "Test model is too long",
       "timeoutInvalid": "Request timeout is invalid",
-      "upstreamModelRequired": "Upstream model is required"
+      "upstreamModelRequired": "Upstream model is required",
+      "sharedEndpointInvalid": "Enter a valid API address starting with http:// or https://",
+      "sharedCredentialRequired": "Enter the API Key",
+      "sharedCredentialReenter": "The saved Key cannot be copied to the new API. Enter it once more."
     },
     "cardClients": "Agent clients",
     "cardClientsSummary": "Verified clients · recent client observations",
@@ -3146,5 +3149,64 @@
     "accessDenied": "Access denied by the provider. Check account permissions or subscription.",
     "rateLimited": "Provider rate limit reached. Try again later.",
     "unavailable": "Provider temporarily unavailable. Try again later."
+  },
+  "providerSetup": {
+    "sections": "Provider settings",
+    "needsAttention": "Needs attention",
+    "pickHint": "Pick a type to go straight to its connection",
+    "changeType": "Change type",
+    "more": "More settings",
+    "moreHint": "Models, access, health checks. You can change these later.",
+    "basics": "Website and notes",
+    "addressHint": "With or without /v1. Each API's path is added for you.",
+    "carrier": "The Key is sent as {{carrier}}",
+    "interfaces": "APIs to offer",
+    "interfacesHint": "Turn on the APIs your clients will use. Expand one to change its protocol or give it its own address and Key.",
+    "ownConnection": "Own address and Key",
+    "ownConnectionHint": "When off, uses the connection above",
+    "unify": "Use one method",
+    "check": "Check",
+    "checkAccount": "Check account",
+    "checkAgain": "Check again",
+    "checking": "Checking…",
+    "checkingUpstream": "Reading the upstream model list…",
+    "sending": "Sending a test message…",
+    "passed": "{{passed}} of {{total}} APIs passed",
+    "reachable": "Upstream answered with {{count}} models · {{ms}} ms",
+    "replied": "{{model}} replied · {{ms}} ms",
+    "builtinDirectory": "The built-in list has {{count}} models. The upstream was not contacted; send a test message to verify the Key.",
+    "noDirectory": "The upstream has no model list. That does not mean the connection is wrong; send a test message to find out.",
+    "sendTest": "Send a test message",
+    "sendTestHint": "Uses a little quota",
+    "showModels": "Show {{count}} models",
+    "hideModels": "Hide models",
+    "modelList": "Upstream models",
+    "fromCheck": "{{count}} models from the last check",
+    "accountReady": "The account works and lists {{count}} models",
+    "section": {
+      "connection": "Connection",
+      "models": "APIs and models",
+      "access": "Access",
+      "health": "Health checks",
+      "advanced": "Advanced"
+    },
+    "conflict": {
+      "carrier": "These APIs send the Key in different ways, so they cannot share one access address. Saving will be refused.",
+      "service": "These APIs point to different upstreams, so they cannot share one access address. Saving will be refused. Use one address, or create separate providers."
+    },
+    "outcome": {
+      "invalid_config": "Incomplete settings",
+      "missing_credential": "Missing credential",
+      "auth": "The upstream rejected this Key",
+      "rate_limit": "The upstream is rate limiting. Try again later.",
+      "quota": "Out of quota",
+      "timeout": "The upstream timed out",
+      "network": "Cannot reach this address",
+      "upstream": "The upstream returned an error",
+      "protocol": "The answer was not recognised. Check the address and protocol."
+    },
+    "unlisted": "Fixed model not in the upstream's list: {{models}}",
+    "changeModel": "Change model",
+    "customHint": "Use any compatible service with an address and a Key"
   }
 }

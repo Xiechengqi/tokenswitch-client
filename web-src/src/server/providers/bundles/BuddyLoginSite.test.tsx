@@ -7,6 +7,7 @@ import type { BuddyProviderType, ProviderBundleView } from "@/lib/api/providers"
 import { familyById } from "@/server/providerRegistry";
 import { HttpResponseError } from "@/lib/runtime";
 import i18n from "@/i18n";
+import { visitSection } from "./editorTestUtils";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { duplicateProviderBundleDraft, toProviderBundleWriteDraft } from "./bundleDraft";
 import { CodeBuddyOAuthSection } from "@/components/providers/forms/CodeBuddyOAuthSection";
@@ -116,8 +117,9 @@ async function mount(bundle: ProviderBundleView) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   };
   await render();
-  const connection = container.querySelector<HTMLButtonElement>("#bundle-card-connection")!;
-  if (connection.getAttribute("aria-expanded") === "false") await act(async () => connection.click());
+  // Sections keep running once visited, so account operations can be inspected from here on.
+  await visitSection(container, "advanced");
+  await visitSection(container, "connection");
   if (mocks.accounts.length) {
     await vi.waitFor(() => expect(container.textContent).toContain(i18n.t("accountAuth.addAnotherAccount")));
   }
@@ -219,8 +221,7 @@ describe("Buddy provider check-in entry", () => {
         .toBe(i18n.t("workBuddyCheckin.hint"));
       expect(content.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe("09:00");
       expect(toggle.getAttribute("aria-checked")).toBe("true");
-      const connection = view.container.querySelector<HTMLButtonElement>("#bundle-card-connection")!;
-      await act(async () => connection.click());
+      await visitSection(view.container, "connection");
       expect(view.container.querySelectorAll("[data-account-checkin]")).toHaveLength(1);
       expect(toggle.isConnected).toBe(true);
       await act(async () => toggle.click());
@@ -542,8 +543,7 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", 
     mocks.poll.mockRejectedValue(new HttpResponseError("Different account", 409, { code: "provider_reauthorization_mismatch" }));
     const view = await mount(fixture(product, "intl"));
     try {
-      const models = view.container.querySelector<HTMLButtonElement>("#bundle-card-surfaces")!;
-      if (models.getAttribute("aria-expanded") === "false") await act(async () => models.click());
+      await visitSection(view.container, "models");
       expect(mocks.models).not.toHaveBeenCalled();
       if (product === "workbuddy_oauth") {
         const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;

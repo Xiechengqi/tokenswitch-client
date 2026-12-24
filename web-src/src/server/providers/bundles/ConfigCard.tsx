@@ -1,7 +1,18 @@
+import { createContext, useContext } from "react";
 import { ChevronRight } from "lucide-react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
+
+/**
+ * Inside a section that is already one screen of its own, a card has nothing to
+ * fold away: it becomes a plain titled panel.
+ */
+const FlatCards = createContext(false);
+export const FlatCardsProvider = FlatCards.Provider;
+
+/** False while the section a field belongs to is mounted but not on screen. */
+export const SectionVisible = createContext(true);
 
 /**
  * One collapsible block of the Provider configuration page. The page used to be six
@@ -31,6 +42,24 @@ export function ConfigCard({
   onOpenChange: (open: boolean) => void;
   children: React.ReactNode;
 }) {
+  const flat = useContext(FlatCards);
+  if (flat) {
+    return (
+      <section aria-labelledby={id} className="min-w-0 rounded-lg border bg-card">
+        <div className="flex min-h-12 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+          {icon}
+          <h2 id={id} tabIndex={-1} className="min-w-0 flex-1 text-sm font-semibold focus-visible:outline-none">
+            {title}
+          </h2>
+          {status ? <div className="shrink-0">{status}</div> : null}
+        </div>
+        <div className="min-w-0 p-4 sm:p-5">
+          {/* A card inside this panel folds as usual. */}
+          <FlatCards.Provider value={false}>{children}</FlatCards.Provider>
+        </div>
+      </section>
+    );
+  }
   return (
     <Collapsible open={open} onOpenChange={onOpenChange} className="min-w-0 rounded-lg border bg-card">
       <div className="flex items-center gap-2 pr-3">

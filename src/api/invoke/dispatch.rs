@@ -1074,6 +1074,15 @@ async fn web_invoke_dispatch(
                 .map_err(map_provider_command_error)?;
             Ok(json!(validation))
         }
+        "check_provider_bundle_draft" => {
+            require_provider_write_contract(state, headers)?;
+            let request = serde_json::from_value(args).map_err(ApiError::bad_request)?;
+            let result = Box::pin(crate::api::providers::draft_check::check_draft(
+                state, request,
+            ))
+            .await?;
+            Ok(json!(result))
+        }
         "get_provider_bundle_share_preflight" => {
             let id = web_arg_string_any(&args, &["id", "bundleId"])?;
             let preflight = state

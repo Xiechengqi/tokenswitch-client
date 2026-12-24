@@ -47816,6 +47816,7 @@ mod tests {
                 quota_source_fence: None,
                 codex_quota_target: None,
                 grok_wire: None,
+                unsaved_draft: false,
             },
         )
     }

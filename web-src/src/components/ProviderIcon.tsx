@@ -54,16 +54,11 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
 
   // 获取有效颜色：优先使用传入的有效 color，否则从元数据获取 defaultColor
   const effectiveColor = useMemo(() => {
-    if (color && typeof color === "string" && color.trim() !== "") {
-      return color;
-    }
-    if (icon) {
-      const metadata = getIconMetadata(icon);
-      if (metadata?.defaultColor && metadata.defaultColor !== "currentColor") {
-        return metadata.defaultColor;
-      }
-    }
-    return undefined;
+    const own = color?.trim() || (icon && getIconMetadata(icon)?.defaultColor);
+    // Black marks follow the text color, or they vanish on the dark theme.
+    return own && !/^(currentColor|#000|#000000|#111827)$/i.test(own)
+      ? own
+      : undefined;
   }, [color, icon]);
 
   // 内联 SVG 渲染（支持 CSS currentColor 着色）
@@ -90,6 +85,8 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
         title={name}
         className={cn(
           "inline-flex items-center justify-center flex-shrink-0 object-contain",
+          // The only black raster mark.
+          icon === "qoder" && "dark:invert",
           className,
         )}
         style={{ width: sizeStyle.width, height: sizeStyle.height }}

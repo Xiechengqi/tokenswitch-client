@@ -1,3 +1,4 @@
+pub(in crate::api) mod draft_check;
 pub(in crate::api) mod gemini_catalog;
 pub(in crate::api) mod http_catalog;
 pub(in crate::api) mod model_menu;
@@ -4562,14 +4563,7 @@ pub(in crate::api) async fn fetch_provider_catalog(
     if bedrock {
         fetched.source = Some("bedrock_region".into());
     }
-    if !state
-        .provider_runtime_plan(stored.app, &stored.provider.id)
-        .await
-        .is_some_and(|current| {
-            current.provider_revision == execution.plan.provider_revision
-                && current.runtime_fingerprint == execution.plan.runtime_fingerprint
-        })
-    {
+    if !execution.is_current(state).await {
         return Err(ApiError::conflict(
             "Provider binding changed during model discovery",
         ));

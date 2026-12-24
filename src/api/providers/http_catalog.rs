@@ -1,6 +1,7 @@
 use super::{
     gemini_catalog, read_provider_control_response_body, ApiError, CatalogAudience,
-    FetchedProviderModel, ProviderModelsFetchResult, PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
+    FetchedProviderModel, ProviderModelsFetchResult, ProviderOperationOutcome,
+    PROVIDER_MODELS_RESPONSE_BODY_LIMIT_BYTES,
 };
 use reqwest::{header::HeaderMap, Client, StatusCode};
 use serde_json::Value;
@@ -208,6 +209,44 @@ pub(in crate::api) async fn fetch(
     })
 }
 
+const UPSTREAM_STATUS: &str = "upstream returned HTTP ";
+
+pub(super) struct CatalogFailure {
+    pub(super) outcome: ProviderOperationOutcome,
+    /// The status the upstream actually returned, if it answered at all.
+    pub(super) status: Option<u16>,
+}
+
+/// Explains a failed directory read for `CatalogAudience::Provider`.
+pub(super) fn classify(error: &ApiError) -> CatalogFailure {
+    use ProviderOperationOutcome as Outcome;
+    let status = error
+        .message
+        .split_once(UPSTREAM_STATUS)
+        .or_else(|| error.message.split_once("directory returned HTTP "))
+        .and_then(|(_, rest)| rest.get(..3))
+        .and_then(|code| code.parse::<u16>().ok());
+    let outcome = match status {
+        Some(401 | 403) => Outcome::Auth,
+        Some(402) => Outcome::Quota,
+        Some(404 | 405 | 501) => Outcome::Unsupported,
+        Some(408 | 504) => Outcome::Timeout,
+        Some(429) => Outcome::RateLimit,
+        Some(400..=499) => Outcome::Protocol,
+        Some(_) => Outcome::Upstream,
+        None if error.status == StatusCode::NOT_IMPLEMENTED => Outcome::Unsupported,
+        None if error.status.is_client_error() => Outcome::InvalidConfig,
+        None if error.message.contains("deadline exceeded") => Outcome::Timeout,
+        None if error.message.contains("error sending request")
+            || error.message.contains("directory unavailable") =>
+        {
+            Outcome::Network
+        }
+        None => Outcome::Protocol,
+    };
+    CatalogFailure { outcome, status }
+}
+
 pub(super) struct CatalogReadError {
     pub(super) status: Option<StatusCode>,
     pub(super) incomplete: bool,
@@ -255,7 +294,7 @@ pub(super) async fn read_pages(
                 incomplete: page > 1,
                 retry_after_ms: crate::proxy::retry_after_ms_from_headers(response.headers())
                     .and_then(|delay| i64::try_from(delay).ok()),
-                ..incomplete(&format!("upstream returned HTTP {status}"))
+                ..incomplete(&format!("{UPSTREAM_STATUS}{status}"))
             });
         }
         let body = read_provider_control_response_body(&mut response, remaining)

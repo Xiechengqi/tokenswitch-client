@@ -1,25 +1,29 @@
 import { fieldErrorClass } from "./bundleFields";
 import { useTranslation } from "react-i18next";
-import { ArrowRight, KeyRound } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 
-import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { ManagedAccountSection } from "@/components/providers/forms/ManagedAccountSection";
-import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import type { ProviderRequestDefaults } from "@/lib/api/providers";
-import { managedAuthAccountLabel } from "@/lib/authBinding";
-import { profileById, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
+import type { ProviderBundleView, ProviderDraftProbe } from "@/lib/api/providers";
+import { profileById, type ProviderFamilySpec } from "@/server/providerRegistry";
 import { profileAllowsEndpointEditing } from "@/server/providers/editor/providerDraft";
 import { useProviderValidation } from "./useProviderValidation";
 import { useProviderDraft } from "./useProviderDraft";
 import { BundleCredentialField } from "./BundleCredentialField";
 import { cn } from "@/lib/utils";
-import { familyCredentialSlots } from "./bundleDraft";
+import {
+  familyCredentialSlots,
+  providerBundleIdentityEditable,
+  type BundleSurfaceEditorDraft,
+} from "./bundleDraft";
 import { bundleValidationFieldId, matchesBundleValidationIssue } from "./bundleValidation";
 import { ConfigCard } from "./ConfigCard";
-import { StatusDot, useGapLabel } from "./BundleReadinessBar";
+import { CheckButton, CheckResults } from "./ConnectionCheck";
+import { CustomConnectionSection } from "./CustomConnectionSection";
+import { StatusDot, useGapLabel, type ReadinessTone } from "./StatusDot";
+import { unlistedModels, type DraftCheckControl } from "./useDraftCheck";
 import { type BundleGap } from "./bundleReadiness";
 
 function fieldLabel(logical: string): string {
@@ -58,9 +62,13 @@ export function ProviderConnectionSection({
   persisted,
   accounts,
   validationState,
-  requestDefaults,
-  preferredApp,
-  openSurface,
+  savedBundle,
+  check,
+  onCheck,
+  onOpenModels,
+  accountCheck,
+  onCheckAccount,
+  surfaceTone,
   gap,
 }: {
   state: ReturnType<typeof useProviderDraft>;
@@ -68,9 +76,13 @@ export function ProviderConnectionSection({
   persisted: boolean;
   accounts: ReturnType<typeof useBundleModelCatalogs>["accounts"];
   validationState: ReturnType<typeof useProviderValidation>;
-  requestDefaults: ProviderRequestDefaults | null;
-  preferredApp?: CoreProviderApp;
-  openSurface: (app: CoreProviderApp) => void;
+  savedBundle?: ProviderBundleView;
+  check: DraftCheckControl;
+  onCheck: (probe: ProviderDraftProbe) => void;
+  onOpenModels: () => void;
+  accountCheck?: ReturnType<ReturnType<typeof useBundleModelCatalogs>["accountCheck"]>;
+  onCheckAccount: () => void;
+  surfaceTone: (surface: BundleSurfaceEditorDraft) => ReadinessTone;
   gap: BundleGap | null;
 }) {
   const { t } = useTranslation();
@@ -78,34 +90,32 @@ export function ProviderConnectionSection({
   const { validation, validationMessage } = validationState;
   const credentialProfile = profileById(family.credentialProfileId);
   const credentialSourceApp = credentialProfile?.app;
-  const selectedAccount = accounts.find((a) => a.id === draft.accountId);
-  const panel = useProviderPanel("connection");
   const commonEndpointEditable =
     family.endpointScope === "bundle" &&
     family.surfaces.some((surface) => {
       const profile = profileById(surface.profileId);
       return profile ? profileAllowsEndpointEditing(profile) : false;
     });
-  const connectionSummary =
-    [
-      credentialProfile?.credentialPolicy.mode === "managed_account"
-        ? selectedAccount
-          ? managedAuthAccountLabel(selectedAccount)
-          : null
-        : null,
-      commonEndpointEditable ? draft.endpoint.trim() || null : null,
-      family.endpointScope === "surface" ? t("providerEdit.perAppAuth") : null,
-      familyCredentialSlots(family).length > 0 && !gap ? t("providerEdit.keysReady") : null,
-      t(
-        draft.transport.timeoutSeconds ||
-          draft.transport.streamFirstByteTimeoutSeconds ||
-          draft.transport.streamIdleTimeoutSeconds
-          ? "providerEdit.customTimeout"
-          : "providerEdit.defaultTimeout",
-      ),
-    ]
-      .filter(Boolean)
-      .join(" · ") || null;
+  const managed = credentialProfile?.credentialPolicy.mode === "managed_account";
+  const custom = family.endpointScope === "surface";
+  const singleKey =
+    familyCredentialSlots(family).length === 1 && credentialProfile?.formComposition !== "aws";
+  const checkButton = (
+    <CheckButton
+      running={check.state?.running === true}
+      disabled={!draft.surfaces.some((surface) => surface.enabled)}
+      onClick={() => onCheck("models")}
+    />
+  );
+  const checkResults = (
+    <CheckResults
+      check={check}
+      perInterface={custom}
+      onRequest={() => onCheck("request")}
+      unlisted={check.state && !check.state.running ? unlistedModels(draft, check.state.results) : []}
+      onOpenModels={onOpenModels}
+    />
+  );
 
   return (
     <ConfigCard
@@ -114,13 +124,26 @@ export function ProviderConnectionSection({
         defaultValue: "上游连接",
       })}
       icon={<KeyRound className="h-4 w-4 text-muted-foreground" />}
-      summary={connectionSummary}
-      wrapSummary
       status={<CardGapStatus gap={gap} />}
-      open={panel.open}
-      onOpenChange={panel.setOpen}
+      open
+      onOpenChange={() => {}}
     >
       <div className="space-y-5">
+        {providerBundleIdentityEditable(family) && (
+          <div className="space-y-1.5">
+            <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
+            <Input
+              id="bundle-field-name"
+              value={draft.name}
+              aria-invalid={matchesBundleValidationIssue(validation, "name")}
+              className={fieldErrorClass(matchesBundleValidationIssue(validation, "name"))}
+              onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
+            />
+            {matchesBundleValidationIssue(validation, "name") && validation && (
+              <p className="text-xs text-destructive">{validationMessage(validation)}</p>
+            )}
+          </div>
+        )}
         {credentialProfile?.credentialPolicy.mode === "managed_account" ? (
           <div
             tabIndex={-1}
@@ -155,8 +178,27 @@ export function ProviderConnectionSection({
           </div>
         ) : null}
 
+        {commonEndpointEditable ? (
+          <div className="space-y-2">
+            <Label htmlFor="bundle-field-endpoint">{t("serverProviderForm.endpoint.url")}</Label>
+            <Input
+              id={bundleValidationFieldId({ field: "endpoint" })}
+              aria-invalid={matchesBundleValidationIssue(validation, "endpoint")}
+              aria-describedby={validation?.field === "endpoint" ? "bundle-issue" : undefined}
+              type="url"
+              placeholder="https://api.example.com/v1"
+              className={fieldErrorClass(matchesBundleValidationIssue(validation, "endpoint"))}
+              value={draft.endpoint}
+              onChange={(event) => setDraft({ ...draft, endpoint: event.target.value })}
+            />
+            {matchesBundleValidationIssue(validation, "endpoint") && validation && (
+              <p className="text-xs text-destructive">{validationMessage(validation)}</p>
+            )}
+          </div>
+        ) : null}
+
         {familyCredentialSlots(family).length ? (
-          <div className="grid gap-4 md:grid-cols-2">
+          <div className={cn("grid gap-4", !singleKey && "md:grid-cols-2")}>
             {familyCredentialSlots(family).map(({ logical, pointer }) => {
               const actualPointer =
                 Object.keys(draft.secrets).find(
@@ -176,6 +218,7 @@ export function ProviderConnectionSection({
                   label={fieldLabel(logical)}
                   optional={logical === "session_token"}
                   secret={secret}
+                  action={singleKey ? checkButton : undefined}
                   error={validation?.slot === actualPointer ? validationMessage(validation) : undefined}
                   onChange={(value) =>
                     setDraft((current) => ({
@@ -202,134 +245,47 @@ export function ProviderConnectionSection({
                     })
                   }
                 />
+                {matchesBundleValidationIssue(validation, "awsRegion") && validation && (
+                  <p className="text-xs text-destructive">{validationMessage(validation)}</p>
+                )}
               </div>
             ) : null}
           </div>
         ) : null}
 
-        {commonEndpointEditable ? (
-          <div className="space-y-2">
-            <Label htmlFor="bundle-field-endpoint">{t("serverProviderForm.endpoint.url")}</Label>
-            <Input
-              id={bundleValidationFieldId({ field: "endpoint" })}
-              aria-invalid={matchesBundleValidationIssue(validation, "endpoint")}
-              aria-describedby={validation?.field === "endpoint" ? "bundle-issue" : undefined}
-              type="url"
-              placeholder="https://api.example.com/v1"
-              className={fieldErrorClass(matchesBundleValidationIssue(validation, "endpoint"))}
-              value={draft.endpoint}
-              onChange={(event) => setDraft({ ...draft, endpoint: event.target.value })}
+        {custom && (
+          <CustomConnectionSection
+            state={state}
+            savedBundle={savedBundle}
+            validationState={validationState}
+            check={check}
+            checkButton={checkButton}
+            checkResults={checkResults}
+            surfaceTone={surfaceTone}
+          />
+        )}
+        {!custom && !managed && !singleKey && checkButton}
+        {!custom && !managed && checkResults}
+        {managed && draft.accountId && accountCheck && (
+          <div className="flex flex-wrap items-center gap-3">
+            <CheckButton
+              running={accountCheck.fetching}
+              label={t(accountCheck.message ? "providerSetup.checkAgain" : "providerSetup.checkAccount")}
+              onClick={onCheckAccount}
             />
+            {!accountCheck.fetching && accountCheck.message && (
+              <p
+                role="status"
+                className={cn(
+                  "min-w-0 flex-1 basis-56 text-xs [overflow-wrap:anywhere]",
+                  accountCheck.ok ? "text-emerald-700 dark:text-emerald-400" : "text-muted-foreground",
+                )}
+              >
+                {accountCheck.message}
+              </p>
+            )}
           </div>
-        ) : null}
-
-        {/* The address lives on each Surface for this family. Say so and point at
-                    it, rather than leaving a connection card that looks half-empty. */}
-        {family.endpointScope === "surface" ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2.5">
-            <span className="text-xs text-muted-foreground">
-              {t("providerBundle.endpointPerSurfaceHint", {
-                defaultValue: "该供应商的 API 地址与凭据在每个应用接口里单独配置。",
-              })}
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 px-2 text-xs"
-              onClick={() => {
-                if (preferredApp) openSurface(preferredApp);
-              }}
-            >
-              {t("providerBundle.goToSurfaces", {
-                defaultValue: "前往应用接口",
-              })}
-              <ArrowRight className="ml-1 h-3.5 w-3.5" />
-            </Button>
-          </div>
-        ) : null}
-
-        <div className="space-y-2 border-t pt-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <Label>
-              {t("providerBundle.connectionTimeouts", {
-                defaultValue: "连接与超时",
-              })}
-            </Label>
-            <span className="text-xs text-muted-foreground">
-              {t("providerBundle.timeoutHint", {
-                defaultValue: "留空即使用全局默认值",
-              })}
-            </span>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-3">
-            {[
-              {
-                key: "timeoutSeconds" as const,
-                defaultKey: "requestTimeoutSeconds" as const,
-                label: t("providerBundle.requestTimeoutShort", {
-                  defaultValue: "请求超时",
-                }),
-                max: 3_600,
-              },
-              {
-                key: "streamFirstByteTimeoutSeconds" as const,
-                defaultKey: "streamFirstByteTimeoutSeconds" as const,
-                label: t("providerBundle.firstByteTimeoutShort", {
-                  defaultValue: "首字节超时",
-                }),
-                max: 600,
-              },
-              {
-                key: "streamIdleTimeoutSeconds" as const,
-                defaultKey: "streamIdleTimeoutSeconds" as const,
-                label: t("providerBundle.streamIdleTimeoutShort", {
-                  defaultValue: "流空闲超时",
-                }),
-                max: 3_600,
-              },
-            ].map(({ key, defaultKey, label, max }) => (
-              <div key={key} className="space-y-1.5">
-                <Label
-                  htmlFor={`provider-bundle-${key}`}
-                  className="text-xs font-normal text-muted-foreground"
-                >
-                  {label}
-                </Label>
-                {/* The unit belongs in the field, not in the label: three labels
-                            each ending in "（秒）" made the row read as boilerplate. */}
-                <div className="relative">
-                  <Input
-                    id={`provider-bundle-${key}`}
-                    aria-invalid={matchesBundleValidationIssue(validation, key)}
-                    aria-describedby={validation?.field === key ? "bundle-issue" : undefined}
-                    type="number"
-                    min={1}
-                    max={max}
-                    step={1}
-                    value={draft.transport[key]}
-                    placeholder={requestDefaults ? String(requestDefaults[defaultKey]) : undefined}
-                    className="pr-9 focus:placeholder:text-transparent [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                    onChange={(event) =>
-                      setDraft((current) => ({
-                        ...current,
-                        transport: {
-                          ...current.transport,
-                          [key]: event.target.value,
-                        },
-                      }))
-                    }
-                  />
-                  <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
-                    {t("providerBundle.secondsUnit", {
-                      defaultValue: "秒",
-                    })}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        )}
       </div>
     </ConfigCard>
   );

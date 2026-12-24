@@ -8,12 +8,21 @@ import { BuddyReauthorization, CodeBuddyAccountOps, WorkBuddyAccountOps } from "
 import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
-import { SurfaceEditor, SurfaceRuntimeDetails } from "./SurfaceEditor";
+import { SurfaceRuntimeDetails } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { ArrowLeft, Bot, Layers, LoaderCircle, Save, Share2, NotebookPen } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  Bot,
+  ChevronRight,
+  Layers,
+  LoaderCircle,
+  Save,
+  NotebookPen,
+} from "lucide-react";
 import { toast } from "sonner";
 import { BundleModelPolicyFields, sharedModelPolicySurfaces } from "./BundleModelPolicyFields";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
@@ -31,11 +40,13 @@ import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedR
 import { CodexReferralPanel } from "@/components/providers/forms/CodexReferralPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import type {
   ProviderBundleView,
+  ProviderDraftProbe,
   ProviderHealthCheckConfig,
   ProviderRequestDefaults,
 } from "@/lib/api/providers";
@@ -47,7 +58,6 @@ import { useClientTunnelQuery, useManagedAccountsQuery, useSharesQuery } from "@
 import {
   driverForProfile,
   familyById,
-  customPolicyForProfile,
   profileById,
   type CoreProviderApp,
   type ProviderFamilySpec,
@@ -59,6 +69,7 @@ import { cn } from "@/lib/utils";
 import { createBundleShareDraft } from "./bundleShare";
 import {
   automaticBundleProbeApp,
+  bundleValidationIssues,
   effectiveSurfacePolicy,
   bundleProbeModel,
   BUNDLE_TEST_APP_ORDER,
@@ -77,20 +88,29 @@ import { bundleValidationFieldId } from "./bundleValidation";
 import { familyLabel, preferredManagedAccount, recommendedFamily } from "./familyCatalog";
 import { FamilyPicker } from "./FamilyPicker";
 import {
-  canVisitCreateStep,
-  CREATE_STEPS,
-  nextCreateStep,
-  previousCreateStep,
-  unlockCreateStep,
-  type CreateStep,
-} from "./createStepNavigation";
-import { draftClientCoverage, isRetiredBundle, isRetiredCursorBundle, savedBuddyAccount } from "./bundleCard";
+  draftClientCoverage,
+  isRetiredBundle,
+  isRetiredCursorBundle,
+  providerBundlePrimaryResource,
+  providerBundleTestResource,
+  savedBuddyAccount,
+} from "./bundleCard";
+import { useProviderHealth } from "@/lib/query/providerHealth";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
 import { BundleClientSummary } from "./BundleClientSummary";
 import { BundleClientsPanel } from "./BundleClientsPanel";
 import { APP_LABELS } from "./bundleApps";
-import { ConfigCard } from "./ConfigCard";
-import { BundleReadinessBar, StatusDot, readinessTone } from "./BundleReadinessBar";
+import { ConfigCard, FlatCardsProvider, SectionVisible } from "./ConfigCard";
+import { interfaceConflict } from "./customConnection";
+import {
+  EDITOR_SECTIONS,
+  EditorSectionNav,
+  type EditorSection,
+  type EditorSectionState,
+} from "./EditorSectionNav";
+import { ProviderTimeoutsCard } from "./ProviderTimeoutsCard";
+import { StatusDot, readinessTone, type ReadinessTone } from "./StatusDot";
+import { connectionIssue, useDraftCheck } from "./useDraftCheck";
 import { bundleReadiness } from "./bundleReadiness";
 
 interface ProviderBundleEditorProps {
@@ -126,50 +146,49 @@ function focusWhenRendered(
   });
 }
 
-type ConfigCardId =
-  | "identity"
-  | "share"
-  | "connection"
-  | "surfaces"
-  | "diagnostics"
-  | "features"
-  | "accountOps"
-  | "clients";
+type ConfigCardId = "identity" | "share" | "surfaces" | "diagnostics" | "transport" | "features" | "clients";
 
-/**
- * Where a save-blocking issue actually lives now that the form is a card stack.
- * Without this, "保存失败" scrolls to a field inside a collapsed card and nothing moves.
- */
-function cardForValidationField(
-  field: BundleValidationField,
-  endpointScope: ProviderFamilySpec["endpointScope"],
-): ConfigCardId | null {
+/** Where a save-blocking issue lives, so that its field can be brought into view. */
+function sectionForField(field: BundleValidationField, custom: boolean): EditorSection {
   switch (field) {
-    case "account":
-    case "credential":
-    case "awsRegion":
-    case "timeoutSeconds":
-    case "streamFirstByteTimeoutSeconds":
-    case "streamIdleTimeoutSeconds":
-      return "connection";
-    case "endpoint":
-      return endpointScope === "bundle" ? "connection" : "surfaces";
     case "modelScope":
     case "modelPolicy":
     case "upstreamModel":
-      return "surfaces";
+      return "models";
+    case "surfaces":
+      return custom ? "connection" : "models";
     case "testApp":
     case "testModel":
     case "surfaceTestModel":
-      return "diagnostics";
-    case "surfaces":
-    case "customBinding":
-    case "authField":
-    case "surfaceSecret":
-    case "headers":
-      return "surfaces";
+      return "health";
+    case "timeoutSeconds":
+    case "streamFirstByteTimeoutSeconds":
+    case "streamIdleTimeoutSeconds":
+      return "advanced";
     default:
-      return null;
+      return "connection";
+  }
+}
+
+/** The card holding that field while creating, where optional sections are folded. */
+const CREATE_CARDS: Partial<Record<EditorSection, ConfigCardId>> = {
+  models: "surfaces",
+  health: "diagnostics",
+  advanced: "transport",
+};
+
+const INITIAL_SECTIONS = {
+  repair: "connection",
+  model: "models",
+  share: "access",
+  clients: "access",
+} as const;
+
+function endpointHost(endpoint: string): string {
+  try {
+    return new URL(endpoint.trim()).host;
+  } catch {
+    return "";
   }
 }
 
@@ -312,14 +331,36 @@ function ActiveProviderBundleEditor({
   const preferredApp = activeApp ?? draft.surfaces.find((s) => s.enabled)?.app ?? draft.surfaces[0]?.app;
   const sharedSurfaces = sharedModelPolicySurfaces(draft);
   const hasSharedPanel = draft.surfaces.length > 1 && sharedSurfaces.length > 0;
-  const isCardOpen = (card: ConfigCardId) => disclosures.values[card] === true;
   const [mergingPolicies, setMergingPolicies] = useState(false);
-  const [createStep, setCreateStep] = useState<CreateStep>(persisted ? "supply" : "family");
-  const showSupplyStep = persisted || createStep === "supply";
+  // Choosing a type is the first of two screens; a known type skips it.
+  const [picked, setPicked] = useState(duplicate || !!initialFamilyId);
+  const [createStep, setCreateStep] = useState<"family" | "connect">(picked ? "connect" : "family");
+  const [section, setSection] = useState<EditorSection>(
+    initialSection ? INITIAL_SECTIONS[initialSection] : "connection",
+  );
+  // A section starts on its first visit and then keeps its state, such as a
+  // sign-in waiting for approval.
+  const [visited, setVisited] = useState<ReadonlySet<EditorSection>>(() => new Set([section]));
+  const showSection = (next: EditorSection) => {
+    setSection(next);
+    setVisited((current) => (current.has(next) ? current : new Set([...current, next])));
+  };
+  const modelRequired = useMemo(
+    () =>
+      [...bundleValidationIssues(createDraftForSelectedFamily(family))].some(
+        ({ field }) => field === "upstreamModel",
+      ),
+    [family],
+  );
+  const isCardVisible = (card: ConfigCardId, home: EditorSection) =>
+    persisted
+      ? visited.has(home) && (home !== "advanced" || disclosures.values[card] === true)
+      : createStep === "connect" &&
+        ((card === "surfaces" && modelRequired) ||
+          (disclosures.values.more === true && disclosures.values[card] === true));
   useEffect(() => {
     setMergingPolicies(false);
-  }, [createStep]);
-  const [highestCreateStep, setHighestCreateStep] = useState<CreateStep>(persisted ? "share" : "family");
+  }, [createStep, section]);
   const validationState = useProviderValidation(draft);
   const { issues, validation, setValidation, validationMessage } = validationState;
   const shareUnavailable = persisted && (!sharesQuery.data || Boolean(sharesQuery.isError));
@@ -349,7 +390,12 @@ function ActiveProviderBundleEditor({
   const [requestDefaults, setRequestDefaults] = useState<ProviderRequestDefaults | null>(null);
   const [healthCheckConfig, setHealthCheckConfig] = useState<ProviderHealthCheckConfig | null>(null);
   const editorRef = useRef<HTMLFieldSetElement>(null);
-  const shareSectionRef = useRef<HTMLDivElement>(null);
+  const healthResource =
+    savedBundle && (providerBundleTestResource(savedBundle) ?? providerBundlePrimaryResource(savedBundle));
+  const { data: health } = useProviderHealth(
+    healthResource?.provider.id ?? savedBundle?.id ?? "",
+    healthResource?.app ?? savedBundle?.testApp ?? "",
+  );
   const clientTunnelQuery = useClientTunnelQuery();
   const closeGuard = useUnsavedChangesGuard({
     active: true,
@@ -363,25 +409,40 @@ function ActiveProviderBundleEditor({
     (app) => automaticBundleProbeApp(draft.surfaces.filter((surface) => surface.app === app)) === app,
   );
   const testFieldsOpen =
-    isCardOpen("diagnostics") && enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
+    isCardVisible("diagnostics", "health") &&
+    enabledTestApps.some((app) => !bundleProbeModel(draft, app).fixedModel);
   const codexDriverOptions = draft.surfaces.some((surface) => {
     const profile = profileById(surface.profileId);
     return profile ? driverForProfile(profile)?.driverId === "oauth.openai_codex" : false;
   });
-  const driverFieldOpen = codexDriverOptions && isCardOpen("features") && draft.surfaces.some(
-    (surface) => surface.app === "codex" && surface.enabled &&
-      (surface.driverOptions.codexImagesApiEnabled ?? surface.driverOptions.codexImageGenerationEnabled ?? true) &&
-      surface.driverOptions.codexImageTransport !== "images" && effectiveSurfacePolicy(draft, surface).modelPolicy !== "single",
-  );
+  const driverFieldOpen =
+    codexDriverOptions &&
+    isCardVisible("features", "advanced") &&
+    draft.surfaces.some(
+      (surface) =>
+        surface.app === "codex" &&
+        surface.enabled &&
+        (surface.driverOptions.codexImagesApiEnabled ??
+          surface.driverOptions.codexImageGenerationEnabled ??
+          true) &&
+        surface.driverOptions.codexImageTransport !== "images" &&
+        effectiveSurfacePolicy(draft, surface).modelPolicy !== "single",
+    );
+  const check = useDraftCheck(draft, healthCheckConfig?.testModels);
+  const [accountChecked, setAccountChecked] = useState(false);
+  useEffect(() => setAccountChecked(false), [draft.id, draft.accountId, draft.accountGeneration]);
   const modelCatalogs = useBundleModelCatalogs(
     family,
     draft,
     savedBundle,
     accountsQuery.isError ? undefined : accountsQuery.data,
-    showSupplyStep && (isCardOpen("surfaces") || testFieldsOpen || driverFieldOpen),
+    isCardVisible("surfaces", "models") || testFieldsOpen || driverFieldOpen || accountChecked,
+    check.state?.results,
   );
   const { accounts } = modelCatalogs;
-  const driverMenu = driverFieldOpen ? modelCatalogs.oauthCatalog(["codex"], "fixed")?.control.data : undefined;
+  const driverMenu = driverFieldOpen
+    ? modelCatalogs.oauthCatalog(["codex"], "fixed")?.control.data
+    : undefined;
   const claudeTarget = resolvePersistedClaudeControlTarget(savedBundle, draft);
   const codexControlTarget = codexDriverOptions
     ? resolvePersistedCodexControlTarget(savedBundle, draft, !savedBundle)
@@ -452,75 +513,62 @@ function ActiveProviderBundleEditor({
   useEffect(() => {
     if (initialSection === "repair") {
       focusWhenRendered(editorRef.current, "bundle-card-repair", "start");
-      return;
-    }
-    if (initialSection === "clients") {
+    } else if (initialSection === "clients") {
       disclosures.reveal({ clients: true });
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
-      return;
+    } else if (initialSection === "share") {
+      focusWhenRendered(editorRef.current, "bundle-card-share", "start");
+    } else if (initialSection === "model") {
+      if (hasSharedPanel) disclosures.reveal({ sharedPolicy: true });
+      else if (preferredApp) disclosures.reveal({ activeApp: preferredApp });
+      focusWhenRendered(
+        editorRef.current,
+        hasSharedPanel ? "bundle-shared-policy" : `bundle-app-${preferredApp}`,
+        "start",
+        "bundle-card-surfaces",
+      );
     }
-    if (initialSection === "model") {
-      if (hasSharedPanel) {
-        disclosures.reveal({ surfaces: true, sharedPolicy: true });
-        focusWhenRendered(editorRef.current, "bundle-shared-policy", "start");
-      } else if (preferredApp) {
-        openSurface(preferredApp);
-      }
-      return;
-    }
-    if (initialSection !== "share") return;
-    disclosures.reveal({ share: true });
-    const frame = requestAnimationFrame(() => {
-      shareSectionRef.current?.scrollIntoView?.({
-        behavior: "smooth",
-        block: "start",
-      });
-    });
-    return () => cancelAnimationFrame(frame);
   }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
 
   const [copied, setCopied] = useState(Boolean(duplicate));
+  // A blank form is not a mistake: problems are named once the user tries it.
+  const [attempted, setAttempted] = useState(false);
+  useEffect(() => {
+    if (validation) setAttempted(true);
+  }, [validation]);
+  const reportIssues = persisted || attempted;
+  const [pendingFamily, setPendingFamily] = useState<string>();
+  const navigateToStep = (step: "family" | "connect") => {
+    setCreateStep(step);
+    focusWhenRendered(editorRef.current, "bundle-title", "center");
+  };
   const applyFamily = (familyId: string) => {
-    if (persisted) return;
     const next = familyById(familyId);
-    if (!next) return;
-    const nextDraft = createDraftForSelectedFamily(next);
+    if (persisted || !next) return;
     setCopied(false);
+    setAttempted(false);
+    setPicked(true);
     setShareAccessError(null);
-    resetProvider(nextDraft);
+    resetProvider(createDraftForSelectedFamily(next));
     setMergingPolicies(false);
     resetShare(createBundleShareDraft(undefined, true));
     setSaveError(null);
     setValidation(null);
-    setCreateStep("family");
-    setHighestCreateStep("family");
+    navigateToStep("connect");
   };
-
-  const [pendingFamily, setPendingFamily] = useState<string>();
-  const [selectionVisible, setSelectionVisible] = useState(true);
-  const changeFamily = (familyId: string) => {
-    if (persisted || familyId === draft.familyId) return;
-    if (dirty || copied) setPendingFamily(familyId);
+  // The type last chosen keeps its draft; only another type replaces it.
+  const pickFamily = (familyId: string) => {
+    if (picked && familyId === draft.familyId) navigateToStep("connect");
+    else if (picked && (dirty || copied)) setPendingFamily(familyId);
     else applyFamily(familyId);
   };
 
   const setCardOpen = (card: ConfigCardId, open: boolean) => disclosures.remember({ [card]: open });
-  const openSurface = (app: CoreProviderApp) => {
-    disclosures.reveal({ surfaces: true, activeApp: app });
-    focusWhenRendered(editorRef.current, `bundle-app-${app}`, "start", "bundle-card-surfaces");
-  };
-
-  const focusSurface = (app: CoreProviderApp) => {
-    const issue = readiness.surfaces.find((surface) => surface.app === app)?.issue;
-    if (issue) {
-      setValidation(issue);
-      focusIssue(issue);
-    } else openSurface(app);
-  };
 
   function openShare(field?: string) {
-    if (!persisted) setCreateStep("share");
-    disclosures.reveal({ share: true });
+    showSection("access");
+    setCreateStep("connect");
+    disclosures.reveal({ share: true, more: true });
     focusWhenRendered(
       editorRef.current,
       field ?? "bundle-card-share",
@@ -530,72 +578,86 @@ function ActiveProviderBundleEditor({
   }
 
   function focusIssue(issue: Pick<BundleValidationIssue, "field" | "surface" | "slot">) {
-    if (!persisted) {
-      setCreateStep(issue.field === "family" ? "family" : "supply");
-    }
+    const custom = family.endpointScope === "surface";
+    const target = sectionForField(issue.field, custom);
+    showSection(target);
+    setCreateStep(issue.field === "family" ? "family" : "connect");
     // A collapsed card keeps its content unmounted, so opening it has to happen before
     // there is anything to scroll to.
-    const card = cardForValidationField(issue.field, family.endpointScope);
-    const path: ProviderDisclosureValues = card ? { [card]: true } : {};
-    if (card === "surfaces") {
+    const card = CREATE_CARDS[target];
+    const path: ProviderDisclosureValues = {};
+    if (card) {
+      path[card] = true;
+      path.more = true;
+    }
+    if (target === "models") {
       if (issue.surface) path.activeApp = issue.surface;
       else if (issue.field === "modelPolicy" || issue.field === "upstreamModel") {
         if (hasSharedPanel) path.sharedPolicy = true;
         else path.activeApp = draft.surfaces[0]?.app;
       }
-      if (issue.surface && ["customBinding", "authField", "headers"].includes(issue.field))
-        path[`advanced.${issue.surface}`] = true;
     }
-
+    const ownInterface = custom && target === "connection" ? issue.surface : undefined;
+    if (ownInterface) {
+      path.interfaceApp = ownInterface;
+      if (["customBinding", "authField", "headers"].includes(issue.field))
+        path[`advanced.${ownInterface}`] = true;
+    }
     if (issue.field === "surfaceTestModel") path.probeOverrides = true;
     disclosures.reveal(path);
-    const field = issue.field === "endpoint" && card === "connection" ? { field: issue.field } : issue;
-    const id = issue.field === "surfaces" ? "bundle-card-surfaces" : bundleValidationFieldId(field);
-    focusWhenRendered(editorRef.current, id, "center", card ? `bundle-card-${card}` : undefined);
+    const field = issue.field === "endpoint" && !custom ? { field: issue.field } : issue;
+    focusWhenRendered(
+      editorRef.current,
+      issue.field === "surfaces" && !custom ? "bundle-card-surfaces" : bundleValidationFieldId(field),
+      "center",
+      ownInterface ? `bundle-interface-${ownInterface}` : `bundle-card-${card ?? "connection"}`,
+    );
   }
 
-  function navigateToStep(step: CreateStep) {
-    setCreateStep(step);
-    requestAnimationFrame(() => {
-      editorRef.current?.scrollIntoView?.({ block: "start" });
-      editorRef.current?.querySelector<HTMLElement>("#bundle-tab-" + step)?.focus({ preventScroll: true });
+  const runCheck = (probe: ProviderDraftProbe) => {
+    const blocked = connectionIssue(issues);
+    setValidation(blocked ?? null);
+    if (blocked) focusIssue(blocked);
+    else void check.run(probe);
+  };
+  const openModels = () => {
+    showSection("models");
+    disclosures.reveal({
+      more: true,
+      surfaces: true,
+      ...(hasSharedPanel ? { sharedPolicy: true } : { activeApp: preferredApp }),
     });
-  }
-  const selectCreateStep = (step: CreateStep) => {
-    if (!visitable(step) || mergingPolicies) return;
-    navigateToStep(step);
+    focusWhenRendered(editorRef.current, "bundle-card-surfaces", "start");
   };
-
-  const advanceCreateStep = () => {
-    const next = nextCreateStep(createStep);
-    if (!next) return;
-    setHighestCreateStep((current) => unlockCreateStep(current, next === "supply" ? "share" : next));
-    navigateToStep(next);
-  };
-
-  const retreatCreateStep = () => {
-    const previous = previousCreateStep(createStep);
-    if (previous) navigateToStep(previous);
+  const accountCheck = modelCatalogs.accountCheck(t);
+  const checkAccount = () => {
+    if (accountChecked || accountCheck?.message) void accountCheck?.refresh();
+    setAccountChecked(true);
   };
 
   const [connecting, setConnecting] = useState(false);
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
-  const showShareStep = persisted || createStep === "share";
 
   const readiness = bundleReadiness(draft, issues);
   const surfaceTone = (app: CoreProviderApp) => {
     const item = readiness.surfaces.find((entry) => entry.app === app);
-    return item ? readinessTone(item) : "off";
+    return item && (reportIssues || !item.gap) ? readinessTone(item) : "off";
   };
-  const surfaceGapCount = readiness.surfaces.filter((surface) => surface.ownGap).length;
-  const selectedAccount = accounts.find((account) => account.id === draft.accountId &&
-    (!["workbuddy_oauth", "codebuddy_oauth"].includes(account.provider) ||
-      account.authIdentityGeneration === draft.accountGeneration));
+  const selectedAccount = accounts.find(
+    (account) =>
+      account.id === draft.accountId &&
+      (!["workbuddy_oauth", "codebuddy_oauth"].includes(account.provider) ||
+        account.authIdentityGeneration === draft.accountGeneration),
+  );
   // Both reauthorization and check-in must target the persisted account, never a draft rebind.
-  const boundBuddy = savedBundle?.id === draft.id && savedBundle.familyId === draft.familyId &&
-    !accountsQuery.isError && selectedAccount
-    ? savedBuddyAccount(savedBundle, [selectedAccount]) : undefined;
+  const boundBuddy =
+    savedBundle?.id === draft.id &&
+    savedBundle.familyId === draft.familyId &&
+    !accountsQuery.isError &&
+    selectedAccount
+      ? savedBuddyAccount(savedBundle, [selectedAccount])
+      : undefined;
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
   const syncStatus = sync ? t("providerEdit." + sync.status) : "";
@@ -612,9 +674,6 @@ function ActiveProviderBundleEditor({
         .join(" · ")
     : draft.accountId;
   const editIssue = validation ?? issues[0];
-  const visitable = (step: CreateStep) =>
-    canVisitCreateStep(step, highestCreateStep) &&
-    !(createStep === "family" && !selectionVisible && step !== "family");
   const changes = [
     providerDirty && t("providerBundle.stepSupply"),
     (shareDirty || shareSavePending) && t("providerBundle.stepShare"),
@@ -624,11 +683,368 @@ function ActiveProviderBundleEditor({
   const impacts = persisted && providerDirty ? providerChangeWarnings(baseline, draft, t) : [];
   if (shareDraft.enabled && shareDraft.freeAccess && !existingShare?.freeAccess)
     impacts.push(t("providerEdit.impactPublic"));
+  const custom = family.endpointScope === "surface";
+  const connectionCard = (
+    <FlatCardsProvider value>
+      <ProviderConnectionSection
+        state={state}
+        family={family}
+        accounts={accounts}
+        validationState={validationState}
+        persisted={persisted}
+        savedBundle={savedBundle}
+        check={check}
+        onCheck={runCheck}
+        onOpenModels={openModels}
+        accountCheck={accountCheck}
+        onCheckAccount={checkAccount}
+        surfaceTone={(surface) => surfaceTone(surface.app)}
+        gap={reportIssues ? readiness.connection : null}
+      />
+      {boundBuddy && (
+        <BuddyReauthorization bound={boundBuddy} catalogError={modelCatalogs.buddyCatalog.error} />
+      )}
+    </FlatCardsProvider>
+  );
+  const modelsCard = (
+    <ConfigCard
+      id="bundle-card-surfaces"
+      title={t(custom ? "providerSetup.section.models" : "providerBundle.surfaces")}
+      icon={<Layers className="h-4 w-4 text-muted-foreground" />}
+      summary={surfacesSummary}
+      wrapSummary
+      open={disclosures.values.surfaces === true}
+      onOpenChange={(open) => {
+        setCardOpen("surfaces", open);
+        if (!open) setMergingPolicies(false);
+      }}
+    >
+      <BundleModelPolicyFields
+        family={family}
+        draft={draft}
+        setDraft={setDraft}
+        validation={validation}
+        catalogs={modelCatalogs}
+        expandedApp={activeApp}
+        onExpandApp={(app) => disclosures.remember({ activeApp: app })}
+        onRevealApp={(app) => disclosures.reveal({ activeApp: app })}
+        merging={mergingPolicies}
+        onMergeChange={setMergingPolicies}
+        renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
+        openOnIssue={false}
+        onProviderToggle={custom ? undefined : (surface, enabled) => updateSurface({ ...surface, enabled })}
+        renderDetails={(surface) => surface.runtime && <SurfaceRuntimeDetails surface={surface} />}
+      />
+    </ConfigCard>
+  );
+  const accessCards = (
+    <div className="min-w-0 space-y-3">
+      {(sync?.status === "pending" || sync?.status === "rejected") && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 text-sm text-warning [overflow-wrap:anywhere]"
+        >
+          {syncStatus} {shareAccessError ?? sync.message}
+          <Button type="button" size="sm" variant="outline" onClick={() => void sharesQuery.refetch()}>
+            {t("providerEdit.refresh")}
+          </Button>
+        </div>
+      )}
+      <fieldset disabled={saving || shareUnavailable} className="min-w-0">
+        {connecting && existingShare && (
+          <ShareConnectionDialog
+            share={existingShare}
+            bundle={savedBundle}
+            close={() => setConnecting(false)}
+          />
+        )}
+        <ProviderShareSection
+          onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
+          syncStatus={
+            shareUnavailable
+              ? t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")
+              : syncStatus
+          }
+          loading={shareUnavailable && !sharesQuery.data}
+          draft={shareDraft}
+          grokMedia={grokDriverOptions}
+          onChange={setShareDraft}
+          ownerEmail={ownerEmail}
+          shareUrl={shareUrl}
+          disabled={saving || shareUnavailable}
+          accessError={shareAccessError}
+          onAccessErrorDismiss={dismissAccessError}
+        />
+      </fieldset>
+    </div>
+  );
+  const clientsCard = (
+    <ConfigCard
+      id="bundle-card-clients"
+      title={t("providerBundle.cardClients")}
+      icon={<Bot className="h-4 w-4 text-muted-foreground" />}
+      summary={<BundleClientSummary coverage={clientCoverage} />}
+      wrapSummary
+      open={disclosures.values.clients === true}
+      onOpenChange={(open) => setCardOpen("clients", open)}
+    >
+      <p className="mb-3 text-xs text-muted-foreground">{t("providerEdit.clientHint")}</p>
+      {disclosures.values.clients === true && (
+        <BundleClientsPanel coverage={clientCoverage} bundleId={savedBundle?.id} />
+      )}
+    </ConfigCard>
+  );
+  const healthCards = (
+    <>
+      {draft.surfaces.map((surface) => {
+        const { app } = surface;
+        const blocked = excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]);
+        if (!blocked) return null;
+        const policy = effectiveSurfacePolicy(draft, surface);
+        const filter = normalizeRequestFilter(policy?.requestFilter);
+        const allowed = filter?.mode === "allowlist" ? filter.models[0] : undefined;
+        return (
+          <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
+            {t("providerBundle.probeExcluded", { app: APP_LABELS[app], model: blocked })}
+            {allowed ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  setDraft((current) => ({
+                    ...current,
+                    surfaceTestModels: { ...current.surfaceTestModels, [app]: allowed },
+                  }))
+                }
+              >
+                {t("providerBundle.probeUse", { model: allowed })}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => focusIssue({ field: "surfaceTestModel", surface: app })}
+              >
+                {t("providerBundle.testModel")}
+              </Button>
+            )}
+          </div>
+        );
+      })}
+      <ProviderDiagnosticsSection
+        state={state}
+        healthCheckConfig={healthCheckConfig}
+        savedBundle={savedBundle}
+        modelCatalogs={modelCatalogs}
+        enabledTestApps={enabledTestApps}
+      />
+    </>
+  );
+  const basicsCard = (
+    <ConfigCard
+      icon={<NotebookPen className="h-4 w-4 text-muted-foreground" />}
+      id="bundle-card-identity"
+      title={t(identityEditable ? "providerSetup.basics" : "serverProviderForm.basic.notes")}
+      summary={[identityEditable && draft.websiteUrl, draft.notes].filter(Boolean).join(" · ")}
+      open={disclosures.values.identity === true}
+      onOpenChange={(open) => setCardOpen("identity", open)}
+    >
+      <div className="space-y-4">
+        {identityEditable && (
+          <div className="space-y-1.5">
+            <Label htmlFor="bundle-field-website">{t("serverProviderForm.basic.website")}</Label>
+            <Input
+              id="bundle-field-website"
+              type="url"
+              value={draft.websiteUrl}
+              onChange={(event) => setDraft({ ...draft, websiteUrl: event.target.value })}
+            />
+          </div>
+        )}
+        <div className="space-y-1.5">
+          <Label className={identityEditable ? undefined : "sr-only"} htmlFor="bundle-field-notes">
+            {t("serverProviderForm.basic.notes")}
+          </Label>
+          <Textarea
+            id="bundle-field-notes"
+            rows={2}
+            value={draft.notes}
+            onChange={(event) => setDraft({ ...draft, notes: event.target.value })}
+          />
+        </div>
+      </div>
+    </ConfigCard>
+  );
+  const timeoutsCard = (
+    <ProviderTimeoutsCard state={state} validationState={validationState} requestDefaults={requestDefaults} />
+  );
+  const featureCards = (
+    <>
+      <ProviderFeaturesSection
+        globalProbe={healthCheckConfig?.testModels.codex}
+        state={state}
+        providerId={savedBundle?.surfaces.codex?.provider.id}
+        revision={savedBundle?.surfaces.codex?.revision}
+        driverModels={
+          driverMenu?.status === "ready"
+            ? driverMenu.apps.codex?.fixed?.map((row) => row.upstreamModel)
+            : undefined
+        }
+        codexDriverOptions={codexDriverOptions}
+        grokDriverOptions={grokDriverOptions}
+      />
+      {draft.familyId === "family.openai_api_key" ? (
+        <OpenAiApiAccount
+          resource={
+            persisted && savedBundle?.id === draft.id && savedBundle?.familyId === draft.familyId
+              ? savedBundle.surfaces.codex
+              : undefined
+          }
+          changed={Object.values(draft.secrets).some((secret) => !!secret.value.trim() || secret.clear)}
+        />
+      ) : draft.familyId === "family.workbuddy_oauth" ? (
+        <WorkBuddyAccountOps
+          bound={boundBuddy}
+          loading={accountsQuery.isPending}
+          bindingUnavailable={!!draft.accountId && !selectedAccount}
+          reload={accountsQuery.isError ? () => void accountsQuery.refetch() : undefined}
+        />
+      ) : boundBuddy?.provider === "codebuddy_oauth" &&
+        boundBuddy.buddy?.site === "intl" &&
+        boundBuddy.buddy.checkinGuide === true ? (
+        <CodeBuddyAccountOps
+          key={JSON.stringify([boundBuddy.id, boundBuddy.authIdentityGeneration])}
+          bound={boundBuddy}
+          catalogError={modelCatalogs.buddyCatalog.error}
+        />
+      ) : draft.familyId === "family.claude_oauth" ? (
+        <ProviderAccountOpsCard
+          summary={t("claudeReset.title")}
+          accountLabel={
+            claudeTarget && selectedAccount ? managedAuthAccountLabel(selectedAccount) : undefined
+          }
+        >
+          {claudeTarget &&
+          !accountsQuery.isError &&
+          selectedAccount?.provider === "claude_oauth" &&
+          selectedAccount.authIdentityGeneration === claudeTarget.authIdentityGeneration ? (
+            selectedAccount.requiresReauthorization || selectedAccount.limitResetsSupported === false ? (
+              <p className="text-sm text-muted-foreground">{t("claudeReset.unsupported")}</p>
+            ) : (
+              <ClaudeLimitResetPanel
+                key={JSON.stringify(claudeTarget)}
+                target={claudeTarget}
+                accountLabel={managedAuthAccountLabel(selectedAccount)}
+              />
+            )
+          ) : (
+            <p className="text-sm text-muted-foreground">{t("claudeReset.saveFirst")}</p>
+          )}
+        </ProviderAccountOpsCard>
+      ) : codexControlTarget ? (
+        <ProviderAccountOpsCard
+          summary={t("providerBundle.cardAccountOpsSummary")}
+          accountLabel={
+            codexControlAccount ? managedAuthAccountLabel(codexControlAccount) : codexControlTarget.accountId
+          }
+        >
+          <CodexBankedResetPanel
+            accountId={codexControlTarget.accountId}
+            providerId={codexControlTarget.providerId}
+            expectedRevision={codexControlTarget.expectedRevision}
+            workspaceId={codexControlWorkspaceId}
+          />
+          <CodexReferralPanel
+            key={JSON.stringify(codexControlTarget)}
+            providerId={codexControlTarget.providerId}
+            expectedRevision={codexControlTarget.expectedRevision}
+          />
+        </ProviderAccountOpsCard>
+      ) : null}
+    </>
+  );
+  const sectionContent: Record<EditorSection, ReactNode> = {
+    connection: connectionCard,
+    models: <FlatCardsProvider value>{modelsCard}</FlatCardsProvider>,
+    access: (
+      <>
+        <FlatCardsProvider value>{accessCards}</FlatCardsProvider>
+        {clientsCard}
+      </>
+    ),
+    health: <FlatCardsProvider value>{healthCards}</FlatCardsProvider>,
+    advanced: (
+      <>
+        {featureCards}
+        <FlatCardsProvider value>
+          {basicsCard}
+          {timeoutsCard}
+        </FlatCardsProvider>
+      </>
+    ),
+  };
+  const issueTone = (target: EditorSection): ReadinessTone | undefined =>
+    issues.some((issue) => sectionForField(issue.field, custom) === target) ? "gap" : undefined;
+  const probeBlocked = draft.surfaces.some(({ app }) =>
+    excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]),
+  );
+  const sections: Record<EditorSection, EditorSectionState> = {
+    connection: {
+      tone: issueTone("connection") ?? (interfaceConflict(draft) ? "warn" : "ready"),
+      summary: accountLabel || endpointHost((draft.shared ?? draft).endpoint) || undefined,
+    },
+    models: { tone: issueTone("models") ?? "ready", summary: surfacesSummary },
+    access: {
+      tone:
+        shareConflict || shareAccessError || sync?.status === "rejected"
+          ? "gap"
+          : sync?.status === "pending" || shareSavePending
+            ? "warn"
+            : existingShare?.status === "active"
+              ? "ready"
+              : "off",
+      summary: shareUnavailable
+        ? undefined
+        : !shareDraft.baseline
+          ? t("providerEdit.noShare")
+          : !shareDraft.enabled
+            ? t("providerEdit.paused")
+            : t(shareDraft.freeAccess ? "providerEdit.public" : "providerEdit.private"),
+    },
+    health: {
+      tone:
+        issueTone("health") ??
+        (probeBlocked || health?.status === "degraded" || health?.confirmation_pending
+          ? "warn"
+          : health?.status === "healthy"
+            ? "ready"
+            : health?.status === "unhealthy"
+              ? "gap"
+              : "off"),
+      summary:
+        health?.probe_support === "unsupported"
+          ? t("health.unsupported")
+          : health?.status === "healthy"
+            ? t("health.operational")
+            : health?.status === "degraded"
+              ? t("health.degraded")
+              : health?.status === "unhealthy"
+                ? t("health.unavailable")
+                : t("health.notChecked"),
+    },
+    advanced: { tone: issueTone("advanced") ?? "off" },
+  };
+  const more = disclosures.values.more === true;
   const form = (
     <fieldset
       ref={editorRef}
       disabled={saving}
-      className="mx-auto m-0 flex min-w-0 w-full max-w-5xl flex-col gap-4 border-0 p-0 [&_input:focus]:ring-inset [&_textarea:focus]:ring-inset [&_button:focus-visible]:ring-inset [&_button:focus-visible]:ring-offset-0"
+      className={cn(
+        "mx-auto flex w-full min-w-0 flex-col gap-4 border-0 p-0 [&_input:focus]:ring-inset [&_textarea:focus]:ring-inset [&_button:focus-visible]:ring-inset [&_button:focus-visible]:ring-offset-0",
+        persisted || showFamilyStep ? "max-w-5xl" : "max-w-3xl",
+      )}
     >
       <div className="flex items-center gap-3">
         <Button
@@ -650,14 +1066,23 @@ function ActiveProviderBundleEditor({
           />
         )}
         <div className="min-w-0 flex-1">
-          <h1 id="bundle-title" className="truncate text-lg font-semibold" title={draft.name}>
+          <h1
+            id="bundle-title"
+            tabIndex={-1}
+            className="scroll-mt-24 truncate text-lg font-semibold focus-visible:outline-none"
+            title={draft.name}
+          >
             {persisted ? draft.name || title : t("providerBundle.create")}
           </h1>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span className="truncate">
-              {!persisted || draft.name !== title ? title : t("providerBundle.edit")}
+              {showFamilyStep
+                ? t("providerSetup.pickHint")
+                : !persisted || draft.name !== title
+                  ? title
+                  : t("providerBundle.edit")}
             </span>
-            {!identityEditable && /^https?:\/\//i.test(draft.websiteUrl) && (
+            {!showFamilyStep && !identityEditable && /^https?:\/\//i.test(draft.websiteUrl) && (
               <a
                 className="max-w-full truncate underline underline-offset-2 focus-visible:outline-offset-[-2px]"
                 target="_blank"
@@ -667,436 +1092,143 @@ function ActiveProviderBundleEditor({
                 {draft.websiteUrl}
               </a>
             )}
-            {accountLabel && (
+            {!showFamilyStep && accountLabel && (
               <span className="truncate" title={accountLabel}>
                 {accountLabel}
               </span>
             )}
-            {dirty && <Badge variant="outline">{t("providerBundle.unsaved")}</Badge>}
+            {dirty && !showFamilyStep && <Badge variant="outline">{t("providerBundle.unsaved")}</Badge>}
           </div>
         </div>
-        {persisted && (
-          <Button type="button" variant="outline" className="shrink-0" size="sm" onClick={() => openShare()}>
-            <Share2 className="mr-1 h-4 w-4" />
-            {t("providerBundle.stepShare")}
+        {!persisted && !showFamilyStep && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            onClick={() => navigateToStep("family")}
+          >
+            <ArrowLeftRight className="h-4 w-4 sm:mr-1.5" />
+            <span className="sr-only sm:not-sr-only">{t("providerSetup.changeType")}</span>
           </Button>
         )}
       </div>
 
-      {!persisted ? (
-        <div
-          role="tablist"
-          aria-label={t("providerBundle.stepNavigation", {
-            defaultValue: "Provider creation steps",
-          })}
-          className="grid scroll-mt-24 grid-cols-3 gap-2"
-        >
-          {CREATE_STEPS.map((step, index) => (
-            <button
-              key={step}
-              id={`bundle-tab-${step}`}
-              type="button"
-              role="tab"
-              aria-selected={createStep === step}
-              tabIndex={createStep === step ? 0 : -1}
-              onKeyDown={(event) => {
-                if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
-                event.preventDefault();
-                const available = CREATE_STEPS.filter(visitable);
-                const offset = event.key === "ArrowLeft" ? -1 : 1;
-                const target =
-                  event.key === "Home"
-                    ? available[0]
-                    : event.key === "End"
-                      ? available[available.length - 1]
-                      : available[(available.indexOf(step) + offset + available.length) % available.length];
-                if (target) selectCreateStep(target);
-              }}
-              aria-controls={step === createStep ? `bundle-section-${step}` : undefined}
-              aria-disabled={!visitable(step)}
-              disabled={!visitable(step)}
-              className={cn(
-                "min-w-0 rounded-md border px-2 py-2 text-center text-xs font-medium sm:px-3 sm:text-sm",
-                createStep === step
-                  ? "border-primary bg-primary/5 text-foreground"
-                  : "border-border text-muted-foreground",
-                !visitable(step) && "cursor-not-allowed opacity-50",
+      {persisted ? (
+        <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-[11.5rem_minmax(0,1fr)] md:gap-6">
+          <EditorSectionNav
+            current={section}
+            sections={sections}
+            onSelect={(next) => {
+              if (!mergingPolicies) showSection(next);
+            }}
+          />
+          <div className="min-w-0">
+            {EDITOR_SECTIONS.filter((item) => visited.has(item)).map((item) => (
+              <div
+                key={item}
+                id={"bundle-panel-" + item}
+                role="tabpanel"
+                aria-labelledby={"bundle-nav-" + item}
+                hidden={item !== section}
+                className="min-w-0 space-y-4"
+              >
+                <SectionVisible.Provider value={item === section}>
+                  {sectionContent[item]}
+                </SectionVisible.Provider>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : showFamilyStep ? (
+        <div id="bundle-section-family">
+          <FamilyPicker selectedFamilyId={picked ? draft.familyId : undefined} onSelect={pickFamily} />
+        </div>
+      ) : (
+        <div id="bundle-section-connect" className="min-w-0 space-y-4">
+          {copied && (
+            <p className="text-xs text-muted-foreground">
+              {t(
+                credentialProfile?.credentialPolicy.mode === "managed_account"
+                  ? "providerEdit.copyManaged"
+                  : "providerEdit.copyManual",
               )}
-              onClick={() => selectCreateStep(step)}
-            >
-              {step !== "share" && `${index + 1}. `}
-              {step === "family"
-                ? t("providerBundle.stepFamily", { defaultValue: "选择类型" })
-                : step === "supply"
-                  ? t("providerBundle.stepSupply", { defaultValue: "配置" })
-                  : t("bundleActions.advanced")}
-            </button>
-          ))}
+            </p>
+          )}
+          {connectionCard}
+          {modelRequired && <FlatCardsProvider value>{modelsCard}</FlatCardsProvider>}
+          <Collapsible open={more} onOpenChange={(open) => disclosures.remember({ more: open })}>
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                id="bundle-more"
+                className="flex w-full items-center gap-2 rounded-md px-1 py-2 text-left text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <ChevronRight
+                  className={cn("h-4 w-4 text-muted-foreground transition-transform", more && "rotate-90")}
+                />
+                {t("providerSetup.more")}
+                <span className="min-w-0 truncate text-xs font-normal text-muted-foreground">
+                  {t("providerSetup.moreHint")}
+                </span>
+              </button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <div className="space-y-3 pt-2">
+                {!modelRequired && modelsCard}
+                {accessCards}
+                {clientsCard}
+                {healthCards}
+                {featureCards}
+                {basicsCard}
+                {timeoutsCard}
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        </div>
+      )}
+
+      {/* Both keep Save disabled, so they show in every section. */}
+      {shareUnavailable && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 px-3 py-2.5 text-sm"
+        >
+          {t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")}
+          {sharesQuery.isError && (
+            <Button type="button" variant="outline" onClick={() => void sharesQuery.refetch()}>
+              {t("providerEdit.refresh")}
+            </Button>
+          )}
+        </div>
+      )}
+      {shareConflict ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center gap-3 rounded-md border border-warning/30 bg-warning/10 px-3 py-2.5 text-sm"
+        >
+          <span>{t("share.userLimit.remoteChanged")}</span>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={saving}
+            onClick={() => {
+              const next = createBundleShareDraft(existingShare);
+              resetShare(next);
+              dismissAccessError();
+              setSaveError(null);
+            }}
+          >
+            {t("share.userLimit.reloadShare")}
+          </Button>
         </div>
       ) : null}
-
-      <div className="min-w-0 space-y-4">
-        {showFamilyStep ? (
-          <div id="bundle-section-family" role="tabpanel" aria-labelledby="bundle-tab-family">
-            <section className="space-y-4">
-              <h2 className="text-sm font-semibold">{t("providerBundle.family")}</h2>
-              <FamilyPicker
-                selectedFamilyId={draft.familyId}
-                onSelect={changeFamily}
-                onSelectionVisible={setSelectionVisible}
-              />
-            </section>
-          </div>
-        ) : null}
-
-        {showSupplyStep ? (
-          <div
-            id="bundle-section-supply"
-            role={persisted ? "region" : "tabpanel"}
-            aria-labelledby={persisted ? "bundle-title" : "bundle-tab-supply"}
-            className="space-y-4"
-          >
-            <BundleReadinessBar readiness={readiness} onSelect={focusSurface} />
-
-            {copied && !persisted && (
-              <p className="text-xs text-muted-foreground">
-                {t(
-                  credentialProfile?.credentialPolicy.mode === "managed_account"
-                    ? "providerEdit.copyManaged"
-                    : "providerEdit.copyManual",
-                )}
-              </p>
-            )}
-            {identityEditable && (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="min-w-0 space-y-1.5">
-                  <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
-                  <Input
-                    id="bundle-field-name"
-                    value={draft.name}
-                    aria-invalid={issues.some((i) => i.field === "name")}
-                    aria-describedby={editIssue?.field === "name" ? "bundle-issue" : undefined}
-                    onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-                  />
-                </div>
-                <div className="min-w-0 space-y-1.5">
-                  <Label htmlFor="bundle-field-website">{t("serverProviderForm.basic.website")}</Label>
-                  <Input
-                    id="bundle-field-website"
-                    type="url"
-                    value={draft.websiteUrl}
-                    onChange={(event) => setDraft({ ...draft, websiteUrl: event.target.value })}
-                  />
-                </div>
-              </div>
-            )}
-            <ConfigCard
-              icon={<NotebookPen className="h-4 w-4 text-muted-foreground" />}
-              id="bundle-card-identity"
-              title={t("serverProviderForm.basic.notes")}
-              summary={draft.notes}
-              open={isCardOpen("identity")}
-              onOpenChange={(open) => setCardOpen("identity", open)}
-            >
-              <Label className="sr-only" htmlFor="bundle-field-notes">
-                {t("serverProviderForm.basic.notes")}
-              </Label>
-              <Textarea
-                id="bundle-field-notes"
-                rows={2}
-                value={draft.notes}
-                onChange={(event) => setDraft({ ...draft, notes: event.target.value })}
-              />
-            </ConfigCard>
-
-            <ProviderConnectionSection
-              state={state}
-              family={family}
-              persisted={persisted}
-              accounts={accounts}
-              validationState={validationState}
-              requestDefaults={requestDefaults}
-              preferredApp={preferredApp}
-              openSurface={openSurface}
-              gap={readiness.connection}
-            />
-
-            {boundBuddy && <BuddyReauthorization
-              bound={boundBuddy} catalogError={modelCatalogs.buddyCatalog.error}
-            />}
-
-            <ConfigCard
-              id="bundle-card-surfaces"
-              title={t("providerBundle.surfaces")}
-              icon={<Layers className="h-4 w-4 text-muted-foreground" />}
-              summary={surfacesSummary}
-              wrapSummary
-              status={
-                surfaceGapCount ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive">
-                    <StatusDot tone="gap" />
-                    {t("providerBundle.cardPending", {
-                      defaultValue: "待完善",
-                    })}
-                    <span className="tabular-nums">{surfaceGapCount}</span>
-                  </span>
-                ) : null
-              }
-              open={isCardOpen("surfaces")}
-              onOpenChange={(open) => {
-                setCardOpen("surfaces", open);
-                if (!open) setMergingPolicies(false);
-              }}
-            >
-              <BundleModelPolicyFields
-                family={family}
-                draft={draft}
-                setDraft={setDraft}
-                validation={validation}
-                catalogs={modelCatalogs}
-                expandedApp={activeApp}
-                onExpandApp={(app) => disclosures.remember({ activeApp: app })}
-                onRevealApp={(app) => disclosures.reveal({ activeApp: app })}
-                merging={mergingPolicies}
-                onMergeChange={setMergingPolicies}
-                renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
-                onProviderToggle={(surface, enabled) => updateSurface({ ...surface, enabled })}
-                renderDetails={(surface) => surface.runtime && <SurfaceRuntimeDetails surface={surface} />}
-                renderSurface={(surface) => {
-                  const profile = profileById(surface.profileId);
-                  if (profile?.formComposition !== "custom" || !customPolicyForProfile(profile)) return null;
-                  return (
-                    <SurfaceEditor
-                      saved={savedBundle}
-                      error={validation ? validationMessage(validation) : undefined}
-                      surface={surface}
-                      validation={validation}
-                      onChange={updateSurface}
-                    />
-                  );
-                }}
-              />
-            </ConfigCard>
-
-            <ConfigCard
-              id="bundle-card-clients"
-              title={t("providerBundle.cardClients", {
-                defaultValue: "Agent 客户端",
-              })}
-              icon={<Bot className="h-4 w-4 text-muted-foreground" />}
-              summary={<BundleClientSummary coverage={clientCoverage} />}
-              wrapSummary
-              open={isCardOpen("clients")}
-              onOpenChange={(open) => setCardOpen("clients", open)}
-            >
-              <p className="mb-3 text-xs text-muted-foreground">{t("providerEdit.clientHint")}</p>
-              {isCardOpen("clients") && (
-                <BundleClientsPanel coverage={clientCoverage} bundleId={savedBundle?.id} />
-              )}
-            </ConfigCard>
-            {draft.surfaces.map((surface) => {
-              const { app } = surface;
-              const blocked = excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]);
-              if (!blocked) return null;
-              const policy = effectiveSurfacePolicy(draft, surface);
-              const filter = normalizeRequestFilter(policy?.requestFilter);
-              const allowed = filter?.mode === "allowlist" ? filter.models[0] : undefined;
-              return (
-                <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
-                  {t("providerBundle.probeExcluded", { app: APP_LABELS[app], model: blocked })}
-                  {allowed ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        setDraft((current) => ({
-                          ...current,
-                          surfaceTestModels: { ...current.surfaceTestModels, [app]: allowed },
-                        }))
-                      }
-                    >
-                      {t("providerBundle.probeUse", { model: allowed })}
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => focusIssue({ field: "surfaceTestModel", surface: app })}
-                    >
-                      {t("providerBundle.testModel")}
-                    </Button>
-                  )}
-                </div>
-              );
-            })}
-            <ProviderDiagnosticsSection
-              state={state}
-              healthCheckConfig={healthCheckConfig}
-              savedBundle={savedBundle}
-              modelCatalogs={modelCatalogs}
-              enabledTestApps={enabledTestApps}
-            />
-
-            <ProviderFeaturesSection
-              globalProbe={healthCheckConfig?.testModels.codex}
-              state={state}
-              providerId={savedBundle?.surfaces.codex?.provider.id}
-              revision={savedBundle?.surfaces.codex?.revision}
-              driverModels={driverMenu?.status === "ready"
-                ? driverMenu.apps.codex?.fixed?.map((row) => row.upstreamModel)
-                : undefined}
-              codexDriverOptions={codexDriverOptions}
-              grokDriverOptions={grokDriverOptions}
-            />
-            {draft.familyId === "family.openai_api_key" ? (
-              <OpenAiApiAccount
-                resource={persisted && savedBundle?.id === draft.id && savedBundle?.familyId === draft.familyId
-                  ? savedBundle.surfaces.codex : undefined}
-                changed={Object.values(draft.secrets).some(secret => !!secret.value.trim() || secret.clear)}
-              />
-            ) : draft.familyId === "family.workbuddy_oauth" ? (
-              <WorkBuddyAccountOps
-                bound={boundBuddy}
-                loading={accountsQuery.isPending}
-                bindingUnavailable={!!draft.accountId && !selectedAccount}
-                reload={accountsQuery.isError ? () => void accountsQuery.refetch() : undefined}
-              />
-            ) : boundBuddy?.provider === "codebuddy_oauth" && boundBuddy.buddy?.site === "intl"
-              && boundBuddy.buddy.checkinGuide === true ? (
-              <CodeBuddyAccountOps
-                key={JSON.stringify([boundBuddy.id, boundBuddy.authIdentityGeneration])}
-                bound={boundBuddy}
-                catalogError={modelCatalogs.buddyCatalog.error}
-              />
-            ) : draft.familyId === "family.claude_oauth" ? (
-              <ProviderAccountOpsCard summary={t("claudeReset.title")}
-                accountLabel={claudeTarget && selectedAccount ? managedAuthAccountLabel(selectedAccount) : undefined}>
-                {claudeTarget && !accountsQuery.isError && selectedAccount?.provider === "claude_oauth" &&
-                  selectedAccount.authIdentityGeneration === claudeTarget.authIdentityGeneration ? (
-                    selectedAccount.requiresReauthorization || selectedAccount.limitResetsSupported === false
-                      ? <p className="text-sm text-muted-foreground">{t("claudeReset.unsupported")}</p>
-                      : <ClaudeLimitResetPanel key={JSON.stringify(claudeTarget)} target={claudeTarget}
-                          accountLabel={managedAuthAccountLabel(selectedAccount)} />
-                  ) : <p className="text-sm text-muted-foreground">{t("claudeReset.saveFirst")}</p>}
-              </ProviderAccountOpsCard>
-            ) : codexControlTarget ? (
-              <ProviderAccountOpsCard
-                summary={t("providerBundle.cardAccountOpsSummary")}
-                accountLabel={codexControlAccount
-                  ? managedAuthAccountLabel(codexControlAccount)
-                  : codexControlTarget.accountId}
-              >
-                <CodexBankedResetPanel
-                  accountId={codexControlTarget.accountId}
-                  providerId={codexControlTarget.providerId}
-                  expectedRevision={codexControlTarget.expectedRevision}
-                  workspaceId={codexControlWorkspaceId}
-                />
-                <CodexReferralPanel
-                  key={JSON.stringify(codexControlTarget)}
-                  providerId={codexControlTarget.providerId}
-                  expectedRevision={codexControlTarget.expectedRevision}
-                />
-              </ProviderAccountOpsCard>
-            ) : null}
-          </div>
-        ) : null}
-
-        {showShareStep || !!shareDraft.baseline ? (
-          <div
-            hidden={!showShareStep}
-            id="bundle-section-share"
-            role={persisted ? "region" : "tabpanel"}
-            aria-labelledby={persisted ? "bundle-card-share" : "bundle-tab-share"}
-            className="min-w-0 space-y-3"
-            ref={shareSectionRef}
-          >
-            {!persisted && (
-              <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-sm [overflow-wrap:anywhere]">
-                <h2 className="font-semibold">{draft.name || title}</h2>
-                {accountLabel && <p>{accountLabel}</p>}
-                <p>{surfacesSummary}</p>
-              </div>
-            )}
-            {shareUnavailable && (
-              <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
-                {t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")}
-                {sharesQuery.isError && (
-                  <Button type="button" variant="outline" onClick={() => void sharesQuery.refetch()}>
-                    {t("providerEdit.refresh")}
-                  </Button>
-                )}
-              </div>
-            )}
-            {(sync?.status === "pending" || sync?.status === "rejected") && (
-              <div
-                role="status"
-                className="flex flex-wrap items-center gap-2 text-sm text-warning [overflow-wrap:anywhere]"
-              >
-                {syncStatus} {shareAccessError ?? sync.message}
-                <Button type="button" size="sm" variant="outline" onClick={() => void sharesQuery.refetch()}>
-                  {t("providerEdit.refresh")}
-                </Button>
-              </div>
-            )}
-            {shareConflict ? (
-              <div role="alert" className="mb-3 flex flex-wrap items-center gap-3 text-sm text-warning">
-                <span>{t("share.userLimit.remoteChanged")}</span>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={saving}
-                  onClick={() => {
-                    const next = createBundleShareDraft(existingShare);
-                    resetShare(next);
-                    dismissAccessError();
-                    setSaveError(null);
-                  }}
-                >
-                  {t("share.userLimit.reloadShare")}
-                </Button>
-              </div>
-            ) : null}
-            <fieldset disabled={saving || shareUnavailable} className="min-w-0">
-              {connecting && existingShare && <ShareConnectionDialog share={existingShare} bundle={savedBundle} close={() => setConnecting(false)} />}
-              <ProviderShareSection
-                onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
-                syncStatus={
-                  shareUnavailable
-                    ? t(sharesQuery.isError ? "providerEdit.shareLoadFailed" : "providerEdit.shareLoading")
-                    : syncStatus
-                }
-                loading={shareUnavailable && !sharesQuery.data}
-                draft={shareDraft}
-                grokMedia={grokDriverOptions}
-                onChange={setShareDraft}
-                ownerEmail={ownerEmail}
-                shareUrl={shareUrl}
-                disabled={saving || shareUnavailable}
-                accessError={shareAccessError}
-                onAccessErrorDismiss={dismissAccessError}
-              />
-            </fieldset>
-          </div>
-        ) : null}
-      </div>
-
       {!showFamilyStep && impacts.length > 0 && (
         <div className="space-y-1 rounded-md border border-amber-500/60 bg-amber-500/10 p-3 text-sm [overflow-wrap:anywhere]">
           <strong>{t("providerEdit.impact")}</strong>
           {impacts.map((item, index) => (
             <p key={index}>{item}</p>
           ))}
-        </div>
-      )}
-      {validation && (
-        <div
-          className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive [overflow-wrap:anywhere]"
-          role="alert"
-        >
-          {validationMessage(validation)}
         </div>
       )}
       {saveError && (
@@ -1114,9 +1246,9 @@ function ActiveProviderBundleEditor({
               ? t("providerEdit.saving_" + stage)
               : shareSavePending
                 ? t("providerEdit.sharePending")
-                : changes}
+                : persisted && changes}
           </span>
-          {!saving && !showFamilyStep && editIssue && (
+          {!saving && !showFamilyStep && reportIssues && editIssue && (
             <button
               type="button"
               id="bundle-issue"
@@ -1130,30 +1262,31 @@ function ActiveProviderBundleEditor({
             </button>
           )}
         </div>
-        {!persisted && createStep !== "family" && (
-          <span className="text-xs text-muted-foreground">{t(shareDraft.freeAccess ? "providerEdit.impactPublic" : !Object.keys(shareDraft.userGrants).length ? "bundleActions.personalHint" : "providerBundle.stepShare")}</span>
+        {!persisted && !showFamilyStep && (
+          <span className="text-xs text-muted-foreground">
+            {t(
+              shareDraft.freeAccess
+                ? "providerEdit.impactPublic"
+                : !Object.keys(shareDraft.userGrants).length
+                  ? "bundleActions.personalHint"
+                  : "providerBundle.stepShare",
+            )}
+          </span>
         )}
         <Button type="button" variant="outline" onClick={closeGuard.requestClose} disabled={saving}>
           {t("common.cancel")}
         </Button>
-        {!persisted && createStep !== "family" ? (
-          <Button type="button" variant="outline" onClick={retreatCreateStep} disabled={saving}>
-            {t("common.previous")}
-          </Button>
-        ) : null}
-        {!persisted && createStep === "family" ? (
-          <Button
-            type="button"
-            onClick={advanceCreateStep}
-            disabled={saving || mergingPolicies || (createStep === "family" && !selectionVisible)}
-          >
-            {t("common.next")}
-          </Button>
-        ) : (
+        {!showFamilyStep && (
           <Button
             type="button"
             onClick={() => void submit()}
-            disabled={saving || mergingPolicies || shareUnavailable || shareConflict || (persisted && !dirty && sync?.status !== "rejected")}
+            disabled={
+              saving ||
+              mergingPolicies ||
+              shareUnavailable ||
+              shareConflict ||
+              (persisted && !dirty && sync?.status !== "rejected")
+            }
           >
             {saving ? (
               <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />

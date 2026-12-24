@@ -701,8 +701,8 @@ describe("Provider Bundle drafts", () => {
         app: "gemini",
         enabled: false,
         customBinding: {
-          upstreamProtocol: "gemini_native",
-          authScheme: "api_key",
+          upstreamProtocol: "open_ai_chat",
+          authScheme: "bearer",
         },
       },
     ]);
@@ -1214,7 +1214,7 @@ describe("Provider Bundle drafts", () => {
       draft.surfaces.find((surface) => surface.app === "claude")?.customBinding,
     ).toEqual({
       upstreamProtocol: "anthropic_messages",
-      authScheme: "api_key",
+      authScheme: "bearer",
     });
     expect(toProviderBundleWriteDraft(draft)).toMatchObject({
       name: "Custom Provider",

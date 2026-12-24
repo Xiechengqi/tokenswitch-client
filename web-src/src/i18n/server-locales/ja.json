@@ -1257,7 +1257,7 @@
     "upstream": "上流のモデル一覧",
     "unknown": "モデル ID のみ。機能は未確認",
     "reference": "参考モデル。利用権限は未確認",
-    "saveBinding": "アカウントまたは認証情報の紐付けを保存するとモデルを取得できます。",
+    "saveBinding": "「接続」で「確認」を実行するとモデルを一覧できます。直接入力も可能です。",
     "source": "取得元：{{source}}",
     "route": "上流モデル：{{model}}",
     "empty": "保存済みの設定から取得したモデルはありません。"
@@ -1491,7 +1491,10 @@
       "testAppDisabled": "テスト App を有効にする必要があります",
       "testModelTooLong": "テストモデルが長すぎます",
       "timeoutInvalid": "リクエストタイムアウトが無効です",
-      "upstreamModelRequired": "上流モデルを入力してください"
+      "upstreamModelRequired": "上流モデルを入力してください",
+      "sharedEndpointInvalid": "http:// または https:// で始まる有効な API アドレスを入力してください",
+      "sharedCredentialRequired": "API Key を入力してください",
+      "sharedCredentialReenter": "保存済みの Key は新しい API にコピーできません。もう一度入力してください"
     },
     "cardClients": "Agent クライアント",
     "cardClientsSummary": "検証済みクライアント · 最近のクライアント観測",
@@ -3139,5 +3142,64 @@
     "accessDenied": "アクセスが拒否されました。アカウントの権限またはプランを確認してください。",
     "rateLimited": "リクエストが制限されました。しばらくしてからお試しください。",
     "unavailable": "プロバイダーは一時的に利用できません。しばらくしてからお試しください。"
+  },
+  "providerSetup": {
+    "sections": "プロバイダー設定",
+    "needsAttention": "要対応",
+    "pickHint": "種類を選ぶと接続設定に進みます",
+    "changeType": "種類を変更",
+    "more": "その他の設定",
+    "moreHint": "モデル、アクセス、ヘルスチェックなど。保存後も変更できます",
+    "basics": "サイトとメモ",
+    "addressHint": "/v1 の有無は問いません。各 API のパスは自動で補完されます。",
+    "carrier": "Key は {{carrier}} で送信されます",
+    "interfaces": "公開する API",
+    "interfacesHint": "クライアントに提供する API を選びます。展開するとプロトコルの変更や個別の接続先と Key の設定ができます。",
+    "ownConnection": "個別の接続先と Key",
+    "ownConnectionHint": "オフの場合は上の接続を使用します",
+    "unify": "送信方法を統一",
+    "check": "確認",
+    "checkAccount": "アカウントを確認",
+    "checkAgain": "再確認",
+    "checking": "確認中…",
+    "checkingUpstream": "アップストリームのモデル一覧を取得しています…",
+    "sending": "テストメッセージを送信しています…",
+    "passed": "{{total}} 件中 {{passed}} 件の API が正常です",
+    "reachable": "アップストリームが応答しました。モデル {{count}} 件 · {{ms}} ms",
+    "replied": "{{model}} が応答しました · {{ms}} ms",
+    "builtinDirectory": "内蔵の一覧に {{count}} 件のモデルがあります。アップストリームには未接続です。Key の確認にはテストメッセージを送信してください。",
+    "noDirectory": "アップストリームにモデル一覧がありません。接続の問題とは限らないため、テストメッセージで確認してください。",
+    "sendTest": "テストメッセージを送信",
+    "sendTestHint": "クォータを少し消費します",
+    "showModels": "モデル {{count}} 件を表示",
+    "hideModels": "モデルを隠す",
+    "modelList": "アップストリームのモデル",
+    "fromCheck": "直前の確認で見つかったモデル {{count}} 件",
+    "accountReady": "アカウントは利用可能です。モデル {{count}} 件",
+    "section": {
+      "connection": "接続",
+      "models": "API とモデル",
+      "access": "アクセスと権限",
+      "health": "ヘルスチェック",
+      "advanced": "詳細"
+    },
+    "conflict": {
+      "carrier": "これらの API は Key の送信方法が異なるため、1 つのアクセス先を共有できません。保存は拒否されます。",
+      "service": "これらの API は接続先が異なるため、1 つのアクセス先を共有できません。保存は拒否されます。同じ接続先にするか、プロバイダーを分けてください。"
+    },
+    "outcome": {
+      "invalid_config": "設定が不完全です",
+      "missing_credential": "認証情報がありません",
+      "auth": "この Key は拒否されました",
+      "rate_limit": "レート制限中です。後で再試行してください",
+      "quota": "クォータ不足です",
+      "timeout": "タイムアウトしました",
+      "network": "この接続先に到達できません",
+      "upstream": "アップストリームがエラーを返しました",
+      "protocol": "応答を解釈できません。接続先とプロトコルを確認してください"
+    },
+    "unlisted": "固定モデル {{models}} はアップストリームの一覧にありません",
+    "changeModel": "モデルを変更",
+    "customHint": "互換サービスのアドレスと Key を入力して利用します"
   }
 }

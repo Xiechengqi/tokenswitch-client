@@ -1257,7 +1257,7 @@
     "upstream": "上游目錄",
     "unknown": "僅提供模型 ID，能力待確認",
     "reference": "參考模型，帳號呼叫權限待確認",
-    "saveBinding": "儲存帳號或憑證綁定後即可讀取模型。",
+    "saveBinding": "在「連線」中點「檢測」即可列出模型，也可以直接輸入。",
     "source": "目錄來源：{{source}}",
     "route": "上游模型：{{model}}",
     "empty": "已儲存的綁定傳回空目錄。"
@@ -1491,7 +1491,10 @@
       "testAppDisabled": "測試 App 必須已啟用",
       "testModelTooLong": "測試模型過長",
       "timeoutInvalid": "請求逾時無效",
-      "upstreamModelRequired": "請填寫實際上游模型"
+      "upstreamModelRequired": "請填寫實際上游模型",
+      "sharedEndpointInvalid": "請填寫有效的 API 位址，以 http:// 或 https:// 開頭",
+      "sharedCredentialRequired": "請填寫 API Key",
+      "sharedCredentialReenter": "已儲存的 Key 無法複製給新開的介面，請重新填寫一次"
     },
     "cardClients": "Agent 用戶端",
     "cardClientsSummary": "已驗證用戶端 · 近期用戶端觀測",
@@ -3139,5 +3142,64 @@
     "accessDenied": "供應商拒絕存取，請核對帳號權限或方案。",
     "rateLimited": "供應商請求受限，請稍後重試。",
     "unavailable": "供應商暫時無法使用，請稍後重試。"
+  },
+  "providerSetup": {
+    "sections": "供應商設定",
+    "needsAttention": "需要處理",
+    "pickHint": "選擇類型後直接填寫連線資訊",
+    "changeType": "更換類型",
+    "more": "更多設定",
+    "moreHint": "模型、授權、健康檢查等，儲存後也可修改",
+    "basics": "網站與備註",
+    "addressHint": "有沒有 /v1 都可以，各介面的路徑會自動補全。",
+    "carrier": "Key 以 {{carrier}} 傳送",
+    "interfaces": "開放的介面",
+    "interfacesHint": "勾選要提供給用戶端的介面。展開可修改協定，或單獨設定位址和 Key。",
+    "ownConnection": "單獨的位址和 Key",
+    "ownConnectionHint": "關閉時使用上面填寫的連線",
+    "unify": "統一傳送方式",
+    "check": "檢測",
+    "checkAccount": "檢測帳號",
+    "checkAgain": "重新檢測",
+    "checking": "檢測中…",
+    "checkingUpstream": "正在讀取上游模型清單…",
+    "sending": "正在傳送測試訊息…",
+    "passed": "{{total}} 個介面中 {{passed}} 個檢測通過",
+    "reachable": "上游已回應，找到 {{count}} 個模型 · {{ms}} ms",
+    "replied": "{{model}} 已正常回覆 · {{ms}} ms",
+    "builtinDirectory": "內建模型清單有 {{count}} 個模型，尚未聯絡上游。傳送測試訊息可驗證 Key。",
+    "noDirectory": "上游沒有提供模型清單，不代表連線有問題。傳送測試訊息可確認。",
+    "sendTest": "傳送測試訊息",
+    "sendTestHint": "會消耗少量額度",
+    "showModels": "查看 {{count}} 個模型",
+    "hideModels": "收起模型",
+    "modelList": "上游模型",
+    "fromCheck": "來自剛才的檢測，共 {{count}} 個模型",
+    "accountReady": "帳號可用，找到 {{count}} 個模型",
+    "section": {
+      "connection": "連線",
+      "models": "介面與模型",
+      "access": "接入與授權",
+      "health": "健康檢查",
+      "advanced": "進階"
+    },
+    "conflict": {
+      "carrier": "這些介面傳送 Key 的方式不同，無法共用一個接入位址，儲存會被拒絕。",
+      "service": "這些介面指向不同的上游位址，無法共用一個接入位址，儲存會被拒絕。請改為相同位址，或拆成多個供應商。"
+    },
+    "outcome": {
+      "invalid_config": "設定不完整",
+      "missing_credential": "缺少憑證",
+      "auth": "上游拒絕了這個 Key",
+      "rate_limit": "上游正在限流，請稍後重試",
+      "quota": "額度不足",
+      "timeout": "上游回應逾時",
+      "network": "連不上這個位址",
+      "upstream": "上游回傳錯誤",
+      "protocol": "上游回應無法識別，請檢查位址和協定"
+    },
+    "unlisted": "固定模型 {{models}} 不在上游的模型清單中",
+    "changeModel": "變更模型",
+    "customHint": "填寫任意相容服務的位址和 Key"
   }
 }

@@ -24,11 +24,9 @@ export interface BundleReadiness {
 const connectionFields = new Set([
   "account",
   "credential",
+  "surfaceSecret",
   "awsRegion",
   "endpoint",
-  "timeoutSeconds",
-  "streamFirstByteTimeoutSeconds",
-  "streamIdleTimeoutSeconds",
 ]);
 
 function gapFor(draft: ProviderBundleEditorDraft, issue?: BundleValidationIssue): BundleGap | null {
@@ -38,14 +36,17 @@ function gapFor(draft: ProviderBundleEditorDraft, issue?: BundleValidationIssue)
       return "account";
     case "credentialRequired":
     case "surfaceCredentialRequired":
+    case "sharedCredentialRequired":
+    case "sharedCredentialReenter":
       return "credential";
     case "upstreamModelRequired":
     case "surfaceUpstreamModelRequired":
       return "model";
+    case "sharedEndpointInvalid":
     case "endpointInvalid": {
       const value = issue.surface
         ? draft.surfaces.find((s) => s.app === issue.surface)?.endpoint
-        : draft.endpoint;
+        : (draft.shared ?? draft).endpoint;
       return value?.trim() ? "invalid" : "endpoint";
     }
     default:

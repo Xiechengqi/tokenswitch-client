@@ -128,10 +128,15 @@ export function providerDraftFingerprint(draft: ProviderBundleEditorDraft) {
       value.modelPolicy === "passthrough" ? normalizeRequestFilter(value.requestFilter) : undefined,
     upstreamModel: value.modelPolicy === "single" ? value.upstreamModel : undefined,
   });
+  // How a value was entered is not part of what will be saved.
+  const { shared: _shared, ...saved } = draft;
   return stableStringify({
-    ...draft,
+    ...saved,
     ...policy(draft),
-    surfaces: draft.surfaces.map((surface) => ({ ...surface, ...policy(surface) })),
+    surfaces: draft.surfaces.map(({ follows: _follows, protocolMode: _mode, ...surface }) => ({
+      ...surface,
+      ...policy(surface),
+    })),
   });
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Search } from "lucide-react";
 
@@ -81,11 +81,10 @@ function categoryLabel(
 export function FamilyPicker({
   selectedFamilyId,
   onSelect,
-  onSelectionVisible,
 }: {
-  selectedFamilyId: string;
+  /** Set only when there is a draft to come back to. */
+  selectedFamilyId?: string;
   onSelect: (familyId: string) => void;
-  onSelectionVisible: (visible: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -95,12 +94,6 @@ export function FamilyPicker({
     [appFilter, query],
   );
   const groups = useMemo(() => groupFamilies(visibleFamilies), [visibleFamilies]);
-  const selectedFamily = visibleFamilies.find((family) => family.familyId === selectedFamilyId);
-
-  // Filtering is navigation. Only clicking a result may replace the draft.
-  useEffect(() => {
-    onSelectionVisible(Boolean(selectedFamily));
-  }, [onSelectionVisible, selectedFamily]);
 
   return (
     <div className="space-y-4">
@@ -146,9 +139,9 @@ export function FamilyPicker({
         </div>
       </div>
 
-      {!selectedFamily && (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-sm" role="status">
-          {t("providerEdit.chooseResult")}
+      {groups.length === 0 ? (
+        <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground" role="status">
+          {t("providerBundle.familySearchEmpty")}
           <button
             className="h-9 rounded-md border border-input px-3 focus-visible:ring-2 focus-visible:ring-inset"
             type="button"
@@ -160,13 +153,6 @@ export function FamilyPicker({
             {t("providerEdit.clearFilters")}
           </button>
         </div>
-      )}
-      {groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          {t("providerBundle.familySearchEmpty", {
-            defaultValue: "No provider types match this search.",
-          })}
-        </p>
       ) : (
         <div className="space-y-5">
           {groups.map((group) => {
@@ -199,6 +185,7 @@ export function FamilyPicker({
                         aria-pressed={selected}
                         onClick={() => onSelect(family.familyId)}
                         className={cn(
+                          headingRepeatsCard && "sm:col-span-2",
                           "flex min-h-[4.5rem] w-full flex-col gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors",
                           selected
                             ? "border-primary bg-primary/5"
@@ -218,6 +205,11 @@ export function FamilyPicker({
                             ))}
                           </span>
                         </div>
+                        {headingRepeatsCard ? (
+                          <span className="text-xs text-muted-foreground">
+                            {t("providerSetup.customHint")}
+                          </span>
+                        ) : null}
                         {showAuthBadge || experimental ? (
                           <div className="flex flex-wrap items-center gap-1.5">
                             {showAuthBadge ? (
@@ -241,34 +233,6 @@ export function FamilyPicker({
           })}
         </div>
       )}
-
-      {selectedFamily ? (
-        <p className="rounded-md border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
-          {t("providerBundle.familySummary", {
-            defaultValue: "Creates {{apps}} using {{auth}}. {{credential}}",
-            apps: familySupportedApps(selectedFamily)
-              .map((app) => APP_LABELS[app])
-              .join(" + "),
-            auth: authKindLabel(familyAuthKind(selectedFamily), t),
-            credential:
-              familyAuthKind(selectedFamily) === "oauth"
-                ? t("providerBundle.familyNeedsAccount", {
-                    defaultValue: "Bind a managed account before saving.",
-                  })
-                : familyAuthKind(selectedFamily) === "custom"
-                  ? t("providerBundle.familyNeedsCustom", {
-                      defaultValue: "Each enabled App needs its own URL and credential.",
-                    })
-                  : familyAuthKind(selectedFamily) === "public"
-                    ? t("providerBundle.familyNeedsNoSecret", {
-                        defaultValue: "No API key. The free lane uses Bearer public.",
-                      })
-                    : t("providerBundle.familyNeedsSecret", {
-                        defaultValue: "Enter the shared credential before saving.",
-                      }),
-          })}
-        </p>
-      ) : null}
     </div>
   );
 }

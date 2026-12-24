@@ -78,6 +78,8 @@ module.exports = {
         md: "0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1)",
         lg: "0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)",
       },
+      // A bare `border` follows the theme too; Tailwind's own default is a light gray.
+      borderColor: { DEFAULT: "hsl(var(--border))" },
       borderRadius: {
         sm: "0.375rem",
         md: "0.5rem",

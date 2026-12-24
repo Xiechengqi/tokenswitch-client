@@ -49,14 +49,17 @@ export function useProviderDraft(initial: () => ProviderBundleEditorDraft, share
   // Provider-level test models belong to a specific automatic probe App. Keep
   // the other values only in this editing session, never in the write payload.
   const probeModels = useRef<Record<string, string>>({});
-  function updateSurface(next: BundleSurfaceEditorDraft) {
+  function updateDraft(next: ProviderBundleEditorDraft) {
     probeModels.current[draft.testApp] = draft.testModel;
-    const updated = normalizeBundleTestApp({
+    const updated = normalizeBundleTestApp(next);
+    if (updated.testApp !== draft.testApp) updated.testModel = probeModels.current[updated.testApp] ?? "";
+    setDraft(updated);
+  }
+  function updateSurface(next: BundleSurfaceEditorDraft) {
+    updateDraft({
       ...draft,
       surfaces: draft.surfaces.map((surface) => (surface.app === next.app ? next : surface)),
     });
-    if (updated.testApp !== draft.testApp) updated.testModel = probeModels.current[updated.testApp] ?? "";
-    setDraft(updated);
   }
   function setInitialAccount(accountId: string, accountGeneration?: number) {
     setBaseline((current) => (current.accountId ? current : { ...current, accountId, accountGeneration }));
@@ -71,6 +74,7 @@ export function useProviderDraft(initial: () => ProviderBundleEditorDraft, share
     setDraft,
     resetProvider,
     setInitialAccount,
+    updateDraft,
     updateSurface,
     providerDirty,
     baseline,

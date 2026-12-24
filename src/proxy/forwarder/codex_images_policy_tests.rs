@@ -1631,6 +1631,7 @@ async fn codex_hosted_image_auto_scope_and_rollback_are_transport_specific() {
         quota_source_fence: None,
         codex_quota_target: None,
         grok_wire: None,
+        unsaved_draft: false,
     };
     let accounts = state.accounts_snapshot().await;
     let mut context = UsageLogContext {

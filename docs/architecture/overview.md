@@ -198,6 +198,8 @@ AuthCenter 的入口元数据与组件统一在类型化注册表中维护，并
 
 认证的完整草稿预检为 `POST /api/provider-bundles/validate-draft` / `validate_provider_bundle_draft`，要求管理员会话和 Provider 契约，使用与保存相同的候选校验；`shareEnabled` 表示待开启分享的意图，不允许绕过已存在的 Share 引用。该操作没有持久化或上游调用，不验证真实上游接受性，也不代替 apply 的版本/引用锁校验。Provider 修改只重新检查受影响 Share 的 Custom 来源约束，无关历史异常不阻塞其他 Provider。冲突细节使用固定 reason 和 App/Share 标识及无密钥认证描述；前端仅对真正的 revision/preview conflict 提示刷新。
 
+保存前的连接检测为 `POST /api/provider-bundles/check-draft` / `check_provider_bundle_draft`，权限与上述预检相同。它用同一套候选校验在内存中编译草稿，再对每个启用的接口（或指定的一个 App）执行 `probe=models`（读取上游模型列表）或 `probe=request`（发送一条真实测试消息，可能计费）。未重新输入的密钥沿用已保存的值，响应不包含密钥。检测不写 Provider、Share、用量或健康记录，也不更新已保存 Provider 的运行状态；结果仅说明当时的上游响应，不能代替 apply 的版本/引用锁校验。没有模型列表的上游返回 `unsupported`，不等于连接失败。
+
 ### 4.3 UI 独立性
 
 Custom 认证推荐由 Registry 的 `defaultProtocol` / `defaultAuthSchemes` 权威声明，前端仅在新建或明确选择推荐时解析；保存的是具体 `customBinding`，编辑已保存记录时固定保留，不在运行时跟随新默认值切换。高级兼容设置默认折叠，普通密钥输入统一称为 API Key。纯 domain 的 `static_auth_carrier` 同时服务转发、分享同源校验及脱敏诊断，既有 v1 source digest 和容量池算法不变。

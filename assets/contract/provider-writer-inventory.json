@@ -9,11 +9,11 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "e6461b0d60ef337855b128d020a64047edb399b19b01d11a4e06091cdb7a3688"
+      "sha256": "2472a19c40663f4ba568719437b787e0a636eeb2bcd5087a055017df002a6e1f"
     },
     {
       "path": "src/api/providers.rs",
-      "sha256": "44cdf24581df2bc6fd87d0f2cdda596c54318feed648d8204c911fbce8bfee88"
+      "sha256": "cc08cabf12aa3fa0446fac65c348505aa51aab8f0cb44cab2f243ed17e359bc8"
     },
     {
       "path": "src/api/types/providers.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "src/state/provider_bundle.rs",
-      "sha256": "2c3f91c40cddce99977c6b891aac1e65d97cb66bf1fee036ff539a43f4d8865c"
+      "sha256": "d6c53a554bb674ca577d2ac148368a9a292e10d725f1269416f1646edf5f6284"
     }
   ],
   "entries": [

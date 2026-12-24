@@ -11,13 +11,14 @@ import * as runtime from "@/lib/runtime";
 import { HttpResponseError } from "@/lib/runtime";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
+import { visitSection } from "./editorTestUtils";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
 
 const mocks = vi.hoisted(() => ({
   getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
-  validateBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
+  validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
   shares: [] as ShareRecord[]|undefined,
   shareReadError:false, refetch:vi.fn(),
   fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   getBundles: mocks.getBundles,
   getBundleDeletePreview: mocks.getBundleDeletePreview,
   validateBundleDraft: mocks.validateBundleDraft,
+  checkBundleDraft: mocks.checkBundleDraft,
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
   fetchDevinAccountModels: mocks.fetchDevinAccountModels,
   fetchSavedModels: mocks.fetchSavedModels,
@@ -118,9 +120,10 @@ function selectTab(tab: Element) {
 }
 
 async function openPanel(container: Element, selector: string) {
+  await visitSection(container, selector);
   const trigger = container.querySelector<HTMLButtonElement>(selector);
   expect(trigger, selector).not.toBeNull();
-  if (trigger!.getAttribute("aria-expanded") !== "true")
+  if (trigger!.getAttribute("aria-expanded") === "false")
     await act(async () => trigger!.click());
 }
 
@@ -158,9 +161,12 @@ describe("Provider editor disclosures", () => {
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
     };
+    const create = () => act(async () => root.render(<QueryClientProvider client={client}>
+      <ProviderBundleEditor onSaved={mocks.onSaved} onCancel={cancel} />
+    </QueryClientProvider>));
     const expanded = (id: string) => container.querySelector("#" + id)?.getAttribute("aria-expanded");
     const close = async () => { await act(async () => root.unmount()); client.clear(); container.remove(); };
-    return { container, render, expanded, cancel, close };
+    return { container, render, create, expanded, cancel, close };
   }
 
   const inputValue = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
@@ -269,6 +275,7 @@ describe("Provider editor disclosures", () => {
     }]));
     try {
       await view.render(bundle);
+      await visitSection(view.container, "advanced");
       const ops = view.container.querySelector<HTMLButtonElement>("#bundle-card-account-ops")!;
       expect(ops.textContent).toContain(i18n.t("providerBundle.cardAccountOps"));
       expect(ops.textContent).toContain(i18n.t("providerBundle.cardAccountOpsSummary"));
@@ -323,12 +330,9 @@ describe("Provider editor disclosures", () => {
     const view = editorFixture();
     try {
       await view.render(fixture(), OWNER_SCOPE, { duplicate: true });
-      await act(async () => control("common.next").click());
       expect(control("bundleActions.saveConnect")).toBeDefined();
       expect(view.container.textContent).toContain(i18n.t("bundleActions.personalHint"));
-      const access = view.container.querySelector<HTMLButtonElement>("#bundle-tab-share")!;
-      expect(access.disabled).toBe(false);
-      await act(async () => access.click());
+      expect(view.container.querySelector("#bundle-card-share")).toBeNull();
       await openPanel(view.container, "#bundle-card-share");
       expect(view.container.querySelector("#bundle-share-enabled")).toBeNull();
       expect(view.container.querySelector("#bundle-public")).toBeNull();
@@ -338,38 +342,41 @@ describe("Provider editor disclosures", () => {
     }
   });
 
-  it("keeps draft changes while searching, blocks hidden selections, and confirms a deliberate switch", async () => {
+  it("goes straight to the connection, keeps the draft while browsing types, and confirms a deliberate switch", async () => {
     const view = editorFixture();
     const { container } = view;
+    const pick = (label: string) =>
+      act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))
+        .find((b) => b.textContent?.includes(label))!.click());
+    const picked = () => Array.from(container.querySelectorAll('#bundle-section-family [role="group"] [aria-pressed="true"]'));
+    const notes = () => container.querySelector<HTMLTextAreaElement>("#bundle-field-notes");
     try {
-      await view.render(fixture(), OWNER_SCOPE, { duplicate: true });
-      await act(async () => control("common.next").click());
+      await view.create();
+      expect(picked()).toHaveLength(0);
+      expect(container.querySelector("#bundle-title")?.textContent).toBe(i18n.t("providerBundle.create"));
+      expect(control("bundleActions.saveConnect")).toBeUndefined();
+      await pick(i18n.t("providerEdit.bailianGlobal"));
+      expect(container.querySelector("#bundle-section-family")).toBeNull();
       await openPanel(container, "#bundle-card-identity");
-      await act(async () =>
-        inputValue(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")!, "keep this"),
-      );
-      await act(async () => control("common.previous").click());
+      await act(async () => inputValue(notes()!, "keep this"));
+      await act(async () => control("providerSetup.changeType").click());
+      expect(picked()).toHaveLength(1);
       const search = container.querySelector<HTMLInputElement>("#bundle-section-family input")!;
+      await act(async () => inputValue(search, "no such provider"));
+      await act(async () => control("providerEdit.clearFilters").click());
       await act(async () => inputValue(search, "百炼"));
-      expect(control("common.next").disabled).toBe(true);
-      expect(container.querySelector<HTMLButtonElement>("#bundle-tab-supply")!.disabled).toBe(true);
       for (const region of ["bailianCn", "bailianGlobal"])
         expect(container.textContent).toContain(i18n.t("providerEdit." + region));
-      const pick = () =>
-        Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")).find((b) =>
-          b.textContent?.includes(i18n.t("providerEdit.bailianCn")),
-        )!;
-      await act(async () => pick().click());
+      // Another type asks first; declining keeps everything.
+      await pick(i18n.t("providerEdit.bailianCn"));
       await act(async () => control("provider.unsavedChanges.keepEditing").click());
-      await act(async () => control("providerEdit.clearFilters").click());
-      await act(async () => control("common.next").click());
-      expect(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")?.value).toBe("keep this");
-      await act(async () => control("common.previous").click());
-      await act(async () => pick().click());
+      await pick(i18n.t("providerEdit.bailianGlobal"));
+      expect(notes()?.value).toBe("keep this");
+      await act(async () => control("providerSetup.changeType").click());
+      await pick(i18n.t("providerEdit.bailianCn"));
       await act(async () => control("providerEdit.switchConfirm").click());
-      await act(async () => control("common.next").click());
       await openPanel(container, "#bundle-card-identity");
-      expect(container.querySelector<HTMLTextAreaElement>("#bundle-field-notes")?.value).toBe("");
+      expect(notes()?.value).toBe("");
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
     } finally {
       await view.close();
@@ -423,10 +430,15 @@ describe("Provider editor disclosures", () => {
       await act(async () => control("common.show", container).click());
       expect(mocks.getCredential).toHaveBeenCalledTimes(1);
       expect(mocks.getCredential.mock.calls[0].slice(0, 2)).toEqual(["claude", bundle.id]);
-      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-card-connection")!.click());
+      await visitSection(container, "models");
       await act(async () => finish("late-secret"));
       await openPanel(container, "#bundle-card-connection");
       expect(fields().map((input) => input.value)).not.toContain("late-secret");
+      await act(async () => control("common.show", container).click());
+      expect(fields().map((input) => input.value)).toContain("visible-key");
+      await visitSection(container, "health");
+      await visitSection(container, "connection");
+      expect(fields().map((input) => input.value)).not.toContain("visible-key");
       await act(async () => control("common.show", container).click());
       expect(fields().map((input) => input.value)).toContain("visible-key");
       await act(async () => control("common.hide", container).click());
@@ -522,7 +534,7 @@ describe("Provider editor disclosures", () => {
         `button[aria-label="Codex API · ${i18n.t("providerBundle.savedRuntime")}"]`,
       )!;
       expect(info.getAttribute("aria-expanded")).toBe("false");
-      expect(view.container.querySelector("#bundle-app-codex")?.tagName).toBe("BUTTON");
+      expect(view.container.querySelector("#bundle-interface-codex")?.tagName).toBe("BUTTON");
       await act(async () => info.click());
       const panel = document.querySelector<HTMLElement>("[data-policy-detail]")!;
       expect(panel.textContent).toContain("http.openai_responses");
@@ -664,25 +676,26 @@ describe("Provider editor disclosures", () => {
     const more = () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("providerBundle.moreOptions"))!;
     try {
       await view.render(bundle);
-      const cards = Array.from(container.querySelectorAll('[id^="bundle-card-"]'));
-      expect(cards.length).toBeGreaterThanOrEqual(4);
-      expect(cards.every(c => c.getAttribute("aria-expanded") === "false")).toBe(true);
-      await openPanel(container, "#bundle-card-surfaces");
+      expect(container.querySelector('[role="tab"][id^="bundle-nav-"][aria-selected="true"]')?.id).toBe("bundle-nav-connection");
+      expect(["claude", "codex", "gemini"].map((app) => expanded("bundle-interface-" + app))).toEqual(["false", "false", "false"]);
+      await visitSection(container, "models");
       expect(expanded("bundle-shared-policy")).toBe("false");
-      expect(expanded("bundle-app-codex")).toBe("false");
-      await openPanel(container, "#bundle-app-codex");
+      await visitSection(container, "advanced");
+      expect(container.querySelectorAll('[id^="bundle-card-"][aria-expanded="true"]')).toHaveLength(0);
+      await visitSection(container, "connection");
+      await openPanel(container, "#bundle-interface-codex");
       expect(advanced().getAttribute("aria-expanded")).toBe("false");
       await act(async () => advanced().click());
       expect(more().getAttribute("aria-expanded")).toBe("false");
       await act(async () => more().click());
-      const card = container.querySelector<HTMLButtonElement>("#bundle-card-surfaces")!;
-      await act(async () => card.click());
+      const row = container.querySelector<HTMLButtonElement>("#bundle-interface-codex")!;
+      await act(async () => row.click());
       expect(container.querySelector("#surface-codex-user-agent")).toBeNull();
-      await act(async () => card.click());
+      await act(async () => row.click());
       expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
-      await openPanel(container, "#bundle-app-claude");
+      await openPanel(container, "#bundle-interface-claude");
       expect(advanced().getAttribute("aria-expanded")).toBe("false");
-      await openPanel(container, "#bundle-app-codex");
+      await openPanel(container, "#bundle-interface-codex");
       expect(saveButton().disabled).toBe(true);
       await act(async () => container.querySelector<HTMLButtonElement>('button[title="' + i18n.t("common.back") + '"]')!.click());
       expect(view.cancel).toHaveBeenCalledOnce();
@@ -691,18 +704,19 @@ describe("Provider editor disclosures", () => {
       expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
       const tenant = { role: "tenant", leaseId: "first", commands: new Set<string>() } as const;
       await view.render(bundle, tenant);
-      expect(expanded("bundle-card-surfaces")).toBe("false");
-      await openPanel(container, "#bundle-card-diagnostics");
+      expect(expanded("bundle-interface-codex")).toBe("false");
+      await openPanel(container, "#bundle-card-clients");
       await view.render(bundle, { ...tenant, leaseId: "second" });
-      expect(expanded("bundle-card-diagnostics")).toBe("false");
+      await visitSection(container, "access");
+      expect(expanded("bundle-card-clients")).toBe("false");
       await view.render({ ...bundle, id: "other-provider" });
-      expect(expanded("bundle-card-surfaces")).toBe("false");
+      expect(expanded("bundle-interface-codex")).toBe("false");
       await view.render(bundle, OWNER_SCOPE, { duplicate: true });
-      await act(async () => Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("common.next"))!.click());
-      expect(expanded("bundle-card-surfaces")).toBe("false");
+      expect(expanded("bundle-interface-codex")).toBe("false");
       await view.render(bundle);
       expect(container.querySelector("#surface-codex-user-agent")).not.toBeNull();
-      expect(expanded("bundle-card-diagnostics")).toBe("false");
+      await visitSection(container, "access");
+      expect(expanded("bundle-card-clients")).toBe("false");
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
     } finally { await view.close(); }
   });
@@ -716,10 +730,10 @@ describe("Provider editor disclosures", () => {
       await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
       expect(expanded("bundle-shared-policy")).toBe("true");
       expect(saved()).toHaveLength(0);
-      await openPanel(container, "#bundle-card-connection");
+      await openPanel(container, "#bundle-card-clients");
       const manual = saved();
       await view.render(bundle);
-      expect(expanded("bundle-card-surfaces")).toBe("false");
+      expect(container.querySelector("#bundle-nav-connection")?.getAttribute("aria-selected")).toBe("true");
       await act(async () => {
         const input = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Edited");
@@ -730,8 +744,10 @@ describe("Provider editor disclosures", () => {
       expect(saved()).toEqual(manual);
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
       await view.render(bundle);
-      expect(expanded("bundle-card-connection")).toBe("true");
-      expect(expanded("bundle-card-diagnostics")).toBe("false");
+      await visitSection(container, "access");
+      expect(expanded("bundle-card-clients")).toBe("true");
+      await visitSection(container, "health");
+      expect(container.querySelector("#provider-bundle-codex-test-model")).toBeNull();
     } finally { await view.close(); }
   });
 
@@ -743,17 +759,19 @@ describe("Provider editor disclosures", () => {
     const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("Quota exceeded"); });
     try {
       await view.render(bundle);
-      expect(view.expanded("bundle-card-surfaces")).toBe("false");
-      await openPanel(view.container, "#bundle-card-surfaces");
+      await visitSection(view.container, "access");
+      expect(view.expanded("bundle-card-clients")).toBe("false");
+      await openPanel(view.container, "#bundle-card-clients");
       await view.render(bundle);
-      expect(view.expanded("bundle-card-surfaces")).toBe("true");
+      await visitSection(view.container, "access");
+      expect(view.expanded("bundle-card-clients")).toBe("true");
       expect(saveButton().disabled).toBe(true);
     } finally { write.mockRestore(); await view.close(); }
   });
 });
 
 describe("Provider Bundle editor save stages", () => {
-  it("opens a single Gemini interface from a model link, and collapses it on a normal first visit", async () => {
+  it("shows the only Gemini interface in full from a model link and on a normal visit", async () => {
     const family = familyById("family.gemini_api_key")!;
     const bundle = fixture();
     const gemini = bundle.surfaces.gemini!;
@@ -778,10 +796,8 @@ describe("Provider Bundle editor save stages", () => {
         <ProviderBundleEditor key="normal-visit" bundle={bundle} onSaved={mocks.onSaved} onCancel={() => {}} />
       </QueryClientProvider>));
       await openPanel(container, "#bundle-card-surfaces");
-      expect(container.querySelector("#bundle-app-gemini")?.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector("#bundle-app-gemini")?.hasAttribute("aria-expanded")).toBe(false);
       expect(container.querySelector("#surface-gemini-enabled")?.getAttribute("aria-checked")).toBe("true");
-      expect(requestFilterTabs(container)).toHaveLength(0);
-      await openPanel(container, "#bundle-app-gemini");
       expect(requestFilterTabs(container)).toHaveLength(1);
       expect(saveButton().disabled).toBe(true);
     } finally {
@@ -824,8 +840,7 @@ describe("Provider Bundle editor save stages", () => {
       expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
       await act(async () => findButton(dialog, "common.cancel").click());
       expect(requestFilterTabs(container)).toHaveLength(1);
-      const row = Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]"))
-        .find((button) => button.textContent?.includes("Codex API"))!;
+      const row = container.querySelector<HTMLButtonElement>("#bundle-app-codex")!;
       await act(async () => row.click());
       expect(container.querySelector("#surface-codex-enabled")?.getAttribute("aria-checked")).toBe("true");
       expect(requestFilterTabs(container)[0].querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
@@ -967,7 +982,6 @@ describe("Provider Bundle editor save stages", () => {
         expect(container.querySelector("input")).toBeNull();
         expect(mocks.getBundleDeletePreview).toHaveBeenCalledWith(bundle.id);
         await act(async () => button("cursorRetirement.create")!.click());
-        await act(async () => button("common.next")!.click());
         expect(container.querySelector("#bundle-field-name")).toBeNull();
         expect(container.textContent).toContain(familyById("family.grok_oauth")!.label);
         expect(container.textContent).not.toContain("old-cursor-account");
@@ -1018,8 +1032,10 @@ describe("Provider Bundle editor save stages", () => {
       expect(mocks.shareSave).toHaveBeenCalledWith(expect.objectContaining({ shareId: legacy.id, grokMediaPolicy: after }));
       expect(mocks.onSaved).toHaveBeenCalledTimes(1);
       await open(saved);
+      await openPanel(container, "#bundle-card-share");
       expect(toggle("videoGenerationEnabled")?.getAttribute("aria-checked")).toBe("true");
       await open({ ...saved, configRevision: 3, grantCapabilityPolicy: true });
+      await openPanel(container, "#bundle-card-share");
       expect(toggle("videoGenerationEnabled")).toBeNull();
       expect(container.textContent).toContain(i18n.t("share.grantMedia.byUserHint"));
     } finally {
@@ -1040,9 +1056,9 @@ describe("Provider Bundle editor save stages", () => {
       const familyLogo = Array.from(container.querySelectorAll("[title]"))
         .find((element) => element.getAttribute("title") === i18n.t("providerBundle.familyCustom"));
       expect(familyLogo?.querySelectorAll("svg circle").length).toBe(3);
-      const next = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-        .find((button) => button.textContent === i18n.t("common.next"))!;
-      await act(async () => next.click());
+      const custom = container.querySelector<HTMLButtonElement>('#bundle-section-family [role="group"] button')!;
+      expect(custom.textContent).toContain(i18n.t("providerBundle.familyCustom"));
+      await act(async () => custom.click());
       expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom Provider");
       expect(container.querySelector('[title="Custom Provider"]')?.querySelectorAll("svg circle").length).toBe(3);
       expect(container.querySelector("#provider-bundle-quick-preset")).toBeNull();
@@ -1054,6 +1070,98 @@ describe("Provider Bundle editor save stages", () => {
       client.clear();
       container.remove();
     }
+  });
+
+  it("checks a new Custom connection before saving, then saves every interface from one address and Key", async () => {
+    mocks.checkBundleDraft.mockImplementation(async (bundle: ProviderBundleWriteDraft, { app, probe, model }) => ({
+      probe,
+      results: bundle.surfaces.filter((s) => s.enabled && (!app || s.app === app)).map((s) => ({
+        app: s.app, outcome: "success", upstreamChecked: true, latencyMs: 4, model,
+        models: probe === "models" ? [{ id: "vendor-large", upstreamModel: "vendor-large" }] : [],
+      })),
+    }));
+    mocks.upsertBundle.mockResolvedValue({ ...fixture(), revision: 1 });
+    mocks.shareSave.mockResolvedValue(undefined);
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const type = (id: string, value: string) => act(async () => {
+      const input = container.querySelector<HTMLInputElement>("#" + id)!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const press = (key: string) => act(async () => Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent === i18n.t(key))!.click());
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor initialFamilyId="family.custom_http" onSaved={mocks.onSaved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      // A blank form names no problem until it is used.
+      expect(container.querySelector("#bundle-issue")).toBeNull();
+      await press("providerSetup.check");
+      expect(mocks.checkBundleDraft).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-field-endpoint"));
+      expect(container.querySelector("#bundle-field-endpoint-error")?.textContent)
+        .toBe(i18n.t("providerBundle.validation.sharedEndpointInvalid"));
+      await type("bundle-field-endpoint", "https://relay.example/v1");
+      await type("bundle-field-surfaceSecret", "sk-shared");
+      await press("providerSetup.check");
+      expect(mocks.checkBundleDraft).toHaveBeenCalledTimes(1);
+      expect(mocks.checkBundleDraft.mock.calls[0][1]).toEqual({ probe: "models" });
+      expect(container.textContent).toContain(i18n.t("providerSetup.passed", { passed: 3, total: 3 }));
+      expect(container.textContent).toContain("https://relay.example/v1/messages");
+      await press("providerSetup.sendTest");
+      const sent = mocks.checkBundleDraft.mock.calls.slice(1).map(([, options]) => options);
+      expect(sent.map(({ app, probe }) => ({ app, probe }))).toEqual(
+        ["claude", "codex", "gemini"].map((app) => ({ app, probe: "request" })));
+      expect(sent.every(({ model }) => model)).toBe(true);
+      // A result never outlives the inputs it describes.
+      await type("bundle-field-surfaceSecret", "sk-final");
+      expect(container.textContent).not.toContain(i18n.t("providerSetup.passed", { passed: 3, total: 3 }));
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      await press("bundleActions.saveConnect");
+      const write = mocks.upsertBundle.mock.calls[0]![0] as ProviderBundleWriteDraft;
+      expect(write.surfaces.map((s) => [s.enabled, s.endpoint, s.customBinding?.authScheme,
+        s.credentialPatches?.["/settingsConfig/apiKey"]])).toEqual(
+        [0, 1, 2].map(() => [true, "https://relay.example/v1", "bearer", { action: "replace", value: "sk-final" }]));
+      expect(JSON.stringify(localStorage)).not.toContain("sk-");
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
+  it("aborts a running check when the editor closes and shows why an upstream refused", async () => {
+    let signal: AbortSignal | undefined;
+    mocks.checkBundleDraft.mockImplementationOnce(async () => ({ probe: "models", results: [{
+      app: "codex", outcome: "auth", upstreamChecked: true, statusCode: 401, latencyMs: 3, message: "bad key", models: [],
+    }] })).mockImplementationOnce((_bundle, _options, next: AbortSignal) => {
+      signal = next;
+      return new Promise(() => {});
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const check = () => act(async () => container.querySelector<HTMLButtonElement>("#bundle-check")!.click());
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <ProviderBundleEditor bundle={fixture()} onSaved={mocks.onSaved} onCancel={() => {}} />
+    </QueryClientProvider>));
+    await check();
+    const status = container.querySelector('[role="status"].rounded-md')!;
+    expect(status.textContent).toContain(i18n.t("providerSetup.outcome.auth"));
+    expect(status.textContent).toContain("HTTP 401");
+    expect(status.textContent).toContain("bad key");
+    expect(status.textContent).not.toContain(i18n.t("providerSetup.sendTest"));
+    // Checking a saved Provider keeps its stored Key and changes nothing.
+    expect(mocks.checkBundleDraft.mock.calls[0][0].surfaces[1].credentialPatches).toEqual({ "/settingsConfig/apiKey": { action: "keep" } });
+    expect(saveButton().disabled).toBe(true);
+    await check();
+    expect(signal?.aborted).toBe(false);
+    await act(async () => root.unmount());
+    expect(signal?.aborted).toBe(true);
+    client.clear();
+    container.remove();
   });
 
   it("edits a legacy Anthropic Bearer relay without a preset or implicit configuration changes", async () => {
@@ -1091,8 +1199,7 @@ describe("Provider Bundle editor save stages", () => {
       expect(container.querySelector("#provider-bundle-quick-preset")).toBeNull();
       expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe(bundle.name);
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
-      await openPanel(container, "#bundle-card-surfaces");
-      await openPanel(container, "#bundle-app-claude");
+      await openPanel(container, "#bundle-interface-claude");
       const advanced = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
         .find((button) => button.textContent === i18n.t("providerBundle.authAdvanced"))!;
       await act(async () => advanced.click());
@@ -1212,9 +1319,6 @@ describe("Provider Bundle editor save stages", () => {
         <ProviderBundleEditor initialFamilyId="family.devin_oauth" onSaved={mocks.onSaved} onCancel={() => {}} />
       </QueryClientProvider>));
       expect(mocks.fetchDevinAccountModels).not.toHaveBeenCalled();
-      const next = [...container.querySelectorAll<HTMLButtonElement>("button")]
-        .find((button) => button.textContent === i18n.t("common.next"))!;
-      await act(async () => next.click());
       await openPanel(container, "#bundle-card-diagnostics");
       await openPanel(container, "#bundle-card-surfaces");
       await openPanel(container, "#bundle-shared-policy");
@@ -1271,8 +1375,7 @@ describe("Provider Bundle editor save stages", () => {
       await act(async () => root.render(<QueryClientProvider client={client}>
         <ProviderBundleEditor bundle={fixture()} onSaved={mocks.onSaved} onCancel={() => {}} />
       </QueryClientProvider>));
-      await openPanel(container, "#bundle-card-surfaces");
-      await openPanel(container, "#bundle-app-claude");
+      await openPanel(container, "#bundle-interface-claude");
       expect(container.textContent).not.toContain(i18n.t("serverProviderForm.binding.authScheme"));
       expect(container.textContent).toContain(i18n.t("providerBundle.apiKey"));
       const advanced = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))

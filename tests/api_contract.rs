@@ -3,6 +3,7 @@
 
 include!("api_contract/antigravity_retirement.rs");
 include!("api_contract/buddy_login_site.rs");
+include!("api_contract/provider_draft_check.rs");
 include!("api_contract/workbuddy_checkin.rs");
 include!("api_contract/opencode_zen.rs");
 include!("api_contract/grok_media_policy.rs");

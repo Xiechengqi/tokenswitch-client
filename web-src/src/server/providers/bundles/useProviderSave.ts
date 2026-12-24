@@ -68,7 +68,7 @@ export function useProviderSave({
     remoteChanged,
     setShareSavePending,
   } = state;
-  const { validationMessage, setValidation } = validationState;
+  const { setValidation } = validationState;
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [savedBundle, setSavedBundle] = useState(initial);
@@ -113,7 +113,6 @@ export function useProviderSave({
     const nextValidation = firstBundleValidationIssue(draft);
     setValidation(nextValidation);
     if (nextValidation) {
-      toast.error(validationMessage(nextValidation));
       focusIssue(nextValidation);
       return;
     }

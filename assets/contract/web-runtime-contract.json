@@ -2515,6 +2515,15 @@
       "notes": "Server web runtime shim."
     },
     {
+      "name": "check_provider_bundle_draft",
+      "workspaceAccess": "tenant",
+      "support": "native",
+      "implemented": true,
+      "feature": "providers",
+      "endpoint": "POST /api/provider-bundles/check-draft",
+      "notes": "Authenticated connection check of an unsaved Bundle, per enabled App. `probe` is models (reads the upstream model directory) or request (one short real model request). Contacts the draft upstream; writes no Provider, health record or account state and never returns credentials. Account-bound Families are checked through their account catalogs."
+    },
+    {
       "name": "validate_provider_bundle_draft",
       "workspaceAccess": "tenant",
       "support": "native",

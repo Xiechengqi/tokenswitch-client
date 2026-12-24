@@ -6,6 +6,41 @@ use crate::domain::providers::bundle::{
 };
 
 impl ServerStateInner {
+    /// Executions for each enabled App of an unsaved Bundle, for a connection
+    /// check. Nothing is committed; stored credentials that the draft keeps are
+    /// resolved from the current Bundle exactly as a save would resolve them.
+    pub(crate) async fn provider_bundle_draft_executions(
+        &self,
+        draft: &ProviderBundleWriteDraft,
+    ) -> anyhow::Result<
+        Result<Vec<crate::proxy::provider_ops::ProviderExecution>, ProviderCommandError>,
+    > {
+        let _guard = self.lock_reference_mutations().await;
+        let current = self.providers.read().await.materialized_clone()?;
+        let accounts = self.accounts.read().await.clone();
+        let shares = self.shares.read().await.clone();
+        Ok((|| {
+            let candidate = draft_candidate(&current, draft, &accounts, &shares)?.store;
+            candidate
+                .providers
+                .iter()
+                .filter(|stored| {
+                    stored.has_current_client_profile()
+                        && is_explicit_bundle_surface(&stored.provider)
+                        && provider_bundle_id(&stored.provider) == Some(draft.id.as_str())
+                        && surface_enabled(&stored.provider)
+                })
+                .map(|stored| {
+                    crate::proxy::provider_ops::ProviderExecution::from_unsaved_draft(
+                        &candidate,
+                        stored.clone(),
+                    )
+                    .map_err(|error| bundle_invalid(error.message))
+                })
+                .collect()
+        })())
+    }
+
     /// No disk writes, outbound calls, tunnel leases, credential rotation or quotas.
     /// Apply always reconstructs its candidate under the same reference guard.
     pub async fn validate_provider_bundle_draft(
@@ -18,37 +53,13 @@ impl ServerStateInner {
         let shares = self.shares.read().await.clone();
         Ok((|| {
             let draft = &request.bundle;
-            let drafts = bundle_surface_drafts(draft)?;
             // Network-owned identity verification remains in the real write path.
-            let existing = current
-                .providers
-                .iter()
-                .filter(|stored| {
-                    stored.has_current_client_profile()
-                        && is_explicit_bundle_surface(&stored.provider)
-                        && provider_bundle_id(&stored.provider) == Some(draft.id.as_str())
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let source_revision = existing
-                .iter()
-                .map(|stored| stored.resource.revision)
-                .max()
-                .unwrap_or_default();
-            let requires_rebind = !binding_changes(&existing, &drafts).is_empty();
-            let mut candidate = current.clone();
-            apply_bundle_candidate(
-                &mut candidate,
-                draft,
-                drafts,
-                &accounts,
-                &shares,
-                if requires_rebind {
-                    ProviderBindingWriteMode::CustomBundleRebind
-                } else {
-                    ProviderBindingWriteMode::Ordinary
-                },
-            )?;
+            let DraftCandidate {
+                store: candidate,
+                existing,
+                source_revision,
+                requires_rebind,
+            } = draft_candidate(&current, draft, &accounts, &shares)?;
             let surfaces = candidate
                 .providers
                 .iter()
@@ -128,6 +139,58 @@ impl ServerStateInner {
             &providers, &accounts, bundle_id,
         )
     }
+}
+
+struct DraftCandidate {
+    store: ProviderStore,
+    existing: Vec<StoredProvider>,
+    source_revision: u64,
+    requires_rebind: bool,
+}
+
+/// The store that saving `draft` would commit. Never written or published.
+fn draft_candidate(
+    current: &ProviderStore,
+    draft: &ProviderBundleWriteDraft,
+    accounts: &AccountStore,
+    shares: &ShareStore,
+) -> Result<DraftCandidate, ProviderCommandError> {
+    let drafts = bundle_surface_drafts(draft)?;
+    let existing = current
+        .providers
+        .iter()
+        .filter(|stored| {
+            stored.has_current_client_profile()
+                && is_explicit_bundle_surface(&stored.provider)
+                && provider_bundle_id(&stored.provider) == Some(draft.id.as_str())
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let source_revision = existing
+        .iter()
+        .map(|stored| stored.resource.revision)
+        .max()
+        .unwrap_or_default();
+    let requires_rebind = !binding_changes(&existing, &drafts).is_empty();
+    let mut store = current.clone();
+    apply_bundle_candidate(
+        &mut store,
+        draft,
+        drafts,
+        accounts,
+        shares,
+        if requires_rebind {
+            ProviderBindingWriteMode::CustomBundleRebind
+        } else {
+            ProviderBindingWriteMode::Ordinary
+        },
+    )?;
+    Ok(DraftCandidate {
+        store,
+        existing,
+        source_revision,
+        requires_rebind,
+    })
 }
 
 fn bundle_invalid(error: impl std::fmt::Display) -> ProviderCommandError {

@@ -59,7 +59,8 @@ type Props = {
   expandedApp: CoreProviderApp | null;
   onExpandApp: (app: CoreProviderApp | null) => void;
   onRevealApp?: (app: CoreProviderApp) => void;
-  renderSurface?: (surface: BundleSurfaceEditorDraft) => ReactNode;
+  /** Off where the page itself reveals the field an issue points at. */
+  openOnIssue?: boolean;
   renderDetails?: (surface: BundleSurfaceEditorDraft) => ReactNode;
   renderStatus?: (app: CoreProviderApp) => ReactNode;
   onProviderToggle?: (surface: BundleSurfaceEditorDraft, enabled: boolean) => void;
@@ -152,6 +153,7 @@ function ModelFields({
               zenCatalog={catalogs.zenCatalog}
               oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
               savedScopes={catalogs.fixedSavedScopes(fixedApps)}
+              checkedModels={catalogs.checkedModels(fixedApps)}
               id={"bundle-field-upstreamModel" + suffix}
               aria-invalid={invalid}
               aria-label={t("serverProviderForm.model.upstreamModel")}
@@ -196,7 +198,7 @@ export function BundleModelPolicyFields({
   expandedApp,
   onExpandApp,
   onRevealApp,
-  renderSurface,
+  openOnIssue = true,
   renderDetails,
   renderStatus,
   onProviderToggle,
@@ -263,7 +265,7 @@ export function BundleModelPolicyFields({
   const showShared =
     shared &&
     (sharedPanel.open ||
-      (!renderSurface &&
+      (openOnIssue &&
         !!validation &&
         !validation.surface &&
         ["modelPolicy", "upstreamModel"].includes(validation.field)));
@@ -279,10 +281,9 @@ export function BundleModelPolicyFields({
     const followsShared = usesSharedPolicy && multi;
     const effective = effectiveSurfacePolicy(draft, surface);
     const binding = shareApps?.[app];
-    const canCollapse = multi || !!renderSurface;
+    const canCollapse = multi;
     const expanded = expandedApp === app || !canCollapse;
-    const fields = renderSurface?.(surface);
-    const hasDetail = !!fields || !followsShared;
+    const hasDetail = !followsShared;
     const summary = [
       allowed.length === 1 && t("providerBundle.modelProfileFixed"),
       policySummary(effective, t),
@@ -361,8 +362,7 @@ export function BundleModelPolicyFields({
         )}
         {hasDetail && expanded && (
           <div id={panelId} className="grid min-w-0 gap-3 pb-3 pt-1 sm:pl-6">
-            {!followsShared &&
-              (usesSharedPolicy ? (
+            {(usesSharedPolicy ? (
                 sharedFields()
               ) : (
                 <ModelFields
@@ -377,7 +377,6 @@ export function BundleModelPolicyFields({
                   onChange={(patch) => updateSurface(app, patch)}
                 />
               ))}
-            {fields}
           </div>
         )}
       </div>

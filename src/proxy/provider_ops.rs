@@ -43,6 +43,9 @@ pub(crate) struct ProviderExecution {
     pub quota_source_fence: Option<crate::domain::sharing::quota_cycle::QuotaSourceFence>,
     pub grok_wire: Option<crate::state::GrokWireCredential>,
     pub codex_quota_target: Option<(crate::domain::accounts::codex_quota::CodexQuotaTarget, i64)>,
+    /// Compiled from an unsaved editor draft: there is no committed plan to
+    /// compare against, and the execution must never serve client traffic.
+    pub unsaved_draft: bool,
 }
 
 pub(crate) struct PreparedProviderRequest {
@@ -81,6 +84,27 @@ impl ProviderExecution {
         let execution = Self::from_store_for_operation(store, stored)?;
         execution.ensure_ready()?;
         Ok(execution)
+    }
+
+    pub fn from_unsaved_draft(
+        candidate: &ProviderStore,
+        stored: StoredProvider,
+    ) -> Result<Self, ProxyError> {
+        let mut execution = Self::from_store_for_operation(candidate, stored)?;
+        execution.unsaved_draft = true;
+        Ok(execution)
+    }
+
+    /// Whether the plan this execution was built from is still the one in use.
+    pub async fn is_current(&self, state: &crate::state::ServerState) -> bool {
+        self.unsaved_draft
+            || state
+                .provider_runtime_plan(self.stored.app, &self.stored.provider.id)
+                .await
+                .is_some_and(|current| {
+                    current.provider_revision == self.plan.provider_revision
+                        && current.runtime_fingerprint == self.plan.runtime_fingerprint
+                })
     }
 
     pub fn from_store_for_operation(
@@ -143,6 +167,7 @@ impl ProviderExecution {
             quota_source_fence: None,
             codex_quota_target: None,
             grok_wire: None,
+            unsaved_draft: false,
         })
     }
 
@@ -1656,6 +1681,7 @@ mod tests {
             quota_source_fence: None,
             codex_quota_target: None,
             grok_wire: None,
+            unsaved_draft: false,
             stored: StoredProvider {
                 app: AppKind::Codex,
                 provider: Provider {
@@ -1745,6 +1771,7 @@ mod tests {
             quota_source_fence: None,
             codex_quota_target: None,
             grok_wire: None,
+            unsaved_draft: false,
             stored,
             plan: Arc::new(plan),
         }
@@ -1807,6 +1834,7 @@ mod tests {
             quota_source_fence: None,
             codex_quota_target: None,
             grok_wire: None,
+            unsaved_draft: false,
             stored: StoredProvider {
                 app: AppKind::Codex,
                 provider: Provider {

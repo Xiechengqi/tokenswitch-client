@@ -1257,7 +1257,7 @@
     "upstream": "上游目录",
     "unknown": "仅提供模型 ID，能力待确认",
     "reference": "参考模型，账号调用权限待确认",
-    "saveBinding": "保存账号或凭据绑定后即可读取模型。",
+    "saveBinding": "在「连接」中点「检测」即可列出模型，也可以直接输入。",
     "source": "目录来源：{{source}}",
     "route": "上游模型：{{model}}",
     "empty": "已保存的绑定返回了空目录。"
@@ -1491,7 +1491,10 @@
       "testAppDisabled": "测试 App 必须已启用",
       "testModelTooLong": "测试模型过长",
       "timeoutInvalid": "请求超时无效",
-      "upstreamModelRequired": "请填写实际上游模型"
+      "upstreamModelRequired": "请填写实际上游模型",
+      "sharedEndpointInvalid": "请填写有效的 API 地址，以 http:// 或 https:// 开头",
+      "sharedCredentialRequired": "请填写 API Key",
+      "sharedCredentialReenter": "已保存的 Key 无法复制给新开的接口，请重新填写一次"
     },
     "cardClients": "Agent 客户端",
     "cardClientsSummary": "已验证客户端 · 近期客户端观测",
@@ -3144,5 +3147,64 @@
     "accessDenied": "供应商拒绝访问，请核对账号权限或套餐。",
     "rateLimited": "供应商请求受限，请稍后重试。",
     "unavailable": "供应商暂时不可用，请稍后重试。"
+  },
+  "providerSetup": {
+    "sections": "供应商设置",
+    "needsAttention": "需要处理",
+    "pickHint": "选择类型后直接填写连接信息",
+    "changeType": "更换类型",
+    "more": "更多设置",
+    "moreHint": "模型、授权、健康检查等，保存后也可修改",
+    "basics": "网站与备注",
+    "addressHint": "带不带 /v1 都可以，各接口的路径会自动补全。",
+    "carrier": "Key 以 {{carrier}} 发送",
+    "interfaces": "开放的接口",
+    "interfacesHint": "勾选要提供给客户端的接口。展开可修改协议，或单独设置地址和 Key。",
+    "ownConnection": "单独的地址和 Key",
+    "ownConnectionHint": "关闭时使用上面填写的连接",
+    "unify": "统一发送方式",
+    "check": "检测",
+    "checkAccount": "检测账号",
+    "checkAgain": "重新检测",
+    "checking": "检测中…",
+    "checkingUpstream": "正在读取上游模型列表…",
+    "sending": "正在发送测试消息…",
+    "passed": "{{total}} 个接口中 {{passed}} 个检测通过",
+    "reachable": "上游已响应，找到 {{count}} 个模型 · {{ms}} ms",
+    "replied": "{{model}} 已正常回复 · {{ms}} ms",
+    "builtinDirectory": "内置模型列表有 {{count}} 个模型，尚未联系上游。发送测试消息可验证 Key。",
+    "noDirectory": "上游没有提供模型列表，不代表连接有问题。发送测试消息可确认。",
+    "sendTest": "发送测试消息",
+    "sendTestHint": "会消耗少量额度",
+    "showModels": "查看 {{count}} 个模型",
+    "hideModels": "收起模型",
+    "modelList": "上游模型",
+    "fromCheck": "来自刚才的检测，共 {{count}} 个模型",
+    "accountReady": "账号可用，找到 {{count}} 个模型",
+    "section": {
+      "connection": "连接",
+      "models": "接口与模型",
+      "access": "接入与授权",
+      "health": "健康检查",
+      "advanced": "高级"
+    },
+    "conflict": {
+      "carrier": "这些接口发送 Key 的方式不同，无法共用一个接入地址，保存会被拒绝。",
+      "service": "这些接口指向不同的上游地址，无法共用一个接入地址，保存会被拒绝。请改为相同地址，或拆成多个供应商。"
+    },
+    "outcome": {
+      "invalid_config": "配置不完整",
+      "missing_credential": "缺少凭据",
+      "auth": "上游拒绝了这个 Key",
+      "rate_limit": "上游正在限流，请稍后重试",
+      "quota": "额度不足",
+      "timeout": "上游响应超时",
+      "network": "连不上这个地址",
+      "upstream": "上游返回错误",
+      "protocol": "上游响应无法识别，请检查地址和协议"
+    },
+    "unlisted": "固定模型 {{models}} 不在上游的模型列表中",
+    "changeModel": "更改模型",
+    "customHint": "填写任意兼容服务的地址和 Key"
   }
 }
