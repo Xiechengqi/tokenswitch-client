@@ -480,11 +480,11 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
                           apis=[fixture.api or "responses"],models=[MODEL], explanation="Isolated test source", privateNote="owner-private-note",
                           expiresMs=int(time.time()*1000)+86400000)]
         cfg = dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
-                   apiRules={supplier:{(fixture.api or "responses"):"both"}},suppliers={supplier: 100000}, products=[dict(model=MODEL,priceKey=MODEL,enabled=True,
+                   apiRules={supplier:[fixture.api or "responses"]},suppliers={supplier: 100000}, products=[dict(model=MODEL,priceKey=MODEL,enabled=True,
                    sources={supplier: None})], verifications=decisions)
         if shared_codex:
             decisions[0]["apis"].append("responses")
-            cfg["apiRules"][supplier]["responses"] = "both"
+            cfg["apiRules"][supplier].append("responses")
         # The synthetic initial codex product is replaced with a verified source.
         cfg["confirmPause"] = True
         if first:
@@ -522,7 +522,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     if fixture.standard:
         saved = http.get(admin+"settings", **owner)[1]
         cfg = dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
-                   confirmPause=True, apiRules={supplier: {fixture.api: "both"}}, suppliers={supplier: 100000},
+                   confirmPause=True, apiRules={supplier: [fixture.api]}, suppliers={supplier: 100000},
                    products=[dict(model=MODEL, priceKey=MODEL, enabled=True, sources={supplier: None})])
         cfg["priceStamp"] = http.post(admin+"preview", cfg, **owner)[1]["priceStamp"]
         finance.decide(http, owner, cfg, path=admin+"settings")
@@ -565,7 +565,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
             def rules(apis):
                 saved = http.get(admin+"settings", **owner)[1]
                 return dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
-                            apiRules={supplier: {a: "both" for a in apis}}, suppliers=saved["suppliers"], products=saved["products"])
+                            apiRules={supplier: list(apis)}, suppliers=saved["suppliers"], products=saved["products"])
 
             def publish(cfg):
                 impact = http.post(admin+"preview", cfg, **owner)[1]
@@ -1033,7 +1033,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         # A real second provider type, handled by the loopback TLS fixture.
         with sqlite3.connect(db) as c:
             c.execute("INSERT INTO token_market_suppliers VALUES('openrouter',50000)")
-            c.execute("""UPDATE token_market_api_rules SET rules=json_set(rules,'$.openrouter',json('{"responses":"both"}')) WHERE model=''""")
+            c.execute("""UPDATE token_market_api_rules SET rules=json_set(rules,'$.openrouter',json('["responses"]')) WHERE model=''""")
             c.execute("UPDATE token_market_suppliers SET coefficient_ppm=300000 WHERE provider_type=?", (supplier,))
             c.execute("UPDATE token_market_products SET sources_json=?",
                       (json.dumps({supplier: None, "openrouter": None}),))
