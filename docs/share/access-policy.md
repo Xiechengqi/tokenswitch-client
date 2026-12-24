@@ -21,19 +21,12 @@
 
 Router Share Market 创建的 `manager=routerShareMarket` grant 由 Router 独占管理。普通 Share 编辑只能原样保留这些 grant；前端只读，Server 和 Router 后端均拒绝 Owner 伪造、修改或删除。
 
-站内 Token 市场使用本 Router 保留地址 `token@<规范域名>`。Share Owner 在授权表中添加该地址，或从 Router 一键挂售，都会生成可编辑的 `manager=manual`、`role=token_market` 授权。该地址不能用于普通调用。所有市场买家共用卖家指定的额度和并发，只接收标准档 HTTP Responses 文本，以及由买家自己执行的工具。含联网搜索、图片生成等托管工具的市场请求会被 Client 拒绝，也不会自动附加图片工具。公开免费状态、租赁占用、身份变化或未能确认绑定时不接市场新单。移除授权保留历史用量。
+站内 Token 市场保留 `token@<规范域名>` 作为用途独立的计量身份。该行只读，禁止手动添加、编辑、批量修改和从本地创建挂售。卖家从绑定 Router 的「Token 市场 → 挂售」操作。链接只定位，不会授权。
 
-Router 一键挂售默认并发 1、额度不限，优先在账号周额度重置时结束，其次参考月额度。无法确认时默认 24 小时，订阅或 Share 更早到期时取更早的时间。手动授权使用卖家设置的期限。两种入口共用同一份授权，Share 的美元等值额度仍按官方用量扣减。
-
-如需白天自用、晚上出售，请先保存 Share，再从市场邮箱行的「按时段挂售」进入 Router，选择每天、按星期或仅一次。第一次在 Client 本地直接添加该邮箱默认全天。已有限制的 Share 在本地修改额度后仍按 Router 时段接单。时段适用于该 Share 的所有市场模型，不改变自用和普通授权。到点停止新请求，已开始的生成可继续消耗额度。不同 Share 即使使用相同上游账号也要分别设置。详见[站内 Token 市场接单时段](../architecture/router-contract.md#站内-token-市场接单时段)。
-
-卖家可以先授权再等待发布。标准来源在 Router 开放匹配组合后自动参与。自定义 Responses 只在本站 Owner 逐张核对来源、确定具体模型并配置价格后参与。官验到期、撤销、换绑或重新授权均需复核。授权、准入、时段和实时接单状态分别检查。卖家随时能撤销，内部核验备注不会发送给 Client。
-
-在 v16 上协商 `tokenMarketSourceV1` 后，Client 通过静态 `marketSource` 提交精确来源、绑定与本次授权标识。显示名称和兼容类型不能证明市场来源。市场授权行只通过当前安装的签名查询读取本站结果。先升级 Router 再升级 Client，旧混合 `codex` 来源缺少精确证据时暂停新单。操作说明见[卖家挂售](https://docs.tokenswitch.org/token-market/selling/)和[本站供给准入](https://docs.tokenswitch.org/token-market/admission/)。
-
-支持执行检查的 Responses 驱动在协商 `tokenMarketV2` 后发布 v16。新版 Router 只向 v16 派发新市场订单。签名上下文中的 `executionVersion=2` 要求二次核对 Share、配置、授权版本、运行配置指纹、模型与标准档。每次尝试最多取得一次发送许可，拒绝调用个人额度和由市场请求触发的储备重置。回执中 `marketObserved` 的第 0 至 3 位依次说明普通输入、输出、缓存读、缓存写是否明确上报。未协商时省略。
-
-Router 停单后即使授权同步失败也不自动恢复。待旧授权移除后，卖家需要从 Router 市场或 Share 授权编辑明确重新授权，重新发送原有配置不会恢复调度。Client 本地先删除授权时，新请求会在本地执行前被拒绝。
+1. 使用已保存的私有 Share。卖家核对允许出售的 API、精确模型和到手价。首次只覆盖确认的组合。显式跟随只对已选来源、绑定和 API 的合规模型有效。
+2. 所有组合共用额度、周期、并发、到期和接单时段。卖家可以全天接单、按星期或仅开放一次。时段外个人调用不变。修改额度可以保留已有范围，关闭后不会悄悄增加入口。
+3. 新单要求 `tokenMarketListingV1`、来源版本 2 和 `executionVersion=3`。Client 验证签名、真实绑定、操作 ID、模型策略、过滤器、授权和期限。Responses 与 Chat 共用 Codex，Messages 使用 Claude，Gemini 使用 Gemini。Router 不做协议转换。新增驱动或 API 要求双方协商 `tokenMarketExecutionV1`，并在实际发送前核对模型和发送路径。新增组合正常计费时需要 Client 的实测用量回执。开放生成类入口不会开放托管工具、存储或多媒体操作。
+4. Router Owner 可以按准确 Share ID 核验自定义来源，指定模型、API、说明和期限。站长认可不产生卖家授权。卖家下架后 Router 立即停单，离线授权由后台清理。旧回执不能解除停单。
 
 ## 2. 访问字段与 Contract 版本
 
@@ -109,8 +102,8 @@ Share Market 自身的免费/付费 listing、seat、subscription、grant/revoke
 - Share 新建、Provider 快速开启和 Provider Bundle 新建一律默认私有；
 - 普通编辑只显示“公开免费使用”复选框；
 - 不再提供单独的出售开关、授权邮箱输入框、卖家定价项或 Token Market 选择器；
-- 人工 ShareTo 和站内市场授权通过“添加授权用户”创建。绑定 Router 的市场地址显示特殊角色、共用额度和交易提示。
-- 已保存的 Share 根据启用的 Codex 绑定、供应商类型和模型策略匹配 Router 目录。`prices` 按供应商和模型返回折扣及是否有价格，授权表逐项展示每 $1 官方用量的预计售价、服务费率和预计到手金额。未定价时不推算收入。旧的 `coefficientPpm` 仅在所有匹配项同价时有值。实际能否接单由 Router 派单时复核，实际分账以买家实付为准。
+- 人工 ShareTo 使用“添加授权用户”。市场使用单独的只读角色，链接直达 Router 挂售页。
+- 只有当前绑定 Router 的规范化保留地址受限，其他域名同名用户仍可按普通用户授权。
 - Share 卡片显示“私有 / 公开免费”，授权摘要只从活动 `userGrants` 派生；
 - Router Share Market grant 显示来源标记且只读。
 - 用户周期用量的官方额度重置场景、`userUsageEdits` 保存协议和重基线公式见 [用户周期用量重基线](user-usage-rebase.md)。
@@ -137,7 +130,9 @@ Contract v2 是访问模型的收口边界，不承诺回滚到仍依赖 v1 sale
 
 使用 `python3 -B scripts/smoke/share-market-golden-path.py --token-market --evidence /tmp/token-market-evidence.json`，在独立进程、回环 Responses 供应商和临时钱包中验证授权、撤销、专用 Key、买家隔离、按量扣款、主动中断、断连免单、失败降级及三方对账。测试不使用真实供应商和支付渠道。运行 `RUN_TOKEN_MARKET_GOLDEN_PATH=1 scripts/release-readiness.sh` 可将这项检查并入发布门禁，独立记录结果。
 
-为上述命令另加 `--token-market-recovery` 时，会在临时 Router 交付后、结算前中止并恢复，核对单次执行、复核可见性和离线撤销。准入及恢复测试均需 Python `cryptography` 与系统 `libargon2`。使用临时 Owner 账号经设备签名和密码确认执行冻结、驳回、退款与重试，核对原订单及 Key 账期的退款。用 `--token-market-shadow` 独立验证新旧计费，用 `--token-market-soak-seconds 3600` 运行 1 小时稳态和 1 分钟双倍负载。与旧版本混部时选 `--token-market-legacy-client` 或 `--token-market-legacy-router`，指定对应版本的二进制文件。各场景单独运行，保留脱敏汇总，避免外发临时目录、测试账号与凭证。新版执行要求 v16 及 `tokenMarketV2`，旧版本间的兼容验收不能作为绕过执行检查的依据。
+可分别追加 `--token-market-api chat`、`--token-market-api messages`、`--token-market-api gemini`、`--token-market-api chat-bridge` 和 `--token-market-api responses-bridge` 检查普通与流式交付、精确计费和幂等。`chat-bridge` 检查 Client 的 Chat 至 Responses 适配、同一绑定按 API 隔离卖家同意、账号池去重和发布预览对 Key 的影响。`responses-bridge` 检查反向适配时的执行许可、回执和计量。
+
+为上述命令另加 `--token-market-recovery` 时，会在临时 Router 交付后、结算前中止并恢复，核对单次执行、复核可见性和离线撤销。准入及恢复测试均需 Python `cryptography` 与系统 `libargon2`。使用临时 Owner 账号经设备签名和密码确认执行冻结、驳回、退款与重试，核对原订单及 Key 账期的退款。用 `--token-market-shadow` 独立验证新旧计费，用 `--token-market-soak-seconds 3600` 运行 1 小时稳态和 1 分钟双倍负载。使用 `--token-market-legacy-client` 并指定旧 Client 时，只验证普通 Share 可用且市场拒绝派单。各场景单独运行，保留脱敏汇总，避免外发临时目录、测试账号与凭证。新版执行要求 v16 及 `tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1`，旧版本间的兼容验收不能作为绕过执行检查的依据。
 
 跨供应商验收使用 Linux 网络和挂载命名空间，需要 `unshare`、`ip`、`mount`、OpenSSL 和相应系统权限。先在独立源码副本中执行 `cargo build --features reqwest/rustls-tls-native-roots --bin tokenswitch-client` 构建可识别临时 CA 的测试 Client。此特性可能改变副本内的依赖锁文件，验收产物仅用于本地测试。回到 Client 仓库执行以下命令。
 

@@ -744,6 +744,8 @@ pub struct SharePolicy {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenMarketConsent {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<super::router_contract::MarketTarget>,
     #[serde(default)]
     pub lifecycle: String,
     pub email: String,
@@ -8239,6 +8241,7 @@ mod tests {
             .upsert_with_capacity(codex_share_input(id), Some("pool".into()))
             .unwrap();
         let consent = TokenMarketConsent {
+            targets: vec![],
             lifecycle: "test".into(),
             email: email.into(),
             installation: "installation".into(),
@@ -9519,6 +9522,7 @@ mod tests {
                 actor: None,
                 requires_configured_support: None,
                 token_market_email: None,
+                market_targets: vec![],
             }),
             support: Some(ShareSupport {
                 claude: true,
@@ -9572,6 +9576,7 @@ mod tests {
                 actor: None,
                 requires_configured_support: None,
                 token_market_email: None,
+                market_targets: vec![],
             }),
             user_usage_edits: Some(BTreeMap::from([(
                 "a@example.com".into(),

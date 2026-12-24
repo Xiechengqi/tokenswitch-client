@@ -172,6 +172,8 @@ use super::usage::{
 use super::{setting, ProxyConcurrencyScope, ProxyError};
 #[cfg(test)]
 use crate::domain::accounts::store::{active_account_capacity_pool_limit, CLAUDE_FABLE_QUOTA_TIER};
+use crate::domain::providers::token_market::Wire as MarketWire;
+use crate::state::token_market::MarketSend;
 
 const CODEX_IMAGES_RESPONSES_MAIN_MODEL: &str =
     crate::domain::providers::model::DEFAULT_CODEX_IMAGE_RESPONSES_MODEL;
@@ -1061,6 +1063,9 @@ impl ForwardAttemptContext {
         recovery_stage: RecoveryStage,
         delay_source: DelaySource,
     ) -> Option<Self> {
+        if crate::state::token_market::active() {
+            return None;
+        }
         if self
             .request_memory
             .as_ref()
@@ -4643,7 +4648,7 @@ async fn forward_with_attempt_inner(
                     &execution.stored.provider.id,
                     &execution.plan.runtime_fingerprint,
                     final_model.as_deref(),
-                    &adapter_request.body,
+                    MarketSend::Http(&adapter_request.body, &url),
                 )
                 .await
             {
@@ -24712,6 +24717,39 @@ fn chat_model_from_canonical(body: &[u8]) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// These transports send their own typed generation requests before the
+/// common HTTP adapter. Check the resolved model at the last send boundary.
+async fn permit_market_generation(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    wire: MarketWire,
+    model: Option<&str>,
+) -> Result<(), ProxyError> {
+    if !crate::state::token_market::active() {
+        return Ok(());
+    }
+    let accounts =
+        revalidate_execution_before_account_lease(state, execution, None, execution.stored.app)
+            .await?;
+    super::router::ensure_provider_account_usage_available(
+        &execution.stored,
+        &accounts,
+        current_time_ms(),
+    )?;
+    if !state
+        .market_permit(
+            &execution.stored.provider.id,
+            &execution.plan.runtime_fingerprint,
+            model,
+            MarketSend::Dedicated(wire),
+        )
+        .await
+    {
+        return Err(ProxyError::conflict("market execution scope changed"));
+    }
+    Ok(())
+}
+
 async fn send_codebuddy_generation(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -24836,6 +24874,14 @@ async fn send_codebuddy_generation(
             .check_available(model)
             .map_err(CodeBuddyForwardAttemptError::Proxy)?;
     }
+    permit_market_generation(
+        state,
+        execution,
+        MarketWire::Buddy,
+        payload["model"].as_str(),
+    )
+    .await
+    .map_err(CodeBuddyForwardAttemptError::Proxy)?;
     if let Some(guard) = value_attempt_guard {
         guard.mark_sent();
     }
@@ -25999,7 +26045,9 @@ async fn forward_trae_metered(
         {
             Ok(wire) => wire,
             Err(TraeForwardAttemptError::Upstream(error))
-                if error.is_authentication_failure() && retry_incarnation.is_none() =>
+                if error.is_authentication_failure()
+                    && retry_incarnation.is_none()
+                    && !crate::state::token_market::active() =>
             {
                 super::value_metering::authentication_rejected(value_attempt).await;
                 retry_incarnation = Some(runtime.account_incarnation);
@@ -26216,6 +26264,9 @@ async fn send_trae_generation(
     // The client lookup above can yield. Check the same lease once more at
     // the actual pre-Sent boundary, before value metering or network polling.
     ensure_trae_catalog_before_send(execution, runtime)?;
+    permit_market_generation(state, execution, MarketWire::Trae, Some(model_id))
+        .await
+        .map_err(TraeForwardAttemptError::Proxy)?;
     if let Some(attempt) = value_attempt {
         attempt.mark_sent();
     }
@@ -27697,6 +27748,14 @@ async fn send_qoder_generation(
     let qoder_first_timeout = execution
         .stream_first_byte_timeout()
         .unwrap_or(execution.request_timeout());
+    permit_market_generation(
+        state,
+        execution,
+        MarketWire::Qoder,
+        Some(&payload.model_key),
+    )
+    .await
+    .map_err(QoderForwardAttemptError::Proxy)?;
     let qoder_prelude_deadline = tokio::time::Instant::now() + qoder_first_timeout;
     let headers_wait = timing.as_ref().map(|timing| timing.wait(WaitKind::Headers));
     if let Some(attempt) = value_attempt {
@@ -30483,6 +30542,13 @@ async fn forward_claude_kiro_inner_metered(
         let headers_wait = current_timing
             .as_ref()
             .map(|timing| timing.wait(WaitKind::Headers));
+        permit_market_generation(
+            &state,
+            &execution,
+            MarketWire::Kiro,
+            Some(&prepared.upstream_model_id),
+        )
+        .await?;
         super::value_metering::mark_sent(value_attempt);
         observe_provider_test_model(&prepared.upstream_model_id);
         let upstream_result = if first_frame_timeout.is_some() {
@@ -30943,7 +31009,11 @@ async fn forward_claude_kiro_inner_metered(
     let cache_usage_estimated = message
         .pointer("/usage/cache_usage_source")
         .and_then(Value::as_str)
-        == Some("local_prompt_cache_estimate");
+        == Some("local_prompt_cache_estimate")
+        || message
+            .pointer("/usage/token_usage_estimated")
+            .and_then(Value::as_bool)
+            == Some(true);
     let usage = crate::domain::usage::store::usage_from_json(&message);
     if let Some(receipt) = receipt.as_mut() {
         receipt.usage = usage;
@@ -31220,6 +31290,7 @@ async fn forward_claude_kiro_stream(
             if canonical_chunk
                 .windows(b"\"cache_usage_source\":\"local_prompt_cache_estimate\"".len())
                 .any(|window| window == b"\"cache_usage_source\":\"local_prompt_cache_estimate\"")
+                || canonical_chunk.windows(b"\"token_usage_estimated\":true".len()).any(|window| window == b"\"token_usage_estimated\":true")
             {
                 interrupt_guard.usage.mark_estimated();
             }

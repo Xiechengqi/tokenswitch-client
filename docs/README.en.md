@@ -49,7 +49,7 @@ Production deployment, configuration, and Router integration:
 | Server-native OAuth | Account lifecycles for Claude, Codex, Copilot, Kiro, Grok, Kimi, Qoder, Buddy, Trae, Devin, and others |
 | Fixed bindings | Each Share binds exactly one provider and account; no account pool or cross-account failover |
 | Router integration | Installation registration, client/share tunnels, descriptor sync, pending edits, usage sync, and log sync |
-| Token Market | Authorize a private Share via the bound Router’s market address. Client executes signed text Responses orders. Router manages admission, hours, pricing and the wallet. |
+| Token Market | List a Share from the bound Router. Select APIs, models, quotas and hours. Client verifies consent and signed orders. The market role is read-only in the grants table. |
 | Usage metering | Request lifecycle, surface, share/user, actual model, retry, latency, and token observations |
 | Secure persistence | SQLite authority, atomic JSON writes, XChaCha20-Poly1305 credential encryption, and pre-restore backup snapshots |
 | Observability | Authenticated SSE, `/metrics`, `/version`, request audit, and release readiness scripts |

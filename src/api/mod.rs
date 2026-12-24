@@ -1421,6 +1421,16 @@ async fn verify_router_ingress(
     } else {
         next.run(request).await
     };
+    if response.status().is_success() && gate.as_ref().is_some_and(|g| !g.sent()) {
+        return audited_router_ingress_rejection(
+            &state,
+            &audit_method,
+            &audit_path,
+            &transport_request_id,
+            "token_market_scope_mismatch",
+            None,
+        );
+    }
     strip_internal_ingress_response_headers(&mut response);
     // Only locally derived facts may cross a verified Share ingress.
     if context.share_id.is_some() {
@@ -1436,7 +1446,9 @@ async fn verify_router_ingress(
         }
     }
     if let Some(meta) = &context.token_market {
-        if let Some((current, limit)) = proxy::market_capacity(&state, &meta.provider_id).await {
+        if let Some((current, limit)) =
+            proxy::market_capacity(&state, &meta.app, &meta.provider_id).await
+        {
             if let Ok(v) = HeaderValue::from_str(&format!("{current}/{limit}")) {
                 response
                     .headers_mut()

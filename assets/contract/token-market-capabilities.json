@@ -1,0 +1,242 @@
+{
+  "http.openai_responses": {
+    "revision": 2,
+    "protocol": "open_ai_responses",
+    "routes": {
+      "messages": "responses",
+      "responses": "responses",
+      "chat": "responses"
+    },
+    "customApp": "codex",
+    "legacyApis": [
+      "messages",
+      "responses",
+      "chat"
+    ]
+  },
+  "oauth.openai_codex": {
+    "revision": 2,
+    "protocol": "open_ai_responses",
+    "routes": {
+      "messages": "responses",
+      "responses": "responses",
+      "chat": "responses"
+    },
+    "legacyApis": [
+      "messages",
+      "responses",
+      "chat"
+    ]
+  },
+  "oauth.grok_responses": {
+    "revision": 3,
+    "protocol": "open_ai_responses",
+    "routes": {
+      "messages": "responses",
+      "responses": "responses",
+      "chat": "responses"
+    },
+    "legacyApis": [
+      "messages",
+      "responses",
+      "chat"
+    ]
+  },
+  "http.openai_chat": {
+    "revision": 2,
+    "protocol": "open_ai_chat",
+    "routes": {
+      "messages": "chat",
+      "chat": "chat",
+      "responses": "chat"
+    },
+    "customApp": "codex",
+    "legacyApis": [
+      "messages",
+      "chat"
+    ]
+  },
+  "http.anthropic_messages": {
+    "revision": 2,
+    "protocol": "anthropic_messages",
+    "routes": {
+      "messages": "messages"
+    },
+    "customApp": "claude",
+    "legacyApis": [
+      "messages"
+    ],
+    "customProviders": {
+      "bearer": "claude_auth"
+    }
+  },
+  "http.gemini_native": {
+    "revision": 2,
+    "protocol": "gemini_native",
+    "routes": {
+      "gemini": "gemini"
+    },
+    "customApp": "gemini",
+    "legacyApis": [
+      "gemini"
+    ]
+  },
+  "oauth.claude_messages": {
+    "revision": 3,
+    "protocol": "anthropic_messages",
+    "routes": {
+      "messages": "messages"
+    }
+  },
+  "oauth.muse_responses": {
+    "revision": 1,
+    "protocol": "open_ai_responses",
+    "routes": {
+      "messages": "responses",
+      "responses": "responses",
+      "chat": "responses",
+      "gemini": "responses"
+    }
+  },
+  "ollama.device_chat": {
+    "revision": 2,
+    "protocol": "open_ai_chat",
+    "routes": {
+      "messages": "chat",
+      "chat": "chat",
+      "responses": "chat"
+    }
+  },
+  "special.muse_web": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "chat",
+      "responses": "chat",
+      "chat": "chat"
+    },
+    "blocked": "no_token_receipt"
+  },
+  "special.copilot": {
+    "revision": 3,
+    "protocol": "special",
+    "routes": {
+      "messages": "chat",
+      "responses": "chat",
+      "chat": "chat"
+    }
+  },
+  "oauth.kimi_code": {
+    "revision": 3,
+    "protocol": "special",
+    "routes": {
+      "messages": "messages",
+      "responses": "chat",
+      "chat": "chat"
+    }
+  },
+  "aws.bedrock_sigv4": {
+    "revision": 2,
+    "protocol": "bedrock",
+    "routes": {
+      "messages": "bedrock"
+    }
+  },
+  "http.bedrock_bearer": {
+    "revision": 2,
+    "protocol": "bedrock",
+    "routes": {
+      "messages": "bedrock"
+    }
+  },
+  "special.devin_oauth": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "devin",
+      "responses": "devin",
+      "chat": "devin"
+    }
+  },
+  "special.qoder_cosy": {
+    "revision": 3,
+    "protocol": "special",
+    "routes": {
+      "messages": "qoder",
+      "responses": "qoder",
+      "chat": "qoder"
+    }
+  },
+  "special.codebuddy_oauth": {
+    "revision": 4,
+    "protocol": "special",
+    "routes": {
+      "messages": "buddy",
+      "responses": "buddy",
+      "chat": "buddy"
+    }
+  },
+  "special.workbuddy_oauth": {
+    "revision": 4,
+    "protocol": "special",
+    "routes": {
+      "messages": "buddy",
+      "responses": "buddy",
+      "chat": "buddy"
+    }
+  },
+  "special.opencode_zen": {
+    "revision": 2,
+    "protocol": "special",
+    "routes": {
+      "messages": "zen",
+      "responses": "zen",
+      "chat": "zen"
+    }
+  },
+  "special.trae_solo": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "trae",
+      "responses": "trae",
+      "chat": "trae"
+    }
+  },
+  "special.trae_raw_chat": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "trae",
+      "responses": "trae",
+      "chat": "trae"
+    }
+  },
+  "special.trae_raw_chat_intl": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "trae",
+      "responses": "trae",
+      "chat": "trae"
+    }
+  },
+  "special.kiro": {
+    "revision": 3,
+    "protocol": "special",
+    "routes": {
+      "messages": "kiro",
+      "responses": "kiro",
+      "chat": "kiro"
+    }
+  },
+  "special.amazon_q": {
+    "revision": 1,
+    "protocol": "special",
+    "routes": {
+      "messages": "kiro",
+      "responses": "kiro",
+      "chat": "kiro"
+    }
+  }
+}

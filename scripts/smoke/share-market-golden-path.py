@@ -9,6 +9,7 @@ no payment-rail verification is claimed.
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import http.client
 import json
@@ -49,10 +50,13 @@ TOKEN_SCOPES = [
 ]
 
 
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def reserve_port(stack):
+    # Parallel scenarios spend time seeding the database before launching
+    # Client. Keep its port bound until launch so another fixture cannot use
+    # it for Router and answer Client's readiness probe.
+    sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    sock.bind(("127.0.0.1", 0))
+    return sock, sock.getsockname()[1]
 
 
 def sha256_b64(value):
@@ -503,17 +507,17 @@ def main():
     parser.add_argument("--token-market-soak-seconds", type=int, default=0,
                         help="Exercise the disposable Token Market stack at 45 requests/min, then twice that for a minute")
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--token-market-api", choices=["messages", "chat", "gemini", "chat-bridge", "responses-bridge"],
+                       help="Test a buyer API or either direction of Client Chat/Responses adaptation with synthetic payments")
     modes.add_argument("--token-market-shadow", action="store_true",
                        help="Require old and new charges to agree on a repeatable stream and document sample")
     modes.add_argument("--token-market-recovery", action="store_true",
                        help="Crash only the disposable Router and verify recovery, then withdraw offline")
-    modes.add_argument("--token-market-legacy-router", action="store_true",
-                       help="Check the previous market Router with a new Client in a disposable database")
     modes.add_argument("--token-market-legacy-client", action="store_true",
                        help="Require ordinary Share success and exclusion of a pre-v16 client")
     args = parser.parse_args()
-    if (args.token_market_shadow or args.token_market_recovery
-            or args.token_market_legacy_router or args.token_market_legacy_client) and (
+    if (args.token_market_api or args.token_market_shadow or args.token_market_recovery
+            or args.token_market_legacy_client) and (
             not args.token_market or args.moderation_feedback or args.token_market_soak_seconds):
         parser.error("Shadow, recovery and legacy checks require --token-market alone")
     if args.token_market_soak_seconds and (not args.token_market or args.moderation_feedback
@@ -530,6 +534,7 @@ def main():
         import moderation_feedback
         evidence.artifact("moderation", executable_evidence(Path(moderation_feedback.__file__)))
     procs = []
+    reservations = ExitStack()
     if args.token_market:
         import token_market_scenario as market
         evidence.artifact("scenario", executable_evidence(Path(market.__file__)))
@@ -547,10 +552,10 @@ def main():
         })
         upstream.start()
         evidence.artifact("mockUpstreamPort", upstream.port)
-        api_port = free_port()
-        ssh_port = free_port()
-        client_port = free_port()
-        egress_blackhole_port = free_port()
+        api_socket, api_port = reserve_port(reservations)
+        ssh_socket, ssh_port = reserve_port(reservations)
+        client_socket, client_port = reserve_port(reservations)
+        _, egress_blackhole_port = reserve_port(reservations)
         home = tmp / "home"
         router_root = tmp / "router-data"
         client_home = tmp / "client-home"
@@ -592,13 +597,15 @@ def main():
             "TOKENSWITCH_ROUTER_DEV_AUTH_BYPASS": "false",
             # The harness must be offline-deterministic. Startup requires a
             # syntactically valid Resend key, but all HTTPS egress from Router
-            # is sent to a closed loopback port so the fixture can never call
+            # is sent to a reserved, non-listening port so the fixture cannot call
             # the real email provider.
             "HTTPS_PROXY": f"http://127.0.0.1:{egress_blackhole_port}",
             "https_proxy": f"http://127.0.0.1:{egress_blackhole_port}",
         })
         if args.token_market:
             env_router["TOKENSWITCH_MARKET_EVIDENCE"] = "shadow" if args.token_market_shadow else "strict"
+        api_socket.close()
+        ssh_socket.close()
         router = Proc([str(args.router_bin)], env_router, tmp, tmp / "router.log")
         procs.append(router)
         router_http = Http(api_port)
@@ -608,7 +615,7 @@ def main():
 
         seller_email = "seller@example.test"
         buyer_email = "buyer@example.test"
-        finance = market.FixtureOwner() if args.token_market and not args.token_market_legacy_router else None
+        finance = market.FixtureOwner() if args.token_market else None
         users = seed_router_users(db, seller_email, buyer_email,
                                   include_owner=args.moderation_feedback or args.token_market, finance=finance)
         with connect_db(db) as conn:
@@ -663,6 +670,7 @@ def main():
             conn.commit()
         evidence.step("client_owner_activation_fixture_applied", boundary="activation_only;not_payment_or_market_logic")
 
+        client_socket.close()
         client = Proc([str(args.client_bin), "--host", "127.0.0.1", "--port", str(client_port)], client_env, tmp, tmp / "client.log")
         procs.append(client)
         client_http = Http(client_port)
@@ -691,6 +699,8 @@ def main():
             provider_body["customBinding"]["upstreamProtocol"] = "open_ai_responses"
             settings = provider_body["provider"]["settingsConfig"]
             settings["env"]["OPENAI_MODEL"] = settings["modelMapping"]["upstreamModel"] = market.MODEL
+            if args.token_market_api:
+                upstream.configure(provider_body, args.token_market_api)
         status, provider, _ = client_http.post("/api/providers", provider_body, token=client_token, ok=(200, 201))
         stored = provider.get("stored", provider)
         provider_id = stored.get("id") or stored.get("provider", {}).get("id") or "golden-provider"
@@ -703,6 +713,8 @@ def main():
             "autoStart": True, "tunnelSubdomain": "goldenshare",
             "parallelLimit": 2,
         }
+        if args.token_market_api:
+            share_body.update(app=provider_body["app"], providerType=provider_body["app"])
         status, share, _ = client_http.post("/api/shares", share_body, token=client_token, ok=(200, 201))
         evidence.step("share_created", shareId=share_id)
         status, tunnel, _ = client_http.post(f"/api/shares/{share_id}/tunnel/start", {}, token=client_token, ok=(200, 201, 202, 409))
@@ -748,8 +760,7 @@ def main():
             market.verify(router_http, db, users, share_row, upstream, evidence, client_http, client_token,
                           moderation_only=args.moderation_feedback, soak_seconds=args.token_market_soak_seconds,
                           recover=recover if args.token_market_recovery else None, finance=finance,
-                          legacy=args.token_market_legacy_client, shadow=args.token_market_shadow,
-                          legacy_router=args.token_market_legacy_router)
+                          legacy=args.token_market_legacy_client, shadow=args.token_market_shadow)
             evidence.write("passed")
             return 0
         listing_body = {"shareId": share_id, "seats": [
@@ -1246,6 +1257,7 @@ def main():
                 proc.stop()
             except Exception:
                 pass
+        reservations.close()
         upstream.stop()
         if args.keep:
             print(f"kept workspace: {tmp}")

@@ -303,6 +303,13 @@ async fn forward_captured(
         if capture.enabled() {
             capture.event("attempt", json!({"attempt":attempt}));
         }
+        permit_market_generation(
+            &options.state,
+            &options.execution,
+            MarketWire::Devin,
+            Some(&actual_uid),
+        )
+        .await?;
         let start = transport::send(
             &client,
             &account,
@@ -381,7 +388,7 @@ async fn forward_captured(
                     Disposition::NotConnected | Disposition::Unavailable => !received,
                     _ => false,
                 };
-                if attempt == 1 && retryable {
+                if attempt == 1 && retryable && !crate::state::token_market::active() {
                     settle_value_attempt_before_retry(&mut value_attempt).await;
                     continue;
                 }

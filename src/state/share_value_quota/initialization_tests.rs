@@ -286,6 +286,7 @@ mod value_usage_initialization_tests {
             actor: Some("owner@example.com".into()),
             requires_configured_support: None,
             token_market_email: None,
+            market_targets: vec![],
         });
         existing
             .user_grant_edits

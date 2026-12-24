@@ -20,9 +20,9 @@ Token 路由交易系统由**三个角色**构成，运行时只有**两个进�
 
 > Router 同时承担路由和市场两个角色。站内 Token 市场使用现有 Share 反向隧道。Client 在市场入口剥除上游内部响应头，只把本地生成的推理错误码和受管账号的并发占用、上限送回 Router。调度提示不包含账号凭据。Client 仍在出站前核验授权和实际并发。
 
-Client 在绑定的 Router 支持 `tokenMarketV1` 和 `shareGrantCapabilitiesV1` 时可发布 v15 市场授权。支持执行检查的 Share 协商 `tokenMarketV2` 后发布 v16，本站新单要求 v16。协商 `tokenMarketSourceV1` 后通过静态 `marketSource` 证明实际来源、绑定和授权生命周期。自定义 Responses 需本站 Owner 按 Share 和模型核验，不能依靠兼容类型进入标准来源。
+Client 与 Router 协商 `tokenMarketListingV1`，按启用的真实 App 绑定发布静态来源。卖家在 Router 的「Token 市场 → 挂售」指定 API、模型、额度和时段。Router 下发签名订单，Client 通过原驱动执行，回传原入口的动作与用量。
 
-授权表中的 `token@<Router 规范域名>` 是按量市场角色。授权绑定安装、Owner 与容量池，撤销时保留历史用量。Client 在发往上游前核对签名、模型、配置、授权与执行期限，使用共用授权额度处理文本 Responses。Router 决定接单时段、定价和分账，买家的市场 Key 留在 Router。先升级 Router 再升级 Client，切换前盘点旧混合来源。详见[控制契约](router-contract.md)与[访问策略](../share/access-policy.md)。
+`token@<Router 规范域名>` 是按量市场保留角色。普通授权表只读，不能建立或变更挂售。Client 复核安装、Owner、账号池、绑定、卖家确认的范围、签名与截止时间。撤销不删除已有账单。
 
 联调可运行 `scripts/smoke/share-market-golden-path.py --token-market`，使用临时数据库和回环供应商。
 

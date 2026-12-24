@@ -2,6 +2,11 @@
 //! this registered installation and to the consenting owner's capacity pool.
 use super::{ServerConfig, ServerStateInner, Share, ShareDescriptor};
 use crate::clients::router::ingress::IngressContext;
+use crate::domain::providers::{
+    model::AppKind,
+    token_market::{self as contract, app as market_app, Wire},
+};
+use crate::domain::sharing::router_contract::MarketExecution;
 use crate::domain::sharing::{
     router_contract::{descriptor_for_share, ShareSettingsPatch},
     shares::TokenMarketConsent,
@@ -32,23 +37,24 @@ pub(crate) fn identity(config: &ServerConfig) -> Option<(String, String)> {
 /// Bind the effective target and credential lineage without publishing
 /// endpoint, secret slots, headers or a guessable digest of a credential.
 fn source(
+    expanded: bool,
+    app: AppKind,
     s: &Share,
     cfg: &ServerConfig,
     providers: &crate::domain::providers::store::ProviderStore,
 ) -> Option<crate::domain::sharing::router_contract::MarketSource> {
-    use crate::domain::{
-        providers::model::AppKind,
-        sharing::{capability_intent::grant_binding_fingerprint, router_contract::MarketSource},
+    use crate::domain::sharing::{
+        capability_intent::grant_binding_fingerprint, router_contract::MarketSource,
     };
     use hmac::{Hmac, Mac};
     let key = &cfg.registered_router_identity()?.private_key;
     let (email, installation) = identity(cfg)?;
-    let mut bindings = s.bindings.iter().filter(|b| b.app == AppKind::Codex);
+    let mut bindings = s.bindings.iter().filter(|b| b.app == app);
     let provider = bindings.next()?.provider_id.clone();
     if bindings.next().is_some() {
         return None;
     }
-    let p = providers.runtime_plan(AppKind::Codex, &provider)?;
+    let p = providers.runtime_plan(app, &provider)?;
     let digest = |data: Vec<u8>| -> Option<String> {
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).ok()?;
         mac.update(b"tokenswitch/market-source/v1/");
@@ -62,7 +68,7 @@ fn source(
             &s.id,
             &s.owner_email,
             &s.capacity_pool_id,
-            grant_binding_fingerprint(s, AppKind::Codex, &p),
+            grant_binding_fingerprint(s, app, &p),
             &p.extra_headers,
             &p.transport_policy.redirect_policy,
             p.transport_policy.direct_connection,
@@ -82,7 +88,18 @@ fn source(
                     .ok()?,
             )
         });
+    let listing = consent
+        .as_ref()
+        .and_then(|_| s.token_market.as_ref())
+        .map(|x| x.lifecycle.clone());
     Some(MarketSource {
+        execution: expanded.then(|| MarketExecution {
+            revision: p.driver_contract_revision,
+            apis: contract::apis(&p, true),
+        }),
+        interfaces: Default::default(),
+        listing,
+        version: Some(2),
         profile: p.profile_id.as_str().into(),
         driver: p.driver_id.as_str().into(),
         protocol: serde_json::to_value(&p.upstream_protocol)
@@ -105,15 +122,24 @@ pub(super) fn project(
     let enabled = version >= 15 && s.grant_capabilities.is_some();
     if enabled {
         let safe = s.bindings.iter().any(|b| {
-            b.app.as_str() == "codex"
+            (version >= 18 || b.app == AppKind::Codex)
                 && providers
                     .runtime_plan(b.app, &b.provider_id)
-                    .is_some_and(|p| supported_driver(p.driver_id.as_str()))
+                    .is_some_and(|p| !contract::apis(&p, version >= 19).is_empty())
         });
-        // 17 is internal negotiation state. The base wire contract is v16.
+        // Negotiated feature levels above 16 use the v16 wire contract.
         d.contract_version = if safe { version.min(16) } else { 15 };
-        if version >= 17 {
-            d.market_source = source(s, cfg, providers);
+        if version >= 18 {
+            let mut all = [AppKind::Codex, AppKind::Claude, AppKind::Gemini]
+                .into_iter()
+                .filter_map(|a| {
+                    source(version >= 19, a, s, cfg, providers)
+                        .map(|source| (a.as_str().to_string(), source))
+                });
+            if let Some((_, mut root)) = all.next() {
+                root.interfaces = all.collect();
+                d.market_source = Some(root);
+            }
         }
     }
     for g in d
@@ -155,7 +181,13 @@ impl ServerStateInner {
             })
             .map_or(0, |(_, _, _, c)| {
                 if c.token_market_v2 && c.token_market_source {
-                    17
+                    if c.token_market_listing && c.token_market_execution {
+                        19
+                    } else if c.token_market_listing {
+                        18
+                    } else {
+                        17
+                    }
                 } else if c.token_market_v2 {
                     16
                 } else {
@@ -193,19 +225,46 @@ impl ServerStateInner {
         let Some((email, installation)) = identity(&self.config_snapshot().await) else {
             return Ok(());
         };
+        let reserved = |k: &String| k.trim().eq_ignore_ascii_case(&email);
+        ensure!(
+            !p.user_grant_edits
+                .as_ref()
+                .is_some_and(|g| g.keys().any(|k| reserved(k) && k != &email)),
+            "TOKEN_MARKET_LISTING_REQUIRED"
+        );
         ensure!(
             !p.user_grants
                 .as_ref()
-                .is_some_and(|g| g.contains_key(&email)
+                .is_some_and(|g| g.keys().any(reserved)
                     || s.user_grants.get(&email).is_some_and(|g| g.active)),
             "TOKEN_MARKET_INCREMENTAL_GRANT_REQUIRED"
         );
         ensure!(
             !p.grant_capability_edits
                 .as_ref()
-                .is_some_and(|e| e.contains_key(&email)),
+                .is_some_and(|e| e.keys().any(reserved)),
             "TOKEN_MARKET_TEXT_ONLY"
         );
+        if !p
+            .edit_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.token_market_email.as_deref() == Some(&email))
+        {
+            ensure!(
+                !p.user_usage_edits
+                    .as_ref()
+                    .is_some_and(|m| m.keys().any(reserved))
+                    && !p
+                        .user_value_usage_initializations
+                        .as_ref()
+                        .is_some_and(|m| m.keys().any(reserved))
+                    && !p
+                        .user_quota_conversions
+                        .as_ref()
+                        .is_some_and(|m| m.keys().any(reserved)),
+                "TOKEN_MARKET_LISTING_REQUIRED"
+            );
+        }
         let Some(policy) = p
             .user_grant_edits
             .as_ref()
@@ -239,19 +298,42 @@ impl ServerStateInner {
             owner != email && !s.capacity_pool_id.is_empty(),
             "TOKEN_MARKET_IDENTITY_CONFLICT"
         );
+        let ctx = p
+            .edit_context
+            .as_ref()
+            .filter(|x| {
+                x.token_market_email.as_ref() == Some(&email)
+                    && !x.market_targets.is_empty()
+                    && x.market_targets.len() <= 400
+                    && uuid::Uuid::parse_str(&x.operation_id).is_ok()
+            })
+            .context("TOKEN_MARKET_LISTING_REQUIRED")?;
+        let version = self.token_market_version().await;
+        ensure!(version >= 18, "TOKEN_MARKET_ROUTER_UPGRADE_REQUIRED");
+        let cfg = self.config_snapshot().await;
+        let providers = self.providers.read().await;
+        let descriptor = descriptor_for_share(s, &providers);
+        let unchanged = s.token_market.as_ref().is_some_and(|old| {
+            old.email == email && old.matches(s, &installation) && old.targets == ctx.market_targets
+        });
+        for t in &ctx.market_targets {
+            let app = market_app(&t.api).context("TOKEN_MARKET_API_UNSUPPORTED")?;
+            let src = source(version >= 19, app, s, &cfg, &providers)
+                .context("TOKEN_MARKET_SOURCE_CHANGED")?;
+            ensure!(
+                src.binding == t.binding
+                    && !t.supplier.is_empty()
+                    && !t.model.is_empty()
+                    && providers
+                        .runtime_plan(app, &src.provider)
+                        .is_some_and(|plan| contract::route(&plan, &t.api, version >= 19).is_some())
+                    && (unchanged || callable(&descriptor, app, &src.provider, None, &t.model)),
+                "TOKEN_MARKET_SOURCE_CHANGED"
+            );
+        }
         p.validated_market = Some(TokenMarketConsent {
-            lifecycle: s
-                .token_market
-                .as_ref()
-                .filter(|c| {
-                    c.email == email
-                        && c.matches(s, &installation)
-                        && s.user_grants
-                            .get(&email)
-                            .is_some_and(|g| g.active && g.role == "token_market")
-                })
-                .map(|c| c.lifecycle.clone())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            lifecycle: ctx.operation_id.clone(),
+            targets: ctx.market_targets.clone(),
             email,
             installation,
             owner,
@@ -295,24 +377,24 @@ impl ServerStateInner {
             || ctx.is_health_check
             || ctx.user_role.is_some()
             || ctx.method != "POST"
-            || ctx.path_and_query != "/v1/responses"
-            || meta.app != "codex"
+            || buyer_api(ctx).is_none()
             || !meta.order_id.starts_with("tm_")
             || meta.expires_at_ms <= chrono::Utc::now().timestamp_millis()
             || meta.buyer_scope.len() != 64
             || !meta.buyer_scope.bytes().all(|b| b.is_ascii_hexdigit())
             || !self.token_market_supported().await
-            || match meta.execution_version {
-                Some(2) => self.token_market_version().await < 16,
-                None => false,
-                _ => true,
-            }
+            || meta.execution_version != Some(3)
+            || self.token_market_version().await < 18
         {
             return false;
         }
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
             return false;
         };
+        if buyer_api(ctx) != Some("responses") {
+            return valid_payload(&v, &meta.model, buyer_api(ctx).unwrap_or(""))
+                && self.market_binding_current(ctx).await;
+        }
         if v["model"].as_str() != Some(&meta.model)
             || v["store"] != false
             || v["prompt_cache_key"].as_str() != Some(&meta.buyer_scope)
@@ -346,12 +428,16 @@ impl ServerStateInner {
         // A long admission wait can outlive the cached Router capability.
         // Require the negotiated profile again at the point of use.
         let version = self.token_market_version().await;
+        let Some(api) = buyer_api(ctx) else {
+            return false;
+        };
+        let Some(app) = market_app(api) else {
+            return false;
+        };
         if *email != market
             || installation != ctx.installation_id
-            || !matches!(
-                (version, meta.execution_version),
-                (15, None) | (16..=17, Some(2))
-            )
+            || version < 18
+            || meta.execution_version != Some(3)
             || meta.expires_at_ms <= chrono::Utc::now().timestamp_millis()
         {
             return false;
@@ -366,7 +452,7 @@ impl ServerStateInner {
         if shares
             .check_for_invocation(
                 id,
-                crate::domain::providers::model::AppKind::Codex,
+                app,
                 Some(email.as_str()),
                 chrono::Utc::now().timestamp_millis(),
             )
@@ -392,40 +478,45 @@ impl ServerStateInner {
             || !s
                 .bindings
                 .iter()
-                .any(|b| b.app.as_str() == "codex" && b.provider_id == meta.provider_id)
+                .any(|b| b.app == app && b.provider_id == meta.provider_id)
         {
             return false;
         }
-        if version >= 17 {
-            let Some(actual) = source(s, &cfg, &providers) else {
-                return false;
-            };
-            let Some(a) = meta.admission.as_ref() else {
-                return false;
-            };
-            if actual.binding != a.binding
-                || actual.consent.as_ref() != Some(&a.consent)
-                || actual.provider != meta.provider_id
-                || !supported_driver(&actual.driver)
-                || a.supplier.is_empty()
-                || (a.supplier == "router_verified") != a.verification.is_some()
-                || (actual.profile == "codex.custom_http" && a.verification.is_none())
-                || a.verification.is_some() != a.valid_until.is_some()
-                || a.valid_until.is_some_and(|end| meta.expires_at_ms > end)
-            {
-                return false;
-            }
-        } else if meta.admission.is_some() {
+        let Some(actual) = source(version >= 19, app, s, &cfg, &providers) else {
+            return false;
+        };
+        let Some(a) = meta.admission.as_ref() else {
+            return false;
+        };
+        if !s.token_market.as_ref().is_some_and(|g| {
+            g.targets.iter().any(|t| {
+                t.api == api
+                    && t.binding == a.binding
+                    && t.supplier == a.supplier
+                    && (t.follow || t.model == meta.model)
+            })
+        }) || actual.binding != a.binding
+            || actual.consent.as_ref() != Some(&a.consent)
+            || actual.provider != meta.provider_id
+            || providers
+                .runtime_plan(app, &actual.provider)
+                .is_none_or(|plan| contract::route(&plan, api, version >= 19).is_none())
+            || a.supplier.is_empty()
+            || (a.supplier == "router_verified") != a.verification.is_some()
+            || (actual.profile.ends_with(".custom_http") && a.verification.is_none())
+            || a.verification.is_some() != a.valid_until.is_some()
+            || a.valid_until.is_some_and(|end| meta.expires_at_ms > end)
+        {
             return false;
         }
         let d = descriptor_for_share(s, &providers);
-        d.support.codex
-            && d.app_providers.codex.iter().any(|p| {
-                p.id == meta.provider_id
-                    && p.enabled
-                    && p.provider_type.as_deref() == Some(&meta.provider_type)
-                    && allowed(p, &meta.model)
-            })
+        callable(
+            &d,
+            app,
+            &meta.provider_id,
+            Some(&meta.provider_type),
+            &meta.model,
+        )
     }
 }
 
@@ -472,6 +563,92 @@ fn buyer_tools_only(body: &serde_json::Value) -> bool {
             }))
 }
 
+fn buyer_api(ctx: &IngressContext) -> Option<&'static str> {
+    let meta = ctx.token_market.as_ref()?;
+    let api = match ctx.path_and_query.as_str() {
+        "/v1/responses" => "responses",
+        "/v1/chat/completions" => "chat",
+        "/v1/messages" => "messages",
+        path if !meta.model.is_empty()
+            && meta
+                .model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+            && (path == format!("/v1beta/models/{}:generateContent", meta.model)
+                || path
+                    == format!(
+                        "/v1beta/models/{}:streamGenerateContent?alt=sse",
+                        meta.model
+                    )) =>
+        {
+            "gemini"
+        }
+        _ => return None,
+    };
+    (market_app(api)?.as_str() == meta.app).then_some(api)
+}
+
+fn callable(
+    d: &ShareDescriptor,
+    app: AppKind,
+    id: &str,
+    kind: Option<&String>,
+    model: &str,
+) -> bool {
+    let (on, items) = match app {
+        AppKind::Codex => (d.support.codex, &d.app_providers.codex),
+        AppKind::Claude => (d.support.claude, &d.app_providers.claude),
+        AppKind::Gemini => (d.support.gemini, &d.app_providers.gemini),
+    };
+    on && items.iter().any(|p| {
+        p.id == id
+            && p.enabled
+            && kind.is_none_or(|k| p.provider_type.as_ref() == Some(k))
+            && allowed(p, model)
+    })
+}
+
+fn valid_payload(doc: &serde_json::Value, model: &str, format: &str) -> bool {
+    if !doc.is_object()
+        || !standard(doc)
+        || doc.get("store").is_some_and(|x| x != false)
+        || (format != "gemini" && doc["model"].as_str() != Some(model))
+        || [
+            "previous_response_id",
+            "conversation",
+            "background",
+            "cachedContent",
+            "cached_content",
+            "mcp_servers",
+        ]
+        .iter()
+        .any(|k| doc.get(k).is_some())
+    {
+        return false;
+    }
+    if format == "responses" {
+        return buyer_tools_only(doc);
+    }
+    doc.get("tools").is_none_or(|tools| {
+        tools.as_array().is_some_and(|items| {
+            items.iter().all(|t| match format {
+                "messages" => {
+                    t.get("type").is_none_or(|s| s == "custom")
+                        && t["name"].is_string()
+                        && t["input_schema"].is_object()
+                }
+                "chat" => t["type"] == "function" && t["function"]["name"].is_string(),
+                "gemini" => t.as_object().is_some_and(|o| {
+                    o.len() == 1
+                        && (t["functionDeclarations"].is_array()
+                            || t["function_declarations"].is_array())
+                }),
+                _ => false,
+            })
+        })
+    })
+}
+
 fn allowed(p: &crate::domain::sharing::router_contract::ShareAppProvider, model: &str) -> bool {
     use crate::domain::providers::runtime::RuntimeModelPolicy;
     match &p.model_policy {
@@ -488,15 +665,14 @@ impl ServerStateInner {
         identity(&self.config_snapshot().await)
     }
 
-    /// Fetch the signed installation projection or the public model catalog. Never
-    /// forward a Web session, and never accept a URL from the browser.
+    /// Local display data only. Listing always happens on the registered Router.
     pub(crate) async fn market_preview(&self, id: Option<&str>) -> serde_json::Value {
-        use serde_json::{json, Value};
+        use serde_json::json;
         let config = self.config_snapshot().await;
         let Some((email, _)) = identity(&config) else {
-            return Value::Null;
+            return serde_json::Value::Null;
         };
-        let supported = self.token_market_supported().await;
+        let supported = self.token_market_version().await >= 18;
         let mut view = json!({"email":email,"supported":supported});
         let Some(base) = config.router_api_base().filter(|_| supported) else {
             return view;
@@ -517,129 +693,6 @@ impl ServerStateInner {
                 }
             }
         }
-        let Ok(http) = crate::infra::http::direct_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-        else {
-            return view;
-        };
-        let request = if let Some(id) = id {
-            // Only the installation key is used. Do not forward any Web session.
-            view["admissionReason"] = json!("check_router");
-            if self.token_market_version().await < 17 {
-                return view;
-            }
-            let Some(identity) = config.registered_router_identity() else {
-                return view;
-            };
-            use crate::clients::router::client::{signed_request, SharePendingEditsPayload};
-            let Ok(signed) = signed_request(
-                identity,
-                "token_market_supply",
-                SharePendingEditsPayload {
-                    share_ids: vec![id.to_owned()],
-                    configured_support: None,
-                },
-            ) else {
-                return view;
-            };
-            http.post(format!(
-                "{}/v1/token-market/installation/supply",
-                base.trim_end_matches('/')
-            ))
-            .json(&signed)
-        } else {
-            http.get(format!(
-                "{}/v1/token-market/models",
-                base.trim_end_matches('/')
-            ))
-        };
-        let Ok(mut resp) = request.send().await else {
-            return view;
-        };
-        if !resp.status().is_success() {
-            return view;
-        }
-        let mut raw = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if raw.len() + chunk.len() > 1024 * 1024 {
-                return view;
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let Ok(catalog) = serde_json::from_slice::<Value>(&raw) else {
-            return view;
-        };
-        if catalog["email"] != email {
-            return view;
-        }
-        let providers = self.providers.read().await;
-        let shares = self.shares.read().await;
-        let share = id.and_then(|id| shares.get(id));
-        if let Some(s) = share {
-            let current = source(s, &config, &providers);
-            if current.is_none()
-                || json!(current) != catalog["source"]
-                || catalog["configRevision"] != s.config_revision
-            {
-                return view;
-            }
-            view["admissionReason"] = catalog["admissionReason"].clone();
-        }
-        let descriptor = share.map(|s| descriptor_for_share(s, &providers));
-        // One row for each supplier of a model, each with its own price.
-        let mut models = Vec::new();
-        let mut rates = Vec::new();
-        let mut prices = Vec::new();
-        for item in catalog["models"].as_array().into_iter().flatten() {
-            let Some(model) = item["model"].as_str() else {
-                continue;
-            };
-            let supplier = item["supplier"].as_str().or_else(|| {
-                let sources = item["sources"].as_array()?;
-                (sources.len() == 1).then(|| sources[0].as_str()).flatten()
-            });
-            if let (Some(s), Some(d)) = (share, descriptor.as_ref()) {
-                if !d.support.codex
-                    || !d.app_providers.codex.iter().any(|p| {
-                        p.enabled
-                            && supplier.is_some()
-                            && s.bindings
-                                .iter()
-                                .any(|b| b.app.as_str() == "codex" && b.provider_id == p.id)
-                            && allowed(p, model)
-                    })
-                {
-                    continue;
-                }
-            } else if id.is_some() {
-                continue;
-            }
-            if !models.contains(&model) {
-                models.push(model);
-            }
-            if let (Some(supplier), Some(ppm)) = (supplier, item["coefficientPpm"].as_u64()) {
-                if (1..=100_000_000).contains(&ppm) {
-                    prices.push(json!({
-                        "model":model, "supplier":supplier, "coefficientPpm":ppm,
-                        "priced":item["price"].is_object()
-                    }));
-                }
-            }
-            if !rates.contains(&&item["coefficientPpm"]) {
-                rates.push(&item["coefficientPpm"]);
-            }
-        }
-        view["models"] = json!(models);
-        view["prices"] = Value::Array(prices);
-        view["commissionBps"] = catalog["commissionBps"].clone();
-        // A single number is only true when everything here costs the same.
-        view["coefficientPpm"] = match rates[..] {
-            [one] => one.clone(),
-            _ => serde_json::Value::Null,
-        };
-        view["open"] = catalog["open"].clone();
         view
     }
 }
@@ -697,17 +750,12 @@ pub(crate) struct ExecutionGate {
     received: std::time::Instant,
     ctx: IngressContext,
     fingerprint: String,
+    wire: Wire,
     sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 tokio::task_local! { pub(crate) static EXECUTION: ExecutionGate; }
 pub(crate) fn active() -> bool {
     EXECUTION.try_with(|_| true).unwrap_or(false)
-}
-pub(crate) fn supported_driver(s: &str) -> bool {
-    matches!(
-        s,
-        "http.openai_responses" | "oauth.openai_codex" | "oauth.grok_responses"
-    )
 }
 fn standard(v: &serde_json::Value) -> bool {
     v.get("service_tier")
@@ -740,6 +788,77 @@ pub(crate) fn permit_rejection(
     )
 }
 
+/// A dedicated transport has already built a typed request. Never accept
+/// its send on a generic HTTP route, or infer a default response format.
+pub(crate) enum MarketSend<'a> {
+    Http(&'a [u8], &'a str),
+    Dedicated(Wire),
+}
+impl MarketSend<'_> {
+    fn matches(self, wire: Wire, model: &str) -> bool {
+        let (body, url) = match self {
+            Self::Dedicated(kind) => {
+                return wire == kind
+                    && matches!(
+                        kind,
+                        Wire::Zen
+                            | Wire::Buddy
+                            | Wire::Qoder
+                            | Wire::Kiro
+                            | Wire::Trae
+                            | Wire::Devin
+                    )
+            }
+            Self::Http(bytes, url) => (bytes, url),
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return false;
+        };
+        let format = match wire {
+            Wire::Chat => "chat",
+            Wire::Messages => "messages",
+            Wire::Gemini => {
+                let Ok(url) = reqwest::Url::parse(url) else {
+                    return false;
+                };
+                if !["generateContent", "streamGenerateContent"]
+                    .iter()
+                    .any(|op| url.path().ends_with(&format!("/models/{model}:{op}")))
+                {
+                    return false;
+                }
+                "gemini"
+            }
+            Wire::Responses => "responses",
+            Wire::Bedrock => {
+                let Ok(url) = reqwest::Url::parse(url) else {
+                    return false;
+                };
+                let escaped: String =
+                    url::form_urlencoded::byte_serialize(model.as_bytes()).collect();
+                return ["converse", "converse-stream"]
+                    .iter()
+                    .any(|op| url.path() == format!("/model/{escaped}/{op}"))
+                    && url.query().is_none()
+                    && standard(&doc)
+                    && doc["messages"].is_array()
+                    && doc.get("model").is_none()
+                    && doc.get("toolConfig").is_none_or(|config| {
+                        config["tools"].as_array().is_some_and(|tools| {
+                            tools.iter().all(|t| {
+                                t.as_object().is_some_and(|o| o.len() == 1)
+                                    && t["toolSpec"]["name"].is_string()
+                                    && t["toolSpec"]["inputSchema"]["json"].is_object()
+                            })
+                        })
+                    });
+            }
+            _ => return false,
+        };
+        valid_payload(&doc, model, format)
+    }
+}
+
 impl ExecutionGate {
     pub(crate) fn time_rejection(&self) -> Option<&'static str> {
         permit_rejection(&self.ctx, self.received)
@@ -755,17 +874,17 @@ impl ServerStateInner {
         received: std::time::Instant,
     ) -> Option<ExecutionGate> {
         let meta = ctx.token_market.as_ref()?;
-        let p = self.providers.read().await.runtime_plan(
-            crate::domain::providers::model::AppKind::Codex,
-            &meta.provider_id,
-        )?;
-        if !supported_driver(p.driver_id.as_str()) {
-            return None;
-        }
+        let p = self
+            .providers
+            .read()
+            .await
+            .runtime_plan(market_app(buyer_api(ctx)?)?, &meta.provider_id)?;
+        let wire = contract::route(&p, buyer_api(ctx)?, self.token_market_version().await >= 19)?;
         Some(ExecutionGate {
             received,
             ctx: ctx.clone(),
             fingerprint: p.runtime_fingerprint.clone(),
+            wire,
             sent: Default::default(),
         })
     }
@@ -774,7 +893,7 @@ impl ServerStateInner {
         provider: &str,
         fingerprint: &str,
         model: Option<&str>,
-        wire: &[u8],
+        outgoing: MarketSend<'_>,
     ) -> bool {
         let Ok(gate) = EXECUTION.try_with(Clone::clone) else {
             return true;
@@ -786,25 +905,20 @@ impl ServerStateInner {
             || provider != meta.provider_id
             || fingerprint != gate.fingerprint
             || model != Some(meta.model.as_str())
+            || !outgoing.matches(gate.wire, &meta.model)
         {
             return false;
         }
-        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(wire) else {
+        let Some(app) = buyer_api(&gate.ctx).and_then(market_app) else {
             return false;
         };
-        if !standard(&doc)
-            || !buyer_tools_only(&doc)
-            || doc["model"].as_str() != Some(meta.model.as_str())
-        {
-            return false;
-        }
         let _guard = self.share_lifecycle.lock().await;
         if !self.market_binding_current(&gate.ctx).await {
             return false;
         }
         let providers = self.providers.read().await;
         if providers
-            .runtime_plan(crate::domain::providers::model::AppKind::Codex, provider)
+            .runtime_plan(app, provider)
             .is_none_or(|p| p.runtime_fingerprint != fingerprint)
         {
             return false;
@@ -834,9 +948,60 @@ mod market_contract_tests {
         );
     }
     #[test]
-    fn only_standard_responses_execute() {
-        assert!(supported_driver("http.openai_responses"));
-        assert!(!supported_driver("special.unverified"));
+    fn market_payload_keeps_api_and_tool_boundaries() {
+        use serde_json::json;
+        let local = json!({"model":"m","tools":[{"type":"function","function":{"name":"foo"}}]});
+        assert!(valid_payload(&local, "m", "chat"));
+        assert!(!valid_payload(&local, "m", "messages"));
+        assert!(!valid_payload(&local, "n", "chat"));
+        assert!(valid_payload(
+            &json!({"model":"m","tools":[{"name":"calc","input_schema":{}}]}),
+            "m",
+            "messages"
+        ));
+        for api in ["chat", "messages", "gemini"] {
+            assert!(!valid_payload(
+                &json!({"model":"m","tools":[{"googleSearch":{}}]}),
+                "m",
+                api
+            ));
+            assert!(!valid_payload(&json!({"model":"m","store":true}), "m", api));
+        }
+    }
+    #[test]
+    fn market_permits_only_the_reviewed_transport_and_resolved_model() {
+        for dedicated in [
+            Wire::Buddy,
+            Wire::Devin,
+            Wire::Qoder,
+            Wire::Trae,
+            Wire::Kiro,
+            Wire::Zen,
+        ] {
+            assert!(MarketSend::Dedicated(dedicated).matches(dedicated, "m"));
+            assert!(!MarketSend::Dedicated(dedicated).matches(Wire::Chat, "m"));
+            assert!(!MarketSend::Http(br#"{"model":"m"}"#, "").matches(dedicated, "m"));
+        }
+        let claude = br#"{"model":"m","messages":[],"tools":[{"name":"f","input_schema":{}}]}"#;
+        assert!(MarketSend::Http(claude, "").matches(Wire::Messages, "m"));
+        assert!(!MarketSend::Http(claude, "").matches(Wire::Messages, "wrong"));
+        assert!(!MarketSend::Http(claude, "").matches(Wire::Responses, "m"));
+        let bedrock=br#"{"messages":[],"toolConfig":{"tools":[{"toolSpec":{"name":"f","inputSchema":{"json":{}}}}]}}"#;
+        let url = "https://mock.invalid/model/x.y%3A0/converse-stream";
+        assert!(MarketSend::Http(bedrock, url).matches(Wire::Bedrock, "x.y:0"));
+        assert!(!MarketSend::Http(bedrock, url).matches(Wire::Bedrock, "x.y:1"));
+        assert!(!MarketSend::Http(
+            br#"{"messages":[],"toolConfig":{"tools":[{"cachePoint":{}}]}}"#,
+            url
+        )
+        .matches(Wire::Bedrock, "x.y:0"));
+        let url = "https://mock.invalid/v1beta/models/ok:generateContent";
+        assert!(MarketSend::Http(b"{}", url).matches(Wire::Gemini, "ok"));
+        assert!(!MarketSend::Http(b"{}", url).matches(Wire::Gemini, "wrong"));
+    }
+    #[test]
+    fn dedicated_drivers_must_be_explicitly_enabled() {
+        assert!(market_app("unverified").is_none());
         assert!(standard(&serde_json::json!({})));
         for tier in ["ultrafast", "flex", "priority", "auto"] {
             assert!(!standard(&serde_json::json!({"service_tier":tier})))

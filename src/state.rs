@@ -1035,6 +1035,8 @@ struct NegotiatedShareCapabilities {
     token_market: bool,
     token_market_v2: bool,
     token_market_source: bool,
+    token_market_listing: bool,
+    token_market_execution: bool,
     watermark_batch: bool,
     unpriced_policy: bool,
     client_identity: bool,
@@ -21562,6 +21564,14 @@ impl ServerStateInner {
                                 .capabilities
                                 .iter()
                                 .any(|c| c == "shareCapabilityPolicyV1"),
+                        token_market_execution: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "tokenMarketExecutionV1"),
+                        token_market_listing: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "tokenMarketListingV1"),
                         token_market_source: capability
                             .capabilities
                             .iter()

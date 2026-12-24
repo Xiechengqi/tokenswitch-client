@@ -4224,6 +4224,7 @@ struct KiroUsage {
     credit_usage: Option<f64>,
     credit_unit: Option<String>,
     credit_unit_plural: Option<String>,
+    token_usage_estimated: bool,
     cache_usage_source: &'static str,
     cache_usage_decision: Option<&'static str>,
 }
@@ -4247,6 +4248,9 @@ impl KiroUsage {
 
     fn apply_metering_fields(&self, usage: &mut Value) {
         usage["cache_usage_source"] = json!(self.cache_usage_source);
+        if self.token_usage_estimated {
+            usage["token_usage_estimated"] = json!(true);
+        }
         if let Some(decision) = self.cache_usage_decision {
             usage["cache_usage_decision"] = json!(decision);
         }
@@ -4268,6 +4272,7 @@ struct KiroUsageAccumulator {
     context_input_tokens: Option<i32>,
     metrics_input_tokens: Option<i32>,
     has_provider_token_usage: bool,
+    partial_token_snapshot: bool,
     output_tokens: Option<i32>,
     cache_read_tokens: Option<i32>,
     cache_creation_tokens: Option<i32>,
@@ -4291,6 +4296,7 @@ impl KiroUsageAccumulator {
             context_input_tokens: None,
             metrics_input_tokens: None,
             has_provider_token_usage: false,
+            partial_token_snapshot: false,
             output_tokens: None,
             cache_read_tokens: None,
             cache_creation_tokens: None,
@@ -4387,8 +4393,7 @@ impl KiroUsageAccumulator {
                     "inputTokens",
                     "input_tokens",
                 ],
-            )
-            .unwrap_or(0);
+            );
             let cache_read = number_field(
                 token_usage,
                 &[
@@ -4396,8 +4401,7 @@ impl KiroUsageAccumulator {
                     "cache_read_input_tokens",
                     "cacheReadTokens",
                 ],
-            )
-            .unwrap_or(0);
+            );
             let cache_creation = number_field(
                 token_usage,
                 &[
@@ -4406,31 +4410,31 @@ impl KiroUsageAccumulator {
                     "cacheCreationInputTokens",
                     "cache_creation_input_tokens",
                 ],
-            )
-            .unwrap_or(0);
+            );
             let input_total = uncached
-                .saturating_add(cache_read)
-                .saturating_add(cache_creation);
+                .unwrap_or(0)
+                .saturating_add(cache_read.unwrap_or(0))
+                .saturating_add(cache_creation.unwrap_or(0));
             // tokenUsage is a final snapshot: zero is authoritative and a
             // later metrics/context fallback must not replace it.
             self.metrics_input_tokens = Some(input_total);
             self.has_provider_token_usage = true;
             // The presence of tokenUsage is authoritative, including explicit
             // zero cache buckets. Never replace upstream zero with a local hit.
-            self.cache_read_tokens = Some(cache_read);
-            self.cache_creation_tokens = Some(cache_creation);
-            self.output_tokens = Some(
-                number_field(
-                    token_usage,
-                    &[
-                        "outputTokens",
-                        "output_tokens",
-                        "completionTokens",
-                        "completion_tokens",
-                    ],
-                )
-                .unwrap_or(0),
+            self.cache_read_tokens = Some(cache_read.unwrap_or(0));
+            self.cache_creation_tokens = Some(cache_creation.unwrap_or(0));
+            let output = number_field(
+                token_usage,
+                &[
+                    "outputTokens",
+                    "output_tokens",
+                    "completionTokens",
+                    "completion_tokens",
+                ],
             );
+            self.output_tokens = Some(output.unwrap_or(0));
+            self.partial_token_snapshot =
+                uncached.is_none() || output.is_none() || cache_read.is_none();
         } else {
             self.apply_metrics(metadata);
         }
@@ -4541,6 +4545,9 @@ impl KiroUsageAccumulator {
             credit_usage: self.credit_usage,
             credit_unit: self.credit_unit.clone(),
             credit_unit_plural: self.credit_unit_plural.clone(),
+            token_usage_estimated: self.partial_token_snapshot
+                || self.metrics_input_tokens.is_none()
+                || self.output_tokens.is_none(),
             cache_usage_source,
             cache_usage_decision: (!authoritative_cache_usage)
                 .then_some(self.prompt_cache_usage.decision.as_str()),
@@ -6533,6 +6540,7 @@ mod tests {
         );
 
         let final_usage = usage.final_usage(1);
+        assert!(final_usage.token_usage_estimated);
         assert_eq!(final_usage.input_tokens, 0);
         assert_eq!(final_usage.output_tokens, 9);
         assert_eq!(final_usage.cache_read_tokens, 0);

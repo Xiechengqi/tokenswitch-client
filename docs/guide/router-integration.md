@@ -31,8 +31,8 @@
 
 ### 站内 Token 市场
 
-1. 先升级 Router 再升级 Client，使用隔离站点和可丢弃的测试钱包。核对 v16、`tokenMarketV2` 和 `tokenMarketSourceV1`，在私有 Share 授权表添加绑定站点的市场地址。
-2. 在「Token 市场 → 挂售」核对当前授权、价格和时段。尚未开放的来源应在 Owner 的「管理 → 供给准入」出现。标准组合保存后可自动匹配，自定义 Responses 需要逐张核验。
+1. 先升级 Router 再升级 Client，使用隔离站点和可丢弃的测试钱包。核对 v16、`tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1` 和 `tokenMarketExecutionV1`。
+2. Router Owner 在「管理 → 设置」发布供应商、API、策略、模型和价格。自定义来源由站长单独指定。仅 Share Owner 能在「Token 市场 → 挂售」提交范围、时段及额度，普通授权表只读。
 3. 用专用 Key 核对 `/v1/models` 与授权范围。确认在允许时段内完成受控的付费请求，超出时段或撤销后不再获取新许可。核对用量、订单与钱包凭证，勿在日志中记录凭据。
 
 回环联调命令和恢复场景见[站内 Token 市场联调](../share/access-policy.md#站内-token-市场联调)。

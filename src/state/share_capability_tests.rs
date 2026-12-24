@@ -108,6 +108,7 @@ async fn capability_enable_search(
                 actor: Some("owner@example.com".into()),
                 requires_configured_support: None,
                 token_market_email: None,
+                market_targets: vec![],
             },
         ),
         ..Default::default()
@@ -877,6 +878,7 @@ async fn capability_only_edit_preserves_scheduled_financial_terms_usage_and_acti
             actor: Some("owner@example.com".into()),
             requires_configured_support: None,
             token_market_email: None,
+            market_targets: vec![],
         }),
         ..Default::default()
     };
@@ -1042,6 +1044,7 @@ async fn grant_capability_save_is_personal_signed_and_replayable() {
             actor: None,
             requires_configured_support: None,
             token_market_email: None,
+            market_targets: vec![],
         }),
         ..Default::default()
     };

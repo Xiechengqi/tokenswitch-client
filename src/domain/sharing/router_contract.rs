@@ -161,6 +161,19 @@ pub struct ShareSettingsEditContext {
     pub requires_configured_support: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub market_targets: Vec<MarketTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarketTarget {
+    pub api: String,
+    pub supplier: String,
+    pub model: String,
+    pub binding: String,
+    #[serde(default)]
+    pub follow: bool,
 }
 
 /// One-shot opening balance for a genuinely new ordinary grant.
@@ -646,10 +659,27 @@ fn default_true() -> bool {
     true
 }
 
-/// Only sent on the signed static descriptor after tokenMarketSourceV1 negotiation.
+/// Optional, negotiated per interface. An older descriptor never opts a
+/// previously unsupported execution path into dispatch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarketExecution {
+    pub revision: u32,
+    pub apis: Vec<String>,
+}
+
+/// Only sent on the signed static descriptor after tokenMarketListingV1 negotiation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MarketSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<MarketExecution>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub interfaces: std::collections::BTreeMap<String, MarketSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u8>,
     pub profile: String,
     pub driver: String,
     pub protocol: String,

@@ -21,6 +21,7 @@ pub mod static_auth;
 pub mod storage_migration;
 pub mod store;
 mod store_v2;
+pub(crate) mod token_market;
 pub mod web_session;
 
 pub mod share_operations;

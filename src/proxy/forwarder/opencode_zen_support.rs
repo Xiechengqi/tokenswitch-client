@@ -383,6 +383,13 @@ async fn forward_opencode_zen_inner(
                 &execution.plan.runtime_fingerprint,
             )
             .await?;
+        permit_market_generation(
+            &state,
+            &execution,
+            MarketWire::Zen,
+            Some(zen::base_model_id(&model)),
+        )
+        .await?;
         series.lock().await.sent();
         observation.sending();
         let mut response = zen_post(
@@ -453,6 +460,7 @@ async fn forward_opencode_zen_inner(
             }
         }
         if !invocation.probe
+            && !crate::state::token_market::active()
             && wire == zen::ZenWire::Chat
             && guard.usage.snapshot().response_model.model.as_deref()
                 == Some(zen::base_model_id(&model))

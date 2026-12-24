@@ -93,12 +93,18 @@ mod router;
 /// expose an upstream account identifier to the Router.
 pub(crate) async fn market_capacity(
     state: &crate::state::ServerState,
+    app: &str,
     provider: &str,
 ) -> Option<(u32, u32)> {
     let providers = state.providers.read().await;
-    let bound = providers.providers.iter().find(|p| {
-        p.app == crate::domain::providers::model::AppKind::Codex && p.provider.id == provider
-    })?;
+    let mut bindings = providers
+        .providers
+        .iter()
+        .filter(|p| p.app.as_str() == app && p.provider.id == provider);
+    let bound = bindings.next()?;
+    if bindings.next().is_some() {
+        return None;
+    }
     let accounts = state.accounts.read().await;
     let load = router::account_concurrency_for_provider(
         bound,

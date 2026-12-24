@@ -178,17 +178,12 @@ describe("Provider Bundle share user grants", () => {
     }
   });
 
-  it("shows the fee and model-specific earnings even when there is no single discount", async () => {
+  it("redirects a reserved market identity to the seller listing", async () => {
     const runtime = await import("@/lib/runtime");
     const invoke = vi.spyOn(runtime, "invokeCommand").mockImplementation(async (command) => {
       if (command !== "get_token_market_preview") return null;
       return {
-        email: "token@example.com", supported: true, commissionBps: 1000, coefficientPpm: null, admissionReason: "schedule_waiting",
-        scheduleUrl: "https://example.com/token-market/?view=selling&share=s",
-        prices: [
-          { model: "first", supplier: "codex", coefficientPpm: 100000, priced: true },
-          { model: "second", supplier: "codex", coefficientPpm: 250000, priced: true },
-        ],
+        email:"token@example.com",supported:true,scheduleUrl:"https://example.com/token-market/?view=selling&share=s",
       };
     });
     const container = document.body.appendChild(document.createElement("div"));
@@ -202,12 +197,8 @@ describe("Provider Bundle share user grants", () => {
       await act(async () => findButton(i18n.t("share.userLimit.add")).click());
       await act(async () => typeInto(document.querySelector<HTMLInputElement>("#share-user-email")!, "token@example.com"));
       const status = document.querySelector('[role="dialog"] [role="status"]');
-      expect(status?.textContent).toContain("10%");
-      expect(status?.textContent).toMatch(/等待接单时段|outside selling hours/);
+      expect(status?.textContent).toMatch(/保留身份|reserved account/);
       expect(status?.querySelector("a")?.getAttribute("href")).toBe("https://example.com/token-market/?view=selling&share=s");
-      const rows = Array.from(status!.querySelectorAll("dl > div"), (r) => r.textContent);
-      expect(rows[0]).toMatch(/first.*\$0\.09/);
-      expect(rows[1]).toMatch(/second.*\$0\.225/);
     } finally {
       await act(async () => root.unmount());
       container.remove();

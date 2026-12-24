@@ -105,7 +105,7 @@ Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其
 - v13：`shareCapabilityPolicyV1`，独立扩展能力策略（`share-operations-v1` 目录）。
 - v14：`shareGrantCapabilitiesV1`，按 grant 的扩展能力授权。
 - v15 支持 `tokenMarketV1` 市场角色和授权。新版 Router 允许查看、撤销，不能给 v15 派新单。
-- v16 在 `tokenMarketV2` 下执行签名订单，另行协商 `tokenMarketSourceV1` 发布精确来源、绑定和授权生命周期。见[站内按量市场](../share/access-policy.md)。
+- v16 的新交易另行协商 `tokenMarketV2`、`tokenMarketSourceV1` 和 `tokenMarketListingV1`。见[站内按量市场](../share/access-policy.md)。
 
 账号周期动态视图不进入静态fingerprint/configRevision/generation；当前复用完整descriptor同步/ACK，Notify及30秒周期持续重放，并非独立精确quota水位ACK。Router按stream、source/epoch、cycle顺序/修订与usage水位合并，允许合法下降修正，不用历史max复活旧周期；恢复换stream全量握手并退休旧流。详情和运维限制见[账号重置周期](../share/account-reset.md)。
 
@@ -151,13 +151,15 @@ credits 和范围请求数。缺失或畸形数据降为 unavailable，不填零
 保留官方明细既有 30 分钟成功缓存及手动强刷。两套账号账本与 Share 的 Token/USD 配额分开，
 不要求金额相等，不参与调度、限流或容量评分。详见 [Buddy 展示合同](../provider/codebuddy-oauth.md#2026-11-03-资源包与官方请求用量展示)。
 
-### 站内 Token 市场接单时段
+### 站内 Token 市场挂售与执行
 
-协商 `tokenMarketSourceV1` 后，在 v16 基础上发布静态 `marketSource`。实际 Profile、Driver、协议和 Provider 由运行计划确定。Client 用安装私钥材料生成域隔离的 HMAC，分别约束上游绑定和授权生命周期。撤销后重新授权会更换生命周期，同一授权调整额度时保留。未协商的旧 Router 收不到新增字段。禁止把端点、原始头、可枚举密钥摘要或 OAuth 令牌放入该对象。
+在 Share v16 上协商 `tokenMarketListingV1`。静态 `marketSource.version=2` 按 App 发布实际 Profile、Driver、协议、绑定和授权生命周期。签名来源的绑定摘要包含安装、账号池、真实 Provider、绑定历史、策略、上游与传输设置。卖家挂售由 Router 专用操作发起，Client 校验并保存 `marketTargets`。普通授权、导入或心跳不会创建交易许可。
 
-签名上下文 `tokenMarket.admission` 包含交易来源、绑定、授权及可选官验版本和有效期，发送前重新验证。授权行通过安装签名动作 `token_market_supply` 查询 `POST /v1/token-market/installation/supply`，核对安装、单张 Share 的来源和配置版本。验证失败时引导用户到已绑定的 Router，避免把兼容类型推断成可售来源。查询不转发 Client Web 会话。
+双方协商 `tokenMarketExecutionV1` 后，每个 App 的静态来源还带有 `execution.revision` 及 `execution.apis`。执行路径由 `assets/contract/token-market-capabilities.json` 与 Provider Registry 共同定义。Router 在发布时导入该表。未协商时只允许原有的驱动和 API 组合。升级、出现新 API 或已有模型的折扣变动均不会增加卖家授权。Muse Web 缺少上游 Token 回执，暂不签发执行能力。
 
-`tokenMarketV2` 对应 Share v16。Router 保存每张 Share 的私有时段。Client Web 在市场授权行展示前往已绑定 Router 的链接 `/token-market/?view=selling&share=<shareId>`，打开链接不授权。首次本地直接授权默认全天，已有 Router 时段继续生效。普通 Share、授权额度和周期均不随时段开关变化。
+`tokenMarket.executionVersion=3` 的签名请求带有 `admission`，含来源、绑定、同意及可选官验版本与期限。按请求路径、App、模型与当前授权范围逐项匹配。Messages 只走 Claude，Responses 和 Chat Completions 共用 Codex 的实际绑定，Gemini 使用 Gemini 绑定且模型来自路径。出站前再次核对配置、目标模型、工具、凭据和时限。每次尝试最多一次出站。计量回执保留原买家动作。
+
+Router 保存每张 Share 的私有接单时段。Client Web 在市场行提供 `/token-market/?view=selling&share=<shareId>`。打开链接只定位 Share。新增、配额、时段和下架都在绑定站点操作。其他域名的同名用户按普通用户处理。
 
 签名入口 v2 的 `tokenMarket.expiresAtMs` 是这次尝试最晚可开始执行的排他截止点，Router 取订单、时段和已知授权期限中最早者。读取请求体后和真实发送前均需复核时间与授权。取本机 UTC 和签发时刻加接收后单调耗时的较大值。到点拒绝，发现本机时钟落后下界超过一秒也拒绝。请求已开始时不因该期限中断。
 

@@ -49,7 +49,7 @@ cargo run -- --host 0.0.0.0 --port 15721
 | Server-native OAuth | Claude、Codex、Copilot、Kiro、Grok、Kimi、Qoder、Buddy、Trae、Devin 等账号生命周期 |
 | 固定绑定 | Share 精确绑定 Provider 与账号；不做账号池或跨账号 failover |
 | Router 集成 | installation register、client/share tunnel、descriptor sync、pending edit、usage/log sync |
-| 站内 Token Market | 通过绑定 Router 的市场邮箱授权私有 Share，按签名订单执行文本 Responses。定价、时段、准入和钱包由 Router 管理 |
+| 站内 Token Market | 只在绑定 Router 的「挂售」选择 Share、API、模型和接单时段。Client 复核卖家授权和每笔签名订单，普通授权表中只读 |
 | 用量计量 | 记录 request lifecycle、surface、share/user、实际模型、重试、延迟与 token 观测 |
 | 安全持久化 | SQLite 权威库、JSON 原子写入、XChaCha20-Poly1305 凭据加密、备份恢复前快照 |
 | 可观测 | 认证 SSE、`/metrics`、`/version`、request audit 与 release readiness 脚本 |

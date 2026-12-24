@@ -19,6 +19,73 @@ MODEL = "gpt-6.3-astra"
 
 
 class ResponsesFixture:
+    api = None
+
+    def configure(self, provider, mode):
+        self.api = mode.split("-")[0]
+        self.upstream_api = {"chat-bridge":"responses","responses-bridge":"chat"}.get(mode,mode)
+        if self.upstream_api == "responses":
+            return
+        app, protocol, env = {
+            "chat": ("codex", "open_ai_chat", "OPENAI_BASE_URL"),
+            "messages": ("claude", "anthropic_messages", "ANTHROPIC_BASE_URL"),
+            "gemini": ("gemini", "gemini_native", "GOOGLE_GEMINI_BASE_URL"),
+        }[self.upstream_api]
+        provider.update(app=app, profileId=app+".custom_http",
+                        customBinding=dict(upstreamProtocol=protocol, authScheme="bearer" if app=="codex" else "api_key"))
+        provider["provider"]["settingsConfig"]["env"] = {env: f"http://127.0.0.1:{self.port}"}
+
+    def sample(self, stream):
+        if self.api=="responses":
+            return "/v1/responses", dict(model=MODEL, input="fixture", max_output_tokens=2048, stream=stream, store=False)
+        if self.api == "gemini":
+            action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+            return f"/v1beta/models/{MODEL}:{action}", dict(contents=[dict(role="user", parts=[dict(text="fixture")])])
+        return ("/v1/messages" if self.api == "messages" else "/v1/chat/completions",
+                dict(model=MODEL, messages=[dict(role="user",content="fixture")], max_tokens=2048, stream=stream))
+
+    def respond(self, handler, doc):
+        self.requests.append((doc, dict(handler.headers)))
+        stream = doc.get("stream") or ":streamGenerateContent" in handler.path
+        if self.upstream_api == "messages":
+            usage = dict(input_tokens=2000, cache_read_input_tokens=8000, output_tokens=1000)
+            block = dict(type="text", text="fixture-ok")
+            result = dict(type="message", id="msg_test", model=MODEL, role="assistant", content=[block],
+                          usage=usage, stop_reason="end_turn")
+            frames = [
+                dict(type="message_start", message=dict(result,content=[],stop_reason=None,usage=dict(usage,output_tokens=1))),
+                dict(type="content_block_start", index=0, content_block=dict(type="text",text="")),
+                dict(type="content_block_delta", index=0, delta=dict(type="text_delta",text="fixture-ok")),
+                dict(type="content_block_stop", index=0),
+                dict(type="message_delta", delta=dict(stop_reason="end_turn"), usage=dict(output_tokens=1000)),
+                dict(type="message_stop"),
+            ]
+        elif self.upstream_api == "chat":
+            usage = dict(prompt_tokens=10000, prompt_tokens_details=dict(cached_tokens=8000),
+                         completion_tokens=1000,total_tokens=11000)
+            msg = dict(role="assistant",content="fixture-ok")
+            base = dict(id="chatcmpl_test", model=MODEL, created=int(time.time()))
+            result = dict(**base, object="chat.completion", choices=[dict(index=0,message=msg,finish_reason="stop")],usage=usage)
+            base["object"] = "chat.completion.chunk"
+            frames = [dict(**base, choices=[dict(index=0,delta=msg,finish_reason=None)]),
+                      dict(**base, choices=[dict(index=0,delta={},finish_reason="stop")]),
+                      dict(**base, choices=[],usage=usage)]
+        else:
+            usage = dict(promptTokenCount=10000,cachedContentTokenCount=8000,candidatesTokenCount=1000,totalTokenCount=11000)
+            result = dict(modelVersion=MODEL, usageMetadata=usage,
+                          candidates=[dict(index=0,content=dict(role="model",parts=[dict(text="fixture-ok")]),finishReason="STOP")])
+            frames = [result]
+        data = json.dumps(result)
+        if stream:
+            data = "".join((f"event: {f['type']}\n" if "type" in f else "")+f"data: {json.dumps(f)}\n\n" for f in frames)
+            if self.upstream_api=="chat":
+                data+="data: [DONE]\n\n"
+        handler.send_response(200)
+        handler.send_header("Content-Type","text/event-stream" if stream else "application/json")
+        handler.send_header("Content-Length",str(len(data.encode())))
+        handler.end_headers()
+        handler.wfile.write(data.encode())
+
     def __init__(self):
         self.requests = []
         self.override_response = None
@@ -57,6 +124,8 @@ class ResponsesFixture:
 
             def do_POST(self):
                 doc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if fixture.api and fixture.upstream_api != "responses":
+                    return fixture.respond(self, doc)
                 if self.path not in ("/v1/responses", "/api/v1/responses", "/api/responses"):
                     self.send_error(404)
                     return
@@ -239,7 +308,7 @@ class FixtureOwner:
 
 
 def verify(http, db, users, share, fixture, evidence, client_http, client_token, *, moderation_only=False, soak_seconds=0,
-           recover=None, finance=None, legacy=False, shadow=False, legacy_router=False):
+           recover=None, finance=None, legacy=False, shadow=False):
     root = f"localhost:{http.port}"
     host = "token." + root
     seller = dict(host=root, token=users["seller"]["accessToken"], headers={"Origin": "http://" + root})
@@ -262,11 +331,15 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     def supply():
         return http.get(path, **seller)[1]["items"]
 
-    def edit(row, remove=False, use_defaults=False, schedule=None):
+    def edit(row, remove=False, schedule=None, preserve=False):
         body = dict(configRevision=row["configRevision"], grantRevision=row["grantRevision"],
                     operationId=str(uuid.uuid4()))
-        if not remove and not use_defaults:
+        if not remove:
             body["policy"] = dict(parallelLimit=1, tokenPeriod="lifetime", expiresAt=row["defaultExpiresAt"])
+            body.update(revision=http.get(path,**seller)[1]["revision"],selected=[
+                {k:row[k] for k in ("api","supplier","model","quote")}])
+        if preserve:
+            body.update(preserveScope=True, selected=[])
         if schedule:
             body["scheduleEdit"] = schedule
         method = "DELETE" if remove else "PUT"
@@ -286,7 +359,8 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
     check(not http.get(path, **buyer)[1]["items"], "non-owner supply leak")
     http.get("/v1/admin/token-market/orders", **buyer, ok=(403,))
-    wait_for(lambda: http.post("/v1/responses", normal, host=share["subdomain"]+"."+root,
+    probe = fixture.sample(False) if fixture.api else ("/v1/responses", normal)
+    wait_for(lambda: http.post(*probe, host=share["subdomain"]+"."+root,
                                token=users["seller"]["apiToken"], ok=(200, 404, 503))[0],
              lambda status: status == 200, "ordinary Share tunnel")
     if legacy:
@@ -299,61 +373,144 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         return
     owner = dict(host=root, token=users["owner"]["accessToken"])
     admin = "/v1/admin/token-market/"
-    strict = http.get(path, **seller)[1].get("admissionVersion") == 1
-    supplier = "router_verified" if strict else "codex"
-    if strict:
-        http.get(admin+"admissions", **buyer, ok=(403,))
-        check(http.get(admin+"admissions", **owner)[1]["total"] == 0, "unconsented Share in review")
+    supplier = "router_verified"
+    shared_codex = fixture.api == "chat" and fixture.upstream_api=="responses"
+    http.get(admin+"verifications/"+sid, **buyer, ok=(403,))
+    # No manual authorization and no standing application from an unknown source.
+    before = wait_for(supply, lambda v: v and v[0].get("reason")!="upgrade_required", "seller descriptor")[0]
+    unlisted = dict(configRevision=before["configRevision"],grantRevision=before["grantRevision"],
+                    revision=0,operationId=str(uuid.uuid4()),policy={"tokenPeriod":"lifetime"})
+    http.request("PUT",path+"/"+sid,unlisted,**seller,ok=(400,))
+    http.request("PATCH","/v1/shares/"+sid+"/settings",dict(operationId=str(uuid.uuid4()),
+       baseConfigRevision=before["configRevision"],patch={"userGrantEdits":{"token@localhost":{
+       "expectedRevision":before["grantRevision"],"policy":{"tokenPeriod":"lifetime"}}}}),**seller,ok=(403,))
+    check(not supply()[0]["authorized"],"ordinary grant or unpriced listing created supply")
+    evidence.step("unpublished_and_ordinary_market_grants_refused")
 
     def verify_source(share_id, first=False):
-        if not strict:
-            return
-        wait_for(supply, lambda rows: any(r["shareId"]==share_id and r.get("authorized") and
-                 r.get("reason") in ("verification_required", "verification_revoked") for r in rows), "manual review pending")
-        detail = http.get(admin+"admissions/"+share_id, **owner)[1]
-        check(detail["identity"] and detail["profile"] == "codex.custom_http" and not detail["verification"],
-              "invalid pending custom source")
+        detail = wait_for(lambda:http.get(admin+"verifications/"+share_id, **owner,ok=(200,400,409))[1],
+                          lambda x:x.get("identity"),"custom source identity")
+        check((fixture.api or "responses") in detail["apis"] and not detail.get("current"), "invalid custom source")
         saved = http.get(admin+"settings", **owner)[1]
         decisions = [dict(shareId=share_id, expectedVersion=detail["version"], identity=detail["identity"],
-                          models=[MODEL], explanation="Isolated test source", privateNote="owner-private-note",
-                          expiresMs=detail["serverNowMs"]+86400000)]
+                          apis=[fixture.api or "responses"],models=[MODEL], explanation="Isolated test source", privateNote="owner-private-note",
+                          expiresMs=int(time.time()*1000)+86400000)]
         cfg = dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
-                   suppliers={supplier: 100000}, products=[dict(model=MODEL,priceKey=MODEL,enabled=True,
+                   apiRules={supplier:{(fixture.api or "responses"):"both"}},suppliers={supplier: 100000}, products=[dict(model=MODEL,priceKey=MODEL,enabled=True,
                    sources={supplier: None})], verifications=decisions)
+        if shared_codex:
+            decisions[0]["apis"].append("responses")
+            cfg["apiRules"][supplier]["responses"] = "both"
+        # The synthetic initial codex product is replaced with a verified source.
+        cfg["confirmPause"] = True
         if first:
             http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
-            check(http.get(admin+"admissions", **owner)[1]["counts"]["pending"]==1, "custom source not pending")
+            check(not supply()[0].get("authorized"), "unexpected pre-approval consent")
             http.post(admin+"preview", dict(cfg, verifications=[dict(decisions[0],models=["wrong"])]),**owner,ok=(409,))
             http.post(admin+"preview", dict(cfg, verifications=[dict(decisions[0],explanation="sk-blocked")]),**owner,ok=(400,))
         proposed = http.post(admin+"preview", cfg, **owner)[1]["items"][0]
         cfg["priceStamp"] = proposed["priceStamp"]
         if first:
-            check(proposed["impact"]["added"] == 1 and proposed["impact"]["pools"] == 1,
-                  "only the reviewed binding should be added")
+            check(proposed["impact"]["added"] == 0 and proposed["impact"]["pools"] == 0,
+                  "a verification must not enlist supply")
             finance.decide(http, owner, dict(cfg, priceStamp="stale"), 409, path=admin+"settings")
-            pending = http.get(admin+"admissions/"+share_id, **owner)[1]
-            check(not pending["history"] and pending["revision"] == saved["revision"],
-                  "stale price accepted or partial verification persisted")
+            finance.decide(http, owner, dict(cfg, confirmPause=False), 409, path=admin+"settings")
+            pending = http.get(admin+"verifications/"+share_id,**owner)[1]
+            check(not pending["current"] and pending["version"]==detail["version"],"stale price accepted")
         receipt = finance.decide(http,owner,cfg,path=admin+"settings")
         if first and not recover and not shadow and not moderation_only and not soak_seconds:
             check(receipt == finance.decide(http,owner,cfg,path=admin+"settings"),"idempotent approval receipt")
             finance.decide(http,owner,dict(cfg,enabled=False),409,path=admin+"settings")
-            reviewed=http.get(admin+"admissions/"+share_id,**owner)[1]
-            check(len(reviewed["history"])==1,"duplicate approval")
+            reviewed=http.get(admin+"verifications/"+share_id,**owner)[1]
+            check(reviewed["version"]>detail["version"],"duplicate approval")
             revoke=dict(operationId=str(uuid.uuid4()),shareId=share_id,expectedVersion=reviewed["version"])
             finance.decide(http,owner,revoke,path=admin+"verifications/revoke")
-            current=http.get(admin+"admissions/"+share_id,**owner)[1]
-            check(not current["verification"] and current["identity"]==detail["identity"], "revocation changed consent")
+            current=http.get(admin+"verifications/"+share_id,**owner)[1]
+            check(not current["current"] and current["identity"]==detail["identity"], "revocation changed consent")
             http.post("/v1/responses", normal, host=host, token=key,ok=(503,))
             http.post(admin+"preview",cfg,**owner,ok=(409,))
             evidence.step("approval_replay_revocation_and_stale_source_rejection")
             return verify_source(share_id)
         check("owner-private-note" not in json.dumps(supply()),"private review evidence leaked")
-        check(http.get(admin+"admissions/"+share_id,**owner)[1]["verification"]["models"]==[MODEL],"verification scope")
+        check(http.get(admin+"verifications/"+share_id,**owner)[1]["current"]["models"]==[MODEL],"verification scope")
         evidence.step("verified_one_bound_source")
 
-    initial_reason="verification_required" if strict else "eligible"
-    row = wait_for(supply, lambda x: x and x[0]["reason"] == initial_reason, "eligible Share")[0]
+    verify_source(sid, first=not fixture.api)
+    def eligible_row(rows):
+        return next((r for r in rows if r.get("api") == (fixture.api or "responses") and r.get("eligible")), None)
+    row = eligible_row(wait_for(supply, eligible_row, "eligible Share"))
+    if fixture.api:
+        edit(row)
+        wait_for(supply, lambda rows: any(r["reason"]=="ready" for r in rows), "new API grant")
+        for streaming in [False, True]:
+            target, doc = fixture.sample(streaming)
+            headers = {"Idempotency-Key": str(uuid.uuid4())}
+            before = len(fixture.requests)
+            auth = {"token": key}
+            if fixture.api in ("messages","gemini"):
+                headers["x-api-key" if fixture.api=="messages" else "x-goog-api-key"] = key
+                auth = {}
+            _, body, response = http.post(target, doc, host=host, headers=headers, **auth)
+            check("fixture-ok" in json.dumps(body), "missing delivered text")
+            oid = {k.lower(): v for k, v in response.items()}["x-tokenswitch-order-id"]
+            receipt = settled(oid)
+            # Fractional units are carried into the next purchase.
+            check(receipt["paidUnits"]==("51149" if streaming else "51148"), f"{fixture.api} settlement {receipt['status']} {receipt.get('reason')} {receipt['paidUnits']}")
+            with sqlite3.connect(db) as c:
+                stored = c.execute("SELECT api FROM token_market_orders WHERE id=?", (oid,)).fetchone()
+                check(stored == (fixture.api,), "wrong API on order")
+                if fixture.api == "responses":
+                    required, source = c.execute("""SELECT json_extract(a.permit_source,'$.requireReceipt'),
+                        json_extract(t.decision_json,'$.source') FROM token_market_attempts a
+                        JOIN token_market_orders o ON o.attempt_id=a.id
+                        JOIN token_market_contracts t ON t.order_id=o.id WHERE o.id=?""", (oid,)).fetchone()
+                    check(required and source in ("client","both"), "unconfirmed adapted usage")
+            http.post(target,doc,host=host,headers=headers,ok=(202,),**auth)
+            check(len(fixture.requests)==before+1, "unexpected replay")
+            evidence.step(f"{fixture.api}_{'stream' if streaming else 'document'}_paid_once")
+        if shared_codex:
+            def rules(apis):
+                saved = http.get(admin+"settings", **owner)[1]
+                return dict(operationId=str(uuid.uuid4()), enabled=True, revision=saved["revision"], rightsConfirmed=True,
+                            apiRules={supplier: {a: "both" for a in apis}}, suppliers=saved["suppliers"], products=saved["products"])
+
+            def publish(cfg):
+                impact = http.post(admin+"preview", cfg, **owner)[1]
+                finance.decide(http, owner, dict(cfg, priceStamp=impact["priceStamp"]), path=admin+"settings")
+                return impact
+
+            def deny_unselected():
+                before = len(fixture.requests)
+                http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
+                check(len(fixture.requests) == before, "unlisted Responses reached shared Codex binding")
+
+            deny_unselected()
+            narrow = rules(["chat"])
+            finance.decide(http, owner, narrow, 409, path=admin+"settings")
+            publish(narrow)
+            publish(rules(["chat", "responses"]))
+            deny_unselected()
+            check({r["api"] for r in supply() if r.get("selected")} == {"chat"}, "publication expanded consent")
+            evidence.step("codex_chat_consent_survives_rule_expansion_without_responses")
+            rows = supply()
+            chat = next(r for r in rows if r["api"] == "chat")
+            request = dict(configRevision=chat["configRevision"], grantRevision=chat["grantRevision"],
+                           operationId=str(uuid.uuid4()), revision=http.get(path, **seller)[1]["revision"],
+                           selected=[{k:r[k] for k in ("api","supplier","model","quote")} for r in rows if r["eligible"]],
+                           policy=dict(parallelLimit=1, tokenPeriod="lifetime", expiresAt=chat["policy"]["expiresAt"]))
+            http.request("PUT", path+"/"+sid, request, **seller)
+            wait_for(supply, lambda rows: {r.get("api") for r in rows if r["reason"] == "ready"} == {"chat","responses"},
+                     "seller opted in to both Codex endpoints")
+            both = http.post(admin+"preview", rules(["chat","responses"]), **owner)[1]
+            check(both["readyPools"] == 1 and both["affectedKeys"] == 0, "double-counted shared Codex capacity")
+            _, _, response = http.post("/v1/responses", normal, host=host, token=key)
+            receipt = settled({k.lower(): v for k, v in response.items()}["x-tokenswitch-order-id"])
+            check(int(receipt["paidUnits"]) > 0, "explicitly added Responses did not settle")
+            lost = publish(rules(["chat"]))
+            check(lost["affectedKeys"] == 1, "missed partial API loss for an active Key")
+            check(lost["readyPools"] == 1, "Chat pool disappeared on removing Responses")
+            evidence.step("seller_expansion_shared_pool_and_partial_key_impact")
+        return
     feed = http.get(path, **seller)[1]
     scheduled = feed.get("scheduleVersion") == 1
     schedule = None
@@ -375,10 +532,10 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         http.post(preview, dict(plan=bad), **seller, ok=(400,))
         request = dict(operationId=str(uuid.uuid4()), configRevision=row["configRevision"],
                        grantRevision=row["grantRevision"], scheduleEdit=schedule)
+        request.update(revision=feed["revision"],selected=[{k:row[k] for k in ("api","supplier","model","quote")}])
         http.request("PUT",path+"/"+sid,dict(request,policy=dict(tokenPeriod="lifetime",expiresAt=now_ms+60_000)),**seller,ok=(400,))
-        check(supply()[0]["reason"] == initial_reason, "invalid first schedule granted supply")
+        check(supply()[0]["reason"] == "eligible", "invalid first schedule granted supply")
     payload, applied = edit(row, schedule=schedule)
-    verify_source(sid, first=True)
     if scheduled:
         waiting = wait_for(supply, lambda x: x and x[0]["reason"] == "schedule_waiting", "first scheduled grant")[0]
         check(waiting["authorized"], "outside-hours listing disappeared")
@@ -406,39 +563,19 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         http.request("PUT",path+"/"+sid,dict(payload,scheduleEdit=dict(schedule,plan=opened)),**seller,ok=(409,))
         cross_type = {k: v for k,v in change.items() if k != "scheduleEdit"}
         http.request("DELETE", path+"/"+sid, cross_type, **seller, ok=(409,))
-        http.request("PUT", path+"/"+sid, dict(cross_type, policy=payload["policy"]), **seller, ok=(409,))
+        http.request("PUT", path+"/"+sid, dict(payload,operationId=cross_type["operationId"]), **seller, ok=(409,))
         check(supply()[0]["configRevision"]==waiting["configRevision"], "hours changed grant policy")
         evidence.step("private_schedule_grant_preview_closed_open_replay")
     ready = wait_for(supply, lambda x: x and x[0]["reason"] == "ready", "market grant")[0]
     repeat = http.request("PUT", path + "/" + sid, payload, **seller)[1]
     check(repeat["operationId"] == applied["operationId"], "supply operation replay")
     http.request("PUT", path + "/" + sid, dict(payload, operationId=str(uuid.uuid4())), **seller, ok=(409,))
-    http.request("DELETE", path + "/" + sid, {k:v for k,v in payload.items() if k not in ("policy","scheduleEdit")}, **buyer, ok=(403,))
+    http.request("DELETE", path + "/" + sid, {k:v for k,v in payload.items() if k not in ("policy","scheduleEdit","selected","preserveScope")}, **buyer, ok=(403,))
     check(http.get("/v1/token-market/models", host=root)[1]["models"][0]["available"] == 1, "stock projection")
     preview = client_http.post("/web-api/invoke/get_token_market_preview", {"shareId": sid}, token=client_token)[1]
-    check(preview.get("email") == "token@localhost" and (legacy_router or preview.get("models") == [MODEL]),
-          "bound Client market preview or role "+str(preview.get("admissionReason")))
-    if scheduled and "scheduleUrl" in preview:
-        check(preview["scheduleUrl"].endswith("/token-market/?view=selling&share="+sid),
-              "Client selling hours link did not target the requested Share")
-    check(legacy_router or preview.get("prices") == [{"model": MODEL, "supplier": supplier, "priced": True,
-                                      "coefficientPpm": 100000}], "seller price preview")
+    check(preview.get("email")=="token@localhost" and not preview.get("prices"),"reserved role read-only hint")
+    check(preview["scheduleUrl"].endswith("/token-market/?view=selling&share="+sid),"wrong seller link")
     evidence.step("eligibility_and_grant_replay")
-    if legacy_router:
-        before = len(fixture.requests)
-        headers = {"Idempotency-Key": str(uuid.uuid4())}
-        _, _, result = http.post("/v1/responses", normal, host=host, token=key, headers=headers)
-        oid = {k.lower(): v for k, v in result.items()}["x-tokenswitch-order-id"]
-        check(settled(oid)["paidUnits"] == "51148", "incorrect charge on legacy Router")
-        http.post("/v1/responses", normal, host=host, token=key, headers=headers, ok=(202,))
-        check(len(fixture.requests) == before+1, "legacy Router replayed generation")
-        with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as c:
-            check(c.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] < 184,
-                  "legacy Router check must not use a new Router")
-            check(c.execute("SELECT count(*) FROM token_market_verified_orders").fetchone()[0] == 1,
-                  "legacy ledger mismatch")
-        evidence.step("old_router_new_client_one_verified_sale", upstreamCalls=1, paidUnits=51148)
-        return
     if shadow:
         count = 12
         before = len(fixture.requests)
@@ -531,7 +668,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
                            scheduleEdit=dict(expectedScheduleRevision=2, plan=future))
             http.request("PUT", schedule_path, shorten, **seller)
             check(supply()[0]["reason"] == "schedule_waiting", "offline calendar update failed")
-            _, pending = edit(ready, schedule=dict(expectedScheduleRevision=3, plan={"mode": "always"}))
+            _, pending = edit(ready, preserve=True, schedule=dict(expectedScheduleRevision=3, plan={"mode": "always"}))
             info = http.get(path, **seller)[1]["schedules"][sid]
             check(pending["status"]=="pending" and not info["open"] and info["problem"]=="syncing",
                   "unconfirmed edit opened the market")
@@ -720,9 +857,8 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     check(refusal(403) == "token_market_model_not_allowed", "model scope")
     configure("scope_json=?", json.dumps({"openrouter": None}))
     check(refusal(403) == "token_market_model_not_allowed", "supplier scope")
-    if strict:
-        configure("scope_json=?", json.dumps({"codex":[MODEL]}))
-        check(refusal(403) == "token_market_model_not_allowed", "standard key could purchase verified source")
+    configure("scope_json=?", json.dumps({"codex":[MODEL]}))
+    check(refusal(403) == "token_market_model_not_allowed", "standard key could purchase verified source")
     configure("scope_json=?", json.dumps({supplier: [MODEL]}))
     # The base URL works with and without /v1.
     for models in ("/v1/models", "/models"):
@@ -794,9 +930,9 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     def extra():
         return next((r for r in supply() if r["shareId"] == secondary), {})
 
-    second = wait_for(extra, lambda r: r.get("reason") == initial_reason, "second eligible Share")
-    edit(second, use_defaults=True, schedule=schedule)
     verify_source(secondary)
+    second = wait_for(extra, lambda r: r.get("reason") == "eligible", "second eligible Share")
+    edit(second,schedule=schedule)
     if scheduled:
         closed = wait_for(extra, lambda r: r.get("reason")=="schedule_waiting", "second pool closed")
         product = http.get("/v1/token-market/models", host=root)[1]["models"][0]
@@ -829,6 +965,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
         # A real second provider type, handled by the loopback TLS fixture.
         with sqlite3.connect(db) as c:
             c.execute("INSERT INTO token_market_suppliers VALUES('openrouter',50000)")
+            c.execute("""UPDATE token_market_api_rules SET rules=json_set(rules,'$.openrouter',json('{"responses":"both"}')) WHERE model=''""")
             c.execute("UPDATE token_market_suppliers SET coefficient_ppm=300000 WHERE provider_type=?", (supplier,))
             c.execute("UPDATE token_market_products SET sources_json=?",
                       (json.dumps({supplier: None, "openrouter": None}),))
@@ -865,20 +1002,17 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
             return next((r for r in supply() if r["shareId"] == tls_id), {})
 
         candidate = wait_for(tls_share, lambda r: r.get("reason") == "eligible", "TLS supply")
-        if strict:
-            with sqlite3.connect(db) as c:
-                c.execute("UPDATE token_market_products SET sources_json=?", (json.dumps({supplier:None}),))
-            edit(candidate)
-            waiting = wait_for(tls_share,lambda r:r.get("reason")=="market_waiting","authorized before publication")
-            current = http.get(admin+"settings",**owner)[1]
-            cfg = dict(operationId=str(uuid.uuid4()),enabled=True,rightsConfirmed=True,revision=current["revision"],
-                       suppliers=current["suppliers"],products=[dict(current["products"][0],sources={supplier:None,"openrouter":None})])
-            cfg["priceStamp"]=http.post(admin+"preview",cfg,**owner)[1]["items"][0]["priceStamp"]
-            finance.decide(http,owner,cfg,path=admin+"settings")
-            check(tls_share()["grantRevision"] == waiting["grantRevision"],"publication mutated consent")
-            evidence.step("standard_supplier_published_after_grant")
-        else:
-            edit(candidate,use_defaults=True)
+        with sqlite3.connect(db) as c:
+            c.execute("UPDATE token_market_products SET sources_json=?", (json.dumps({supplier:None}),))
+        check(not tls_share().get("authorized"),"unpublished supplier acquired consent")
+        current = http.get(admin+"settings",**owner)[1]
+        cfg = dict(operationId=str(uuid.uuid4()),enabled=True,rightsConfirmed=True,revision=current["revision"],
+                   apiRules=current["apiRules"],suppliers=current["suppliers"],products=[dict(current["products"][0],sources={supplier:None,"openrouter":None})])
+        cfg["priceStamp"]=http.post(admin+"preview",cfg,**owner)[1]["priceStamp"]
+        finance.decide(http,owner,cfg,path=admin+"settings")
+        check(not tls_share()["authorized"],"publication mutated consent")
+        evidence.step("standard_supplier_publication_requires_seller_confirmation")
+        edit(tls_share())
         wait_for(tls_share, lambda r: r.get("reason") == "ready", "TLS grant")
 
         def priced_order(body, secret, status, selected, expected, request_headers=None):
@@ -968,33 +1102,24 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
     retired = wait_for(current_grant, removed, "revocation and durable cleanup")
     http.post("/v1/responses", normal, host=host, token=key, ok=(503,))
     evidence.step("revocation_fences_new_orders")
-    edit(retired, use_defaults=True)
+    verify_source(sid)
+    retired=wait_for(current_grant,lambda r:r.get("eligible"),"relisting eligibility")
+    edit(retired)
     fresh = wait_for(current_grant, lambda r: r.get("authorized") and not r.get("stopped")
                      and r.get("syncState") is None, "new consent after removal")
     http.request("DELETE", path + "/" + sid, operation, **seller, ok=(409,))
     check(current_grant()["authorized"], "old removal affected newer consent")
-    if strict:
-        check(not fresh.get("verification"),"old consent revived a verification")
-        verify_source(sid)
+    check(fresh.get("verification"),"new designation missing")
     if scheduled:
         prior=http.get(path, **seller)[1]["schedules"][sid]
         check(prior["scheduleRevision"] == 4 and prior["plan"] == opened, "withdrawal/reset cleared selling hours")
-        # Router Share editor. Its calendar goes in the Router envelope,
-        # never in the policy forwarded to the Client.
-        future = dict(future, startMs=int(time.time()*1000)+600_000, endMs=int(time.time()*1000)+1_200_000)
-        body = dict(baseConfigRevision=fresh["configRevision"], operationId=str(uuid.uuid4()),
-                    patch={"userGrantEdits": {"token@localhost": {
-                        "expectedRevision": fresh["grantRevision"], "policy": payload["policy"]}}},
-                    scheduleEdit=dict(expectedScheduleRevision=4, plan=future))
-        http.request("PUT",schedule_path+"/grant",body,**buyer,ok=(403,))
-        shortened = dict(body["patch"], expiresAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()+60)))
-        http.request("PUT",schedule_path+"/grant",dict(body,patch=shortened),**seller,ok=(400,))
-        http.request("PUT",schedule_path+"/grant",body,**seller)
-        fresh = wait_for(current_grant, lambda r:r.get("reason")=="schedule_waiting", "Share editor grant")
-        replay = http.request("PUT",schedule_path+"/grant",body,**seller)[1]
-        check(replay["edit"]["id"]==body["operationId"], "Share editor grant replay")
-        check(http.get(path, **seller)[1]["schedules"][sid]["scheduleRevision"]==5, "grant revision replay")
-        evidence.step("share_editor_grant_and_schedule_atomic_replay")
+        future=dict(future,startMs=int(time.time()*1000)+600_000,endMs=int(time.time()*1000)+1_200_000)
+        body,answer=edit(fresh,schedule=dict(expectedScheduleRevision=4,plan=future))
+        fresh=wait_for(current_grant,lambda r:r.get("reason")=="schedule_waiting","listing hours")
+        replay=http.request("PUT",path+"/"+sid,body,**seller)[1]
+        check(replay["operationId"]==answer["operationId"],"seller edit replay")
+        check(http.get(path,**seller)[1]["schedules"][sid]["scheduleRevision"]==5,"hours applied twice")
+        evidence.step("market_listing_and_schedule_atomic_replay")
     edit(fresh, remove=True)
     retired = wait_for(current_grant, removed, "cleanup after re-enrollment")
     if scheduled:
@@ -1002,7 +1127,7 @@ def verify(http, db, users, share, fixture, evidence, client_http, client_token,
                    grantRevision=retired["grantRevision"],
                    policy=dict(payload["policy"], expiresAt=future["startMs"]-1))
         http.request("PUT", path+"/"+sid, old, **seller, ok=(400,))
-        http.request("PUT",schedule_path+"/grant",body,**seller)
+        http.request("PUT",path+"/"+sid,body,**seller)
         check(removed(current_grant()), "old grant or short renewal lifted the stop")
         check(http.get(path, **seller)[1]["schedules"][sid]["plan"]==future, "lost retained preference")
     evidence.step("fresh_consent_survives_stale_removal")
