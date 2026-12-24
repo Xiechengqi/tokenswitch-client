@@ -2,8 +2,8 @@ import React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Loader2, RefreshCw, RotateCcw } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Loader2 } from "lucide-react";
+import { ResetBalance, ResetCard } from "./ResetCard";
 import { Label } from "@/components/ui/label";
 import { CodexResetSchedule } from "./CodexResetSchedule";
 import { ResetBoundaryReconciliation } from "./ResetBoundaryReconciliation";
@@ -210,37 +210,12 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
     (refreshMutation.isPending && refreshTargetsCurrentAccount);
 
   return (
-    <section aria-label={t("codexBankedReset.title")} className="min-w-0 space-y-3 rounded-md border border-border-default bg-muted/20 p-3">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-start gap-2">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-emerald-500 text-white">
-            <RotateCcw className="h-4 w-4" aria-hidden="true" />
-          </div>
-          <div className="min-w-0">
-            <h3 className="text-sm font-semibold">{t("codexBankedReset.title")}</h3>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {t("codexBankedReset.description")}
-            </p>
-          </div>
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8 shrink-0"
-          onClick={() =>
-            refreshMutation.mutate({ control: target, workspaceId })
-          }
-          disabled={isRefreshing}
-          title={t("common.refresh")}
-          aria-label={t("common.refresh")}
-        >
-          <RefreshCw
-            className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`}
-          />
-        </Button>
-      </div>
-
+    <ResetCard
+      title={t("codexBankedReset.title")}
+      description={t("codexBankedReset.description")}
+      refreshing={isRefreshing}
+      onRefresh={() => refreshMutation.mutate({ control: target, workspaceId })}
+    >
       {statusQuery.isLoading ? (
         <div className="flex items-center justify-center gap-2 py-5 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" />
@@ -253,24 +228,15 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
             : String(statusQuery.error)}
         </div>
       ) : (
-        <div className="space-y-3 rounded-md border border-border-default bg-background p-3">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs text-muted-foreground">
-                {t("codexBankedReset.available")}
-              </div>
-              <div className="mt-1 flex items-end gap-1">
-                <span className="text-3xl font-semibold leading-none">
-                  {availableCount}
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  {t("codexBankedReset.availableUnit")}
-                </span>
-              </div>
-            </div>
-            <RotateCcw className="h-5 w-5 text-emerald-600" />
-          </div>
-
+        <ResetBalance
+          label={t("codexBankedReset.available")}
+          count={availableCount}
+          unit={t("codexBankedReset.availableUnit")}
+          action={t("codexBankedReset.useReset")}
+          onUse={handleConsume}
+          disabled={consumeCreditId === null}
+          pending={consumeMutation.isPending}
+        >
           {availableCredits.length > 0 ? (
             <div className="space-y-2">
               <Label className="text-xs text-muted-foreground">
@@ -337,21 +303,7 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
                 : t("codexBankedReset.noCredits")}
             </p>
           )}
-
-          <Button
-            type="button"
-            className="w-full"
-            onClick={handleConsume}
-            disabled={consumeCreditId === null || consumeMutation.isPending}
-          >
-            {consumeMutation.isPending ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <RotateCcw className="mr-2 h-4 w-4" />
-            )}
-            {t("codexBankedReset.useReset")}
-          </Button>
-        </div>
+        </ResetBalance>
       )}
       {providerId && expectedRevision != null && (
         <CodexResetSchedule key={JSON.stringify(queryKey)} target={target} workspaceId={workspaceId} />
@@ -371,7 +323,7 @@ export const CodexBankedResetPanel: React.FC<CodexBankedResetPanelProps> = ({
         onConfirm={handleConsumeConfirm}
         onCancel={() => setConfirmation(null)}
       />
-    </section>
+    </ResetCard>
   );
 };
 

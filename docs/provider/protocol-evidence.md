@@ -51,6 +51,8 @@ AWS 以 [ListFoundationModels](https://docs.aws.amazon.com/bedrock/latest/APIRef
 
 一次性只读检查 CLIProxyAPI `8dbe34fb595ef135f4b025807eb35d9c857e0dba`，其自然限流恢复逻辑未提供手动兑换流程。另核对 sub2api `54ca3c435980eafc2c1e26ef4753a512b2262b79` 的 Claude 重置查询与兑换服务，以及 9router `e6214d74f5830fb8f2301cdf449d471031f0e154` 的 Claude 用量代码。本地 Claude Code 可执行文件中的用量参数、下一项权益、兑换路径及原周重置日保持不变的提示与这些线索一致。
 
+本地 Claude Code 静态窗口列表还包含 `seven_day_cowork`、`seven_day_omelette` 和 `seven_day_oauth_apps`。现有用量投影将 `seven_day_omelette` 识别为 Opus。手动重置允许在范围中识别上述名称，保留上游原值用于确认和回执比对，只有明确的 `seven_day` 可能影响共享周计量。静态列表不能证明某个账号持有这些权益。未知范围、上游阻断以及未明确允许使用的权益不会取得确认令牌。Client 在账号运维卡片展示归类后的阻断原因，Router 收到的摘要不含该字段。
+
 这些证据支持将查询和消费分开，按组织串行处理，在消费前重新确认上游指定的下一项权益。实现只依赖本仓的协议合同和离线回环测试。未使用真实权益，未验证所有套餐、活动、窗口名称和周额度重置语义。普通 usage 继续使用其原有身份，重置相关命令使用独立的 CLI 身份。详见 [Claude OAuth](claude-oauth.md#手动重置)。
 
 ## 2026-12-22 Claude OAuth 与 Opus / Sonnet 5.6

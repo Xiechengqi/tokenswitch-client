@@ -582,10 +582,9 @@
   },
   "claudeReset": {
     "title": "手動重置",
-    "refresh": "重新整理權益",
-    "use": "使用一次重置",
+    "use": "使用重置",
     "ready": "可用",
-    "needsLimit": "達限後可用",
+    "needsLimit": "需達到額度上限後使用",
     "cooldown": "冷卻中",
     "blocked": "暫不可用",
     "scheduled": "尚未生效",
@@ -603,7 +602,6 @@
     "notChecked": "尚無有效的重置資料。請重新整理權益。",
     "readError": "查詢失敗，無法確認最新狀態。請稍後重新整理。",
     "historyError": "讀取操作紀錄失敗。",
-    "changed": "可用次數或狀態已變更，請重新確認。",
     "blockedHistory": "上次操作仍在核對中或處於保護期。請查看操作紀錄，勿重複提交。",
     "confirm": "確認消耗一次重置機會？",
     "irreversible": "將消耗所示帳號的一次重置機會，無法復原。所有使用此帳號的供應商和分享都可能受影響。",
@@ -626,7 +624,20 @@
     "seven_day": "共用 7 天",
     "seven_day_overage_included": "Fable 7 天",
     "seven_day_opus": "Opus 7 天",
-    "seven_day_sonnet": "Sonnet 7 天"
+    "seven_day_sonnet": "Sonnet 7 天",
+    "description": "查看剩餘重置次數。點選使用後，會先向 Claude 核對資格，確認後才會消耗一次。",
+    "remaining": "剩餘重置",
+    "cached": "快取",
+    "unsupportedScope": "偵測到無法識別的重置範圍，暫時無法安全使用。",
+    "upstreamBlocked": "Claude 回傳使用限制，請稍後再試。",
+    "notUsable": "Claude 尚未允許使用這次重置。",
+    "notSelected": "Claude 尚未選擇這張重置券。",
+    "notReady": "已重新核對，目前不符合重置條件，未消耗次數。",
+    "seven_day_cowork": "Cowork 7 天",
+    "seven_day_oauth_apps": "OAuth 應用程式 7 天",
+    "cardTitle": "Limit Reset",
+    "compactRemaining": "Limit Reset {{count}} 次",
+    "seven_day_omelette": "Opus 7 天"
   },
   "codexBankedReset": {
     "schedule": {

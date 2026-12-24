@@ -17,7 +17,7 @@ import type {
   SubscriptionQuota,
 } from "@/types/subscription";
 import { cn } from "@/lib/utils";
-import { formatClaudeResets, resetDeadlines } from "@/utils/claudeLimitResets";
+import { heldResetGrants, resetDeadlines, resetStale } from "@/utils/claudeLimitResets";
 import { buildBuddyQuotaSummary } from "@/utils/buddyQuotaSummary";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
@@ -222,13 +222,36 @@ export function formatBankedResetSummary(
     return `${countText} · ${detailText}`;
   }
 
-  const expiries = [
+  return formatResetExpiries(countText, [
     summary.nextExpiresAt,
     ...availableCredits.map((credit) => credit.expiresAt),
-  ]
+  ], nowMs, t);
+}
+
+function formatClaudeResets(
+  status: SubscriptionQuota["claudeLimitResets"],
+  nowMs: number,
+  t?: (key: string, options?: Record<string, unknown>) => string,
+) {
+  const grants = heldResetGrants(status, nowMs);
+  if (!status || !grants.length) return null;
+  const count = grants.reduce((total, grant) => total + grant.resetsLeft, 0);
+  const countText = t ? t("claudeReset.compactRemaining", { count }) : `Limit Reset ${count}`;
+  const text = formatResetExpiries(countText, grants.map(g => g.expiresAtMs), nowMs, t);
+  return resetStale(status, nowMs) || grants.some(g => g.state === "stale")
+    ? `${text} · ${t ? t("claudeReset.cached") : "cached"}` : text;
+}
+
+function formatResetExpiries(
+  countText: string,
+  dates: Array<string | number | null | undefined>,
+  nowMs: number,
+  t?: (key: string, options?: Record<string, unknown>) => string,
+) {
+  const expiries = dates
     .map(normalizeBankedResetExpiry)
     .filter((value): value is { timestamp: number; text: string } =>
-      Boolean(value),
+      value != null && value.timestamp > nowMs,
     )
     .sort((left, right) => left.timestamp - right.timestamp)
     .filter(

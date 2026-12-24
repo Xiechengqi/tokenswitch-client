@@ -172,7 +172,7 @@ describe("Provider editor disclosures", () => {
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
 
-  it("only spends a Claude reset after live confirmation and looks up a lost response", async () => {
+  it.each(["ready", "blocked", "needsLimit", "stale"])("rechecks %s Claude resets before confirmation and never retries a claim", async (initialState) => {
     const view = editorFixture();
     const family = familyById("family.claude_oauth")!;
     const bundle = fixture();
@@ -187,12 +187,19 @@ describe("Provider editor disclosures", () => {
     }]));
     mocks.accounts = [{ provider: "claude_oauth", id: "claude-a", login: "test@example.org",
       email: "test@example.org", authIdentityGeneration: 3 } as ManagedAuthAccount];
+    let canUse = false;
     const invoke = vi.spyOn(runtime, "invokeCommand").mockImplementation(async (name, args) => {
-      if (name === "claude_limit_reset_status") return {
-        status: { eligible: true, fetchedAtMs: Date.now(), grants: [{ kind: "full", resetsLeft: 1,
-          state: "ready", clears: ["five_hour", "seven_day"], percentUsed: {} }] },
-        confirmationToken: args?.force && args?.prepare ? "one-use" : undefined,
-      };
+      if (name === "claude_limit_reset_status") {
+        const state = !args?.force ? initialState : canUse ? "ready" : "blocked";
+        return {
+          status: { eligible: true, atLimit: false, fetchedAtMs: Date.now(), stale: state === "stale",
+            grants: [{ kind: "other", resetsLeft: 1, state,
+              blockedReason: args?.force && !canUse ? "notUsable" : undefined,
+              clears: ["five_hour", "seven_day", "seven_day_overage_included"],
+              percentUsed: { five_hour: 0, seven_day: 99 } }] },
+          confirmationToken: canUse && args?.force && args?.prepare ? "one-use" : undefined,
+        };
+      }
       if (name === "claude_limit_reset_consume") throw new Error("lost response");
       if (name === "get_claude_limit_reset_operation") return { outcome: "unknown" };
       if (name === "list_claude_limit_reset_operations") return { operations: [] };
@@ -204,8 +211,20 @@ describe("Provider editor disclosures", () => {
       await view.render(bundle);
       await openPanel(view.container, "#bundle-card-account-ops");
       await settle();
-      expect(view.container.textContent).toContain("Full reset ×1");
+      expect(view.container.textContent).toContain(i18n.t("claudeReset.remaining"));
+      expect(view.container.textContent).toContain("99%");
+      expect(control("claudeReset.use", view.container).disabled).toBe(false);
       expect(posts()).toHaveLength(0);
+      await act(async () => control("claudeReset.use", view.container).click());
+      await settle();
+      expect(invoke).toHaveBeenCalledWith("claude_limit_reset_status", expect.objectContaining({
+        force: true, prepare: true, accountId: "claude-a",
+      }), { cache: "no-store" });
+      expect(view.container.textContent).toContain(i18n.t("claudeReset.notUsable"));
+      expect(view.container.textContent).toContain(i18n.t("claudeReset.notReady"));
+      expect(document.body.textContent).not.toContain(i18n.t("claudeReset.irreversible"));
+      expect(posts()).toHaveLength(0);
+      canUse = true;
       await act(async () => control("claudeReset.use", view.container).click());
       await settle();
       expect(document.body.textContent).toContain(i18n.t("claudeReset.irreversible"));

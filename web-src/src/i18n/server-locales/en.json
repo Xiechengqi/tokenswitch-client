@@ -582,10 +582,9 @@
   },
   "claudeReset": {
     "title": "Manual reset",
-    "refresh": "Refresh resets",
-    "use": "Use one reset",
+    "use": "Use reset",
     "ready": "available",
-    "needsLimit": "at limit only",
+    "needsLimit": "Requires reaching a usage limit",
     "cooldown": "cooldown",
     "blocked": "unavailable",
     "scheduled": "scheduled",
@@ -603,7 +602,6 @@
     "notChecked": "Refresh resets to check availability.",
     "readError": "Could not verify availability. Refresh later.",
     "historyError": "Could not load reset history.",
-    "changed": "Availability changed. Review the updated resets.",
     "blockedHistory": "A previous operation or recovery hold blocks redemption. Review the history before taking further action.",
     "confirm": "Use one reset now?",
     "irreversible": "This spends one reset and cannot be undone. All providers and shares using this account may be affected.",
@@ -626,7 +624,20 @@
     "seven_day": "Shared 7 days",
     "seven_day_overage_included": "Fable 7 days",
     "seven_day_opus": "Opus 7 days",
-    "seven_day_sonnet": "Sonnet 7 days"
+    "seven_day_sonnet": "Sonnet 7 days",
+    "description": "Check your remaining resets. We check eligibility with Claude before asking you to confirm use of one reset.",
+    "remaining": "Remaining resets",
+    "cached": "cached",
+    "unsupportedScope": "An unrecognized limit prevents safe redemption.",
+    "upstreamBlocked": "Claude reported a restriction. Try again later.",
+    "notUsable": "Claude has not enabled this reset yet.",
+    "notSelected": "Claude has not selected this credit for use.",
+    "notReady": "Checked again. No reset is eligible right now. No credit was used.",
+    "seven_day_cowork": "Cowork 7 days",
+    "seven_day_oauth_apps": "OAuth apps 7 days",
+    "cardTitle": "Limit Reset",
+    "compactRemaining": "Limit Reset {{count}}",
+    "seven_day_omelette": "Opus 7 days"
   },
   "codexBankedReset": {
     "schedule": {

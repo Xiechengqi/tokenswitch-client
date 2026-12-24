@@ -1,7 +1,7 @@
 import type { ClaudeLimitResets, ClaudeResetGrant } from "@/types/subscription";
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
-const labels = { full: "Full reset", fiveHour: "5h reset", weekly: "Weekly reset", fable: "Fable reset", other: "Reset" };
+export const resetLabels = { full: "Full reset", fiveHour: "5h reset", weekly: "Weekly reset", fable: "Fable reset", other: "Limit Reset" };
 const states = {
   ready: "available", needsLimit: "at limit only", cooldown: "cooldown", blocked: "unavailable",
   scheduled: "scheduled", paused: "paused", ineligible: "ineligible", stale: "cached",
@@ -33,14 +33,17 @@ export function resetDescription(g: ClaudeResetGrant, stale: boolean, t?: Transl
   const state = stale ? "stale" : g.state;
   const expiry = g.expiresAtMs && utcTime(g.expiresAtMs);
   return [
-    labels[g.kind] + " ×" + g.resetsLeft,
+    resetLabels[g.kind] + " ×" + g.resetsLeft,
     t ? t("claudeReset." + state) : states[state],
     expiry && (t ? t("claudeReset.expires", { time: expiry }) : "expires " + expiry),
   ].filter(Boolean).join(" ");
 }
 
-export function formatClaudeResets(status: ClaudeLimitResets | null | undefined, now: number, t?: Translate) {
-  if (!status?.eligible) return "";
-  return currentResetGrants(status, now).filter(g => g.state !== "scheduled" && g.state !== "paused")
-    .map(g => resetDescription(g, resetStale(status, now), t)).join(" · ");
+// A held grant may require a limit or another live eligibility check. It is
+// counted in the subscription summary but never authorizes a redemption.
+export function heldResetGrants(status: ClaudeLimitResets | null | undefined, now: number) {
+  if (!status?.eligible) return [];
+  return currentResetGrants(status, now).filter(g =>
+    g.state !== "paused" && g.state !== "ineligible" && g.state !== "scheduled" &&
+    (g.startsAtMs == null || g.startsAtMs <= now));
 }

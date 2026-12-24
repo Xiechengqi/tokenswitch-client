@@ -268,6 +268,6 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 
 ## Claude OAuth manual limit resets
 
-- Use a loopback fixture with an eligible saved Claude account. Check the subscription summary and the Router Share account line for remaining resets, limit requirements, cache state and UTC expiry. Expired grants disappear without reload. Older Router peers omit the field.
-- Open account operations and refresh. Check that draft rebinds, setup tokens, paused grants, cooldown and missing eligibility cannot spend. A ready grant requires explicit confirmation showing the account and its affected windows. Cancel and verify no redemption request.
+- Use a loopback fixture with an eligible saved Claude account. Check the subscription summary and the Router Share account line for a matching Limit Reset count, expiry countdowns and cache state. Expired grants disappear without reload. Older Router peers omit the field.
+- Open account operations and check that Limit Reset uses the same card layout as Banked Reset. Verify the UTC expiry and affected windows. With a held but blocked or stale grant, click Use reset. A fresh refusal shows an explanation and sends no claim. Check that draft rebinds, setup tokens, paused grants, cooldown and missing eligibility cannot spend. A ready grant requires explicit confirmation showing the account and its affected windows. Cancel and verify no redemption request.
 - With the fixture only, confirm once and simulate a lost response. Verify the receipt lookup, restart replay, and read-only recheck send no second redemption. Check that a five-hour reset leaves the shared weekly metering boundary unchanged.

@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { RefreshCw, RotateCcw } from "lucide-react";
+import { Loader2 } from "lucide-react";
+import { ResetBalance, ResetCard } from "./ResetCard";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { invokeCommand } from "@/lib/runtime";
 import { oauthQuotaAccountKey } from "@/lib/query/oauthQuotaKeys";
-import { currentResetGrants, resetDeadlines, resetDescription, resetStale, utcTime } from "@/utils/claudeLimitResets";
+import {
+  currentResetGrants, heldResetGrants, resetDeadlines, resetDescription, resetLabels, resetStale, utcTime,
+} from "@/utils/claudeLimitResets";
 import type { ClaudeLimitResets, ClaudeResetGrant } from "@/types/subscription";
 
 type Target = { providerId: string; expectedRevision: number; accountId: string; authIdentityGeneration: number };
@@ -37,7 +40,11 @@ export function ClaudeLimitResetPanel({ target, accountLabel }: { target: Target
   });
   const status = summary.data?.status;
   const grants = currentResetGrants(status, now);
+  const held = heldResetGrants(status, now);
   const stale = !status || resetStale(status, now);
+  const remaining = status?.eligible == null || (!held.length && stale)
+    ? null : held.reduce((sum, g) => sum + g.resetsLeft, 0);
+  const cooldown = status?.cooldownUntilMs && status.cooldownUntilMs > now ? status.cooldownUntilMs : null;
   const backoff = status?.retryAtMs && status.retryAtMs > now ? status.retryAtMs : null;
   const refreshQuota = () => void client.invalidateQueries({
     queryKey: oauthQuotaAccountKey("claude_oauth", target.accountId, target.authIdentityGeneration),
@@ -59,6 +66,7 @@ export function ClaudeLimitResetPanel({ target, accountLabel }: { target: Target
 
   const read = useMutation({
     retry: false,
+    onMutate: () => setNotice(""),
     mutationFn: async ({ operationId, prepare }: { prepare?: boolean; operationId?: string }) => {
       if (operationId) {
         const result = await invokeCommand<{ current: View }>("recheck_claude_limit_reset_operation", { ...target, operationId }, options);
@@ -71,14 +79,16 @@ export function ClaudeLimitResetPanel({ target, accountLabel }: { target: Target
       setNow(time);
       client.setQueryData(key, view);
       refreshQuota();
-      const ready = currentResetGrants(view.status, time).find(g => g.state === "ready");
-      if (action.prepare && ready && confirmationToken && view.status && !resetStale(view.status, time)) {
+      const ready = heldResetGrants(view.status, time).find(g => g.state === "ready");
+      if (action.prepare && !view.blocked && ready && confirmationToken && view.status &&
+          !resetStale(view.status, time) && !(view.status.cooldownUntilMs && view.status.cooldownUntilMs > time)) {
         setNotice("");
         setDialog({ token: confirmationToken, operationId: crypto.randomUUID(), grant: ready,
           until: Math.min(ready.expiresAtMs ?? Infinity, view.status.fetchedAtMs + 120_000),
           cycle: !!view.cycleEnabled && ready.clears.includes("seven_day") });
       } else {
-        setNotice(view.blocked ? "blockedHistory" : action.operationId ? "checked" : action.prepare ? "changed" : "");
+        setNotice(view.blocked ? "blockedHistory" : action.operationId ? "checked"
+          : action.prepare ? "notReady" : "");
       }
     },
     onError: () => { setNotice("readError"); void summary.refetch(); },
@@ -105,34 +115,69 @@ export function ClaudeLimitResetPanel({ target, accountLabel }: { target: Target
     },
   });
   const busy = summary.isFetching || read.isPending || consume.isPending;
-  const available = !stale && grants.some(g => g.state === "ready");
+  // The button only requests a live preflight. A cached "blocked" or expired
+  // snapshot must not prevent the administrator from discovering a fresh grant.
+  const canCheck = held.length > 0 && !backoff && !cooldown && !summary.data?.blocked;
+  const preparing = read.isPending && !!read.variables?.prepare;
+  const grantState = (grant: ClaudeResetGrant) => {
+    if (stale) return t("claudeReset.stale");
+    if (grant.state === "blocked") {
+      if (grant.blockedReason) return t("claudeReset." + grant.blockedReason);
+      if (grant.useRequiresLimit && status?.atLimit === false) return t("claudeReset.needsLimit");
+    }
+    return t("claudeReset." + grant.state);
+  };
   return (
-    <section className="space-y-3 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <h4 className="mr-auto font-medium">{t("claudeReset.title")}</h4>
-        <Button type="button" size="sm" variant="outline" disabled={busy || !!backoff} onClick={() => read.mutate({})}>
-          <RefreshCw className="mr-1.5 h-4 w-4" />{t("claudeReset.refresh")}
-        </Button>
-        <Button type="button" size="sm" disabled={busy || !available || !!backoff} onClick={() => read.mutate({ prepare: true })}>
-          <RotateCcw className="mr-1.5 h-4 w-4" />{t("claudeReset.use")}
-        </Button>
-      </div>
-      {grants.map((g,i) => (
-        <div key={i} className="space-y-1 rounded-md border border-border p-3">
-          <div className="font-medium">{resetDescription(g, stale, t)}</div>
-          <div className="text-xs text-muted-foreground">
-            {g.clears.map(w => t("claudeReset." + w) + (g.percentUsed[w] != null ? " " + g.percentUsed[w] + "%" : "")).join(" · ")}
-            {g.state === "scheduled" && g.startsAtMs && " · " + t("claudeReset.starts", { time: utcTime(g.startsAtMs) })}
-          </div>
+    <ResetCard
+      title={t("claudeReset.cardTitle")}
+      description={t("claudeReset.description")}
+      refreshing={summary.isFetching || (read.isPending && !preparing)}
+      refreshDisabled={busy || !!backoff || !!dialog}
+      onRefresh={() => read.mutate({})}
+    >
+      {summary.isLoading ? (
+        <div className="flex items-center justify-center gap-2 py-5 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          {t("common.loading")}
         </div>
-      ))}
-      {!grants.length && !busy && <p className="text-muted-foreground">
-        {t("claudeReset." + (summary.isError ? "readError" : stale || status?.eligible == null ? "notChecked" : status.eligible ? "empty" : "ineligible"))}
-      </p>}
-      {status?.cooldownUntilMs && status.cooldownUntilMs > now && <p>{t("claudeReset.cooldownEnds", { time: utcTime(status.cooldownUntilMs) })}</p>}
-      {status?.weeklyResetsAtMs && status.weeklyResetsAtMs > now && <p>{t("claudeReset.weeklyAt", { time: utcTime(status.weeklyResetsAtMs) })}</p>}
-      {backoff && <p>{t("claudeReset.retryAt", { time: utcTime(backoff) })}</p>}
-      {notice && <p role="status" className="font-medium">{t("claudeReset." + notice)}</p>}
+      ) : (
+        <ResetBalance
+          label={t("claudeReset.remaining")}
+          count={remaining}
+          unit={t("codexBankedReset.availableUnit")}
+          action={t("claudeReset.use")}
+          onUse={() => read.mutate({ prepare: true })}
+          pending={preparing || consume.isPending}
+          disabled={busy || !!dialog || !canCheck}
+        >
+          {grants.map((g, i) => (
+            <div key={i} className="space-y-1 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span className="font-medium text-foreground">{resetLabels[g.kind]}{grants.length > 1 && ` ×${g.resetsLeft}`}</span>
+                <span>{grantState(g)}</span>
+              </div>
+              {g.clears.length > 0 && <p>{g.clears.map(w =>
+                t("claudeReset." + w) + (g.percentUsed[w] != null ? " " + g.percentUsed[w] + "%" : "")
+              ).join(" · ")}</p>}
+              {g.startsAtMs != null && g.startsAtMs > now &&
+                <p className="font-mono">{t("claudeReset.starts", { time: utcTime(g.startsAtMs) })}</p>}
+              {g.expiresAtMs != null &&
+                <p className="font-mono">{t("claudeReset.expires", { time: utcTime(g.expiresAtMs) })}</p>}
+            </div>
+          ))}
+          {!grants.length && <p className="rounded-md border border-dashed border-border-default px-3 py-4 text-sm text-muted-foreground">
+            {t("claudeReset." + (summary.isError ? "readError" : stale || status?.eligible == null ? "notChecked"
+              : status.eligible ? "empty" : "ineligible"))}
+          </p>}
+          <div className="space-y-1 text-xs text-muted-foreground">
+            {cooldown && <p>{t("claudeReset.cooldownEnds", { time: utcTime(cooldown) })}</p>}
+            {status?.weeklyResetsAtMs != null && status.weeklyResetsAtMs > now &&
+              <p>{t("claudeReset.weeklyAt", { time: utcTime(status.weeklyResetsAtMs) })}</p>}
+            {backoff && <p>{t("claudeReset.retryAt", { time: utcTime(backoff) })}</p>}
+            {notice && <p role="status" className="font-medium text-foreground">{t("claudeReset." + notice)}</p>}
+          </div>
+        </ResetBalance>
+      )}
       {history.isError && <p role="alert">{t("claudeReset.historyError")}</p>}
       {!!history.data?.operations.length && <details>
         <summary className="cursor-pointer font-medium">{t("claudeReset.history")}</summary>
@@ -149,6 +194,6 @@ export function ClaudeLimitResetPanel({ target, accountLabel }: { target: Target
           now >= dialog.until && t("claudeReset.expired")].filter(Boolean).join("\n")}
         confirmText={t("claudeReset.use")} confirmDisabled={busy || now >= dialog.until}
         onCancel={() => setDialog(null)} onConfirm={() => { if (Date.now() < dialog.until) consume.mutate(dialog); }} />}
-    </section>
+    </ResetCard>
   );
 }

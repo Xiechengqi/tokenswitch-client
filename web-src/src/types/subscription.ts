@@ -54,6 +54,7 @@ export interface ClaudeResetGrant {
   percentUsed: Record<string, number>;
   useRequiresLimit: boolean;
   state: ClaudeResetState;
+  blockedReason?: "unsupportedScope" | "upstreamBlocked" | "notUsable" | "notSelected";
 }
 export interface ClaudeLimitResets {
   eligible: boolean | null;

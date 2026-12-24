@@ -8,7 +8,7 @@ import {
 import type { SubscriptionQuota } from "@/types/subscription";
 
 describe("SubscriptionQuotaFooter summaries", () => {
-  it("distinguishes remaining Claude resets from ready ones and expires them without a fetch", () => {
+  it("uses the same countdown as Banked Reset for held Claude grants, regardless of readiness", () => {
     const now = Date.parse("2026-12-24T12:00:00Z");
     const quota: SubscriptionQuota = {
       tool: "claude_oauth", success: true, credentialStatus: "valid", credentialMessage: "Claude Pro",
@@ -19,10 +19,17 @@ describe("SubscriptionQuotaFooter summaries", () => {
           clears: ["five_hour", "seven_day"], useRequiresLimit: true, percentUsed: {} }],
       },
     };
-    expect(formatQuotaSummary(quota, [], undefined, now)).toBe("Claude Pro · Full reset ×1 at limit only expires 2026-12-25 07:59 UTC");
+    expect(formatQuotaSummary(quota, [], undefined, now)).toBe("Claude Pro · Limit Reset 1 · expires 19h59m");
     expect(formatQuotaSummary(quota, [], undefined, now + 300000)).toContain("cached");
     expect(formatQuotaSummary(quota, [], undefined, Date.parse("2026-12-25T07:59:00Z"))).toBe("Claude Pro");
     expect(formatQuotaSummary({ ...quota, tool: "codex_oauth" }, [], undefined, now)).toBe("Claude Pro");
+    const grants = quota.claudeLimitResets!.grants;
+    grants[0].state = "blocked";
+    grants.push({ ...grants[0], state: "ready", resetsLeft: 2 }, { ...grants[0], state: "paused" },
+      { ...grants[0], state: "scheduled", startsAtMs: now + 1000 },
+      { ...grants[0], expiresAtMs: now + 5400000 }, { ...grants[0], expiresAtMs: now });
+    expect(formatQuotaSummary(quota, [], undefined, now)).toBe("Claude Pro · Limit Reset 4 · expires 1h30m / 19h59m");
+    expect(formatQuotaSummary(quota, [], undefined, now + 5400000)).toBe("Claude Pro · Limit Reset 3 · expires 18h29m · cached");
   });
 
   it("keeps Codex subscription probe failures actionable", () => {

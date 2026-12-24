@@ -101,6 +101,18 @@ pub(crate) struct Credit {
     pub percent_used: BTreeMap<String, f64>,
     pub use_requires_limit: bool,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<BlockedReason>,
+}
+
+/// Only an explanation for the account owner. Never forward upstream blocking values.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum BlockedReason {
+    UnsupportedScope,
+    UpstreamBlocked,
+    NotUsable,
+    NotSelected,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -122,6 +134,9 @@ pub(crate) fn known_window(w: &str) -> bool {
             | "seven_day_overage_included"
             | "seven_day_opus"
             | "seven_day_sonnet"
+            | "seven_day_omelette"
+            | "seven_day_cowork"
+            | "seven_day_oauth_apps"
     )
 }
 
@@ -193,6 +208,7 @@ pub(crate) fn parse(body: &Value, now: i64) -> Option<Live> {
         let unknown = grant.clears.is_empty()
             || grant.clears.iter().any(|w| !known_window(w))
             || grant.clears.iter().collect::<BTreeSet<_>>().len() != grant.clears.len();
+        let mut blocked_reason = None;
         let state = if grant.paused {
             "paused"
         } else if start.is_some_and(|s| s > now) {
@@ -201,13 +217,19 @@ pub(crate) fn parse(body: &Value, now: i64) -> Option<Live> {
             "ineligible"
         } else if status.cooldown_until_ms.is_some() {
             "cooldown"
-        } else if unknown || !grant.blocking.is_empty() {
+        } else if unknown {
+            blocked_reason = Some(BlockedReason::UnsupportedScope);
             "blocked"
         } else if requires && program.at_limit != Some(true) {
             "needsLimit"
-        } else if grant.usable_now != Some(true)
-            || program.next_grant_id.as_ref() != Some(&grant.id)
-        {
+        } else if !grant.blocking.is_empty() {
+            blocked_reason = Some(BlockedReason::UpstreamBlocked);
+            "blocked"
+        } else if grant.usable_now != Some(true) {
+            blocked_reason = Some(BlockedReason::NotUsable);
+            "blocked"
+        } else if program.next_grant_id.as_ref() != Some(&grant.id) {
+            blocked_reason = Some(BlockedReason::NotSelected);
             "blocked"
         } else {
             next_id = Some(grant.id);
@@ -232,6 +254,7 @@ pub(crate) fn parse(body: &Value, now: i64) -> Option<Live> {
                 .collect(),
             use_requires_limit: requires,
             state: state.into(),
+            blocked_reason,
         });
     }
     Some(Live { status, next_id })
@@ -514,6 +537,54 @@ mod tests {
             .status
             .eligible
             .is_none());
+    }
+
+    #[test]
+    fn full_reset_with_extra_cli_windows_can_be_used_before_the_limit_only_when_allowed() {
+        let mut body = upstream();
+        let grant = &mut body["cedar_ember"]["grants"][0];
+        grant["clears"] = json!([
+            "five_hour",
+            "seven_day",
+            "seven_day_overage_included",
+            "seven_day_cowork",
+            "seven_day_omelette",
+            "seven_day_oauth_apps"
+        ]);
+        grant["use_requires_limit"] = json!(false);
+        let live = parse(&body, NOW).unwrap();
+        assert_eq!(live.next_id.as_deref(), Some("private_grant"));
+        assert_eq!(live.status.ready().unwrap().clears.len(), 6);
+        assert_eq!(live.status.public(NOW)["redeemableCount"], 1);
+
+        for (field, value, reason) in [
+            (
+                "clears",
+                json!(["five_hour", "private_window"]),
+                "unsupportedScope",
+            ),
+            ("blocking", json!(["private_reason"]), "upstreamBlocked"),
+            ("usable_now", json!(false), "notUsable"),
+            ("id", json!("different_id"), "notSelected"),
+        ] {
+            let mut variant = body.clone();
+            variant["cedar_ember"]["grants"][0][field] = value;
+            let check = parse(&variant, NOW).unwrap();
+            assert!(check.next_id.is_none());
+            let public = check.status.public(NOW);
+            assert_eq!(public["grants"][0]["blockedReason"], reason);
+            assert_eq!(public["redeemableCount"], 0);
+            assert!(!public.to_string().contains("private"));
+            let mut a = account();
+            attach(a.quota.get_or_insert_with(Default::default), &check.status);
+            let summary = json!(share(&a, NOW));
+            assert_eq!(summary[0]["state"], "blocked");
+            assert!(summary[0].get("blockedReason").is_none());
+        }
+        body["cedar_ember"]["grants"][0]["use_requires_limit"] = json!(true);
+        let gated = parse(&body, NOW).unwrap();
+        assert!(gated.next_id.is_none());
+        assert_eq!(gated.status.grants[0].state, "needsLimit");
     }
 
     #[test]

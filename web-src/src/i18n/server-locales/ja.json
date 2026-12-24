@@ -582,10 +582,9 @@
   },
   "claudeReset": {
     "title": "手動リセット",
-    "refresh": "利用状況を更新",
-    "use": "1 回使用",
+    "use": "リセットを使用",
     "ready": "利用可能",
-    "needsLimit": "上限到達時のみ",
+    "needsLimit": "上限到達後に使用可能",
     "cooldown": "クールダウン中",
     "blocked": "現在利用不可",
     "scheduled": "開始前",
@@ -603,7 +602,6 @@
     "notChecked": "利用状況を更新して確認してください。",
     "readError": "最新の状態を確認できません。後で更新してください。",
     "historyError": "操作履歴を読み込めません。",
-    "changed": "状態が変わりました。もう一度確認してください。",
     "blockedHistory": "前回の操作の確認中か保護期間内です。再送せず履歴を確認してください。",
     "confirm": "リセットを 1 回使用しますか？",
     "irreversible": "このアカウントのリセットを 1 回消費します。取り消しはできず、同じアカウントの全プロバイダーと共有に影響する場合があります。",
@@ -626,7 +624,20 @@
     "seven_day": "共有 7 日間",
     "seven_day_overage_included": "Fable 7 日間",
     "seven_day_opus": "Opus 7 日間",
-    "seven_day_sonnet": "Sonnet 7 日間"
+    "seven_day_sonnet": "Sonnet 7 日間",
+    "description": "残り回数を確認できます。使用時に Claude に利用条件を問い合わせ、確認後にのみ 1 回消費します。",
+    "remaining": "残りのリセット",
+    "cached": "キャッシュ",
+    "unsupportedScope": "リセット対象を特定できないため、安全に使用できません。",
+    "upstreamBlocked": "Claude の利用制限があります。しばらくしてから再度お試しください。",
+    "notUsable": "Claude はまだこのリセットの使用を許可していません。",
+    "notSelected": "Claude はまだこのリセット券を選択していません。",
+    "notReady": "再確認しました。現在は利用条件を満たしていません。回数は消費されていません。",
+    "seven_day_cowork": "Cowork 7 日",
+    "seven_day_oauth_apps": "OAuth アプリ 7 日",
+    "cardTitle": "Limit Reset",
+    "compactRemaining": "Limit Reset {{count}} 件",
+    "seven_day_omelette": "Opus 7 日間"
   },
   "codexBankedReset": {
     "schedule": {
