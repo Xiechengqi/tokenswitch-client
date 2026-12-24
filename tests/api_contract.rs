@@ -15811,6 +15811,7 @@ async fn router_ingress_request(
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, usize::MAX).await.unwrap();
     let context = tokenswitch_client::clients::router::ingress::IngressContext {
+        token_market: None,
         signature_version: tokenswitch_client::clients::router::ingress::SIGNATURE_VERSION_V2,
         protocol_epoch: tokenswitch_client::clients::router::ingress::PROTOCOL_EPOCH.to_string(),
         router_id: "router.test".to_string(),
@@ -15861,6 +15862,7 @@ async fn client_router_ingress_request(request: Request<Body>, request_id: &str)
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, usize::MAX).await.unwrap();
     let context = tokenswitch_client::clients::router::ingress::IngressContext {
+        token_market: None,
         signature_version: tokenswitch_client::clients::router::ingress::SIGNATURE_VERSION_V2,
         protocol_epoch: tokenswitch_client::clients::router::ingress::PROTOCOL_EPOCH.to_string(),
         router_id: "example".to_string(),
@@ -15929,6 +15931,7 @@ fn share_router_request(
     }
     if let [share_id] = share_ids {
         let context = tokenswitch_client::clients::router::ingress::IngressContext {
+            token_market: None,
             signature_version: tokenswitch_client::clients::router::ingress::SIGNATURE_VERSION_V2,
             protocol_epoch: tokenswitch_client::clients::router::ingress::PROTOCOL_EPOCH
                 .to_string(),

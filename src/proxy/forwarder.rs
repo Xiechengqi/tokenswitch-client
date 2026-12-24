@@ -993,10 +993,11 @@ impl ForwardAttemptContext {
     }
 
     fn retry_allowed(&self) -> bool {
-        !self
-            .request_memory
-            .as_ref()
-            .is_some_and(RequestMemoryBudget::is_exhausted)
+        !crate::state::token_market::active()
+            && !self
+                .request_memory
+                .as_ref()
+                .is_some_and(RequestMemoryBudget::is_exhausted)
             && self
                 .attempt_budget
                 .has_remaining(current_time_ms(), &self.commit_guard)
@@ -2927,7 +2928,10 @@ async fn forward_with_attempt_inner(
             if let Some(error) = ProxyError::retired_provider(invocation.provider_type) {
                 return Err(error);
             }
-            if app == AppKind::Codex && invocation.provider_type == ProviderType::CodexOAuth {
+            if app == AppKind::Codex
+                && invocation.provider_type == ProviderType::CodexOAuth
+                && !crate::state::token_market::active()
+            {
                 legacy_share_reset(&state, &share_id).await;
             }
             request_context.share_name = Some(invocation.share_name);
@@ -4621,6 +4625,31 @@ async fn forward_with_attempt_inner(
         if let Some(model) = final_model.as_deref() {
             observe_provider_test_model(model);
         }
+        if crate::state::token_market::active() {
+            let accounts = revalidate_execution_before_account_lease(
+                &state,
+                &execution,
+                request_context.share_id.as_deref(),
+                app,
+            )
+            .await?;
+            super::router::ensure_provider_account_usage_available(
+                &execution.stored,
+                &accounts,
+                current_time_ms(),
+            )?;
+            if !state
+                .market_permit(
+                    &execution.stored.provider.id,
+                    &execution.plan.runtime_fingerprint,
+                    final_model.as_deref(),
+                    &adapter_request.body,
+                )
+                .await
+            {
+                return Err(ProxyError::conflict("market execution scope changed"));
+            }
+        }
         let send_timing = attempt_context.timing.get();
         if let Some(timing) = &send_timing {
             timing.mark(Milestone::SendStarted);
@@ -4977,6 +5006,7 @@ async fn forward_with_attempt_inner(
                 != StatusCode::TOO_MANY_REQUESTS
                 && codex::catalog_rejection(&original_decoded.body).is_none()
                 && super::policy::Signal::http_error(status, &original_decoded.body).is_none()
+                && !crate::state::token_market::active()
                 && codex_image_tool_rejection_body(&original_decoded.body)
             {
                 if let Some(retry_body) =
@@ -9022,6 +9052,9 @@ fn ensure_codex_websocket_enabled(stored: &StoredProvider) -> Result<(), ProxyEr
 fn codex_service_tier(
     execution: &ProviderExecution,
 ) -> crate::domain::providers::model::CodexServiceTier {
+    if crate::state::token_market::active() {
+        return crate::domain::providers::model::CodexServiceTier::Standard;
+    }
     crate::domain::providers::model::CodexServiceTier::from_driver_options(
         &execution.plan.driver_options,
     )

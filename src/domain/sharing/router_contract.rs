@@ -98,6 +98,8 @@ pub struct ShareSettingsPatch {
     pub grant_capability_edits: Option<BTreeMap<String, super::capabilities::GrantCapabilityEdit>>,
     #[serde(skip)]
     pub validated_grant_capabilities: Option<super::capabilities::GrantCapabilities>,
+    #[serde(skip)]
+    pub validated_market: Option<super::shares::TokenMarketConsent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support: Option<ShareSupport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +159,8 @@ pub struct ShareSettingsEditContext {
     pub actor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_configured_support: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_market_email: Option<String>,
 }
 
 /// One-shot opening balance for a genuinely new ordinary grant.
@@ -642,9 +646,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Only sent on the signed static descriptor after tokenMarketSourceV1 negotiation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarketSource {
+    pub profile: String,
+    pub driver: String,
+    pub protocol: String,
+    pub provider: String,
+    pub binding: String,
+    pub consent: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShareDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_source: Option<MarketSource>,
     /// Absent on legacy Shares. Free access and active listings override discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
@@ -1211,6 +1229,10 @@ pub struct ShareRequestLogEntry {
     /// numeric cache fields are compatibility placeholders and must not be presented as zero.
     #[serde(default)]
     pub cache_usage_observed: bool,
+    /// V2 market presence bits before converting missing counters to legacy zeros.
+    /// 1 input, 2 output, 4 cache read, 8 cache creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_observed: Option<u8>,
     /// Whether token counts were derived locally instead of reported by the upstream.
     #[serde(default)]
     pub usage_estimated: bool,
@@ -1500,6 +1522,7 @@ pub fn descriptor_for_share_with_accounts_and_usage(
         }
     }
     ShareDescriptor {
+        market_source: None,
         termination_archive_since_ms: None,
         contract_version: if share.grant_capabilities.is_some() {
             super::capabilities::GRANT_CAPABILITY_CONTRACT_VERSION

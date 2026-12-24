@@ -247,9 +247,16 @@ impl InferenceApiError {
     }
 }
 
+/// Process-local provenance. An upstream response cannot set this extension.
+#[derive(Clone)]
+pub(super) struct LocalInferenceCode(pub &'static str);
+
 impl IntoResponse for InferenceApiError {
     fn into_response(self) -> Response {
         let mut response = (self.status, Json(self.body())).into_response();
+        response
+            .extensions_mut()
+            .insert(LocalInferenceCode(self.code));
         if let Some(signal) = self.policy {
             response.extensions_mut().insert(signal);
         }
@@ -1491,6 +1498,10 @@ mod tests {
             )
             .into_response();
             assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.extensions().get::<LocalInferenceCode>().unwrap().0,
+                "tokenswitch_user_concurrency_limit_exceeded"
+            );
             assert_eq!(
                 response
                     .headers()

@@ -357,9 +357,12 @@ pub(super) fn ensure_provider_account_usage_available_for_share(
     share: &crate::domain::sharing::shares::Share,
     now_ms: u128,
 ) -> Result<(), ProxyError> {
-    if let Some(block) =
-        provider_account_usage_block(provider, accounts, now_ms, share.allow_personal_credits)
-    {
+    if let Some(block) = provider_account_usage_block(
+        provider,
+        accounts,
+        now_ms,
+        share.allow_personal_credits && !crate::state::token_market::active(),
+    ) {
         return Err(provider_account_usage_error(provider, now_ms, block));
     }
     Ok(())

@@ -1091,6 +1091,7 @@ async fn verify_router_ingress(
         request.headers_mut().remove(name);
     }
 
+    let received = std::time::Instant::now();
     let context = match (encoded, signature) {
         (None, None) => None,
         (Some(encoded), Some(signature)) => {
@@ -1174,6 +1175,18 @@ async fn verify_router_ingress(
         strip_internal_ingress_response_headers(&mut response);
         return response;
     };
+    if context.signature_version != crate::clients::router::ingress::SIGNATURE_VERSION_V2
+        && (context.token_market.is_some() || !state.accept_market_context(&context, &[]).await)
+    {
+        return audited_router_ingress_rejection(
+            &state,
+            &audit_method,
+            &audit_path,
+            &transport_request_id,
+            "token_market_scope_mismatch",
+            None,
+        );
+    }
     let body_limit = resolve_router_ingress_body_limit(
         &state.request_body_limits,
         request.uri().path(),
@@ -1201,7 +1214,16 @@ async fn verify_router_ingress(
                     reason,
                     status,
                 );
-                return edge::reject(status);
+                // The request has not reached inference. No account or
+                // share data is needed to report this admission failure.
+                let mut response = edge::reject(status);
+                if context.token_market.is_some() && status == StatusCode::SERVICE_UNAVAILABLE {
+                    response.headers_mut().insert(
+                        "x-tokenswitch-internal-market-error",
+                        HeaderValue::from_static("tokenswitch_client_capacity"),
+                    );
+                }
+                return response;
             }
         }
     } else {
@@ -1274,6 +1296,24 @@ async fn verify_router_ingress(
                 &audit_path,
                 &transport_request_id,
                 error.code(),
+                None,
+            );
+        }
+        if let Some(code) = crate::state::token_market::permit_rejection(&context, received) {
+            let mut response = StatusCode::CONFLICT.into_response();
+            response.headers_mut().insert(
+                "x-tokenswitch-internal-market-error",
+                HeaderValue::from_static(code),
+            );
+            return response;
+        }
+        if !state.accept_market_context(&context, &body).await {
+            return audited_router_ingress_rejection(
+                &state,
+                &audit_method,
+                &audit_path,
+                &transport_request_id,
+                "token_market_scope_mismatch",
                 None,
             );
         }
@@ -1362,7 +1402,21 @@ async fn verify_router_ingress(
             }
         }
     }
-    let mut response = if context.share_id.is_none() {
+    let gate = state.market_gate(&context, received).await;
+    let mut response = if let Some(gate) = gate.clone() {
+        crate::state::token_market::EXECUTION
+            .scope(gate, next.run(request))
+            .await
+    } else if context.token_market.is_some() {
+        return audited_router_ingress_rejection(
+            &state,
+            &audit_method,
+            &audit_path,
+            &transport_request_id,
+            "token_market_scope_mismatch",
+            None,
+        );
+    } else if context.share_id.is_none() {
         edge::web_stream(request, next).await
     } else {
         next.run(request).await
@@ -1378,6 +1432,28 @@ async fn verify_router_ingress(
             response.headers_mut().insert(
                 proxy::policy::HEADER,
                 HeaderValue::from_static(signal.reason()),
+            );
+        }
+    }
+    if let Some(meta) = &context.token_market {
+        if let Some((current, limit)) = proxy::market_capacity(&state, &meta.provider_id).await {
+            if let Ok(v) = HeaderValue::from_str(&format!("{current}/{limit}")) {
+                response
+                    .headers_mut()
+                    .insert("x-tokenswitch-internal-market-load", v);
+            }
+        }
+        if let Some(code) = gate.as_ref().filter(|g| !g.sent()).and_then(|g| {
+            g.time_rejection().or_else(|| {
+                response
+                    .extensions()
+                    .get::<error::LocalInferenceCode>()
+                    .map(|x| x.0)
+            })
+        }) {
+            response.headers_mut().insert(
+                "x-tokenswitch-internal-market-error",
+                HeaderValue::from_static(code),
             );
         }
     }
@@ -1487,6 +1563,8 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         INTERNAL_INGRESS_ERROR_HEADER,
         INTERNAL_INGRESS_AGE_MS_HEADER,
         INTERNAL_INGRESS_SERVER_TIME_MS_HEADER,
+        "x-tokenswitch-internal-market-load",
+        "x-tokenswitch-internal-market-error",
         proxy::policy::HEADER,
     ] {
         response.headers_mut().remove(name);
@@ -3523,6 +3601,7 @@ mod grok_catalog_provider_tests {
                 (String::new(), String::new(), String::new())
             };
         let context = crate::clients::router::ingress::IngressContext {
+            token_market: None,
             signature_version,
             protocol_epoch: crate::clients::router::ingress::PROTOCOL_EPOCH.to_string(),
             router_id: TEST_ROUTER_DOMAIN.to_string(),
@@ -4426,7 +4505,22 @@ mod grok_catalog_provider_tests {
             proxy::policy::HEADER,
             HeaderValue::from_static("cyber_policy"),
         );
+        let internal = [
+            "x-tokenswitch-internal-market-load",
+            "x-tokenswitch-internal-market-error",
+        ];
+        for name in internal {
+            response
+                .headers_mut()
+                .append(name, HeaderValue::from_static("spoofed"));
+            response
+                .headers_mut()
+                .append(name, HeaderValue::from_static("duplicated"));
+        }
         strip_internal_ingress_response_headers(&mut response);
+        for name in internal {
+            assert!(!response.headers().contains_key(name));
+        }
 
         assert!(!response.headers().contains_key(proxy::policy::HEADER));
         assert!(response

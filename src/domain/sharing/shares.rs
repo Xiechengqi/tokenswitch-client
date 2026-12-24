@@ -710,6 +710,9 @@ pub struct RouterSharePruneMarker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePolicy {
+    /// A grant is never portable to another owner, Router or subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_market: Option<TokenMarketConsent>,
     /// Absent on legacy Shares. Free access and active listings override discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
@@ -738,9 +741,31 @@ pub struct SharePolicy {
     pub grant_capabilities: Option<super::capabilities::GrantCapabilities>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenMarketConsent {
+    #[serde(default)]
+    pub lifecycle: String,
+    pub email: String,
+    pub installation: String,
+    pub owner: String,
+    pub pool: String,
+}
+
+impl TokenMarketConsent {
+    pub fn matches(&self, share: &Share, installation: &str) -> bool {
+        !self.pool.is_empty()
+            && self.pool == share.capacity_pool_id
+            && share.owner_email.as_deref() == Some(self.owner.as_str())
+            && !installation.is_empty()
+            && self.installation == installation
+    }
+}
+
 impl Default for SharePolicy {
     fn default() -> Self {
         Self {
+            token_market: None,
             token_limit: None,
             parallel_limit: None,
             expires_at: None,
@@ -1533,6 +1558,7 @@ impl ShareStore {
             quota_percent: input.quota_percent,
             tunnel_subdomain,
             policy: SharePolicy {
+                token_market: existing_policy.token_market,
                 token_limit: input.token_limit,
                 parallel_limit: input.parallel_limit,
                 expires_at: input.expires_at,
@@ -3097,7 +3123,7 @@ impl ShareStore {
                 .map(|(email, grant)| (email.clone(), grant.clone()))
                 .collect::<BTreeMap<_, _>>();
             for (email, edit) in edits {
-                let canonical = normalize_verified_email(email)?;
+                let canonical = normalize_grantee(email)?;
                 if canonical != *email {
                     return Err(SharePatchError::Invalid(
                         "userGrantEdits keys must be normalized emails".into(),
@@ -3178,6 +3204,20 @@ impl ShareStore {
         reconcile_user_grants(&mut share);
         if let Some(operation) = managed_grant.as_ref() {
             apply_managed_grant_operation(&mut share, operation)?;
+        }
+        if let Some(consent) = patch.validated_market {
+            if !consent.matches(&share, &consent.installation) {
+                return Err(SharePatchError::Invalid(
+                    "TOKEN_MARKET_IDENTITY_CHANGED".into(),
+                ));
+            }
+            let g = share
+                .user_grants
+                .get_mut(&consent.email)
+                .filter(|g| g.active && g.manager == ShareGrantManager::Manual)
+                .ok_or_else(|| SharePatchError::Invalid("TOKEN_MARKET_GRANT_INVALID".into()))?;
+            g.role = "token_market".into();
+            share.policy.token_market = Some(consent);
         }
         if let Some(capabilities) = patch.validated_grant_capabilities {
             for (email, policy) in &capabilities {
@@ -4796,6 +4836,14 @@ fn normalize_optional_email(value: Option<String>) -> Option<String> {
         .filter(|email| !email.is_empty())
 }
 
+// The localhost market is a grant-only identity, never a verified owner.
+fn normalize_grantee(email: &str) -> Result<String, SharePatchError> {
+    if email == "token@localhost" {
+        return Ok(email.into());
+    }
+    normalize_verified_email(email)
+}
+
 pub(crate) fn normalize_verified_email(email: &str) -> Result<String, SharePatchError> {
     let email = email.trim().to_ascii_lowercase();
     if email.is_empty()
@@ -5334,7 +5382,7 @@ fn normalize_user_grants(
     }
 
     for (key, incoming_grant) in incoming {
-        let email = normalize_verified_email(if incoming_grant.email.trim().is_empty() {
+        let email = normalize_grantee(if incoming_grant.email.trim().is_empty() {
             key
         } else {
             &incoming_grant.email
@@ -5393,6 +5441,8 @@ fn normalize_user_grants(
         grant.email = email.clone();
         grant.role = if owner.as_deref() == Some(email.as_str()) {
             "owner".to_string()
+        } else if previous.is_some_and(|g| g.active && g.role == "token_market") {
+            "token_market".to_string()
         } else {
             "shareto".to_string()
         };
@@ -5482,6 +5532,17 @@ fn normalize_user_grants(
 }
 
 fn reconcile_user_grants(share: &mut Share) {
+    // Retain grant history and usage, but never recycle revoked consent
+    // or let a transfer back to the original account revive it.
+    if share.token_market.as_ref().is_some_and(|x| {
+        !x.matches(share, &x.installation)
+            || !share
+                .user_grants
+                .get(&x.email)
+                .is_some_and(|g| g.active && g.role == "token_market")
+    }) {
+        share.policy.token_market = None;
+    }
     let policy_template = default_user_policy(share);
     let owner = share
         .owner_email
@@ -8168,6 +8229,65 @@ mod tests {
         assert_eq!(share.policy.token_limit, Some(1_000));
     }
 
+    #[test]
+    fn token_market_revocation_account_change_and_untrusted_grants() {
+        use crate::domain::sharing::router_contract::ShareUserGrantEdit;
+        let email = "token@example.com";
+        let id = "market";
+        let mut store = ShareStore::default();
+        let s = store
+            .upsert_with_capacity(codex_share_input(id), Some("pool".into()))
+            .unwrap();
+        let consent = TokenMarketConsent {
+            lifecycle: "test".into(),
+            email: email.into(),
+            installation: "installation".into(),
+            owner: s.owner_email.clone().unwrap(),
+            pool: s.capacity_pool_id.clone(),
+        };
+        let edit = |revision: u64, active: bool| ShareSettingsPatch {
+            validated_market: active.then(|| consent.clone()),
+            user_grant_edits: Some(BTreeMap::from([(
+                email.into(),
+                ShareUserGrantEdit {
+                    expected_revision: revision,
+                    policy: active.then(ShareUserPolicy::default),
+                },
+            )])),
+            ..Default::default()
+        };
+        let applied = store.apply_settings_patch(id, edit(0, true)).unwrap();
+        assert_eq!(applied.user_grants[email].role, "token_market");
+        assert!(consent.matches(&applied, "installation"));
+        assert!(!consent.matches(&applied, "new-installation"));
+        for change_owner in [false, true] {
+            let mut changed = applied.clone();
+            if change_owner {
+                changed.owner_email = Some("next@example.com".into())
+            } else {
+                changed.capacity_pool_id = "other".into()
+            }
+            assert!(!consent.matches(&changed, "installation"));
+            reconcile_user_grants(&mut changed);
+            assert!(changed.token_market.is_none());
+        }
+        let revoked = store
+            .apply_settings_patch(id, edit(applied.user_grants[email].revision, false))
+            .unwrap();
+        assert!(!revoked.user_grants[email].active);
+        assert!(revoked.token_market.is_none());
+        assert!(store.apply_settings_patch(id, edit(0, true)).is_err());
+        let mut fake = edit(revoked.user_grants[email].revision, true);
+        fake.validated_market = None;
+        let plain = store.apply_settings_patch(id, fake).unwrap();
+        assert_eq!(plain.user_grants[email].role, "shareto");
+        assert!(plain.token_market.is_none());
+        assert!(
+            serde_json::from_value::<ShareSettingsPatch>(json!({"validatedMarket":consent}))
+                .is_err()
+        );
+    }
+
     fn codex_share_input(id: &str) -> UpsertShareInput {
         UpsertShareInput {
             id: Some(id.to_string()),
@@ -9398,6 +9518,7 @@ mod tests {
                 expected_config_revision: original.config_revision,
                 actor: None,
                 requires_configured_support: None,
+                token_market_email: None,
             }),
             support: Some(ShareSupport {
                 claude: true,
@@ -9450,6 +9571,7 @@ mod tests {
                 expected_config_revision: original.config_revision,
                 actor: None,
                 requires_configured_support: None,
+                token_market_email: None,
             }),
             user_usage_edits: Some(BTreeMap::from([(
                 "a@example.com".into(),

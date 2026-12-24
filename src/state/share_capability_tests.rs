@@ -107,6 +107,7 @@ async fn capability_enable_search(
                 expected_config_revision: share.config_revision,
                 actor: Some("owner@example.com".into()),
                 requires_configured_support: None,
+                token_market_email: None,
             },
         ),
         ..Default::default()
@@ -875,6 +876,7 @@ async fn capability_only_edit_preserves_scheduled_financial_terms_usage_and_acti
             expected_config_revision: before.config_revision,
             actor: Some("owner@example.com".into()),
             requires_configured_support: None,
+            token_market_email: None,
         }),
         ..Default::default()
     };
@@ -1039,6 +1041,7 @@ async fn grant_capability_save_is_personal_signed_and_replayable() {
             expected_config_revision: before.config_revision,
             actor: None,
             requires_configured_support: None,
+            token_market_email: None,
         }),
         ..Default::default()
     };

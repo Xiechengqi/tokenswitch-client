@@ -3748,6 +3748,7 @@ mod tests {
         let descriptor = canonicalize_share_descriptor(
             &config,
             ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 subdomain: "codex-pro".to_string(),
                 ..ShareDescriptor::default()
@@ -3759,6 +3760,7 @@ mod tests {
         let canonical = canonicalize_share_descriptor(
             &config,
             ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 subdomain: "codex-pro--client-alpha".to_string(),
                 ..ShareDescriptor::default()
@@ -3770,6 +3772,7 @@ mod tests {
         let error = canonicalize_share_descriptor(
             &config,
             ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 subdomain: "codex-pro--client-beta".to_string(),
                 ..ShareDescriptor::default()
@@ -3831,6 +3834,7 @@ mod tests {
             ShareSyncOperation {
                 kind: "upsert".to_string(),
                 share: Some(ShareDescriptor {
+                    market_source: None,
                     termination_archive_since_ms: None,
                     subdomain: "claude-pro".to_string(),
                     ..ShareDescriptor::default()
@@ -3982,6 +3986,7 @@ mod tests {
                 retryable: Some(true),
                 current_config_revision: Some(4),
                 current_share: Some(ShareDescriptor {
+                    market_source: None,
                     termination_archive_since_ms: None,
                     share_id: "share-conflict".into(),
                     config_revision: 4,
@@ -5066,6 +5071,7 @@ mod tests {
             kind: "upsert".into(),
             share_id: None,
             share: Some(ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 share_id: "share-descriptor-fallback".into(),
                 capacity_pool_id: "cp-descriptor-fallback".into(),
@@ -5513,6 +5519,7 @@ mod tests {
             kind: "upsert".into(),
             share_id: None,
             share: Some(ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 contract_version: SHARE_CONTRACT_VERSION,
                 share_id: "share-raw-ops".into(),
@@ -5586,6 +5593,7 @@ mod tests {
         let mut identity = generate_identity_without_installation();
         identity.installation_id = "inst-raw-namespace-lease".into();
         let share = ShareDescriptor {
+            market_source: None,
             termination_archive_since_ms: None,
             contract_version: SHARE_CONTRACT_VERSION,
             share_id: "share-raw-namespace-lease".into(),
@@ -5650,6 +5658,7 @@ mod tests {
         let mut identity = generate_identity_without_installation();
         identity.installation_id = "inst-claim-v2".into();
         let share = ShareDescriptor {
+            market_source: None,
             termination_archive_since_ms: None,
             contract_version: SHARE_CONTRACT_VERSION,
             share_id: "share-claim-v2".into(),
@@ -5725,6 +5734,7 @@ mod tests {
             retryable: Some(true),
             current_config_revision: Some(2),
             current_share: Some(ShareDescriptor {
+                market_source: None,
                 termination_archive_since_ms: None,
                 contract_version: SHARE_CONTRACT_VERSION,
                 share_id: "share-raw-ack".into(),

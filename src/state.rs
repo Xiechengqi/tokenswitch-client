@@ -180,6 +180,7 @@ pub(crate) mod provider_model_menu;
 mod share_capability;
 mod share_counter_repair;
 mod share_value_quota;
+pub(crate) mod token_market;
 mod usage_finalizers;
 mod usage_recovery;
 
@@ -1031,6 +1032,9 @@ struct NegotiatedShareCapabilities {
     unpriced_fields: bool,
     share_capabilities: bool,
     grant_capabilities: bool,
+    token_market: bool,
+    token_market_v2: bool,
+    token_market_source: bool,
     watermark_batch: bool,
     unpriced_policy: bool,
     client_identity: bool,
@@ -21558,6 +21562,14 @@ impl ServerStateInner {
                                 .capabilities
                                 .iter()
                                 .any(|c| c == "shareCapabilityPolicyV1"),
+                        token_market_source: capability
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "tokenMarketSourceV1"),
+                        token_market_v2: capability.share_contract_version >= 16
+                            && capability.capabilities.iter().any(|c| c == "tokenMarketV2"),
+                        token_market: capability.share_contract_version >= 15
+                            && capability.capabilities.iter().any(|c| c == "tokenMarketV1"),
                         grant_capabilities: capability.share_contract_version >= 14
                             && capability
                                 .capabilities
@@ -22201,6 +22213,7 @@ impl ServerStateInner {
                 }
             }
         }
+        self.validate_market_marker(&patch).await?;
         let patch = self.prepare_capability_patch(share_id, patch).await?;
         let Some(support) = patch.support.clone() else {
             let owned_share_id = share_id.to_string();
@@ -24216,6 +24229,13 @@ pub(crate) async fn authoritative_share_descriptor(
                 .supported_user_token_periods
                 .push(crate::domain::sharing::router_contract::ShareTokenPeriod::BillingMonth);
         }
+        token_market::project(
+            &mut descriptor,
+            &share,
+            &config,
+            state.token_market_version().await,
+            &providers,
+        )?;
         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
         let account_reset_supported = state.router_supports_account_reset().await;
         // A revoked grant still serializes its period, which a Router without
@@ -25759,6 +25779,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
         let provider_identity_supported = state.router_supports_provider_identity().await;
         let gemini_ingress_supported = state.router_supports_gemini_ingress().await;
         let configured_support_supported = state.router_supports_configured_support().await;
+        let market_supported = state.token_market_version().await;
         let filter_supported = state.router_supports_model_filter().await;
         let quota_presentation = state.router_quota_presentation_capabilities().await;
         let termination_archive_since_ms = if state.router_supports_share_termination().await {
@@ -25896,6 +25917,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                                 crate::domain::sharing::router_contract::ShareTokenPeriod::BillingMonth,
                             );
                         }
+                        token_market::project(&mut descriptor,share,&config,market_supported,&providers)?;
                         let fingerprint = static_descriptor_fingerprint(&descriptor, &providers)?;
                         // v8 read-only capabilities also describe ordinary users, so
                         // a ready source can offer an explicit migration. These
@@ -26491,6 +26513,22 @@ pub(crate) async fn share_request_log_entry(
         } else {
             None
         },
+        market_observed: (capabilities.is_some_and(|caps| caps.token_market_v2)
+            && log
+                .user_email
+                .as_deref()
+                .is_some_and(|e| e.starts_with("token@")))
+        .then(|| {
+            [
+                log.input_tokens,
+                log.output_tokens,
+                log.cache_read_tokens,
+                log.cache_creation_tokens,
+            ]
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (bit, n)| mask | (u8::from(n.is_some()) << bit))
+        }),
         cache_usage_observed: log.cache_read_tokens.is_some()
             || log.cache_creation_tokens.is_some(),
         usage_estimated: log.usage_estimated,
@@ -26803,6 +26841,13 @@ async fn issue_share_tunnel_lease(
     state.check_model_filter_support(&share, &providers).await?;
     let descriptor = state.describe_share(&share, &providers, &accounts).await?;
     let mut descriptor = descriptor;
+    token_market::project(
+        &mut descriptor,
+        &share,
+        &config,
+        state.token_market_version().await,
+        &providers,
+    )?;
     state
         .project_router_provider_identity(&mut descriptor)
         .await;
@@ -27008,6 +27053,7 @@ mod tests {
     #[test]
     fn gemini_ingress_negotiation_projects_the_primary_and_fingerprint_of_a_mixed_share() {
         let mut descriptor = ShareDescriptor {
+            market_source: None,
             app_type: "gemini".into(),
             provider_id: Some("g".into()),
             bindings: BTreeMap::from([
@@ -27093,6 +27139,7 @@ mod tests {
             ..Default::default()
         };
         let mut descriptor = ShareDescriptor {
+            market_source: None,
             upstream_provider: Some(runtime.clone()),
             app_runtimes: crate::domain::sharing::router_contract::ShareAppRuntimes {
                 claude: Some(runtime.clone()),
@@ -27188,6 +27235,7 @@ mod tests {
             .find(|f| f["name"] == "family.minimax_cn")
             .unwrap();
         let mut descriptor = ShareDescriptor {
+            market_source: None,
             app_providers: serde_json::from_value(fixture["appProviders"].clone()).unwrap(),
             config_revision: 42,
             ..Default::default()

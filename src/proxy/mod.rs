@@ -88,6 +88,26 @@ mod responses_transport;
 mod responses_wire;
 mod retry_policy;
 mod router;
+
+/// Read the same account slot counters used by the actual acquisition. Never
+/// expose an upstream account identifier to the Router.
+pub(crate) async fn market_capacity(
+    state: &crate::state::ServerState,
+    provider: &str,
+) -> Option<(u32, u32)> {
+    let providers = state.providers.read().await;
+    let bound = providers.providers.iter().find(|p| {
+        p.app == crate::domain::providers::model::AppKind::Codex && p.provider.id == provider
+    })?;
+    let accounts = state.accounts.read().await;
+    let load = router::account_concurrency_for_provider(
+        bound,
+        &accounts,
+        &state.account_in_flight.snapshot(),
+    )?;
+    Some((load.current, load.max_concurrent))
+}
+
 mod sse_transport;
 mod stream_transforms;
 mod streaming;

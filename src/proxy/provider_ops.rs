@@ -1030,9 +1030,13 @@ impl ProviderExecution {
         let final_model = request_model(&request.body)
             .or_else(|| request.actual_model.clone())
             .or_else(|| request.model.clone());
-        let service_tier = crate::domain::providers::model::CodexServiceTier::from_driver_options(
-            &self.plan.driver_options,
-        );
+        let service_tier = if crate::state::token_market::active() {
+            crate::domain::providers::model::CodexServiceTier::Standard
+        } else {
+            crate::domain::providers::model::CodexServiceTier::from_driver_options(
+                &self.plan.driver_options,
+            )
+        };
         let (body, metadata) = super::codex_request_policy::apply_to_bytes(
             &request.body,
             &self.runtime_stored_view(),

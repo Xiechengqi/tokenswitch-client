@@ -1383,6 +1383,8 @@ impl ServerStateInner {
             .is_some_and(|g| {
                 g.active
                     && g.manager != ShareGrantManager::RouterShareMarket
+                    // Token Market buyers never get hosted tools added.
+                    && !g.role.starts_with("token_market")
                     && g.policy.value_quota.is_some()
             })
     }

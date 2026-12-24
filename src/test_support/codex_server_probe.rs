@@ -560,6 +560,7 @@ impl Fixture {
 
 fn signed_headers(method: &str, body: &[u8]) -> HeaderMap {
     let context = ingress::IngressContext {
+        token_market: None,
         signature_version: 2,
         protocol_epoch: ingress::PROTOCOL_EPOCH.into(),
         router_id: "router.test".into(),

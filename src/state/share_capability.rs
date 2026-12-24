@@ -622,6 +622,7 @@ impl ServerStateInner {
             .get(share_id)
             .cloned()
             .context("Share not found")?;
+        self.prepare_market_grant(&share, &mut patch).await?;
         if share.grant_capabilities.is_some() {
             return self.prepare_grant_capability_patch(&share, patch).await;
         }

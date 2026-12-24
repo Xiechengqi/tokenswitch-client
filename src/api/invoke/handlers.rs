@@ -566,6 +566,7 @@ pub(in crate::api) async fn web_patch_share_settings(
                 expected_config_revision: previous.config_revision,
                 actor: None,
                 requires_configured_support: None,
+                token_market_email: None,
             },
         );
     }
@@ -1690,6 +1691,8 @@ struct SaveProviderBundleShareCommand {
         Option<BTreeMap<String, crate::domain::sharing::capabilities::GrantCapabilityEdit>>,
     #[serde(skip)]
     validated_grant_capabilities: Option<crate::domain::sharing::capabilities::GrantCapabilities>,
+    #[serde(skip)]
+    validated_market: Option<crate::domain::sharing::shares::TokenMarketConsent>,
     #[serde(default)]
     expected_account_cycle: Option<crate::domain::sharing::quota_cycle::AccountQuotaCycle>,
     bundle_id: String,
@@ -2016,6 +2019,7 @@ fn stage_provider_bundle_share(
                     validated_capability_policy: command.validated_capability_policy.clone(),
                     grant_capability_edits: command.grant_capability_edits.clone(),
                     validated_grant_capabilities: command.validated_grant_capabilities.clone(),
+                    validated_market: command.validated_market.clone(),
                     expected_account_cycle: command.expected_account_cycle.clone(),
                     description: Some(description),
                     free_access,
@@ -2102,12 +2106,20 @@ fn stage_provider_bundle_share(
             Some(capacity_pool_id.to_string()),
         )
         .map_err(map_share_patch_error)?;
-    store
+    let created = store
         .shares
         .iter_mut()
         .find(|s| s.id == share.id)
-        .expect("created bundle share")
-        .personal_only = Some(false);
+        .expect("created bundle share");
+    created.personal_only = Some(false);
+    if let Some(consent) = command.validated_market.as_ref() {
+        let g = created
+            .user_grants
+            .get_mut(&consent.email)
+            .ok_or_else(|| ApiError::conflict("TOKEN_MARKET_GRANT_REQUIRED"))?;
+        g.role = "token_market".into();
+        created.policy.token_market = Some(consent.clone());
+    }
     if let Some(edits) = command.user_usage_edits.as_ref() {
         let original = store
             .get(&share.id)
@@ -2354,6 +2366,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
                             expected_config_revision: command.expected_config_revision.unwrap_or(0),
                             actor: operator.clone(),
                             requires_configured_support: None,
+                            token_market_email: None,
                         },
                     ),
                     ..Default::default()
@@ -2363,6 +2376,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
             .map_err(ApiError::value_quota)?;
         command.validated_capability_policy = patch.validated_capability_policy;
         command.validated_grant_capabilities = patch.validated_grant_capabilities;
+        command.validated_market = patch.validated_market;
     } else if command.capability_policy.is_some()
         || command.capability_consent.is_some()
         || command.grant_capability_edits.is_some()
@@ -2419,6 +2433,36 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
         .map_err(map_credential_source_error)?;
 
     let previous = provider_bundle_share_target(&shares, &bundle_keys, &command)?.cloned();
+    if previous.is_none() {
+        if let Some((email, installation)) = state.market_identity().await {
+            if let Some(g) = command
+                .user_grants
+                .as_ref()
+                .and_then(|grants| grants.get(&email))
+                .filter(|g| g.active)
+            {
+                if !state.token_market_supported().await
+                    || g.email != email
+                    || owner_email == email
+                    || g.policy
+                        .allowed_operations
+                        .as_ref()
+                        .is_some_and(|ops| !ops.is_empty())
+                    || capacity_pool_id.is_empty()
+                {
+                    return Err(ApiError::conflict("TOKEN_MARKET_CONSENT_INVALID"));
+                }
+                command.validated_market =
+                    Some(crate::domain::sharing::shares::TokenMarketConsent {
+                        lifecycle: uuid::Uuid::new_v4().to_string(),
+                        email,
+                        installation,
+                        owner: owner_email.clone(),
+                        pool: capacity_pool_id.clone(),
+                    });
+            }
+        }
+    }
     let mut staged = shares.clone();
     let staged_share = stage_provider_bundle_share(
         &mut staged,

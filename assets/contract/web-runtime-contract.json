@@ -1926,6 +1926,15 @@
       "notes": "Server-native Web compatibility command; includes upgradePolicy from server.json."
     },
     {
+      "name": "get_token_market_preview",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/get_token_market_preview",
+      "notes": "Read-only price and model preview from the bound Router for a seller grant."
+    },
+    {
       "name": "get_share_connect_info",
       "workspaceAccess": "tenant",
       "support": "native",

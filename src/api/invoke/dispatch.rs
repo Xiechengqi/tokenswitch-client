@@ -933,6 +933,9 @@ async fn web_invoke_dispatch(
                 .transpose()
                 .map(|share| json!(share))
         }
+        "get_token_market_preview" => Ok(state
+            .market_preview(args.get("shareId").and_then(Value::as_str))
+            .await),
         "get_share_connect_info" => {
             let id = web_arg_share_id(&args)?;
             Ok(json!(share_connect_info_by_id(state, &id).await?))

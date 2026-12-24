@@ -285,6 +285,7 @@ mod value_usage_initialization_tests {
             expected_config_revision: saved.config_revision,
             actor: Some("owner@example.com".into()),
             requires_configured_support: None,
+            token_market_email: None,
         });
         existing
             .user_grant_edits
