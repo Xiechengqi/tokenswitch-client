@@ -803,9 +803,9 @@ impl ServerStateInner {
             return false;
         }
         let providers = self.providers.read().await;
-        if !providers
+        if providers
             .runtime_plan(crate::domain::providers::model::AppKind::Codex, provider)
-            .is_some_and(|p| p.runtime_fingerprint == fingerprint)
+            .is_none_or(|p| p.runtime_fingerprint != fingerprint)
         {
             return false;
         }
