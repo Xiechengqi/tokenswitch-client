@@ -504,6 +504,15 @@ impl ProxyError {
         }
     }
 
+    const CLAUDE_MODEL_LIMIT_PREFIX: &'static str = "[CC_CLAUDE_MODEL_LIMIT] ";
+
+    fn claude_model_limit(message: String, until_ms: i64, now: i64) -> Self {
+        Self::rate_limited(
+            format!("{}{message}", Self::CLAUDE_MODEL_LIMIT_PREFIX),
+            (until_ms.saturating_sub(now).max(1) as u64).div_ceil(1000),
+        )
+    }
+
     pub(crate) fn rate_limited(message: impl Into<String>, retry_after_seconds: u64) -> Self {
         Self {
             status: axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -564,6 +573,7 @@ impl ProxyError {
             .or_else(|| message.strip_prefix(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX))
             .or_else(|| message.strip_prefix(Self::CAPACITY_SHED_PREFIX))
             .or_else(|| message.strip_prefix(Self::CODEX_LIMIT_PREFIX))
+            .or_else(|| message.strip_prefix(Self::CLAUDE_MODEL_LIMIT_PREFIX))
             .or_else(|| message.strip_prefix(Self::REQUEST_MEMORY_EXHAUSTED_PREFIX))
             .unwrap_or(message)
     }
@@ -645,6 +655,13 @@ impl ProxyError {
     }
 
     pub fn error_scope(&self) -> Option<&'static str> {
+        if self.status == axum::http::StatusCode::TOO_MANY_REQUESTS
+            && self
+                .message_without_retry_metadata()
+                .starts_with(Self::CLAUDE_MODEL_LIMIT_PREFIX)
+        {
+            return Some("model_rate_limit");
+        }
         if policy::Signal::from_error(self).is_some() {
             return Some("request");
         }

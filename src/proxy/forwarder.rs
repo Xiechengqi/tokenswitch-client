@@ -5411,7 +5411,9 @@ async fn forward_with_attempt_inner(
                 &decoded.body,
                 &mut request_context,
             );
-            if let Some(limit) = maybe_mark_upstream_rate_limited(
+            // Classify once. The ingress middleware exports only this local
+            // extension, never a header supplied by the provider.
+            let claude_limit = if let Some(scope) = claude::handle_rate_limit(
                 &state,
                 &execution,
                 status,
@@ -5422,8 +5424,25 @@ async fn forward_with_attempt_inner(
             )
             .await
             {
-                limit.prepare_http_response(&mut response_headers, &mut decoded.body);
-            }
+                scope
+                    .signal(&state, &execution, request_context.share_id.as_deref())
+                    .await
+            } else {
+                if let Some(limit) = maybe_mark_upstream_rate_limited(
+                    &state,
+                    &execution,
+                    status,
+                    &response_headers,
+                    &decoded.body,
+                    request_context.share_id.as_deref(),
+                    final_model.as_deref(),
+                )
+                .await
+                {
+                    limit.prepare_http_response(&mut response_headers, &mut decoded.body);
+                }
+                None
+            };
             if route == ProxyRoute::ClaudeCountTokens {
                 crate::metrics::record_claude_count_tokens_outcome("rate_limited");
             } else {
@@ -5475,6 +5494,9 @@ async fn forward_with_attempt_inner(
                 if let Some(value) = content_encoding {
                     response.headers_mut().insert(CONTENT_ENCODING, value);
                 }
+            }
+            if let Some(signal) = claude_limit {
+                response.extensions_mut().insert(signal);
             }
             copy_safe_upstream_response_headers(&response_headers, &mut response);
             return Ok(super::value_metering::response(
@@ -9645,13 +9667,14 @@ async fn ensure_share_model_available(
                 )
                 .await
             {
-                return Err(ProxyError {
-                    status: StatusCode::TOO_MANY_REQUESTS,
-                    message: format!(
+                return Err(ProxyError::claude_model_limit(
+                    format!(
                         "Claude Fable weekly capacity pool is cooling down until {} ({})",
                         limit.until_ms, limit.reason
                     ),
-                });
+                    limit.until_ms,
+                    now,
+                ));
             }
         }
     }
@@ -9673,12 +9696,20 @@ async fn ensure_share_model_available(
     else {
         return Ok(());
     };
+    let message = format!(
+        "Share {share_id} model {model} is cooling down until {} ({})",
+        cooldown.until_ms, cooldown.reason
+    );
+    if execution.stored.provider_type == ProviderType::ClaudeOAuth {
+        return Err(ProxyError::claude_model_limit(
+            message,
+            cooldown.until_ms,
+            now,
+        ));
+    }
     Err(ProxyError {
         status: StatusCode::TOO_MANY_REQUESTS,
-        message: format!(
-            "Share {share_id} model {model} is cooling down until {} ({})",
-            cooldown.until_ms, cooldown.reason
-        ),
+        message,
     })
 }
 
@@ -23318,7 +23349,10 @@ async fn maybe_mark_upstream_rate_limited(
         return None;
     }
     let now = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-    if claude::handle_rate_limit(state, execution, status, headers, body, share_id, model).await {
+    if claude::handle_rate_limit(state, execution, status, headers, body, share_id, model)
+        .await
+        .is_some()
+    {
         return None;
     }
     if execution.stored.provider_type == ProviderType::CodexOAuth {
@@ -43698,6 +43732,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_limit_signal_uses_only_verified_local_window_state() {
+        use crate::state::ClaudeLimitSignal;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(|| async {
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("retry-after", "1800")
+                    .header("anthropic-ratelimit-unified-5h-status", "rejected")
+                    .header("anthropic-ratelimit-unified-5h-reset", "1800")
+                    .header(ClaudeLimitSignal::HEADER, "model")
+                    .body(Body::from(
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#,
+                    ))
+                    .unwrap()
+            }),
+        );
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state("claude-limit-signal");
+        let id = install_claude_oauth_forwarder_test_provider(
+            &state,
+            "gateway-limit",
+            format!("http://{address}"),
+        )
+        .await;
+        install_bound_test_share(
+            &state,
+            "gateway-limit",
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            &id,
+        )
+        .await;
+        let response = forward(
+            state, ProxyRoute::ClaudeMessages, None, test_share_headers("gateway-limit"),
+            Bytes::from_static(br#"{"model":"claude-opus-5-6","max_tokens":4,"stream":true,"messages":[{"role":"user","content":"ping"}]}"#)
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!response.headers().contains_key(ClaudeLimitSignal::HEADER));
+        let signal = &response.extensions().get::<ClaudeLimitSignal>().unwrap().0;
+        assert!(signal.starts_with("5h:"));
+        assert_eq!(signal.split(':').next_back().unwrap().len(), 64);
+        upstream.abort();
+    }
+
+    #[tokio::test]
     async fn claude_oauth_response_headers_update_one_quota_store_for_json_sse_and_429() {
         let requests = Arc::new(AtomicUsize::new(0));
         let requests_for_route = Arc::clone(&requests);
@@ -43897,6 +43980,9 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked.error_scope(), Some("model_rate_limit"));
+        assert!(blocked.retry_after_seconds().is_some());
+        assert!(!blocked.client_message().contains("CC_CLAUDE_MODEL_LIMIT"));
         assert_eq!(requests.load(Ordering::SeqCst), 4);
         server.abort();
     }

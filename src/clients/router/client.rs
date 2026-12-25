@@ -2879,6 +2879,7 @@ impl std::error::Error for ValuePricingAckMissing {}
 
 fn legacy_share_operations(mut ops: Vec<ShareSyncOperation>) -> Vec<ShareSyncOperation> {
     for operation in &mut ops {
+        operation.claude_limit_recovery = None;
         if let Some(share) = operation.share.as_mut() {
             // Legacy Routers deserialize and reserialize the signed payload before
             // verification. Omit strict-only fields they do not know so both sides
@@ -3843,6 +3844,7 @@ mod tests {
         config.client.tunnel_subdomain = Some("client-alpha".to_string());
         let operations = vec![
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "upsert".to_string(),
                 share: Some(ShareDescriptor {
                     market_source: None,
@@ -3853,6 +3855,7 @@ mod tests {
                 share_id: None,
             },
             ShareSyncOperation {
+                claude_limit_recovery: None,
                 kind: "delete".to_string(),
                 share: None,
                 share_id: Some("share-deleted".to_string()),
@@ -5079,6 +5082,16 @@ mod tests {
         identity.installation_id = "inst-descriptor-fallback".into();
         config.router.identity = Some(identity);
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: Some(
+                crate::domain::sharing::router_contract::ClaudeLimitRecovery {
+                    binding: "a".repeat(64),
+                    reset_at_ms: 10,
+                    queried_at_ms: 12,
+                    provider_id: "provider".into(),
+                    five_hour: true,
+                    seven_day: false,
+                },
+            ),
             kind: "upsert".into(),
             share_id: None,
             share: Some(ShareDescriptor {
@@ -5102,6 +5115,11 @@ mod tests {
         );
         let captured = requests.lock().await.clone();
         assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0].1["ops"][0]["claudeLimitRecovery"]["fiveHour"],
+            true
+        );
+        assert!(captured[1].1["ops"][0].get("claudeLimitRecovery").is_none());
         let strict_share = &captured[0].1["ops"][0]["share"];
         assert_eq!(strict_share["capacityPoolId"], "cp-descriptor-fallback");
         assert_eq!(strict_share["descriptorGeneration"], 7);
@@ -5527,6 +5545,7 @@ mod tests {
         let mut identity = generate_identity_without_installation();
         identity.installation_id = "inst-raw-ops".into();
         let ops = vec![ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "upsert".into(),
             share_id: None,
             share: Some(ShareDescriptor {

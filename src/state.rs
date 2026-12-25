@@ -163,7 +163,7 @@ pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
 mod claude_limit_resets;
-pub(crate) use claude_limit_resets::ClaudeResetCommand;
+pub(crate) use claude_limit_resets::{ClaudeLimitSignal, ClaudeResetCommand};
 mod codex_banked_reset;
 pub use codex_banked_reset::spawn_codex_banked_resets;
 pub(crate) use codex_banked_reset::{ResetControl, ResetPolicyChange};
@@ -1004,6 +1004,7 @@ struct QuotaPresentationCapabilities {
     buddy: bool,
     buddy_credit_boundary: bool,
     claude_limit_resets: bool,
+    claude_limit_recovery: bool,
     devin: bool,
 }
 
@@ -14284,8 +14285,15 @@ impl ServerStateInner {
         let claude_resets_changed = after.provider_type == ProviderType::ClaudeOAuth
             && crate::domain::accounts::claude_limit_resets::share(before, now_ms)
                 != crate::domain::accounts::claude_limit_resets::share(after, now_ms);
-        let quota_presentation_changed =
-            buddy_quota_changed || devin_plan_period_changed || claude_resets_changed;
+        // A confirmed reset can leave the displayed percentage unchanged.
+        // Publish the first successful post-reset read in that case too.
+        let reset_confirmed = after.provider_type == ProviderType::ClaudeOAuth
+            && before.quota_refreshed_at != after.quota_refreshed_at
+            && self.has_new_claude_recovery(before, after).await;
+        let quota_presentation_changed = buddy_quota_changed
+            || devin_plan_period_changed
+            || claude_resets_changed
+            || reset_confirmed;
         if !expiry_changed
             && !usage_block_changed
             && !quota_visual_changed
@@ -21613,6 +21621,11 @@ impl ServerStateInner {
                                     .capabilities
                                     .iter()
                                     .any(|c| c == "claudeLimitResetsV1"),
+                            claude_limit_recovery: capability.share_contract_version >= 7
+                                && capability
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c == "claudeLimitRecoveryV1"),
                             devin: capability.devin_plan_period(),
                         },
                         resource_value_quotas: capability.resource_value_quotas(),
@@ -25753,6 +25766,7 @@ async fn retry_router_share_delete_chunk_locked(
         .iter()
         .filter(|tombstone| !current_ids.contains(&tombstone.share_id))
         .map(|tombstone| ShareSyncOperation {
+            claude_limit_recovery: None,
             kind: "delete".to_string(),
             share_id: Some(tombstone.share_id.clone()),
             share: None,
@@ -25953,6 +25967,23 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                 })
                 .await?;
         }
+        // Only the signed batch operation carries this evidence. It is neither
+        // Share metadata nor part of the static descriptor fingerprint.
+        let recoveries = if quota_presentation.claude_limit_recovery {
+            let journal = state.shares.read().await;
+            let now = now_ms_i64();
+            shares
+                .iter()
+                .filter_map(|share| {
+                    let proof = claude_limit_resets::recovery_for_share(
+                        share, &providers, &accounts, &journal, now,
+                    )?;
+                    Some((share.id.clone(), proof))
+                })
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         let selected = shares.clone();
         let descriptor_state = state.clone();
         let descriptor_config = config.clone();
@@ -26072,6 +26103,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                     .clone()
                     .expect("prepared Share projection has a fingerprint");
                 Some(ShareSyncOperation {
+                    claude_limit_recovery: recoveries.get(&share_id).cloned(),
                     kind: "upsert".to_string(),
                     share_id: None,
                     share: Some(descriptor),
@@ -26979,6 +27011,7 @@ mod tests {
             buddy,
             buddy_credit_boundary,
             claude_limit_resets: false,
+            claude_limit_recovery: false,
             devin,
         }
     }
@@ -26999,6 +27032,7 @@ mod tests {
                 vec![
                     "buddyQuotaPresentationV1".into(),
                     "devinPlanPeriodV1".into(),
+                    "claudeLimitRecoveryV1".into(),
                 ],
                 QuotaPresentationCapabilities::default(),
             ),
@@ -27700,7 +27734,7 @@ mod tests {
         (format!("http://{address}"), router, server)
     }
 
-    async fn configure_registered_test_router(
+    pub(super) async fn configure_registered_test_router(
         state: &ServerState,
         router_url: &str,
         installation_id: &str,

@@ -65,6 +65,153 @@ fn digest(value: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(value))
 }
 
+fn reset_owner(store: &AccountStore, a: &Account) -> Option<String> {
+    let owner = store.claude_thread_owner_id(&a.id)?;
+    Some(digest(format!(
+        "claude-limit-reset:v1\0{}\0{}\0{owner}",
+        a.id, a.auth_identity_generation
+    )))
+}
+
+// This opaque tag is scoped to a Share, provider and credential incarnation.
+// Neither it nor any reset journal data belongs in public headers or Share views.
+fn binding_tag(share: &str, provider: &str, owner: &str) -> String {
+    digest(format!("claude-limit:v1\0{share}\0{provider}\0{owner}"))
+}
+
+#[derive(Clone)]
+pub(crate) struct ClaudeLimitSignal(pub String);
+
+impl ClaudeLimitSignal {
+    pub const HEADER: &'static str = "x-tokenswitch-internal-claude-limit";
+}
+
+fn bound_claude<'a>(
+    share: &Share,
+    providers: &ProviderStore,
+    accounts: &'a AccountStore,
+) -> Option<(&'a Account, String)> {
+    let provider = crate::domain::sharing::shares::callable_bindings(share, providers)
+        .remove(&AppKind::Claude)?;
+    let stored = providers.providers.iter().find(|p| {
+        p.app == AppKind::Claude && p.provider.id == provider && p.provider_type == CLAUDE
+    })?;
+    Some((authoritative_managed_account(stored, accounts)?, provider))
+}
+
+impl ServerStateInner {
+    // A local refusal for an already-limited account must carry the same
+    // evidence as the original upstream 429, including the original timestamp.
+    pub(crate) async fn claude_shared_limit_signal(
+        &self,
+        share: &str,
+        expected: Option<(&str, &str, u64)>,
+    ) -> Option<ClaudeLimitSignal> {
+        let providers = self.providers.read().await;
+        let accounts = self.accounts.read().await;
+        let shares = self.shares.read().await;
+        let (a, provider) = bound_claude(shares.get(share)?, &providers, &accounts)?;
+        if expected.is_some_and(|(p, id, g)| {
+            p != provider || id != a.id || g != a.auth_identity_generation
+        }) {
+            return None;
+        }
+        let marker = accounts.claude_shared_limits.get(&a.id)?;
+        if marker.generation != a.auth_identity_generation
+            || a.rate_limited_until != Some(marker.until)
+            || marker.until <= now_ms_i64()
+        {
+            return None;
+        }
+        let windows = match (marker.five_hour, marker.seven_day) {
+            (true, false) => "5h",
+            (false, true) => "7d",
+            (true, true) => "both",
+            _ => return None,
+        };
+        let tag = binding_tag(share, &provider, &reset_owner(&accounts, a)?);
+        Some(ClaudeLimitSignal(format!(
+            "{windows}:{}:{tag}",
+            marker.observed
+        )))
+    }
+
+    pub(super) async fn has_new_claude_recovery(&self, before: &Account, after: &Account) -> bool {
+        let accounts = self.accounts.read().await;
+        let Some(owner) = reset_owner(&accounts, after) else {
+            return false;
+        };
+        self.shares
+            .read()
+            .await
+            .claude_reset_operations
+            .values()
+            .any(|op| {
+                op.owner == owner
+                    && op.outcome == "reset"
+                    && op.finished_at_ms.is_some_and(|end| {
+                        before.quota_refreshed_at.unwrap_or_default() <= end
+                            && after.quota_refreshed_at.is_some_and(|at| at > end)
+                    })
+            })
+    }
+}
+
+pub(super) fn recovery_for_share(
+    share: &Share,
+    providers: &ProviderStore,
+    accounts: &AccountStore,
+    journal: &ShareStore,
+    now: i64,
+) -> Option<crate::domain::sharing::router_contract::ClaudeLimitRecovery> {
+    let (a, provider_id) = bound_claude(share, providers, accounts)?;
+    let owner = reset_owner(accounts, a)?;
+    let quota = a.quota.as_ref()?;
+    let queried_at_ms = a.quota_refreshed_at?;
+    if a.needs_relogin
+        || a.last_refresh_error.is_some()
+        || a.rate_limited_until.is_some_and(|at| at > now)
+        || !quota.success
+        || queried_at_ms > now
+        || journal.quota_cycle_ledger.redeem_recovery_required
+        || quota.tiers.iter().any(|t| {
+            matches!(t.name.as_str(), "five_hour" | "seven_day")
+                && t.utilization.is_some_and(|p| !(0.0..1.0).contains(&p))
+        })
+    {
+        return None;
+    }
+    let op = journal
+        .claude_reset_operations
+        .values()
+        .filter(|op| op.owner == owner && op.outcome == "reset")
+        .max_by_key(|op| op.created_at_ms)?;
+    let finished = op.finished_at_ms?;
+    if op.created_at_ms <= 0
+        || finished < op.created_at_ms
+        || queried_at_ms <= finished
+        || now.saturating_sub(op.created_at_ms) > 1_800_000
+    {
+        return None;
+    }
+    let restored =
+        |name: &str| op.cleared.iter().any(|w| w == name) && resets::available(quota, name);
+    let five_hour = restored("five_hour");
+    let seven_day = restored("seven_day");
+    (five_hour || seven_day).then(
+        || crate::domain::sharing::router_contract::ClaudeLimitRecovery {
+            binding: binding_tag(&share.id, &provider_id, &owner),
+            provider_id,
+            // Compare to claim start, never a later refresh: replay cannot
+            // shorten a new cooldown observed after the reset.
+            reset_at_ms: op.created_at_ms,
+            queried_at_ms,
+            five_hour,
+            seven_day,
+        },
+    )
+}
+
 fn cycle_enabled() -> bool {
     std::env::var("TOKENSWITCH_CLAUDE_WEEKLY_RESET_CYCLE").as_deref() == Ok("1")
 }
@@ -77,11 +224,7 @@ impl ClaudeResetCommand {
         if a.auth_identity_generation != self.auth_identity_generation {
             return Err(CHANGED);
         }
-        let owner = store.claude_thread_owner_id(&a.id).ok_or(CHANGED)?;
-        let owner = digest(format!(
-            "claude-limit-reset:v1\0{}\0{}\0{owner}",
-            a.id, a.auth_identity_generation
-        ));
+        let owner = reset_owner(store, a).ok_or(CHANGED)?;
         let source = claude_account_uuid(a).map(|account_uuid| {
             let principal = SubscriptionIdentityKey::ClaudeOAuth { account_uuid }.fingerprint();
             managed_quota_source_identity(a, store, &principal, "shared_weekly")

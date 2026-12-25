@@ -1210,11 +1210,24 @@ pub struct ShareProviderHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareSyncOperation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claude_limit_recovery: Option<ClaudeLimitRecovery>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<ShareDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaudeLimitRecovery {
+    pub provider_id: String,
+    pub binding: String,
+    pub reset_at_ms: i64,
+    pub queried_at_ms: i64,
+    pub five_hour: bool,
+    pub seven_day: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

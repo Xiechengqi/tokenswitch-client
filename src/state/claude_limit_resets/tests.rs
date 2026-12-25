@@ -308,3 +308,187 @@ fn only_confirmed_shared_weekly_clear_advances_once_and_preserves_the_natural_en
         assert_eq!(cycle.ends_at_ms, Some(10000));
     }
 }
+
+#[tokio::test]
+async fn gateway_recovery_requires_matching_receipt_binding_and_post_reset_quota() {
+    let (state, args, posts, task) =
+        fixture(json!({"result":"reset","cleared":["five_hour"]})).await;
+    let mut share = crate::state::tests::share("gateway", true, true, "active");
+    share.app = AppKind::Claude;
+    share.provider_type = CLAUDE;
+    state
+        .mutate_shares_immediate(|store| store.shares.push(share.clone()))
+        .await
+        .unwrap();
+
+    let at = now_ms_i64() - 1000;
+    state
+        .mark_account_rate_limited_until_if_current(
+            "acct",
+            CLAUDE,
+            1,
+            at + 1_800_000,
+            AccountRateLimitReason::ClaudeSharedWindow {
+                observed: at,
+                five_hour: true,
+                seven_day: false,
+            },
+        )
+        .await
+        .unwrap();
+    let rejection = state
+        .claude_shared_limit_signal("gateway", Some(("p1", "acct", 1)))
+        .await
+        .unwrap();
+    assert!(rejection.0.starts_with(&format!("5h:{at}:")));
+    assert_eq!(
+        state
+            .claude_shared_limit_signal("gateway", None)
+            .await
+            .unwrap()
+            .0,
+        rejection.0
+    );
+    assert!(state
+        .claude_shared_limit_signal("gateway", Some(("p1", "acct", 2)))
+        .await
+        .is_none());
+    assert!(state
+        .claude_shared_limit_signal("gateway", Some(("other", "acct", 1)))
+        .await
+        .is_none());
+
+    let request = prepare(&state, &args).await;
+    assert_eq!(
+        state.claude_reset(CONSUME, request).await.unwrap()["outcome"],
+        "reset"
+    );
+    let providers = state.providers.read().await.clone();
+    let mut accounts = state.accounts.read().await.clone();
+    let mut journal = state.shares.read().await.clone();
+    let end = journal
+        .claude_reset_operations
+        .values()
+        .next()
+        .unwrap()
+        .finished_at_ms
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let now = now_ms_i64();
+    let proof = |accounts: &AccountStore, journal: &ShareStore| {
+        recovery_for_share(&share, &providers, accounts, journal, now)
+    };
+    assert!(proof(&accounts, &journal).is_none());
+    let acct = &mut accounts.accounts[0];
+    acct.rate_limited_until = None;
+    acct.last_refresh_error = None;
+    acct.quota = Some(
+        serde_json::from_value(json!({"success":true,"tiers":[
+            {"name":"five_hour","utilization":0.0}, {"name":"seven_day","utilization":0.0}
+        ]}))
+        .unwrap(),
+    );
+    acct.quota_refreshed_at = Some(end);
+    assert!(proof(&accounts, &journal).is_none());
+    // Apply a real quota update. A later reading must clear the matching
+    // account hold before any signed recovery can be built.
+    let before = state.accounts.read().await.accounts[0].clone();
+    let after = state
+        .mutate_accounts_immediate(|store| {
+            store
+                .mark_refresh_success(
+                    "acct",
+                    AccountRefreshUpdate {
+                        quota: accounts.accounts[0].quota.clone(),
+                        quota_refreshed_at: Some(now),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+    assert!(after.rate_limited_until.is_none());
+    assert!(state.has_new_claude_recovery(&before, &after).await);
+    assert!(!state.has_new_claude_recovery(&after, &after).await);
+    assert!(state
+        .refresh_account_runtime_metadata_if_changed(&before, &after)
+        .await
+        .unwrap());
+    accounts = state.accounts.read().await.clone();
+    let evidence = proof(&accounts, &journal).unwrap();
+    assert!(evidence.five_hour && !evidence.seven_day);
+    assert_eq!(
+        evidence.binding,
+        rejection.0.split(':').next_back().unwrap()
+    );
+    crate::state::tests::configure_registered_test_router(
+        &state,
+        "http://127.0.0.1:9",
+        "claude-test",
+    )
+    .await;
+    let ids = BTreeSet::from([share.id.clone()]);
+    let legacy = build_router_share_upsert_ops_with_policy(&state, &ids, true)
+        .await
+        .unwrap();
+    assert!(legacy[0].claude_limit_recovery.is_none());
+    state
+        .record_router_quota_capability(
+            &state.config_snapshot().await,
+            client::RouterShareCapabilities {
+                share_contract_version: 16,
+                capabilities: vec!["claudeLimitRecoveryV1".into()],
+            },
+        )
+        .await;
+    let ops = build_router_share_upsert_ops_with_policy(&state, &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(ops[0].claude_limit_recovery.as_ref(), Some(&evidence));
+    let descriptor = serde_json::to_value(&ops[0].share).unwrap();
+    assert!(descriptor.get("claudeLimitRecovery").is_none());
+    assert_eq!(descriptor["bindings"]["claude"], "p1");
+    let provider = &descriptor["appProviders"]["claude"][0];
+    assert_eq!(provider["providerType"], "claude_oauth");
+    assert_eq!(provider["enabled"], true);
+    assert_eq!(provider["quotaBlocked"], false);
+    let quota = &provider["quota"];
+    assert_eq!(quota["status"], "ok");
+    assert_eq!(quota["availability"], "available");
+    assert_eq!(quota["queriedAt"], now);
+    assert_eq!(quota["tiers"][0]["label"], "5h");
+    assert_eq!(quota["tiers"][0]["scope"], "account");
+    assert_eq!(quota["tiers"][1]["label"], "1w");
+    let wire = serde_json::to_string(&evidence).unwrap();
+    for secret in [
+        "acct",
+        "secret_id",
+        "test-access",
+        ORG,
+        ACCOUNT,
+        "grant",
+        "operationId",
+    ] {
+        assert!(!wire.contains(secret));
+    }
+    assert!(recovery_for_share(&share, &providers, &accounts, &journal, now + 1_800_000).is_none());
+    accounts.accounts[0].quota.as_mut().unwrap().tiers[0].utilization = Some(1.0);
+    assert!(proof(&accounts, &journal).is_none());
+    accounts.accounts[0].quota.as_mut().unwrap().tiers[0].utilization = Some(0.1);
+    accounts.accounts[0].auth_identity_generation += 1;
+    assert!(proof(&accounts, &journal).is_none());
+    accounts.accounts[0].auth_identity_generation -= 1;
+    journal
+        .claude_reset_operations
+        .values_mut()
+        .next()
+        .unwrap()
+        .outcome = "unknown".into();
+    assert!(proof(&accounts, &journal).is_none());
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    task.abort();
+    let path = state.config_dir.clone();
+    drop(state);
+    let _ = std::fs::remove_dir_all(path);
+}

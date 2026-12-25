@@ -112,6 +112,8 @@ OAuth endpoint fallback 只用于明确的 connect-stage 网络失败（请求�
 - `get_claude_limit_reset_operation` 和 `list_claude_limit_reset_operations` 只读本地回执。`recheck_claude_limit_reset_operation` 重新查询当前权益，不重发请求，不会仅凭余额下降推断成功。网络中断或无法确认的响应会标为结果未知，组织保护期为 24 小时。保护期后也需人工重新发起并通过实时核对。恢复备份后沿用账号重置恢复保护。
 - 订阅卡片和 Router Share 主行只读展示剩余次数和到期倒计时，例如 `Limit Reset 1 次 · 2h30m 后到期`。不同到期时间从近到远显示，最多三项。剩余次数不代表可立即使用，使用条件以账号运维中的实时核对为准。旧 Router 未宣告 `claudeLimitResetsV1` 时省略字段。传送的摘要只含分类、剩余、状态和时间，不含凭据、组织、权益标识、操作号、确认令牌或原始响应。
 - 上游确认成功后刷新普通用量。只按同身份、晚于拒绝时间的对应健康窗口解除已有冷却。Fable 的独立池不能通过共享周额度恢复。Share 的计量周期联动默认关闭，详见 [账号重置周期](../share/account-reset.md#claude-oauth-手动重置与计量)。
+- 当 Router 支持 `claudeLimitRecoveryV1` 时，Client 将成功回执与重置后主动查询的普通额度交叉核对。只有同一账号身份、已明确清除且使用率低于 100% 的共享窗口才会生成恢复证据。正在冷却、需要重新授权、查询失败或结果未知时不发送。证据在重置发起后 30 分钟内有效，随对应 Share 的签名同步操作发送，公开订阅摘要中不含此证据。
+- 统一入口的账号级熔断由 Router 维护。收到匹配的恢复证据并提交同步后，Router 提前允许一个半开探测。成功后关闭熔断，明确失败则重新退避。「连接」模型测试直接访问 Share，验证统一入口时应在网关选择同一 Agent 和模型测试已保存的规则。旧版没有证据时按原冷却时间等待探测。
 
 ## Wire profile、控制面与模型目录
 
@@ -225,7 +227,13 @@ Anthropic 的主动 `/api/oauth/usage` 响应不保证包含 Fable 独立周窗�
 
 ## 429 与响应编码
 
-Claude 429 不再默认升级为账号 cooldown：明确 unified 5h/7d `rejected` 会通过 AccountStore CAS 写当前账号 cooldown；只有 Fable 请求同时满足 `7d_oi=rejected` 且 5h/7d 均为 `allowed` 或 `allowed_warning`，才归为 Fable-only，并写入只阻断 Fable family 的账号 `claude_fable_7d_oi` capacity-pool marker；存在 Share 时同时写当前 Share+model cooldown。它不会阻断同账号的 Sonnet/Opus 等共享窗口模型。`unified=rejected` 或 `7d_oi=rejected` 但共享窗口缺失/不明确时保守归为账号 cooldown。普通 `Retry-After` 和未知 429 只写当前 Share+model cooldown；Fast credits/entitlement refusal 不写任何 cooldown。解析支持 RFC3339、epoch seconds、epoch milliseconds 和 HTTP-date，并对异常未来时间应用全局上限。429 不 replay、不换账号、不换 Provider、不换模型。
+Claude OAuth 按以下顺序处理 429，同一请求不会因限流重放、切换账号、供应商或模型。
+
+- Fast credits、组织或额外用量的明确权益拒绝只影响当前请求。
+- 共享 5h 或 7d 明确 `rejected`、与使用率一致，且每个被拒窗口都带有效 reset 时，按当前身份写入账号冷却。等待时间取这些窗口和 `Retry-After` 中最晚的时间，并应用上限。
+- 共享窗口均明确健康，且 Fable 请求的 `7d_oi` 为 `rejected` 时，只限制 `claude_fable_7d_oi` 独立容量池及该 Share 上的对应模型。
+- 证据矛盾、缺少 reset、仅有 `Retry-After` 或其他未知 429 按当前 Share 与实际模型冷却，避免影响其他模型。独立模型的冷却仍需其对应配额证据或自然到期。
+- 经过 Router 验证的 Share 请求在 429 时可返回内部分类头 `x-tokenswitch-internal-claude-limit`。共享窗口携带原始拒绝时间和按 Share、供应商、账号身份隔离的绑定摘要。模型、独立池和请求权益仅携带 `model` 或 `request`。Client 丢弃上游同名头，Router 向调用方返回响应前剥离内部头。
 
 统一响应解码支持 gzip/x-gzip、deflate、brotli 和 zstd，支持逗号分隔或重复 `Content-Encoding` 的最多 4 层堆叠；无 header 时只对强 gzip/zstd magic 做 sniff。每层和最终 body 均受累计大小限制。成功、错误、SSE 和 `count_tokens` 共用该治理入口；解码后失效的 `Content-Encoding`/`Content-Length` 不会继续透传。普通无压缩 SSE 只预读足够判断 magic 的最多 4 字节后继续增量转发，因此仍保留首事件、idle timeout 和客户端取消语义；压缩 SSE 采用按需增量解码，传输层和逐层输出均受累计上限及请求内存预算约束。普通事件可先交付，完成终态的分块等待压缩尾部检查。未知编码、截断或超限在发送响应前返回错误，流开始后按现有失败终态处理，不公布成功快照，不透明重放。可用 `TOKENSWITCH_RESPONSE_EXTENDED_DECODING=disabled` 关闭 br/zstd/magic 扩展，gzip/x-gzip/deflate 的既有显式编码解码仍保留。
 

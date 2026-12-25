@@ -1437,7 +1437,38 @@ async fn verify_router_ingress(
     }
     strip_internal_ingress_response_headers(&mut response);
     // Only locally derived facts may cross a verified Share ingress.
-    if context.share_id.is_some() {
+    if let Some(share_id) = context.share_id.as_deref() {
+        use crate::state::ClaudeLimitSignal;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS
+            && matches!(
+                audit_path.strip_prefix("/claude").unwrap_or(&audit_path),
+                "/v1/messages" | "/v1/messages/count_tokens"
+            )
+        {
+            let mut signal = response.extensions_mut().remove::<ClaudeLimitSignal>();
+            if response
+                .extensions()
+                .get::<error::LocalInferenceCode>()
+                .is_some_and(|code| code.0 == "tokenswitch_rate_limited")
+            {
+                signal = match response
+                    .headers()
+                    .get("x-tokenswitch-error-scope")
+                    .and_then(|s| s.to_str().ok())
+                {
+                    Some("model_rate_limit") => Some(ClaudeLimitSignal("model".to_owned())),
+                    Some("account_rate_limit") => {
+                        state.claude_shared_limit_signal(share_id, None).await
+                    }
+                    _ => None,
+                };
+            }
+            if let Some(value) = signal.and_then(|s| HeaderValue::from_str(&s.0).ok()) {
+                response
+                    .headers_mut()
+                    .insert(ClaudeLimitSignal::HEADER, value);
+            }
+        }
         if let Some(signal) = response
             .extensions()
             .get::<proxy::policy::Signal>()
@@ -1582,6 +1613,7 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         "x-tokenswitch-internal-market-load",
         "x-tokenswitch-internal-market-error",
         proxy::policy::HEADER,
+        crate::state::ClaudeLimitSignal::HEADER,
     ] {
         response.headers_mut().remove(name);
     }
@@ -4522,6 +4554,7 @@ mod grok_catalog_provider_tests {
             HeaderValue::from_static("cyber_policy"),
         );
         let internal = [
+            crate::state::ClaudeLimitSignal::HEADER,
             "x-tokenswitch-internal-market-load",
             "x-tokenswitch-internal-market-error",
         ];

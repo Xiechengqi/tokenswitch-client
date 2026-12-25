@@ -93,11 +93,11 @@ pub(crate) async fn handle_rate_limit(
     body: &[u8],
     share_id: Option<&str>,
     model: Option<&str>,
-) -> bool {
+) -> Option<RateLimitScope> {
     if status != StatusCode::TOO_MANY_REQUESTS
         || execution.stored.provider_type != ProviderType::ClaudeOAuth
     {
-        return false;
+        return None;
     }
     let now = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
     let decision = classify_rate_limit(
@@ -112,7 +112,7 @@ pub(crate) async fn handle_rate_limit(
         decision.evidence.metric_label(),
     );
     apply_rate_limit_decision(state, execution, decision, share_id, model, now).await;
-    true
+    Some(decision.scope)
 }
 
 async fn apply_rate_limit_decision(
@@ -222,6 +222,29 @@ pub(crate) enum RateLimitScope {
 }
 
 impl RateLimitScope {
+    pub(crate) async fn signal(
+        self,
+        state: &ServerState,
+        execution: &ProviderExecution,
+        share_id: Option<&str>,
+    ) -> Option<crate::state::ClaudeLimitSignal> {
+        let share = share_id?;
+        let value = match self {
+            Self::AccountSharedWindow => {
+                let (_, id, generation) = execution.managed_account_identity_target()?;
+                return state
+                    .claude_shared_limit_signal(
+                        share,
+                        Some((&execution.stored.provider.id, id, generation)),
+                    )
+                    .await;
+            }
+            Self::FablePool | Self::ExactModel => "model",
+            Self::RequestEntitlement => "request",
+        };
+        Some(crate::state::ClaudeLimitSignal(value.to_string()))
+    }
+
     fn metric_label(self) -> &'static str {
         match self {
             Self::AccountSharedWindow => "account_shared_window",
