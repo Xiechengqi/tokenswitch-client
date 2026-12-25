@@ -9,6 +9,7 @@
   <img alt="Apps" src="https://img.shields.io/badge/Claude%20%2F%20Codex%20%2F%20Gemini-proxy-2563eb?style=flat-square">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-binary%20%2B%20web-16a34a?style=flat-square">
   <img alt="Storage" src="https://img.shields.io/badge/storage-SQLite%20%2B%20JSON-0f766e?style=flat-square">
+  <a href="https://deepwiki.com/Xiechengqi/tokenswitch-client"><img alt="Ask DeepWiki" src="https://deepwiki.com/badge.svg"></a>
 </p>
 
 <p align="center">
