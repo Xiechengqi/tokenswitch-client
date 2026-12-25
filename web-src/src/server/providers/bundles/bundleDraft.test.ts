@@ -250,7 +250,7 @@ describe("Provider Bundle drafts", () => {
     const oldDraft = editProviderBundleDraft(legacy);
     expect(oldDraft.surfaces.every(surface => surface.driverOptions.codexServiceTier === undefined)).toBe(true);
     expect(toProviderBundleWriteDraft(oldDraft).surfaces.every(surface => surface.driverOptions?.codexFastMode === true)).toBe(true);
-    for (const tier of ["standard", "priority", "ultrafast"] as const) {
+    for (const tier of ["standard", "priority", "ultrafast", "passthrough"] as const) {
       const bundle = openAiOAuthBundle();
       for (const surface of Object.values(bundle.surfaces)) {
         if (surface) surface.provider.meta = { ...surface.provider.meta, codexServiceTier: tier, codexFastMode: true };

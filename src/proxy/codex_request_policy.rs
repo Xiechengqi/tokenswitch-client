@@ -142,19 +142,7 @@ pub(crate) fn apply(
         // New native models advertise an explicit effort/update contract. Legacy
         // snapshots keep their existing wire behavior until an account manifest
         // advertises this capability.
-        let declared_levels = capability
-            .as_ref()
-            .and_then(|cap| cap.reasoning_efforts.as_ref());
-        let enforce_levels = capability
-            .as_ref()
-            .and_then(|cap| cap.supports_reasoning_effort_updates)
-            == Some(true);
-        let supported = declared_levels.map(|levels| levels.contains(&normalized));
-        if enforce_levels && supported == Some(false) {
-            return Err(ProxyError::bad_request(format!(
-                "reasoning effort '{normalized}' is unsupported by model '{model}'"
-            )));
-        }
+        validate_declared_effort(capability.as_ref(), model, &normalized)?;
         Ok(normalized)
     };
     let requested_reasoning_effort = intent.requested_reasoning_effort.clone();
@@ -202,7 +190,28 @@ pub(crate) fn apply(
     object.remove("service_tier");
     object.remove("serviceTier");
     let tier = service_tier.into();
-    let (effective_service_tier, service_tier_decision) = if tier == CodexServiceTier::Standard {
+    let (effective_service_tier, service_tier_decision) = if tier == CodexServiceTier::Passthrough {
+        let requested = crate::domain::usage::value_pricing::canonical_service_tier(
+            intent.client_service_tier.as_deref(),
+        )
+        .ok_or_else(|| ProxyError::bad_request("Unknown Codex service_tier"))?;
+        if requested == "standard" {
+            (None, "client_standard")
+        } else {
+            // Built-in defaults cannot authorize a caller-selected paid upgrade.
+            let live = codex_models::live_capability(provider, model);
+            if !matches!(
+                codex_models::service_tier_support(live.as_ref(), requested),
+                CapabilitySupport::Supported
+            ) {
+                return Err(ProxyError::bad_request(format!(
+                    "Codex service_tier '{requested}' is not advertised for model '{model}'"
+                )));
+            }
+            object.insert("service_tier".into(), Value::String(requested.into()));
+            (Some(requested.into()), "client_passthrough")
+        }
+    } else if tier == CodexServiceTier::Standard {
         (None, "server_disabled")
     } else {
         match codex_models::service_tier_support(capability.as_ref(), tier.as_str()) {
@@ -249,6 +258,25 @@ pub(crate) fn apply(
         effective_service_tier,
         service_tier_decision: Some(service_tier_decision.to_string()),
     })
+}
+
+pub(super) fn validate_declared_effort(
+    capability: Option<&codex_models::ResolvedCodexModelCapability>,
+    model: &str,
+    normalized: &str,
+) -> Result<(), ProxyError> {
+    if capability.is_some_and(|cap| {
+        cap.supports_reasoning_effort_updates == Some(true)
+            && cap
+                .reasoning_efforts
+                .as_ref()
+                .is_some_and(|levels| !levels.iter().any(|level| level == normalized))
+    }) {
+        return Err(ProxyError::bad_request(format!(
+            "reasoning effort '{normalized}' is unsupported by model '{model}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Preserve an explicit Responses budget; otherwise translate the legacy alias

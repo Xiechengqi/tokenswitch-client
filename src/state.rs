@@ -14745,7 +14745,8 @@ impl ServerStateInner {
             .await
             .context("Usage SQLite persistence task panicked")
             .and_then(|result| result);
-            let (value_degraded, quota, receipt) = match result {
+            let committed = result.is_ok();
+            let (value_degraded, mut quota, receipt) = match result {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     let reconciled = reconcile_usage_store_after_persistence_error(
@@ -14774,6 +14775,14 @@ impl ServerStateInner {
             }
             {
                 let mut usage = self.usage.write().await;
+                // Only a normal append extends the same immutable ledger.
+                // Reload/restore and error reconciliation get a cold reader.
+                if committed
+                    && usage.quota_ledger.history.is_some()
+                    && quota.watermark >= usage.quota_ledger.watermark
+                {
+                    quota.history.clone_from(&usage.quota_ledger.history);
+                }
                 usage.quota_ledger = quota;
                 usage.apply_append(append);
             }
@@ -14952,30 +14961,41 @@ impl ServerStateInner {
             .map(Some)
     }
 
-    async fn publish_router_ack_page(
+    async fn publish_router_delivery_page(
         &self,
         revisions: Vec<(String, u64)>,
+        error: Option<String>,
     ) -> anyhow::Result<usize> {
         let state = self.self_weak.upgrade().context("Usage owner stopped")?;
         tokio::spawn(self.track_usage_finalizer(async move {
             let _workspace = state.codex_workspace_rebind_transactions.lock().await;
-            state.recover_pending_codex_workspace_rebind_transaction("Router ACK commit")?;
+            state.recover_pending_codex_workspace_rebind_transaction("Router delivery commit")?;
             let _commit = state.usage_persistence.gate.lock().await;
             let dir = state.config_dir.clone();
             let at = crate::infra::time::now_ms();
+            let failure = error.clone();
             let applied = tokio::task::spawn_blocking(move || {
-                crate::repository::server_sqlite::acknowledge_router_logs(&dir, &revisions, at)
+                crate::repository::server_sqlite::persist_router_delivery(
+                    &dir,
+                    &revisions,
+                    at,
+                    failure.as_deref(),
+                )
             })
             .await
-            .context("Router ACK persistence task panicked")??;
+            .context("Router delivery persistence task panicked")??;
             if !applied.is_empty() {
-                state.usage.write().await.publish_router_acks(&applied, at);
+                state
+                    .usage
+                    .write()
+                    .await
+                    .publish_router_delivery(&applied, at, error.as_deref());
                 state.usage_persistence.mark_published();
             }
             Ok(applied.len())
         }))
         .await
-        .context("Router ACK commit coordinator stopped")?
+        .context("Router delivery commit coordinator stopped")?
     }
 
     pub(crate) async fn update_usage_log_if(
@@ -21852,12 +21872,16 @@ impl ServerStateInner {
         share_id: &str,
     ) -> anyhow::Result<()> {
         use crate::domain::sharing::quota_cycle_source::resolve_share_source_with_coding;
+        let lock_started = Instant::now();
         let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
         self.recover_pending_codex_workspace_rebind_transaction("Quota refresh")?;
         let _quota = self.share_quota_mutations.lock().await;
         let providers = self.providers.read().await.clone();
         let accounts = self.accounts.read().await.clone();
         let _usage_commit = self.usage_persistence.gate.lock().await;
+        let lock_elapsed = lock_started.elapsed();
+        metrics::histogram!("tokenswitch_share_quota_prepare_seconds")
+            .record(lock_elapsed.as_secs_f64());
         let share = self.shares.read().await.get(share_id).cloned();
         let Some(share) = share else {
             return Ok(());
@@ -23958,7 +23982,9 @@ async fn sync_paced_log_page(
         state.edge_log_sync_deadline.lock().await
     };
     if let Some(next) = *deadline {
-        if force_retry && next > Instant::now() {
+        if (force_retry || next.saturating_duration_since(Instant::now()) > pause)
+            && next > Instant::now()
+        {
             return busy();
         }
         if next > Instant::now() {
@@ -23966,7 +23992,13 @@ async fn sync_paced_log_page(
         }
     }
     let summary = sync_log_page(state.clone(), limit.min(page), force_retry).await;
-    if summary.attempted >= page {
+    if summary.attempted > 0 && summary.failed == summary.attempted {
+        // A registration/signature outage affects the whole queue. Do not
+        // immediately start the next page just because more logs arrived.
+        let delay = Duration::from_secs(15).max(pause);
+        *deadline = Some(Instant::now() + delay);
+        tracing::warn!(records = summary.failed, retry_after_ms = delay.as_millis(), "Router log batch received no usable acknowledgements; check registration and signatures");
+    } else if summary.attempted >= page {
         *deadline = Some(Instant::now() + pause);
         // Partial ACKs retain their per-record retry time. Let the worker
         // examine the next eligible page without waiting for the 15s poll.
@@ -24043,84 +24075,54 @@ async fn sync_log_page(
     }
     summary.attempted = entries.len();
     let http_client = state.http_client().await;
-    match client::batch_sync_share_request_logs(&http_client, &config, entries).await {
-        Ok(acks) => {
-            let ack_count = acks.len();
-            let acked = acks
-                .into_iter()
-                .map(|ack| ((ack.request_id, ack.usage_revision), ()))
-                .collect::<BTreeMap<_, _>>();
-            // Only complete, terminal SQLite batches qualify. Partial replies,
-            // failures, pending attempts and legacy files retain their normal
-            // per-record retry and reconciliation path.
-            if ack_count == sent_logs.len()
-                && acked.len() == sent_logs.len()
-                && sent_logs.iter().all(|log| {
-                    eligible_router_share_log(log)
-                        && log.usage_state != UsageState::Pending
-                        && log.outcome != UsageOutcome::Pending
-                        && acked.contains_key(&(log.request_id.clone(), log.usage_revision))
-                })
-                && state.usage.read().await.history.is_some()
-            {
-                for page in sent_logs.chunks(32) {
-                    let revisions = page
-                        .iter()
-                        .map(|log| (log.request_id.clone(), log.usage_revision))
-                        .collect();
-                    let owner = state.clone();
-                    // The commit and publication must finish even if the sync
-                    // caller is cancelled while SQLite is still writing.
-                    match tokio::spawn(
-                        async move { owner.publish_router_ack_page(revisions).await },
-                    )
-                    .await
-                    {
-                        Ok(Ok(count)) => summary.synced += count,
-                        other => {
-                            summary.failed += page.len();
-                            tracing::warn!(result=?other,"Router ACK page could not be persisted; leaving revisions pending");
-                        }
-                    }
-                    tokio::task::yield_now().await;
-                }
-                return summary;
+    let (acked, failure) =
+        match client::batch_sync_share_request_logs(&http_client, &config, entries).await {
+            Ok(acks) => (
+                acks.into_iter()
+                    .map(|ack| (ack.request_id, ack.usage_revision))
+                    .collect::<std::collections::HashSet<_>>(),
+                "router omitted the request log revision ACK".to_string(),
+            ),
+            Err(error) => (Default::default(), error.to_string()),
+        };
+    let sqlite = state.usage.read().await.history.is_some();
+    let mut receipts = Vec::new();
+    let mut failures = Vec::new();
+    for log in sent_logs {
+        let key = (log.request_id, log.usage_revision);
+        let success = acked.contains(&key);
+        // Keep reconciliation for live ACKs. A failed delivery never changes usage.
+        if sqlite
+            && (!success
+                || (log.usage_state != UsageState::Pending && log.outcome != UsageOutcome::Pending))
+        {
+            if success {
+                receipts.push(key);
+            } else {
+                failures.push(key);
             }
-            for log in sent_logs {
-                if acked.contains_key(&(log.request_id.clone(), log.usage_revision)) {
-                    if mark_usage_router_sync_success(&state, &log.request_id, log.usage_revision)
-                        .await
-                    {
-                        summary.synced += 1;
-                    }
-                } else {
-                    if mark_usage_router_sync_failure(
-                        &state,
-                        &log.request_id,
-                        log.usage_revision,
-                        "router omitted the request log revision ACK".to_string(),
-                    )
-                    .await
-                    {
-                        summary.failed += 1;
-                    }
-                }
+        } else if success {
+            if mark_usage_router_sync_success(&state, &key.0, key.1).await {
+                summary.synced += 1;
             }
+        } else if mark_usage_router_sync_failure(&state, &key.0, key.1, failure.clone()).await {
+            summary.failed += 1;
         }
-        Err(error) => {
-            let message = error.to_string();
-            for log in sent_logs {
-                if mark_usage_router_sync_failure(
-                    &state,
-                    &log.request_id,
-                    log.usage_revision,
-                    message.clone(),
-                )
+    }
+    for (items, error) in [(receipts, None), (failures, Some(failure))] {
+        for page in items.chunks(32) {
+            match state
+                .publish_router_delivery_page(page.to_vec(), error.clone())
                 .await
-                {
-                    summary.failed += 1;
+            {
+                Ok(count) if error.is_none() => summary.synced += count,
+                Ok(count) => summary.failed += count,
+                Err(error) => {
+                    summary.failed += page.len();
+                    tracing::warn!(%error, "Router delivery page could not be persisted; leaving revisions pending");
                 }
             }
+            tokio::task::yield_now().await;
         }
     }
     summary
@@ -26599,7 +26601,11 @@ pub(crate) async fn share_request_log_entry(
         usage_revision: log.usage_revision,
         error_message: log.error_message.clone(),
         status_code: log.status_code,
-        latency_ms: clamp_u128_to_u64(log.duration_ms),
+        latency_ms: clamp_u128_to_u64(if log.duration_ms == 0 {
+            log.end_to_end_duration_ms
+        } else {
+            log.duration_ms
+        }),
         first_token_ms: log.first_token_ms.map(clamp_u128_to_u64),
         input_tokens: clamp_u64_to_u32(log.input_tokens.unwrap_or(0)),
         output_tokens: clamp_u64_to_u32(log.output_tokens.unwrap_or(0)),
@@ -26683,18 +26689,15 @@ async fn mark_usage_router_sync_failure(
     error_message: String,
 ) -> bool {
     let now_ms = crate::infra::time::now_ms();
-    let request_id_for_backoff = request_id.to_string();
     let persisted = state
         .update_usage_log_if(request_id, |log| {
             if log.usage_revision != usage_revision {
                 return false;
             }
-            log.router_sync_attempt_count = log.router_sync_attempt_count.saturating_add(1);
-            log.router_last_sync_attempt_at_ms = Some(now_ms);
-            log.router_last_sync_error = Some(error_message);
-            log.router_next_sync_attempt_at_ms = Some(now_ms.saturating_add(
-                router_log_sync_backoff_ms(log.router_sync_attempt_count, &request_id_for_backoff),
-            ));
+            if log.router_last_synced_at_ms.is_some() {
+                return false;
+            }
+            log.record_router_delivery(now_ms, Some(&error_message));
             true
         })
         .await;
@@ -26705,20 +26708,6 @@ async fn mark_usage_router_sync_failure(
             false
         }
     }
-}
-
-fn router_log_sync_backoff_ms(attempt_count: u32, request_id: &str) -> u128 {
-    let exponent = attempt_count.saturating_sub(1).min(7);
-    let base_secs = (2_u64.saturating_pow(exponent)).min(300);
-    let jitter_window_ms = base_secs.saturating_mul(250);
-    let jitter_ms = if jitter_window_ms == 0 {
-        0
-    } else {
-        request_id.bytes().fold(0_u64, |hash, byte| {
-            hash.wrapping_mul(131).wrapping_add(u64::from(byte))
-        }) % jitter_window_ms
-    };
-    u128::from(base_secs.saturating_mul(1_000).saturating_add(jitter_ms))
 }
 
 fn eligible_router_share_log(log: &UsageLog) -> bool {
@@ -29622,6 +29611,16 @@ mod tests {
 
         let entry = share_request_log_entry(&state, &log).await.unwrap();
 
+        let mut rejected = log.clone();
+        rejected.duration_ms = 0;
+        rejected.end_to_end_duration_ms = 180;
+        assert_eq!(
+            share_request_log_entry(&state, &rejected)
+                .await
+                .unwrap()
+                .latency_ms,
+            180
+        );
         assert_eq!(entry.share_id, "share-1");
         assert_eq!(entry.share_name, "Codex Share");
         assert_eq!(entry.first_token_ms, Some(42));

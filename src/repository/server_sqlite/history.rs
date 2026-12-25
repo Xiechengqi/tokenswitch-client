@@ -43,22 +43,42 @@ pub(super) fn decode(payload: &str, digest: &str) -> anyhow::Result<UsageLog> {
     serde_json::from_str(payload).context("decode durable Usage record")
 }
 
-/// ACKs change delivery metadata only. Never feed the same observation back
+/// ACKs and delivery failures change delivery metadata only. Never feed the same observation back
 /// into settlement or advance the export sequence just to publish a receipt.
+#[cfg(test)]
 pub(crate) fn acknowledge_router_logs(
     dir: &Path,
     revisions: &[(String, u64)],
     at: u128,
 ) -> anyhow::Result<Vec<(String, u64)>> {
-    assert_committed(dir)?;
-    let mut connection = open_database(&database_path(dir), false)?;
-    acknowledge_in_connection(&mut connection, revisions, at)
+    persist_router_delivery(dir, revisions, at, None)
 }
 
+pub(crate) fn persist_router_delivery(
+    dir: &Path,
+    revisions: &[(String, u64)],
+    at: u128,
+    error: Option<&str>,
+) -> anyhow::Result<Vec<(String, u64)>> {
+    assert_committed(dir)?;
+    let mut connection = open_database(&database_path(dir), false)?;
+    delivery_in_connection(&mut connection, revisions, at, error)
+}
+
+#[cfg(test)]
 fn acknowledge_in_connection(
     connection: &mut Connection,
     revisions: &[(String, u64)],
     at: u128,
+) -> anyhow::Result<Vec<(String, u64)>> {
+    delivery_in_connection(connection, revisions, at, None)
+}
+
+fn delivery_in_connection(
+    connection: &mut Connection,
+    revisions: &[(String, u64)],
+    at: u128,
+    error: Option<&str>,
 ) -> anyhow::Result<Vec<(String, u64)>> {
     ensure!(revisions.len() <= 32, "oversized Router ACK page");
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -84,7 +104,7 @@ fn acknowledge_in_connection(
                 "Router ACK record identity mismatch"
             );
             drop(payload);
-            log.acknowledge_router_revision(at);
+            log.record_router_delivery(at, error);
             let json = serde_json::to_string(&log)?;
             ensure!(
                 write.execute(params![id, rev, json, sha256_hex(json.as_bytes())])? == 1,

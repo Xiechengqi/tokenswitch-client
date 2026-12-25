@@ -9,7 +9,7 @@ import { FeatureToggleList, FeatureToggleRow } from "./FeatureToggleRow";
 import "./codex-images.css";
 
 export interface CodexFeatureOptionValues {
-  codexServiceTier: "standard" | "priority" | "ultrafast";
+  codexServiceTier: "standard" | "priority" | "ultrafast" | "passthrough";
   codexImagesApiEnabled: boolean;
   codexChatImageMode: "disabled" | "explicit" | "auto";
   codexImageResponsesModel?: string;
@@ -105,6 +105,7 @@ export function CodexFeatureOptions({
             value={values.codexServiceTier}
             choices={{
               standard: t("codexOauth.serviceTierStandard"),
+              passthrough: t("codexOauth.serviceTierPassthrough"),
               priority: t("codexOauth.serviceTierPriority"),
               ultrafast: t("codexOauth.serviceTierUltrafast"),
             }}

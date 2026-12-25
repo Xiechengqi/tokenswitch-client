@@ -120,6 +120,8 @@ jobs:
           cargo test --locked codex_websocket_large_upload --lib -- --test-threads=1
           cargo test --locked codex_image --lib
           cargo test --locked codex_chat_bridge --lib
+          cargo test --locked --lib -- codex_native_ responses_lifecycle_events_do_not_extend_first_semantic_event_deadline manifest_service_tier_support
+          cargo test --locked --lib -- signed_log_page failed_delivery_only_changes live_authority_switch_publishes_quota_revision_once log_sync_pages router_log_retry_backoff
           cargo test --locked opencode_zen --lib
           cargo test --locked devin --lib
 

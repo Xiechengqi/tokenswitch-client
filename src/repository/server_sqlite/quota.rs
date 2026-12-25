@@ -1,5 +1,6 @@
 //! Exact revisions share the detail transaction but not its retention policy.
 use super::*;
+use crate::domain::sharing::quota_cycle::AccountQuotaCycle;
 use crate::domain::usage::quota_ledger::{QuotaUsageEntry, QuotaUsageLedger};
 
 const META_KEY: &str = "quota_usage_metadata_v1";
@@ -49,9 +50,21 @@ fn save_metadata(transaction: &Transaction<'_>, ledger: &QuotaUsageLedger) -> an
     Ok(())
 }
 
+// The runtime reader belongs to a single loaded ledger. Restore and recovery
+// create new readers. Keep no request bodies or unbounded per-request map.
+#[derive(Debug, Clone)]
+struct Projection {
+    cycle: AccountQuotaCycle,
+    share: String,
+    user: String,
+    watermark: u64,
+    total: (u64, u64),
+}
+
 #[derive(Debug)]
 struct SqliteQuotaHistory {
     config_dir: PathBuf,
+    projections: std::sync::Mutex<std::collections::VecDeque<Projection>>,
 }
 
 impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
@@ -83,23 +96,135 @@ impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
         user: &str,
         watermark: u64,
     ) -> Result<(u64, u64), &'static str> {
+        let prior = {
+            let mut cache = self.projections.lock().unwrap_or_else(|e| e.into_inner());
+            let best = cache
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    p.cycle == *cycle
+                        && p.share == share
+                        && p.user.eq_ignore_ascii_case(user)
+                        && p.watermark <= watermark
+                })
+                .max_by_key(|(_, p)| p.watermark)
+                .map(|(index, _)| index);
+            // Keep active manual baselines hot across many new revisions.
+            if let Some(i) = best {
+                if cache[i].watermark == watermark {
+                    let entry = cache.remove(i).expect("index obtained under cache lock");
+                    let total = entry.total;
+                    cache.push_back(entry);
+                    return Ok(total);
+                }
+            }
+            best.map(|i| cache[i].clone())
+        };
         let mut total = (0_u64, 0_u64);
-        self.visit_entries(cycle, watermark, Some((share, user)), &mut |entry| {
-            total.0 = total
-                .0
-                .checked_add(entry.tokens)
-                .ok_or("quota_token_overflow")?;
-            total.1 = total
-                .1
-                .checked_add(u64::from(entry.count_request))
-                .ok_or("quota_request_overflow")?;
-            Ok(())
-        })?;
+        if let Some(p) = prior.filter(|p| watermark - p.watermark <= 1024) {
+            total = self.advance(&p, watermark).map_err(|error| {
+                tracing::error!(%error, "advance exact quota projection failed");
+                "quota_usage_history_unavailable"
+            })?;
+        } else {
+            self.visit_entries(cycle, watermark, Some((share, user)), &mut |entry| {
+                total.0 = total
+                    .0
+                    .checked_add(entry.tokens)
+                    .ok_or("quota_token_overflow")?;
+                total.1 = total
+                    .1
+                    .checked_add(u64::from(entry.count_request))
+                    .ok_or("quota_request_overflow")?;
+                Ok(())
+            })?;
+        }
+        let mut cache = self.projections.lock().unwrap_or_else(|e| e.into_inner());
+        // Retain historical checkpoints too, for adjustments against a baseline.
+        if cache.len() >= 512 {
+            cache.pop_front();
+        }
+        cache.push_back(Projection {
+            cycle: cycle.clone(),
+            share: share.into(),
+            user: user.to_ascii_lowercase(),
+            watermark,
+            total,
+        });
         Ok(total)
     }
 }
 
 impl SqliteQuotaHistory {
+    fn advance(&self, prior: &Projection, watermark: u64) -> anyhow::Result<(u64, u64)> {
+        let connection = open_database(&database_path(&self.config_dir), true)?;
+        // watermark is unique and contiguous. Revisions are cumulative and
+        // immutable in scope. Subtract each predecessor, including revisions
+        // in this same delta, so a correction can reduce the total.
+        let mut statement = connection.prepare(
+            "SELECT q.watermark,q.payload_json,q.payload_sha256,p.payload_json,p.payload_sha256
+             FROM quota_usage_entries q LEFT JOIN quota_usage_entries p ON p.rowid=(
+                 SELECT rowid FROM quota_usage_entries
+                 WHERE request_id=q.request_id AND usage_revision<q.usage_revision
+                 ORDER BY usage_revision DESC LIMIT 1)
+             WHERE q.watermark>?1 AND q.watermark<=?2 ORDER BY q.watermark",
+        )?;
+        let mut rows = statement.query(params![
+            to_sql_u64(prior.watermark)?,
+            to_sql_u64(watermark)?
+        ])?;
+        let mut tokens = i128::from(prior.total.0);
+        let mut requests = prior.total.1;
+        let mut seen = prior.watermark;
+        while let Some(row) = rows.next()? {
+            let decode = |i: usize| -> anyhow::Result<QuotaUsageEntry> {
+                let payload = row.get_ref(i)?.as_str()?;
+                ensure!(
+                    sha256_hex(payload.as_bytes()) == row.get_ref(i + 1)?.as_str()?,
+                    "quota usage digest mismatch"
+                );
+                Ok(serde_json::from_str(payload)?)
+            };
+            let entry = decode(1)?;
+            seen += 1;
+            ensure!(
+                entry.watermark == seen && row.get::<_, i64>(0)? == to_sql_u64(seen)?,
+                "quota watermark mismatch"
+            );
+            if entry.share_id != prior.share
+                || !entry.user_email.eq_ignore_ascii_case(&prior.user)
+                || entry.attribution.source_ref != prior.cycle.source_ref
+                || entry.attribution.source_epoch != prior.cycle.source_epoch
+                || entry.attribution.bucket_id != prior.cycle.bucket_id
+                || !prior.cycle.contains(entry.attribution.started_at_ms)
+            {
+                continue;
+            }
+            if row.get_ref(3)? == rusqlite::types::ValueRef::Null {
+                requests = requests
+                    .checked_add(u64::from(entry.count_request))
+                    .context("quota_request_overflow")?;
+            } else {
+                let old = decode(3)?;
+                ensure!(
+                    old.request_id == entry.request_id
+                        && old.usage_revision < entry.usage_revision
+                        && old.watermark < entry.watermark
+                        && old.share_id == entry.share_id
+                        && old.user_email.eq_ignore_ascii_case(&entry.user_email)
+                        && old.attribution == entry.attribution
+                        && old.parent_request_id == entry.parent_request_id
+                        && old.count_request == entry.count_request,
+                    "quota revision mismatch"
+                );
+                tokens -= i128::from(old.tokens);
+            }
+            tokens += i128::from(entry.tokens);
+        }
+        ensure!(seen == watermark, "incomplete quota delta");
+        Ok((u64::try_from(tokens)?, requests))
+    }
+
     fn visit_entries(
         &self,
         cycle: &crate::domain::sharing::quota_cycle::AccountQuotaCycle,
@@ -225,6 +350,7 @@ pub(super) fn load_runtime(
     let mut ledger = metadata(connection)?;
     ledger.history = Some(std::sync::Arc::new(SqliteQuotaHistory {
         config_dir: config_dir.into(),
+        projections: Default::default(),
     }));
     Ok(ledger)
 }

@@ -546,7 +546,7 @@ export interface ProviderBundleSurfaceWriteDraft {
     apiKeyField?: string;
     customUserAgent?: string;
     codexFastMode?: boolean;
-    codexServiceTier?: "standard" | "priority" | "ultrafast";
+    codexServiceTier?: "standard" | "priority" | "ultrafast" | "passthrough";
     codexImageGenerationEnabled?: boolean;
     codexChatImageAutoInject?: boolean;
     codexImagesApiEnabled?: boolean;

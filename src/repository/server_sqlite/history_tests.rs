@@ -31,6 +31,31 @@ fn reader(connection: Arc<Mutex<Connection>>) -> SqliteUsageHistory {
 }
 
 #[test]
+fn failed_delivery_only_changes_retry_metadata_and_cannot_reopen_an_ack() {
+    let mut c = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&c).unwrap();
+    let mut log = record("req_retry", 11, 10);
+    let tx = c.transaction().unwrap();
+    upsert_usage_row(&tx, &log).unwrap();
+    tx.commit().unwrap();
+    let ids = [(log.request_id.clone(), log.usage_revision)];
+    assert_eq!(
+        delivery_in_connection(&mut c, &ids, 41, Some("401")).unwrap(),
+        ids
+    );
+    log.record_router_delivery(41, Some("401"));
+    assert_eq!(
+        serde_json::to_value(&load_usage_logs(&c).unwrap()[0]).unwrap(),
+        serde_json::to_value(log).unwrap()
+    );
+    assert_eq!(acknowledge_in_connection(&mut c, &ids, 42).unwrap(), ids);
+    assert!(delivery_in_connection(&mut c, &ids, 43, Some("401"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(next_export_sequence(&c).unwrap(), 12);
+}
+
+#[test]
 fn ack_page_is_atomic_revision_scoped_and_does_not_reexport() {
     let mut c = Connection::open_in_memory().unwrap();
     schema::initialize_schema(&c).unwrap();

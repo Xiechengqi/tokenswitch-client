@@ -29,6 +29,7 @@ pub enum CodexServiceTier {
     Standard,
     Priority,
     Ultrafast,
+    Passthrough,
 }
 
 impl CodexServiceTier {
@@ -37,6 +38,7 @@ impl CodexServiceTier {
             Self::Standard => "standard",
             Self::Priority => "priority",
             Self::Ultrafast => "ultrafast",
+            Self::Passthrough => "passthrough",
         }
     }
 

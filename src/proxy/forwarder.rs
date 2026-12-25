@@ -1663,6 +1663,38 @@ pub(crate) async fn refresh_codex_model_capabilities(
     state: &ServerState,
     execution: &ProviderExecution,
 ) {
+    if !execution.driver_is("oauth.openai_codex") {
+        return;
+    }
+    #[cfg(test)]
+    if !execution
+        .plan
+        .driver_options
+        .contains_key("testCodexModelsUrl")
+    {
+        return;
+    }
+    let stored = execution.runtime_stored_view();
+    if let Some(left) = super::codex_models::manifest_remaining(&stored) {
+        let margin = Duration::from_secs(30);
+        if left <= margin && !state.lifecycle_stopping() {
+            if let Some(guard) = super::codex_models::try_manifest_refresh_guard(&stored) {
+                if guard.should_refresh_before(false, margin) {
+                    let state = state.clone();
+                    let execution = execution.clone();
+                    tokio::spawn(async move {
+                        if fetch_codex_manifest(&state, &execution, &stored, guard, false)
+                            .await
+                            .is_err()
+                        {
+                            tracing::debug!("Codex model catalog background refresh failed");
+                        }
+                    });
+                }
+            }
+        }
+        return;
+    }
     let _ = refresh_codex_manifest(state, execution, false).await;
 }
 
@@ -1693,6 +1725,16 @@ async fn refresh_codex_manifest(
             Ok(())
         };
     }
+    fetch_codex_manifest(state, execution, &stored, guard, force).await
+}
+
+async fn fetch_codex_manifest(
+    state: &ServerState,
+    execution: &ProviderExecution,
+    stored: &StoredProvider,
+    guard: super::codex_models::ManifestRefreshGuard,
+    force: bool,
+) -> Result<(), ProxyError> {
     let version = guard.client_version().to_string();
     tokio::time::timeout(Duration::from_secs(5), async {
         let endpoint = codex_models_manifest_url(execution);
@@ -1734,7 +1776,7 @@ async fn refresh_codex_manifest(
             let body =
                 body.ok_or_else(|| ProxyError::bad_gateway("Incomplete Codex model catalog"))?;
             super::codex_models::update_manifest_models_for_version(
-                &stored,
+                stored,
                 &version,
                 &body,
                 request_started,
@@ -2852,6 +2894,78 @@ fn check_inference_request_model(
     Ok(())
 }
 
+// Avoid creating a pending usage attempt for a definitive local rejection.
+// Any uncertainty about ACL, binding, transformations or manifest falls
+// through to the full admission and final wire-contract checks.
+async fn preflight_codex_effort(
+    state: &ServerState,
+    headers: &HeaderMap,
+    body: &[u8],
+    context: &UsageLogContext,
+) -> Result<(), ProxyError> {
+    let Some(share_id) = context.share_id.as_deref() else {
+        return Ok(());
+    };
+    if context.is_health_check
+        || crate::state::token_market::active()
+        || body.len() > 2 * 1024 * 1024
+        || !std::str::from_utf8(body).is_ok_and(|text| text.contains("\"none\""))
+    {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return Ok(());
+    };
+    let Some(model) = value["model"].as_str() else {
+        return Ok(());
+    };
+    if value.pointer("/reasoning/effort").and_then(Value::as_str) != Some("none")
+        || !value["previous_response_id"].is_null()
+        || !value["messages"].is_null()
+        || value["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "configuration_update")
+        })
+    {
+        return Ok(());
+    }
+    let providers = state.providers.read().await;
+    let accounts = state.accounts.read().await;
+    let shares = state.shares.read().await;
+    if shares
+        .check_for_invocation(
+            share_id,
+            AppKind::Codex,
+            context.user_email.as_deref(),
+            crate::infra::time::now_ms() as i64,
+        )
+        .is_err()
+    {
+        return Ok(());
+    }
+    let Ok((execution, _)) =
+        select_share_execution(&providers, &shares, &accounts, AppKind::Codex, share_id)
+    else {
+        return Ok(());
+    };
+    if !execution.driver_is("oauth.openai_codex")
+        || !matches!(
+            execution.plan.model_policy,
+            RuntimeModelPolicy::Passthrough { .. }
+        )
+        || ProxyError::check_requested_model(&execution.plan.model_policy, Some(model)).is_err()
+    {
+        return Ok(());
+    }
+    let stored = execution.runtime_stored_view();
+    if validate_codex_allowed_client(&stored, ProxyRoute::CodexResponses, headers, true).is_err() {
+        return Ok(());
+    }
+    let live = super::codex_models::live_capability(&stored, model);
+    super::codex_request_policy::validate_declared_effort(live.as_ref(), model, "none")
+}
+
 async fn forward_with_attempt_inner(
     state: ServerState,
     route: ProxyRoute,
@@ -2919,6 +3033,15 @@ async fn forward_with_attempt_inner(
                 ));
             }
         }
+        if route == ProxyRoute::CodexResponses && attempt_context.execution.is_none() {
+            if let Err(error) =
+                preflight_codex_effort(&state, &headers, &body, &request_context).await
+            {
+                tracing::info!(request_id=?request_context.request_id,elapsed_us=attempt_started.elapsed().as_micros() as u64,phase="effort_rejected",upstream_sent=false,"Responses admission timing");
+                return Err(error);
+            }
+        }
+        let quota_started = Instant::now();
         let mut share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
             let (invocation, guard) = state
                 .validate_and_acquire_share_invocation_with_value_text(
@@ -2944,6 +3067,7 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
+        let quota_finished = Instant::now();
         let accounts_for_selection = state.accounts_snapshot().await;
         let mut execution = if let Some(execution) = attempt_context.execution.clone() {
             if let Some(share_id) = request_context.share_id.as_deref() {
@@ -3134,6 +3258,9 @@ async fn forward_with_attempt_inner(
             forward_timing_surface(route, gemini_path.as_deref()),
             attempt_started,
         ) {
+            if let Some(id) = request_context.request_id.as_deref() {
+                timing.correlate(id);
+            }
             if let Some(budget) = attempt_context.request_memory() {
                 budget.set_timing(timing);
             } else {
@@ -3162,6 +3289,13 @@ async fn forward_with_attempt_inner(
             timing.mark(Milestone::Admission);
         }
         let mut stored = execution.runtime_stored_view();
+        if route == ProxyRoute::CodexResponses
+            && headers
+                .get("x-tokenswitch-responses-websocket")
+                .is_some_and(|v| v == "1")
+        {
+            ensure_codex_websocket_enabled(&stored)?;
+        }
         audit_forward_attempt(&state, route, &request_context, &stored, &attempt_context);
         kiro_provider::enforce_disabled_compaction_contract(stored.provider_type, route, &body)?;
         let codex_request_intent = if execution.driver_is("oauth.openai_codex") {
@@ -3187,8 +3321,17 @@ async fn forward_with_attempt_inner(
             &headers,
             request_context.share_id.is_some(),
         )?;
+        let catalog_start = Instant::now();
+        let catalog_hit = execution.driver_is("oauth.openai_codex")
+            && super::codex_models::manifest_remaining(&stored).is_some();
         state.ensure_codex_model_capabilities(&execution).await;
         let started = Instant::now();
+        if execution.driver_is("oauth.openai_codex") {
+            tracing::info!(request_id=?request_context.request_id,attempt=request_context.attempt_count,
+                quota_us=quota_finished.duration_since(quota_started).as_micros() as u64,
+                selection_and_admission_us=catalog_start.duration_since(quota_finished).as_micros() as u64,
+                catalog_hit,catalog_us=started.duration_since(catalog_start).as_micros() as u64,"Responses admission timing");
+        }
         if matches!(app, AppKind::Claude | AppKind::Codex)
             && (execution.driver_is("special.kiro") || execution.driver_is("special.amazon_q"))
         {
@@ -4489,6 +4632,7 @@ async fn forward_with_attempt_inner(
                 .ok_or_else(|| ProxyError::bad_gateway("monetary attempt identity exhausted"))?;
             request_context.attempt_count = Some(value_generation_count);
         }
+        let value_started = Instant::now();
         let mut value_attempt_guard = if value_metering {
             state
             .admit_share_value_request(
@@ -4539,6 +4683,12 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
+        if let Some(timing) = attempt_context.timing.get() {
+            timing.mark(Milestone::ValueAdmission);
+            if value_metering {
+                timing.record_quota_time(value_started.elapsed());
+            }
+        }
         if let Some(plan) = &copilot_inference_plan {
             let final_body: Value = serde_json::from_slice(&adapter_request.body)
                 .map_err(|_| ProxyError::bad_request("invalid final Copilot inference body"))?;
@@ -6076,6 +6226,7 @@ async fn forward_with_attempt_inner(
             let mut pending_chunk_already_inspected = false;
             let mut pending_chunk_saw_business_output = false;
             let mut pending_chunk_committed_output = false;
+            let mut lifecycle_released = false;
             if pending_chunk.is_none()
                 && !responses_image_transport
                 && (prime_generation
@@ -6095,12 +6246,28 @@ async fn forward_with_attempt_inner(
                     || sse_error_detector.is_some())
                 .then_some(stream_first_event_deadline)
                 .flatten();
+                // Preserve immediate rate-limit/capacity recovery. Once a
+                // complete lifecycle event has waited 40 ms, commit HTTP
+                // headers, keep the original first-content deadline and
+                // deliver later errors in-band. No post-commit replay.
+                let mut release_at = None;
                 let first_chunk = loop {
                     let wait = attempt_context
                         .timing
                         .get()
                         .map(|timing| timing.wait(WaitKind::UpstreamRead));
-                    let next = if let Some(deadline) = semantic_commit_deadline {
+                    let next = if let Some(at) = release_at.filter(|at| {
+                        !prelude.is_empty()
+                            && semantic_commit_deadline.is_none_or(|deadline| *at < deadline)
+                    }) {
+                        match tokio::time::timeout_at(at, inner.try_next()).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                lifecycle_released = true;
+                                break Ok(Some(Bytes::from(prelude)));
+                            }
+                        }
+                    } else if let Some(deadline) = semantic_commit_deadline {
                         let timeout = timeouts
                             .first_byte
                             .expect("a semantic commit deadline requires a first-byte timeout");
@@ -6185,6 +6352,18 @@ async fn forward_with_attempt_inner(
                                                 "http_stream_prime",
                                                 observation.metric_kind(),
                                             );
+                                        }
+                                        if route == ProxyRoute::CodexResponses
+                                            && execution.driver_is("oauth.openai_codex")
+                                            && !request_context.is_health_check
+                                            && observations.iter().any(|o| {
+                                                matches!(o, SemanticObservation::Lifecycle)
+                                            })
+                                        {
+                                            release_at.get_or_insert_with(|| {
+                                                tokio::time::Instant::now()
+                                                    + Duration::from_millis(40)
+                                            });
                                         }
                                         semantic_decision = semantic_prelude_decision(
                                             &observations,
@@ -6888,7 +7067,7 @@ async fn forward_with_attempt_inner(
                     .resize(retained)
                     .map_err(|error| error.into_proxy_error())?;
             }
-            if pending_chunk_committed_output {
+            if pending_chunk_committed_output || lifecycle_released {
                 attempt_context.mark_downstream_committed();
             }
             let wire_status =
@@ -7439,17 +7618,20 @@ async fn forward_with_attempt_inner(
                                         stream_state.started.elapsed(),
                                     );
                                 }
-                                update_stream_usage(
-                                    &stream_state.state,
-                                    &stream_state.stored,
-                                    &stream_state.request_id,
-                                    stream_state.status_code,
-                                    stream_state.started.elapsed().as_millis(),
-                                    Some(first_token_ms),
-                                    Default::default(),
-                                    Some("streaming"),
-                                )
-                                .await;
+                                // The terminal owner (including Drop/cancel) persists this timestamp.
+                                if stream_state.stored.provider_type != ProviderType::CodexOAuth {
+                                    update_stream_usage(
+                                        &stream_state.state,
+                                        &stream_state.stored,
+                                        &stream_state.request_id,
+                                        stream_state.status_code,
+                                        stream_state.started.elapsed().as_millis(),
+                                        Some(first_token_ms),
+                                        Default::default(),
+                                        Some("streaming"),
+                                    )
+                                    .await;
+                                }
                             }
                             let chunk = stream_state.inspect_grok_responses_chunk(chunk).await;
                             let transformed = match stream_state.transform_stream_chunk(chunk) {
@@ -7655,17 +7837,21 @@ async fn forward_with_attempt_inner(
                                             stream_state.started.elapsed(),
                                         );
                                     }
-                                    update_stream_usage(
-                                        &stream_state.state,
-                                        &stream_state.stored,
-                                        &stream_state.request_id,
-                                        stream_state.status_code,
-                                        stream_state.started.elapsed().as_millis(),
-                                        Some(first_token_ms),
-                                        Default::default(),
-                                        Some("streaming"),
-                                    )
-                                    .await;
+                                    // The terminal owner (including Drop/cancel) persists this timestamp.
+                                    if stream_state.stored.provider_type != ProviderType::CodexOAuth
+                                    {
+                                        update_stream_usage(
+                                            &stream_state.state,
+                                            &stream_state.stored,
+                                            &stream_state.request_id,
+                                            stream_state.status_code,
+                                            stream_state.started.elapsed().as_millis(),
+                                            Some(first_token_ms),
+                                            Default::default(),
+                                            Some("streaming"),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 let chunk = stream_state.inspect_grok_responses_chunk(chunk).await;
                                 let grok_tail =
@@ -15362,11 +15548,20 @@ impl ResponsesWebsocketUsageTurn {
         if !self.armed {
             return;
         }
-        let raw = self
+        let mut raw = self
             .accumulator
             .take()
             .map(|accumulator| accumulator.finish_with_status());
-        if let Some(raw) = &raw {
+        if let Some(raw) = &mut raw {
+            if self.stored.provider_type == ProviderType::CodexOAuth {
+                attach_reported_model(
+                    &mut raw.response_model,
+                    &self.request_id,
+                    self.sent_model.as_deref(),
+                    self.reported_model.terminal_observation(),
+                    "websocket.response.model",
+                );
+            }
             self.usage = raw.usage;
         }
         self.armed = false;
@@ -15403,16 +15598,6 @@ impl ResponsesWebsocketUsageTurn {
             self.state.mark_quota_usage_degraded();
             tracing::error!(%error, "websocket settlement task stopped");
             return;
-        }
-        if self.stored.provider_type == ProviderType::CodexOAuth {
-            persist_codex_reported_model(
-                &self.state,
-                &self.request_id,
-                self.sent_model.as_deref(),
-                self.reported_model.terminal_observation(),
-                "websocket.response.model",
-            )
-            .await;
         }
         emit_websocket_turn_terminal(
             &self.state,
@@ -36266,6 +36451,50 @@ async fn persist_codex_reported_model(
         }
     }
 
+    audit_reported_model(
+        request_id,
+        sent_model,
+        &reported_model,
+        source,
+        mismatch,
+        conflict,
+    );
+}
+
+fn attach_reported_model(
+    evidence: &mut ResponseModelEvidence,
+    request_id: &str,
+    sent_model: Option<&str>,
+    observation: Option<ReportedResponseModel>,
+    source: &'static str,
+) {
+    if let Some(observation) = observation {
+        let mismatch = codex::reported_model_mismatch(sent_model, &observation.model);
+        audit_reported_model(
+            request_id,
+            sent_model,
+            &observation.model,
+            source,
+            mismatch,
+            observation.conflict,
+        );
+        evidence.terminal = Some(crate::domain::usage::store::TerminalModelEvidence {
+            model: observation.model,
+            source,
+            mismatch,
+            conflict: observation.conflict,
+        });
+    }
+}
+
+fn audit_reported_model(
+    request_id: &str,
+    sent_model: Option<&str>,
+    reported_model: &str,
+    source: &'static str,
+    mismatch: Option<bool>,
+    conflict: bool,
+) {
     if mismatch == Some(true) || conflict {
         tracing::warn!(
             target: "tokenswitch_client::request_audit",
@@ -37676,7 +37905,17 @@ impl StreamForwardState {
                     } else {
                         model
                     };
-                    let usage = usage.finish_with_status();
+                    let mut usage = usage.finish_with_status();
+                    if let Some(sent) = sent {
+                        attach_reported_model(
+                            &mut usage.response_model,
+                            &id,
+                            sent.as_deref(),
+                            model,
+                            "sse.response.model",
+                        );
+                    }
+                    let settling = Instant::now();
                     let image = terminal == "completed" && usage.codex_image_output_observed;
                     if !update_stream_usage_result(
                         &state,
@@ -37692,21 +37931,19 @@ impl StreamForwardState {
                     {
                         return;
                     }
+                    if stored.provider_type == ProviderType::CodexOAuth {
+                        tracing::info!(
+                            request_id = %id,
+                            settlement_us = settling.elapsed().as_micros() as u64,
+                            terminal,
+                            "Responses settlement timing"
+                        );
+                    }
                     if image {
                         super::codex_hosted_images::record(
                             &state,
                             scope,
                             ImageObservation::Supported,
-                        )
-                        .await;
-                    }
-                    if let Some(sent) = sent {
-                        persist_codex_reported_model(
-                            &state,
-                            &id,
-                            sent.as_deref(),
-                            model,
-                            "sse.response.model",
                         )
                         .await;
                     }
@@ -55147,12 +55384,43 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             )
             .await
             .expect("the absolute first semantic event deadline must terminate priming");
-            let error = match result {
-                Ok(_) => panic!("lifecycle events must not satisfy the semantic commit deadline"),
-                Err(error) => error,
-            };
-            assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
-            assert!(error.message.contains("first byte timeout"));
+            match result {
+                Err(error) => {
+                    assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+                    assert!(error.message.contains("first byte timeout"));
+                }
+                Ok(response) => {
+                    // Only Codex may commit headers after the short recovery
+                    // window. The absolute first-content deadline must then
+                    // fail in-band, before the delayed text can arrive.
+                    assert!(!grok);
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = tokio::time::timeout(
+                        Duration::from_millis(350),
+                        axum::body::to_bytes(response.into_body(), 64 * 1024),
+                    )
+                    .await
+                    .expect("the stream must terminate even while lifecycle events arrive")
+                    .unwrap();
+                    let text = std::str::from_utf8(&bytes).unwrap();
+                    assert!(text.contains("response.created"), "{text}");
+                    assert!(!text.contains("too late"), "{text}");
+                    let last: Value = serde_json::from_str(
+                        text.lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .next_back()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(last["type"], "response.failed");
+                    assert_eq!(last["response"]["error"]["code"], "upstream_stream_timeout");
+                    assert_eq!(last["response"]["error"]["status"], 504);
+                    assert!(last["response"]["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("first byte timeout"));
+                }
+            }
 
             server.abort();
         }

@@ -1,5 +1,14 @@
 // Drive the public signed Share routes against the same bound loopback OAuth account.
 async fn codex_wire_share(name: &str, endpoint: &str, app: AppKind) -> ServerState {
+    codex_wire_share_configured(name, endpoint, app, |_| {}).await
+}
+
+async fn codex_wire_share_configured(
+    name: &str,
+    endpoint: &str,
+    app: AppKind,
+    configure: fn(&mut crate::domain::providers::model::Provider),
+) -> ServerState {
     let state = forwarder_test_state(name);
     let mut config = state.config_snapshot().await;
     config.router.domain = Some("router.test".into());
@@ -17,6 +26,7 @@ async fn codex_wire_share(name: &str, endpoint: &str, app: AppKind) -> ServerSta
     let providers = ["wire-a", "wire-b"].map(|share| {
         let mut provider = execution.stored.provider.clone();
         provider.id = format!("{name}-{}-{share}", app.as_str());
+        configure(&mut provider);
         provider
     });
     let dir = state.config_dir.clone();
@@ -1049,4 +1059,160 @@ async fn codex_wire_estimates_and_strict_rejections_never_start_a_generation() {
         }
         assert!(upstream.requests.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn codex_native_effort_preflight_needs_a_live_authorized_binding() {
+    let state = codex_wire_share("effort-early", "http://127.0.0.1:9", AppKind::Codex).await;
+    let mut ctx = UsageLogContext {
+        share_id: Some("wire-a".into()),
+        user_email: Some("owner@example.test".into()),
+        ..Default::default()
+    };
+    let headers = HeaderMap::new();
+    let body = br#"{"model":"test-early","input":"ping","reasoning":{"effort":"none"}}"#;
+    preflight_codex_effort(&state, &headers, body, &ctx)
+        .await
+        .unwrap();
+    let (execution, _) = select_share_execution(
+        &state.providers_snapshot().await,
+        &state.shares.read().await.clone(),
+        &state.accounts_snapshot().await,
+        AppKind::Codex,
+        "wire-a",
+    )
+    .unwrap();
+    crate::proxy::codex_models::update_manifest_models(&execution.runtime_stored_view(),
+        br#"{"models":[{"slug":"test-early","supported_reasoning_levels":[{"effort":"low"}],"supports_reasoning_effort_updates":true}]}"#);
+    let err = preflight_codex_effort(&state, &headers, body, &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(err.message.contains("none"));
+    assert!(state.usage_snapshot().await.logs.is_empty());
+    preflight_codex_effort(
+        &state,
+        &headers,
+        br#"{"model":"test-early","previous_response_id":"resp_1","reasoning":{"effort":"none"}}"#,
+        &ctx,
+    )
+    .await
+    .unwrap();
+    ctx.user_email = Some("ungranted@example.test".into());
+    preflight_codex_effort(&state, &headers, body, &ctx)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn codex_native_websocket_bridge_obeys_disabled_provider_setting() {
+    let state =
+        codex_wire_share_configured("ws-disabled", "http://127.0.0.1:9", AppKind::Codex, |p| {
+            p.meta.get_or_insert_default().codex_websocket_enabled = Some(false);
+        })
+        .await;
+    let response = codex_wire_post(
+        &state,
+        "wire-a",
+        "/v1/responses",
+        json!({"model":"gpt-6.2-sol","input":"hi","stream":true}),
+        &[("x-tokenswitch-responses-websocket", "1")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+}
+
+#[tokio::test]
+async fn codex_native_created_precedes_content_and_settles_once() {
+    codex_native_delayed_stream(false).await;
+}
+
+#[tokio::test]
+async fn codex_native_created_then_overload_is_not_replayed() {
+    codex_native_delayed_stream(true).await;
+}
+
+async fn codex_native_delayed_stream(fail: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream_release = release.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/v1/responses", axum::routing::post(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let gate = upstream_release.clone();
+        async move {
+            let stream = async_stream::stream! {
+                yield Ok::<_,std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_wire\",\"status\":\"in_progress\",\"model\":\"gpt-6.2-sol\"}}\n\n"));
+                gate.notified().await;
+                if fail {
+                    yield Ok(Bytes::from_static(b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_wire\",\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}}\n\n"));
+                    return;
+                }
+                yield Ok(Bytes::from_static(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_wire\",\"status\":\"completed\",\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n"));
+            };
+            ([(CONTENT_TYPE,"text/event-stream")],Body::from_stream(stream))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let name = if fail {
+        "created-overload"
+    } else {
+        "created-first"
+    };
+    let state = codex_wire_share(name, &endpoint, AppKind::Codex).await;
+    let mut stream = tokio::time::timeout(Duration::from_secs(8), async {
+        let response = codex_wire_post(
+            &state,
+            "wire-a",
+            "/v1/responses",
+            json!({"model":"gpt-6.2-sol","input":"hello","stream":true}),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut seen = String::new();
+        while !seen.contains("response.created") {
+            seen.push_str(&String::from_utf8_lossy(
+                &stream.next().await.unwrap().unwrap(),
+            ));
+        }
+        assert!(!seen.contains("hello"));
+        stream
+    })
+    .await
+    .expect("must release created without waiting for the first text");
+    release.notify_one();
+    let mut tail = String::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(chunk) = stream.next().await {
+            tail.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+    })
+    .await
+    .expect("committed response should finish without another upstream call");
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let usage = state.usage_snapshot().await;
+    assert_eq!(usage.logs.len(), 1);
+    let log = &usage.logs[0];
+    if fail {
+        assert!(tail.contains("response.failed"), "{tail}");
+        assert!(!tail.contains("response.completed"));
+        assert_ne!(
+            log.outcome,
+            crate::domain::usage::store::UsageOutcome::Pending
+        );
+        return;
+    }
+    assert_eq!(log.total_tokens, Some(4));
+    assert!(log.first_token_ms.is_some());
+    assert_eq!(log.reported_model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(
+        log.reported_model_source.as_deref(),
+        Some("sse.response.model")
+    );
 }

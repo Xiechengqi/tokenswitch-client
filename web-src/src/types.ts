@@ -45,7 +45,7 @@ export interface ProviderMeta {
   authBinding?: AuthBinding;
   apiKeyField?: ClaudeApiKeyField;
   codexFastMode?: boolean;
-    codexServiceTier?: "standard" | "priority" | "ultrafast";
+    codexServiceTier?: "standard" | "priority" | "ultrafast" | "passthrough";
   codexImageGenerationEnabled?: boolean;
   codexChatImageAutoInject?: boolean;
   codexImagesApiEnabled?: boolean;

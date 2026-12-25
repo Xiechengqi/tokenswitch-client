@@ -731,34 +731,32 @@ pub(super) fn account_aggregate(
     w: &Window,
 ) -> anyhow::Result<Checkpoint> {
     let mut aggregate = Checkpoint::empty();
-    let mut q=conn.prepare("SELECT a.usage_picos,a.pending_risk_picos,a.metering_status,a.watermark,a.pricing_revision
+    // Use both bounds of quota_facts_account_idx, including for a
+    // historical window. The predicate with an optional OR prevented SQLite
+    // from stopping at the upper bound. Keep exact decimal arithmetic.
+    let end = w
+        .ends_at_ms
+        .map(|v| v.checked_sub(1).context("invalid account window"))
+        .transpose()?
+        .unwrap_or(i64::MAX);
+    let mut q = conn.prepare(
+        "SELECT a.usage_picos,a.pending_risk_picos,a.metering_status,a.watermark,a.pricing_revision
         FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
-        WHERE f.scope=?1 AND f.account_key=?2 AND f.account_started_at_ms>=?3 AND (?4 IS NULL OR f.account_started_at_ms<?4)")?;
-    let rows = q.query_map(
-        params![
-            scope.key()?,
-            w.account_key()?,
-            w.metered_start_ms(),
-            w.ends_at_ms
-        ],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        },
+        WHERE f.scope=?1 AND f.account_key=?2 AND f.account_started_at_ms BETWEEN ?3 AND ?4",
     )?;
-    for row in rows {
-        let (amount, risk, state, mark, revision) = row?;
+    let mut rows = q.query(params![
+        scope.key()?,
+        w.account_key()?,
+        w.metered_start_ms(),
+        end
+    ])?;
+    while let Some(row) = rows.next()? {
         aggregate.change(
-            &amount,
-            &risk,
-            &state,
-            Some(&revision),
-            u64::try_from(mark)?,
+            row.get_ref(0)?.as_str()?,
+            row.get_ref(1)?.as_str()?,
+            row.get_ref(2)?.as_str()?,
+            Some(row.get_ref(4)?.as_str()?),
+            u64::try_from(row.get::<_, i64>(3)?)?,
             true,
         )?;
     }
@@ -766,9 +764,9 @@ pub(super) fn account_aggregate(
     // require retained logs/evidence or an explicit reconciliation first.
     let unknown:i64=conn.query_row("SELECT
         (SELECT count(*) FROM value_quota_attempts a LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
-         WHERE a.scope=?1 AND a.started_at_ms>=?2 AND (?3 IS NULL OR a.started_at_ms<?3) AND f.account_key IS NULL)+
-        (SELECT count(*) FROM value_quota_gaps WHERE scope=?1 AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3))",
-        params![scope.key()?,w.metered_start_ms(),w.ends_at_ms],|r|r.get(0))?;
+         WHERE a.scope=?1 AND a.started_at_ms BETWEEN ?2 AND ?3 AND f.account_key IS NULL)+
+        (SELECT count(*) FROM value_quota_gaps WHERE scope=?1 AND started_at_ms BETWEEN ?2 AND ?3)",
+        params![scope.key()?,w.metered_start_ms(),end],|r|r.get(0))?;
     if unknown > 0 {
         aggregate
             .states

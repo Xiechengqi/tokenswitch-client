@@ -115,7 +115,7 @@ export interface BundleSurfaceEditorDraft {
     apiKeyField?: string;
     customUserAgent?: string;
     codexFastMode?: boolean;
-    codexServiceTier?: "standard" | "priority" | "ultrafast";
+    codexServiceTier?: "standard" | "priority" | "ultrafast" | "passthrough";
     codexImageGenerationEnabled?: boolean;
     codexChatImageAutoInject?: boolean;
     codexImagesApiEnabled?: boolean;
@@ -636,7 +636,7 @@ function surfaceFromResource(
       customUserAgent:
         stringOption(runtimeOptions.customUserAgent) ??
         configuredMeta.customUserAgent,
-      codexServiceTier: (["standard", "priority", "ultrafast"] as const).find(
+      codexServiceTier: (["standard", "priority", "ultrafast", "passthrough"] as const).find(
         (tier) => tier === (runtimeOptions.codexServiceTier ?? configuredMeta.codexServiceTier),
       ),
       codexFastMode:

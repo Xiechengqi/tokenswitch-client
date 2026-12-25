@@ -482,14 +482,16 @@ impl ManifestRefreshGuard {
     }
 
     pub(crate) fn should_refresh(&self, force: bool) -> bool {
+        self.should_refresh_before(force, Duration::ZERO)
+    }
+    pub(super) fn should_refresh_before(&self, force: bool, margin: Duration) -> bool {
         let cache = manifest_model_cache()
             .read()
             .unwrap_or_else(|p| p.into_inner());
         if !force
-            && cache
-                .entries
-                .iter()
-                .any(|entry| entry.scope == self.flight.scope && entry.expires_at > Instant::now())
+            && cache.entries.iter().any(|entry| {
+                entry.scope == self.flight.scope && entry.expires_at > Instant::now() + margin
+            })
         {
             return false;
         }
@@ -511,9 +513,41 @@ impl ManifestRefreshGuard {
     }
 }
 
+pub(super) fn manifest_remaining(provider: &StoredProvider) -> Option<Duration> {
+    let scope = manifest_model_scope(provider)?;
+    manifest_model_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .iter()
+        .find(|entry| entry.scope == scope)?
+        .expires_at
+        .checked_duration_since(Instant::now())
+}
+
+pub(super) fn try_manifest_refresh_guard(
+    provider: &StoredProvider,
+) -> Option<ManifestRefreshGuard> {
+    let flight = manifest_flight(provider)?;
+    let guard = flight.gate.clone().try_lock_owned().ok()?;
+    Some(ManifestRefreshGuard {
+        flight,
+        _guard: guard,
+    })
+}
+
 pub(crate) async fn manifest_refresh_guard(
     provider: &StoredProvider,
 ) -> Option<ManifestRefreshGuard> {
+    let flight = manifest_flight(provider)?;
+    let guard = Arc::clone(&flight.gate).lock_owned().await;
+    Some(ManifestRefreshGuard {
+        flight,
+        _guard: guard,
+    })
+}
+
+fn manifest_flight(provider: &StoredProvider) -> Option<Arc<ManifestRefreshFlight>> {
     static FLIGHTS: OnceLock<std::sync::Mutex<Vec<Arc<ManifestRefreshFlight>>>> = OnceLock::new();
     let scope = manifest_model_scope(provider)?;
     let flight = {
@@ -545,11 +579,7 @@ pub(crate) async fn manifest_refresh_guard(
             flight
         }
     };
-    let guard = Arc::clone(&flight.gate).lock_owned().await;
-    Some(ManifestRefreshGuard {
-        flight,
-        _guard: guard,
-    })
+    Some(flight)
 }
 
 pub(crate) struct ParsedManifest {
@@ -811,6 +841,18 @@ fn builtin_capability(
     }
     let model = normalize_model_id(model);
     BUILTIN_CODEX_MODELS.iter().find(|cap| model == cap.id)
+}
+
+pub(super) fn live_capability(
+    provider: &StoredProvider,
+    model: &str,
+) -> Option<ResolvedCodexModelCapability> {
+    let scope = manifest_model_scope(provider)?;
+    manifest_model_cache()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .capability(Some(&scope), model)
+        .map(|row| row.capabilities)
 }
 
 pub(crate) fn resolved_capability_for_model(
@@ -1420,6 +1462,34 @@ mod tests {
             &provider,
             br#"{"models":[{"slug":"manifest-supported","service_tiers":[{"id":"priority"}]},{"slug":"manifest-unsupported","service_tiers":[]},{"slug":"manifest-unknown"}]}"#,
         );
+
+        use crate::domain::providers::model::CodexServiceTier;
+        use crate::proxy::codex_request_policy::{apply, extract_intent};
+        for (tier, model, allowed) in [
+            ("priority", "manifest-supported", true),
+            ("ultrafast", "manifest-supported", false),
+            ("priority", "manifest-unknown", false),
+            ("priority", "gpt-6.2-sol", false),
+            ("bogus", "manifest-supported", false),
+        ] {
+            let mut body = json!({"service_tier":tier});
+            let intent = extract_intent(&body);
+            let result = apply(
+                &mut body,
+                &provider,
+                Some(model),
+                CodexServiceTier::Passthrough,
+                &intent,
+            );
+            assert_eq!(result.is_ok(), allowed);
+            if allowed {
+                assert_eq!(body["service_tier"], tier);
+                assert_eq!(
+                    result.unwrap().effective_service_tier.as_deref(),
+                    Some(tier)
+                );
+            }
+        }
 
         assert_eq!(
             service_tier_support(

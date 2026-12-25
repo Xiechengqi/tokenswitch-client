@@ -1242,6 +1242,9 @@ pub struct ShareServiceTerminal {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareRequestLogEntry {
+    // Signed JSON must match the Router field order, even in mixed pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_summary: Option<crate::domain::usage::image::ImageSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1341,8 +1344,13 @@ pub struct ShareRequestLogEntry {
     pub is_health_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_terminal: Option<ShareServiceTerminal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_summary: Option<crate::domain::usage::image::ImageSummary>,
+}
+
+#[test]
+fn signed_log_page_matches_router_wire_order() {
+    let wire = include_str!("../../../tests/fixtures/signed-share-log-page.json").trim();
+    let rows: Vec<ShareRequestLogEntry> = serde_json::from_str(wire).unwrap();
+    assert_eq!(serde_json::to_string(&rows).unwrap(), wire);
 }
 
 fn default_request_kind() -> String {

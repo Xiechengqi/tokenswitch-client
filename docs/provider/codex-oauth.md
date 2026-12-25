@@ -288,10 +288,13 @@ OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share �
 
 - Responses/Chat 请求先执行 Codex body sanitizer、model capability 和官方 CLI identity contract。最终出站契约始终覆盖为 `store=false`，OpenAI OAuth Responses（包括 compact body-signal）上游始终使用 `stream=true`，不信任 Claude/Codex/Gemini 入站适配器或客户端传入的这两个字段。
 - 客户端 `stream=true` 时继续得到协议转换后的 SSE；客户端 `stream=false` 时，Server 增量消费同一上游 SSE，在收到合法终止事件后聚合为单个 Responses JSON 文档。终止事件中的 usage 同时写入本地日志和 Router 同步；解析错误、缺终止事件、上游失败、超时或断流也各自写入一条终态日志并完成 Share/Provider outcome 收尾，不把“上游必须流”误报成“客户端请求了流”。
-- 供应商的 `codexServiceTier` 控制服务档位，缺省时兼容旧的 `codexFastMode`。标准档使用上游常规处理。优先档在模型明确支持时发送 `priority`，否则按标准处理。超快档要求模型明确支持 `ultrafast`，不满足时拒绝请求。美元限额下超快档使用独立价格。客户端的 `service_tier` 和 `serviceTier` 不能覆盖管理员设置。推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，`ultra` 与 `persistent` 按本文开头的档位规则转换。
+- 供应商的 `codexServiceTier` 控制服务档位，缺省时兼容旧的 `codexFastMode`。标准档使用上游常规处理。优先档在模型明确支持时发送 `priority`，否则按标准处理。超快档要求模型明确支持 `ultrafast`，不满足时拒绝请求。美元限额下超快档使用独立价格。管理员选择“按请求透传”后，`passthrough` 才会读取请求顶层的 `service_tier` 或 `serviceTier`。缺省、`auto` 和 `default` 使用标准档。其他档位需要当前账号的有效清单明确支持，美元限额下还必须能按该模型和档位计价。缺少支持或价格时会在发送前拒绝。历史 `configuration_update` 无权修改档位。Token Market 继续使用标准档。
+- 推理等级仍由客户端选择，OpenAI `reasoning.effort`/`reasoning_effort`、Claude `output_config.effort`/`thinking.effort` 和 Gemini `generationConfig.thinkingConfig.thinkingLevel` 的显式值均记录为 requested effort，转换后的最终出站值记录为 effective effort；`low`、`medium`、`high`、`xhigh`、`max` 保持不变，`ultra` 与 `persistent` 按本文开头的档位规则转换。
+- 原生 Responses 透传请求显式使用 `reasoning.effort=none` 时，只有在已经核对 Share 授权、绑定、模型过滤和有效账号清单后，才会提前拒绝确认不支持的请求。续轮、配置更新和固定模型等情况走最终出站校验。不会自动改成 `low`。五分钟能力清单在剩余 30 秒内收到请求时尝试后台更新，刷新失败继续受原有过期和冷却时间限制。
 - 首次 401 只允许对原账号强制 refresh 一次，再以同一 Provider、账号、workspace、session 和请求 body 重放。
 - 第二次 401、429、403、5xx、网络错误或流内错误都不能切换 Provider/账号。
 - `server_is_overloaded` / `slow_down` 是请求级容量降载，不是账号故障。HTTP SSE、下游非流聚合、Images 和 WS→HTTP fallback 在尚未向下游提交业务输出时，允许对同一 binding 做有界重试（最多再发两次，含短抖动，仍受总 retry 预算约束）。Share pin 禁止换号，但不禁止这条同账号重试。重试成功不得留下第一次失败的 Provider outcome；用尽后也不得因此写入账号 cooldown。
+- 原生 Codex Responses SSE 收到完整启动事件后，最多再等待约 40 毫秒以识别可恢复的早期错误。实际内容或终态先到就立即处理。启动事件一旦放行，后续错误只在流内报告。首段时间保存在流状态中，在正常结束、取消或断开时随用量和上游模型证据一起落盘。原有首段超时、准入和终态结算不变。
 - 已向下游提交业务输出后绝不透明重放完整生成。此时把 `server_is_overloaded` / `slow_down` 改写为客户端可退避的 `server_error`，保留原始 message；`rate_limit_exceeded` 与 `invalid_request` 不改码、不走容量重试。
 - `TOKENSWITCH_PROXY_SEMANTIC_GUARD_ENABLED=0` 时没有生命周期缓冲，无法静默重试，只做已写出帧的错误码改写。
 - 启动期 `response.content_part.added` / `response.output_item.added` 只有在已知文本 part 真正为空时才按 Lifecycle 缓冲：`text` 为空且 `annotations`、`logprobs` 均缺失或为空数组；非空引用、logprobs 或未知 part 字段视为 Business。可缓冲的 message/reasoning/function_call/custom_tool_call 输出项本身也只接受各自已知的身份、状态及空内容字段；未知 item 字段或非字符串身份元数据视为 Business，立即关闭透明恢复窗口。正常空数组公告仍保留兼容；HTTP JSON/SSE、WebSocket 和 WS→HTTP fallback 复用同一分类器。官方 [Responses 类型参考](https://developers.openai.com/api/reference/resources/responses) 列出 `output_text.annotations`；这不证明私有 Codex 订阅实际会发该组合。
@@ -635,11 +638,15 @@ referral 的会话 key/entry/索引 owner 随缓存和进行中的客户端 clon
 
 ## 转发时间观测（R4-CORE-03）
 
+按请求编号关联 Router 隧道发送、收头、首包与 Client 准入、模型清单命中、美元准入、实际内容和终态写入。Router 入口编号与下游请求编号在隧道发送时关联。计时使用各进程单调时钟，跨进程比较时分别看阶段差值。账号周期统计只在同一个已加载账本内复用，按 Share、用户、周期及其来源和版本隔离。更新读取新增版本并替换旧贡献，恢复或大跨度变更时重新汇总。美元准入仍在数据库事务内核实。
+
 `tokenswitch_forward_milestone_seconds` 记录本地单调时钟里程碑；`scope=request/attempt` 分开统计。HTTP request 的起点是进入转发器，已经过 API 入口鉴权和 body 接收；WS 每个 `response.create` 从收到数据帧开始，连接握手前的入口处理不在该 turn 内。attempt 从本次准备开始，重试等待另计，不重置 request 起点。原有 `first_token_ms` 起点和用量合同保持不变。
 
 | phase | 含义与适用范围 |
 | --- | --- |
 | admission / send_started / headers | 已通过 Share/账号转发准入、开始发请求、收到 HTTP 或新 WS 握手响应头；复用 WS 连接不虚构新响应头 |
+| value_admission | 请求通过计价检查或无需美元计量，等待时间另记为 value_quota |
+| first_event | 首次识别到 Responses 协议事件，包含启动事件 |
 | first_semantic | 沿已有审核分类观察到首个 Business；metadata、control、心跳、空启动和单独终态不制造内容，未知事件仍按既有保守分类 |
 | http_body_handoff | 非空 data frame 交给 HTTP Body 的调用方；不证明 socket 写完或客户端已读 |
 | upstream_write_completed / downstream_write_completed | 本地 WS sink 的发送操作返回成功；队列项绑定入队时的 attempt，保守 `Sent` 返回不代替 writer 成功 |

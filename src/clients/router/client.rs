@@ -3046,9 +3046,10 @@ pub async fn batch_sync_share_request_logs(
             .map(|response| response.acks)
             .context("parse router share request logs batch sync response");
     }
+    // This error is persisted on every unsynced row. Never copy an
+    // untrusted response body (or a reflected record) into the queue.
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    bail!("router share request logs batch sync failed: {status}: {body}");
+    bail!("router share request logs batch sync failed: {status}");
 }
 
 pub async fn pending_share_edits(

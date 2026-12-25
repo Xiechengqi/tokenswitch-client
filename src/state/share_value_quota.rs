@@ -2955,6 +2955,11 @@ impl ServerStateInner {
                 .into(),
             }
         });
+        // A caller-selected tier must have its own verified quote, even on
+        // historical grants which permit unknown usage at zero dollars.
+        if enforce && context.service_tier_decision.as_deref() == Some("client_passthrough") {
+            quota.unpriced_usage = crate::domain::usage::value_pricing::UnpricedUsage::Reject;
+        }
         if enforce && grant_capabilities && grant.manager != ShareGrantManager::RouterShareMarket {
             quota.unpriced_usage = crate::domain::usage::value_pricing::UnpricedUsage::Reject;
             if resource_plan.as_ref().is_some_and(|plan| plan.requires_v2) {

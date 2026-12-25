@@ -28,7 +28,7 @@ pub(crate) mod capability_context;
 pub(crate) mod counters;
 mod history;
 pub(crate) mod openai_tasks;
-pub(crate) use history::acknowledge_router_logs;
+pub(crate) use history::persist_router_delivery;
 pub(crate) mod market_termination;
 mod payload;
 mod quota;
@@ -3807,6 +3807,32 @@ mod tests {
         .unwrap();
         activate_authority(&dir).unwrap();
 
+        let reader = runtime_quota(&dir).unwrap();
+        let cycle = crate::domain::sharing::quota_cycle::AccountQuotaCycle {
+            stream_incarnation: "stream".into(),
+            source_ref: "source".into(),
+            source_epoch: 1,
+            bucket_id: "weekly".into(),
+            cycle_id: "cycle".into(),
+            cycle_sequence: 1,
+            cycle_revision: 1,
+            starts_at_ms: 0,
+            ends_at_ms: None,
+            basis: crate::domain::sharing::quota_cycle::QuotaTimeBasis::UpstreamWindow,
+            observed_at_ms: 0,
+            event_id: "event".into(),
+        };
+        let history = reader.history.as_ref().unwrap();
+        let query = |mark| {
+            history
+                .query(&cycle, "share", "READER@example.com", mark)
+                .unwrap()
+        };
+        assert_eq!(
+            reader.query(&cycle, "share", "reader@example.com", u64::MAX),
+            Ok((2, 1))
+        );
+        assert_eq!(query(1), (2, 1));
         log.usage_revision += 1;
         log.output_tokens = Some(5);
         log.total_tokens = Some(6);
@@ -3832,6 +3858,38 @@ mod tests {
             1
         );
         assert_eq!(runtime_quota(&dir).unwrap().watermark, committed_watermark);
+        assert_eq!(query(2), (6, 1));
+        assert_eq!(
+            reader.query(&cycle, "share", "reader@example.com", 2),
+            Ok((2, 1))
+        );
+        assert_eq!(query(1), (2, 1));
+        let mut correction = usage.logs[0].clone();
+        for tokens in [7, 1] {
+            correction.usage_revision += 1;
+            correction.output_tokens = Some(tokens);
+            correction.total_tokens = Some(tokens + 1);
+            upsert_test_usage_log(&dir, &correction).unwrap();
+        }
+        assert_eq!(query(4), (2, 1));
+        assert_eq!(query(3), (8, 1));
+        assert_eq!(
+            history
+                .query(&cycle, "another", "reader@example.com", 4)
+                .unwrap(),
+            (0, 0)
+        );
+        let mut next = cycle.clone();
+        next.starts_at_ms = i64::try_from(correction.started_at_ms).unwrap() + 1;
+        assert_eq!(
+            history
+                .query(&next, "share", "reader@example.com", 4)
+                .unwrap(),
+            (0, 0)
+        );
+        assert!(history
+            .query(&cycle, "share", "reader@example.com", 5)
+            .is_err());
         remove_migrated_test_dir(&dir).unwrap();
     }
 

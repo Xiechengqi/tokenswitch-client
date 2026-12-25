@@ -4,7 +4,7 @@
     "legacyCompatibility": "assets/contract/provider-legacy-compatibility.json",
     "serverProviderTypes": {
       "path": "src/domain/providers/model.rs",
-      "sha256": "61126a38270213058396b5a2f8819076743f37abaed02b4c6cbcbc0a81240c7f"
+      "sha256": "fe4e0922e9c8f788d37888b5a3538b40074ada92541a7d5e4705eb8cd825dddd"
     },
     "qoderOracle": "assets/contract/qoder-cli-oracle.json",
     "clientCompatibility": "assets/contract/provider-client-compatibility.json"

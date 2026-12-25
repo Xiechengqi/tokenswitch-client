@@ -433,6 +433,10 @@ impl QuotaUsageLedger {
         if !self.complete_for(cycle) {
             return Err("history_incomplete");
         }
+        // The in-memory reader also stops at this snapshot's last entry.
+        // A future bound (including u64::MAX) must not seed a projection
+        // for a revision that has yet to commit.
+        let watermark = watermark.min(self.watermark);
         if let Some(history) = &self.history {
             return history.query(cycle, share, user, watermark);
         }

@@ -29,6 +29,8 @@ pub(super) enum Milestone {
     DownstreamWriteCompleted,
     Terminal,
     OwnerReleased,
+    ValueAdmission,
+    FirstEvent,
 }
 
 impl Milestone {
@@ -43,6 +45,8 @@ impl Milestone {
             Self::DownstreamWriteCompleted => "downstream_write_completed",
             Self::Terminal => "terminal",
             Self::OwnerReleased => "owner_released",
+            Self::ValueAdmission => "value_admission",
+            Self::FirstEvent => "first_event",
         }
     }
 }
@@ -97,7 +101,7 @@ impl TimingResult {
 
 #[derive(Debug, Default)]
 struct TimingState {
-    milestones: [Option<Duration>; 9],
+    milestones: [Option<Duration>; 11],
     waits: [Duration; 7],
     semantic_result: Option<TimingResult>,
     incomplete_hint: bool,
@@ -108,6 +112,7 @@ struct TimingState {
 
 #[derive(Debug)]
 struct Timeline {
+    request_id: OnceLock<String>,
     started: Instant,
     provider_type: &'static str,
     surface: &'static str,
@@ -123,6 +128,7 @@ impl Timeline {
         scope: &'static str,
     ) -> Self {
         Self {
+            request_id: OnceLock::new(),
             started,
             provider_type,
             surface,
@@ -200,6 +206,27 @@ impl Drop for Timeline {
         // An uninstrumented exceptional exit stays explicit instead of being
         // promoted to a successful delivery or an inferred cancellation.
         self.finish(TimingResult::Unfinished);
+        // One correlated record per attempt. Logging every milestone on the
+        // first-content path would add synchronous work under the timing lock.
+        if self.scope == "attempt" && self.provider_type == "codex_oauth" {
+            let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            let us =
+                |phase: Milestone| state.milestones[phase as usize].map(|d| d.as_micros() as u64);
+            tracing::info!(
+                request_id = self.request_id.get().map(String::as_str),
+                surface = self.surface,
+                result = state.result.map(|r| r.as_str()),
+                admission_us = us(Milestone::Admission),
+                value_admission_us = us(Milestone::ValueAdmission),
+                send_us = us(Milestone::SendStarted),
+                headers_us = us(Milestone::Headers),
+                first_event_us = us(Milestone::FirstEvent),
+                first_content_us = us(Milestone::FirstSemantic),
+                body_handoff_us = us(Milestone::HttpBodyHandoff),
+                terminal_us = us(Milestone::Terminal),
+                "Responses attempt timing"
+            );
+        }
     }
 }
 
@@ -513,6 +540,8 @@ impl RequestTiming {
             Milestone::DownstreamWriteCompleted,
             Milestone::Terminal,
             Milestone::OwnerReleased,
+            Milestone::ValueAdmission,
+            Milestone::FirstEvent,
         ];
         let waits = [
             WaitKind::Retry,
@@ -586,6 +615,7 @@ impl ForwardTiming {
         observation: &SemanticObservation,
     ) {
         use serde_json::Value;
+        self.mark(Milestone::FirstEvent);
         let kind = value.get("type").and_then(Value::as_str);
         let content = match observation {
             SemanticObservation::Business => {
@@ -635,12 +665,34 @@ impl ForwardTiming {
         }
     }
 
+    pub(super) fn correlate(&self, request_id: &str) {
+        let _ = self.attempt.request_id.set(request_id.into());
+    }
+
+    pub(super) fn record_quota_time(&self, duration: Duration) {
+        crate::metrics::record_forward_wait(
+            self.attempt.provider_type,
+            self.attempt.surface,
+            "attempt",
+            "value_quota",
+            duration,
+        );
+        if self.attempt.provider_type == "codex_oauth" {
+            tracing::info!(
+                request_id = self.attempt.request_id.get().map(String::as_str),
+                value_quota_us = duration.as_micros() as u64,
+                "Responses USD admission timing"
+            );
+        }
+    }
+
     pub(super) fn mark(&self, phase: Milestone) {
         self.request.0.mark(phase);
         self.attempt.mark(phase);
     }
 
     pub(super) fn observe(&self, observation: &SemanticObservation) {
+        self.mark(Milestone::FirstEvent);
         let result = match observation {
             SemanticObservation::Business => {
                 self.mark(Milestone::FirstSemantic);

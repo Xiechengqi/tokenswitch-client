@@ -537,6 +537,20 @@ pub struct UsageLog {
     pub created_at_ms: u128,
 }
 
+fn router_log_sync_backoff_ms(attempt_count: u32, request_id: &str) -> u128 {
+    let exponent = attempt_count.saturating_sub(1).min(7);
+    let base_secs = (2_u64.saturating_pow(exponent)).min(300);
+    let jitter_window_ms = base_secs.saturating_mul(250);
+    let jitter_ms = if jitter_window_ms == 0 {
+        0
+    } else {
+        request_id.bytes().fold(0_u64, |hash, byte| {
+            hash.wrapping_mul(131).wrapping_add(u64::from(byte))
+        }) % jitter_window_ms
+    };
+    u128::from(base_secs.saturating_mul(1_000).saturating_add(jitter_ms))
+}
+
 impl UsageLog {
     /// Mirrors the Router's successful service terminal: a user request (local
     /// answers such as count_tokens are never logged) whose 2xx response finished
@@ -747,6 +761,20 @@ impl UsageLog {
         self.router_next_sync_attempt_at_ms = None;
     }
 
+    pub(crate) fn record_router_delivery(&mut self, at: u128, error: Option<&str>) {
+        let Some(message) = error else {
+            self.acknowledge_router_revision(at);
+            return;
+        };
+        self.router_sync_attempt_count = self.router_sync_attempt_count.saturating_add(1);
+        self.router_last_sync_attempt_at_ms = Some(at);
+        self.router_last_sync_error = Some(message.chars().take(512).collect());
+        self.router_next_sync_attempt_at_ms = Some(at.saturating_add(router_log_sync_backoff_ms(
+            self.router_sync_attempt_count,
+            &self.request_id,
+        )));
+    }
+
     pub fn reset_router_sync_state(&mut self) {
         self.router_last_synced_at_ms = None;
         self.router_last_sync_error = None;
@@ -761,10 +789,20 @@ impl UsageLog {
 /// transaction that could briefly release an unverified monetary reservation.
 #[derive(Debug, Clone, Default)]
 pub struct ResponseModelEvidence {
+    /// Protocol-specific terminal evidence takes precedence over intermediate
+    /// chunks. Persist it in the same update that settles the generation.
+    pub(crate) terminal: Option<TerminalModelEvidence>,
     pub model: Option<String>,
     pub conflict: bool,
     pub service_tier: Option<String>,
     pub service_tier_conflict: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalModelEvidence {
+    pub model: String,
+    pub source: &'static str,
+    pub mismatch: Option<bool>,
+    pub conflict: bool,
 }
 impl ResponseModelEvidence {
     pub fn observe(&mut self, value: &serde_json::Value) {
@@ -847,7 +885,13 @@ impl ResponseModelEvidence {
                 ProviderType::Claude | ProviderType::Codex | ProviderType::Gemini
             ),
         };
-        if !native {
+        if let Some(terminal) = &self.terminal {
+            log.reported_model = Some(terminal.model.clone());
+            log.reported_model_source = Some(terminal.source.into());
+            log.reported_model_mismatch = terminal.mismatch;
+            log.reported_model_conflict = terminal.conflict.then_some(true);
+        }
+        if !native && log.service_tier_decision.as_deref() != Some("client_passthrough") {
             return;
         }
         if let Some(tier) = &self.service_tier {
@@ -862,6 +906,9 @@ impl ResponseModelEvidence {
         }
         if self.service_tier_conflict {
             log.reported_service_tier_conflict = Some(true);
+        }
+        if !native || self.terminal.is_some() {
+            return;
         }
         // A usage-only frame is not evidence that an earlier model vanished.
         // In particular, HTTP fallback may finish a WebSocket-owned turn log.
@@ -1324,7 +1371,12 @@ impl UsageStore {
         reserved
     }
 
-    pub(crate) fn publish_router_acks(&mut self, revisions: &[(String, u64)], at: u128) {
+    pub(crate) fn publish_router_delivery(
+        &mut self,
+        revisions: &[(String, u64)],
+        at: u128,
+        error: Option<&str>,
+    ) {
         // SQLite is authoritative. Never warm evicted rows to publish an ACK.
         if self.history.is_none() {
             return;
@@ -1336,7 +1388,7 @@ impl UsageStore {
                     && log.router_last_synced_at_ms.is_none()
             }) {
                 let mut updated = log.clone();
-                updated.acknowledge_router_revision(at);
+                updated.record_router_delivery(at, error);
                 self.cache_log(updated, UsageCacheLimits::current());
             }
         }

@@ -840,7 +840,8 @@
     "serviceTierStandard": "标准",
     "serviceTierPriority": "优先",
     "serviceTierUltrafast": "超快",
-    "serviceTierDescription": "影响处理优先级和响应速度。优先档仅在模型支持时生效，超快档缺少支持时会报错。加速可能多用额度，按美元限额时超快档需单独定价。",
+    "serviceTierPassthrough": "按请求透传",
+    "serviceTierDescription": "标准档忽略调用方指定的档位。透传仅允许账号模型清单支持的档位，美元限额需有对应价格。固定优先档在模型支持时生效，固定超快档缺少支持时会报错。加速可能多用额度。",
     "fastMode": "FAST 优先模式",
     "fastModeDescription": "仅对明确支持的模型强制使用 priority 服务层，可能降低延迟，但也可能更快消耗 ChatGPT 配额。",
     "imageGeneration": "图片生成接口",
@@ -2887,6 +2888,8 @@
     },
     "serviceTierDecision": {
       "server_disabled": "服务端已关闭",
+      "client_passthrough": "按调用方指定档位转发",
+      "client_standard": "调用方使用标准档",
       "server_forced_priority": "服务端强制 Priority",
       "model_unsupported": "模型不支持 Priority",
       "capability_unknown": "Priority 能力未知"

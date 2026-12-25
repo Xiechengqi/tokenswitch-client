@@ -840,7 +840,8 @@
     "serviceTierStandard": "Standard",
     "serviceTierPriority": "Priority",
     "serviceTierUltrafast": "Ultrafast",
-    "serviceTierDescription": "Standard uses normal processing. Priority requests faster processing when supported. Ultrafast requires confirmed model support and separate USD pricing for dollar limits. Faster tiers may use more quota.",
+    "serviceTierPassthrough": "Use requested tier",
+    "serviceTierDescription": "Standard ignores requested upgrades. Pass-through requires account model support and a matching price for USD limits. Fixed Priority applies when supported. Fixed Ultrafast requires support. Faster tiers may use more quota.",
     "fastMode": "FAST priority mode",
     "fastModeDescription": "Force the priority service tier only for models that explicitly support it. This can reduce latency but may consume ChatGPT quota faster.",
     "imageGeneration": "Image generation API",
@@ -2889,6 +2890,8 @@
     },
     "serviceTierDecision": {
       "server_disabled": "Disabled by server",
+      "client_passthrough": "Requested tier forwarded",
+      "client_standard": "Standard requested",
       "server_forced_priority": "Priority forced by server",
       "model_unsupported": "Model does not support priority",
       "capability_unknown": "Priority capability unknown"
