@@ -175,8 +175,11 @@ impl ServerStateInner {
             .shares
             .iter()
             .flat_map(|share| {
-                share.user_grants.iter().filter_map(move |(email, grant)| {
-                    grant.is_unmetered_rental().then(|| {
+                share
+                    .user_grants
+                    .iter()
+                    .filter(|(_, grant)| grant.is_unmetered_rental())
+                    .map(move |(email, grant)| {
                         // A renter who was here before keeps the old
                         // `created_at_ms`; the last change is closer then.
                         let first_seen = if grant.revision <= 1 {
@@ -192,7 +195,6 @@ impl ServerStateInner {
                             i64::try_from(first_seen).unwrap_or(now),
                         )
                     })
-                })
             })
             .collect();
         if found.is_empty() {
