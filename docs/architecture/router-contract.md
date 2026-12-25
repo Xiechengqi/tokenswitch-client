@@ -31,7 +31,9 @@ Server 持有两类 Ed25519 身份（详见 Router `docs/architecture/protocol.m
 
 本地初始化与 Router 就绪分离：claim 冲突只阻塞 transport，不要求重新 setup。模型健康结果通过合并队列，在 Client/Share 当前完整 spec 的活跃 actor 和描述 ACK 均就绪后通知 Router。历史身份修复由 Router 管理员预检取得 `planHash` 后显式应用，Server 不通过更换域名、公钥或删除本地账号来绕过冲突。
 
-Client Web 在嵌入窗口中根据 `routerOrigin` 与父窗口协商一次性登录票据。握手严格校验 origin、窗口对象与随机 nonce，向 Client Host 的 Router 交换端点换取仅保存在内存的窗口凭据。普通 API 和终端 SSE／输入使用 `x-tokenswitch-client-web-session`；Router 校验父 Session、当前 owner、Host revision 和市场租约后，通过现有签名 IngressContext 注入身份。Server 不保存窗口凭据，仍按既有 Router 委托身份执行管理权限。退出清除窗口凭据并请求 Router 撤销，父页面退出也会触发退出。旧版 Router 或握手失败时进入原登录页。
+Client Web 在嵌入窗口中根据 `routerOrigin` 与父窗口协商一次性登录票据。握手严格校验 origin、窗口对象与随机 nonce，向 Client Host 的 Router 交换端点换取仅保存在内存的窗口凭据。普通 API 和终端 SSE／输入使用 `x-tokenswitch-client-web-session`。Router 校验父 Session、当前 owner、Host revision 和市场租约后，通过现有签名 IngressContext 注入身份。Server 不保存窗口凭据，仍按既有 Router 委托身份执行管理权限。旧版 Router 或握手失败时进入原登录页。
+
+通过 Router 登录的 Owner 在主站用户菜单中退出账号。独立和内嵌的 Client 控制台均不提供重复的登出入口。主站退出后，依赖该会话的窗口无法继续通过校验。租户可在设置中选择「退出工作区」，清除当前窗口凭据和查询缓存，并请求 Router 撤销该窗口授权。此操作不结束租约，也不影响主站登录。使用独立凭据登录时仍可在设置中登出，清除浏览器保存的凭据后等待用户主动登录。
 
 完整线格式与市场终端权限见 Router `docs/architecture/protocol.md` §3.3。两端 Web 升级后启用，Server 的本地身份设置继续走已有 `require_local_server_owner_session`。
 

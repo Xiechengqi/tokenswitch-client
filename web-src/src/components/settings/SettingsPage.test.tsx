@@ -245,7 +245,7 @@ describe("SettingsPage in tenant scope", () => {
     expect(container.textContent).toContain(i18n.t("settings.serverStorage.title"));
 
     const signOut = Array.from(container.querySelectorAll("button")).filter(
-      (button) => button.textContent === i18n.t("settings.serverSecurity.signOut"),
+      (button) => button.textContent === i18n.t("lease.leaveWorkspace"),
     );
     expect(signOut).toHaveLength(1);
     await act(async () => signOut[0].click());

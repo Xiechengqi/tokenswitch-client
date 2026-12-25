@@ -11,17 +11,18 @@ export const ROUTER_SIGN_IN_PATH = "/?login=1";
 /**
  * A Client never takes credentials on its own pages. Signing in happens on
  * the Router, which hands this Client a single-use ticket. This page only
- * sends the browser there. It stays visible when the Router could not take
- * over: inside a frame, or behind a Router that predates Router-only sign-in.
+ * sends the browser there. Keep explicit sign-out separate from an expired
+ * session so single sign-on cannot immediately reopen the console.
  */
-export function ClientWebLoginPage() {
+export function ClientWebLoginPage({ signedOut = false }: { signedOut?: boolean }) {
   const { t } = useTranslation();
   const embedded = window.top !== window;
   const returned = new URLSearchParams(window.location.search).get("login") === "1";
+  const automatic = !signedOut && !embedded && !returned;
 
   useEffect(() => {
-    if (!embedded && !returned) window.location.replace(ROUTER_SIGN_IN_PATH);
-  }, [embedded, returned]);
+    if (automatic) window.location.replace(ROUTER_SIGN_IN_PATH);
+  }, [automatic]);
 
   return (
     <div className="auth-shell">
@@ -34,11 +35,13 @@ export function ClientWebLoginPage() {
               <strong>{t("server.auth.clientWeb.loginTitle")}</strong>
             </div>
             <p className="auth-panel-subtitle">
-              {embedded
-                ? t("server.auth.clientWeb.reopenTopLevel")
-                : returned
-                  ? t("server.auth.clientWeb.routerUnavailable")
-                  : t("server.auth.clientWeb.redirecting")}
+              {signedOut
+                ? t("server.auth.clientWeb.signedOut")
+                : embedded
+                  ? t("server.auth.clientWeb.reopenTopLevel")
+                  : returned
+                    ? t("server.auth.clientWeb.routerUnavailable")
+                    : t("server.auth.clientWeb.redirecting")}
             </p>
           </div>
           {embedded ? (
@@ -48,13 +51,13 @@ export function ClientWebLoginPage() {
                 {t("server.auth.clientWeb.openInNewWindow")}
               </a>
             </Button>
-          ) : returned ? (
+          ) : !automatic ? (
             <Button
               variant="outline"
               onClick={() => window.location.replace(ROUTER_SIGN_IN_PATH)}
             >
               <LogIn className="h-4 w-4" aria-hidden="true" />
-              {t("server.auth.clientWeb.retry")}
+              {signedOut ? t("server.common.login") : t("server.auth.clientWeb.retry")}
             </Button>
           ) : null}
         </section>

@@ -135,7 +135,9 @@ Run the checks manually at:
 
 ## Settings, Auth, Router, Backup
 
-- First setup, password login, API token, email code flow, router config, client tunnel, read-only routing status, and backup/restore are reachable.
+- Verify first setup, Router password and email code sign-in, API token access, Router configuration, Client tunnel status and backup/restore.
+- Open an owner console through a Client URL and in a Router frame. Settings → General explains where to sign out on the Router and has no sign-out button. Closing Settings keeps the console open. Signing out on the Router invalidates the window’s access.
+- In a tenant console, Leave workspace clears that window and returns to the tenant sign-in screen. Check the lease and Router session remain active. With independent credentials, Sign out clears the saved credential and does not trigger automatic Router sign-in.
 - Settings → Advanced → Backup defaults to a 12-hour interval and 3 retained backups; changing either value takes effect without restart, and selecting Disabled stops automatic creation while retention cleanup remains active.
 - Server Web has no standalone Routing tab; Settings → Advanced starts with the API Routing card, which is collapsed by default and retains the same status/actions when expanded.
 - Client Tunnel Owner is read-only; saving tunnel settings changes only tunnel fields and cannot bypass verified Client Owner change.

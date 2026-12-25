@@ -7,7 +7,7 @@ import { useWorkspaceScope } from "@/lib/workspaceScope";
 /**
  * Tenant stand-in for the owner's password card: a tenant signs in with the
  * Router account that rented the Client, so there is no password to change.
- * Both roles sign out from the shared Settings footer.
+ * Leaving the workspace ends only this window's access.
  */
 export function TenantSessionSettings() {
   const { t, i18n } = useTranslation();

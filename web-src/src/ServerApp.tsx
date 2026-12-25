@@ -32,7 +32,7 @@ const TerminalPage = lazy(() => import("@/components/terminal/TerminalPage"));
 type Panel = "auth" | "shares" | "settings";
 
 interface ServerAppProps {
-  onSignOut: () => void;
+  onSignOut?: () => void;
   enableWebTerminal?: boolean;
 }
 

@@ -1,12 +1,7 @@
 import { ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-/**
- * Owner stand-in for the old password card. Clients have no local password:
- * the owner signs in on the Router, so there is nothing to set here. Both
- * owners and tenants sign out from the shared Settings footer.
- */
-export function ServerSecuritySettings() {
+export function ServerSecuritySettings({ independentLogin = false }: { independentLogin?: boolean }) {
   const { t } = useTranslation();
   return (
     <section className="space-y-4">
@@ -16,10 +11,14 @@ export function ServerSecuritySettings() {
         </div>
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium leading-none">
-            {t("settings.serverSecurity.routerSignInTitle")}
+            {independentLogin
+              ? t("settings.serverSecurity.credentialTitle")
+              : t("settings.serverSecurity.routerSignInTitle")}
           </p>
           <p className="text-xs text-muted-foreground">
-            {t("settings.serverSecurity.routerSignInDescription")}
+            {independentLogin
+              ? t("settings.serverSecurity.credentialDescription")
+              : t("settings.serverSecurity.routerSignInDescription")}
           </p>
         </div>
       </div>

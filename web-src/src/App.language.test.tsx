@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { getWebRuntimeContext } from "@/lib/runtime";
 import App from "./App";
@@ -47,21 +47,24 @@ async function openConsole() {
   ));
 }
 
-it.each(["zh", "zh-TW", "ja", "en"])("uses workspace language %s on the first console render", async (language) => {
-  await i18n.changeLanguage(language === "en" ? "zh" : "en");
-  loadContext.mockResolvedValue({ mode: "local-admin", runtime: { language } });
-  await openConsole();
-  expect(rendered).toHaveBeenNthCalledWith(1, language);
-  expect(container.textContent).toBe(i18n.t("common.settings", { lng: language }));
-  expect(document.documentElement.lang).toBe(language);
-  expect(loadContext).toHaveBeenCalledTimes(1);
-});
-
-it("uses the current lease language before rendering a standalone tenant console", async () => {
-  history.replaceState(null, "", "/");
-  loadContext.mockResolvedValue({ mode: "local-admin", workspaceRole: "tenant", runtime: { language: "zh" } });
-  await openConsole();
-  expect(rendered).toHaveBeenNthCalledWith(1, "zh");
+// A standalone Router ticket exchange restores "/" before loading context.
+describe.each([
+  { entry: "standalone owner", url: "/", workspaceRole: null },
+  { entry: "embedded owner", url: "/?embed=1&view=providers", workspaceRole: null },
+  { entry: "standalone tenant", url: "/", workspaceRole: "tenant" as const },
+])("$entry console", ({ url, workspaceRole }) => {
+  it.each(["zh", "zh-TW", "ja", "en"])("uses saved language %s on the first render", async (language) => {
+    history.replaceState(null, "", url);
+    await i18n.changeLanguage(language === "en" ? "zh" : "en");
+    loadContext.mockResolvedValue({
+      mode: "local-admin", status: "authenticated", workspaceRole, runtime: { language },
+    });
+    await openConsole();
+    expect(rendered).toHaveBeenNthCalledWith(1, language);
+    expect(container.textContent).toBe(i18n.t("common.settings", { lng: language }));
+    expect(document.documentElement.lang).toBe(language);
+    expect(loadContext).toHaveBeenCalledTimes(1);
+  });
 });
 
 it("does not reset an in-progress language change on a focus refresh", async () => {

@@ -436,6 +436,8 @@
     "endedHelp": "Router でレンタル履歴を確認できます。",
     "signIn": "ワークスペースにログイン",
     "routerHelp": "この Client を借りた Router アカウントで開いてください。",
+    "leaveWorkspace": "ワークスペースから退出",
+    "leaveHint": "このウィンドウのセッションのみ終了します。契約と Router へのログインは継続します。",
     "reenter": "Router で開く",
     "listed": "出品中です。貸出時に Client が再起動し、所有者のワークスペースは凍結されます。出品中は所有者と Router の設定、貸出中は送信プロキシも固定されます。",
     "daysLeft": "残り {{count}} 日",
@@ -1592,6 +1594,7 @@
         "sendCode": "コードを送信",
         "verificationCode": "認証コード",
         "reopenTopLevel": "この Client を別ウィンドウで開き、Router でサインインしてください。",
+        "signedOut": "このブラウザーで Client からログアウトしました。Router から再度ログインできます。",
         "routerUnavailable": "Router のサインインページを開けませんでした。Router に接続できることを確認して再試行してください。",
         "redirecting": "Router のサインインページへ移動しています…",
         "openInNewWindow": "新しいウィンドウで開く",
@@ -1834,8 +1837,10 @@
     },
     "serverSecurity": {
       "signOut": "ログアウト",
+      "credentialTitle": "個別の認証情報でログイン中",
+      "credentialDescription": "ログアウトすると、このブラウザーに保存された Client の認証情報が削除されます。API トークンは引き続き有効です。",
       "routerSignInTitle": "Router 経由でサインイン",
-      "routerSignInDescription": "この Client には独自のパスワードがありません。パスワードとサインイン方法は Router のアカウントページで管理します。"
+      "routerSignInDescription": "パスワードとログイン方法は Router のアカウントページで管理します。ログアウトするには Router のユーザーメニューで「ログアウト」を選択してください。"
     },
     "serverVersion": {
       "adminFallbackHint": "基本バージョン情報のみ表示しています。オンラインアップグレードにはサーバーのアップグレード API が必要です。",

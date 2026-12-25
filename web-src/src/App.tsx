@@ -6,20 +6,19 @@ import { useTranslation } from "react-i18next";
 import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundles/EmbeddedModelPolicy";
 import ServerApp from "@/ServerApp";
 import i18n, { normalizeLanguage } from "@/i18n";
-import { isEmbeddedServerView, routerHome } from "@/lib/serverView";
+import { routerHome } from "@/lib/serverView";
 import { ClientWebLoginPage } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
 import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
-import { getWebRuntimeContext, WebRuntimeContext, writeToken } from "@/lib/runtime";
-import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT } from "@/lib/routerAuth";
+import { getWebRuntimeContext, readToken, WebRuntimeContext, writeToken } from "@/lib/runtime";
+import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT, usingApiToken } from "@/lib/routerAuth";
 import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
 import { CLIENT_STOPPING, type ClientResult } from "@/lib/clientLifecycle";
 import { ClientStopResult } from "@/components/settings/ClientLifecycleSettings";
 import { initializeClientBinding } from "@/lib/clientBinding";
-import { usingApiToken } from "@/lib/routerAuth";
 
 export default function App() {
   const [result, setResult] = useState<{ operation: ClientResult; home?: string }>();
@@ -43,6 +42,7 @@ function ClientConsole() {
   const queryClient = useQueryClient();
   const [policyTarget] = useState(policyEmbedTarget);
   const [context, setContext] = useState<WebRuntimeContext | null>(null);
+  const [signedOut, setSignedOut] = useState(false);
   const [error, setError] = useState("");
   const generation = useRef(0);
   const workspace = useRef<string | null>(null);
@@ -57,9 +57,7 @@ function ClientConsole() {
       if (current === generation.current) {
         // Apply the active workspace's saved language before mounting the
         // console. A policy editor has its own locale supplied by its parent.
-        if (!background && !policyTarget && next.mode === "local-admin" &&
-            (isEmbeddedServerView(window.location.search) || next.workspaceRole === "tenant") &&
-            next.runtime?.language) {
+        if (!background && !policyTarget && next.mode === "local-admin" && next.runtime?.language) {
           const language = normalizeLanguage(next.runtime.language);
           if (i18n.language !== language) void i18n.changeLanguage(language);
         }
@@ -134,13 +132,16 @@ function ClientConsole() {
   const signOut = useCallback(() => {
     if (tenant) {
       clearEmbeddedSession();
-      window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
-      return;
+    } else if (isRemoteWebMode()) {
+      clearRouterSessionTokens();
+      setSignedOut(true);
+    } else {
+      writeToken(null);
     }
-    writeToken(null);
-    if (isRemoteWebMode()) clearRouterSessionTokens();
-    void refreshContext().catch(() => {});
-  }, [refreshContext, tenant]);
+    // Cancel pending context reads and clear workspace data without another
+    // automatic sign-in through the Router's still-active parent session.
+    window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
+  }, [tenant]);
   // Both roles get the same console; panels read the scope to switch to the
   // tenant endpoints or to lock host-only controls in place.
   const scope = useMemo<WorkspaceScopeValue>(() => {
@@ -207,17 +208,21 @@ function ClientConsole() {
       );
     }
     return isRemoteWebMode() ? (
-      <ClientWebLoginPage />
+      <ClientWebLoginPage signedOut={signedOut} />
     ) : (
       <LoginPanel context={context} onAuthenticated={refreshContext} />
     );
   }
+  // Router owners sign out on the Router. Older direct Clients can omit
+  // localOwner, so only fall back to a credential actually held here.
+  const independentLogin = context.localOwner === true ||
+    (isRemoteWebMode() ? usingApiToken() : context.localOwner == null && !!readToken());
   return (
     <WorkspaceScope.Provider value={scope}>
       {/* A new lease remounts the console so no state leaks between tenants. */}
       <ServerApp
         key={workspaceEpoch}
-        onSignOut={signOut}
+        onSignOut={tenant || independentLogin ? signOut : undefined}
         enableWebTerminal={!tenant && context.runtime?.enableWebTerminal !== false}
       />
     </WorkspaceScope.Provider>

@@ -54,9 +54,12 @@ export const getInitialLanguage = (): Language => {
     } catch (error) {
       console.warn("[i18n] Failed to read stored language preference", error);
     }
-    // A new Router frame has no preference for this Client origin yet.
-    // Match the Client default while its authenticated context is loading.
-    if (isEmbeddedServerView(window.location.search)) return SERVER_DEFAULT_LANGUAGE;
+    // Both Router handoffs start with the Client default until we have the
+    // workspace language. A standalone ticket exchange then restores "/".
+    if (
+      isEmbeddedServerView(window.location.search) ||
+      window.location.pathname === "/web-api/auth/router-launch"
+    ) return SERVER_DEFAULT_LANGUAGE;
   }
 
   const navigatorLang =

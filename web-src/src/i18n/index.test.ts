@@ -76,6 +76,15 @@ describe("initial Client language", () => {
     expect(localStorage.getItem("language")).toBeNull();
   });
 
+  it("starts in Chinese while exchanging a standalone Router login ticket", () => {
+    vi.stubGlobal("navigator", { language: "en-US" });
+    history.replaceState(null, "", "/web-api/auth/router-launch");
+    expect(getInitialLanguage()).toBe("zh");
+    expect(localStorage.getItem("language")).toBeNull();
+    localStorage.setItem("language", "ja");
+    expect(getInitialLanguage()).toBe("ja");
+  });
+
   it.each(languages)("keeps the cached %s preference while opening the frame", (language) => {
     history.replaceState(null, "", "/?embed=1");
     localStorage.setItem("language", language);

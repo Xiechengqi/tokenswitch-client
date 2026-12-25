@@ -61,6 +61,18 @@ it("does not loop when the Router sent the browser back", async () => {
   expect(container.textContent).toContain(i18n.t("server.auth.clientWeb.routerUnavailable"));
 });
 
+it("waits for an explicit sign-in after clearing an independent credential", async () => {
+  const replace = stubLocation("");
+  await act(async () => root.render(<ClientWebLoginPage signedOut />));
+  expect(replace).not.toHaveBeenCalled();
+  expect(container.textContent).toContain(i18n.t("server.auth.clientWeb.signedOut"));
+  const button = Array.from(container.querySelectorAll("button")).find(
+    item => item.textContent === i18n.t("server.common.login"),
+  )!;
+  await act(async () => button.click());
+  expect(replace).toHaveBeenCalledWith(ROUTER_SIGN_IN_PATH);
+});
+
 it("has no password form in the security settings", async () => {
   const send = vi.fn();
   vi.stubGlobal("fetch", send);

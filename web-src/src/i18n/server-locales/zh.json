@@ -436,6 +436,8 @@
     "endedHelp": "工作区访问已结束，可在 Router 查看租用记录。",
     "signIn": "登录租户工作区",
     "routerHelp": "使用租用此 Client 的 Router 账号进入。",
+    "leaveWorkspace": "退出工作区",
+    "leaveHint": "仅退出当前窗口，租约继续生效，Router 账号保持登录。",
     "reenter": "前往 Router",
     "listed": "已上架 Client 市场。开租时 Client 会重启并冻结卖家工作区。上架期间锁定所有者身份和 Router 设置，租期内同时锁定出站代理。",
     "daysLeft": "剩余 {{count}} 天",
@@ -1592,6 +1594,7 @@
         "sendCode": "发送验证码",
         "verificationCode": "验证码",
         "reopenTopLevel": "请在独立窗口中打开此 Client，再到 Router 登录。",
+        "signedOut": "已从此浏览器登出 Client。可通过 Router 重新登录。",
         "routerUnavailable": "未能打开 Router 登录页。请确认 Router 可以访问后重试。",
         "redirecting": "正在前往 Router 登录…",
         "openInNewWindow": "在新窗口打开",
@@ -1834,8 +1837,10 @@
     },
     "serverSecurity": {
       "signOut": "登出",
+      "credentialTitle": "使用独立凭据登录",
+      "credentialDescription": "登出会清除此浏览器保存的 Client 登录凭据，API Token 仍然有效。",
       "routerSignInTitle": "通过 Router 登录",
-      "routerSignInDescription": "此 Client 没有独立密码。请在 Router 账号页管理密码和登录方式。"
+      "routerSignInDescription": "在 Router 账号页管理密码和登录方式。要退出账号，请在 Router 用户菜单中选择「退出登录」。"
     },
     "serverVersion": {
       "adminFallbackHint": "当前仅显示基础版本信息；在线升级需服务端支持升级接口。",

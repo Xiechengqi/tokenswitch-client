@@ -436,6 +436,8 @@
     "endedHelp": "工作區存取已結束，可在 Router 查看租用紀錄。",
     "signIn": "登入租戶工作區",
     "routerHelp": "使用租用此 Client 的 Router 帳號進入。",
+    "leaveWorkspace": "退出工作區",
+    "leaveHint": "僅退出目前視窗，租約繼續生效，Router 帳號保持登入。",
     "reenter": "前往 Router",
     "listed": "已上架 Client 市場。出租時 Client 會重新啟動並凍結賣家工作區。上架期間鎖定擁有者身分及 Router 設定，租期內也會鎖定對外代理。",
     "daysLeft": "剩餘 {{count}} 天",
@@ -1592,6 +1594,7 @@
         "sendCode": "發送驗證碼",
         "verificationCode": "驗證碼",
         "reopenTopLevel": "請在獨立視窗中開啟此 Client，再到 Router 登入。",
+        "signedOut": "已從此瀏覽器登出 Client。可透過 Router 重新登入。",
         "routerUnavailable": "未能開啟 Router 登入頁。請確認 Router 可以連線後重試。",
         "redirecting": "正在前往 Router 登入…",
         "openInNewWindow": "在新視窗開啟",
@@ -1834,8 +1837,10 @@
     },
     "serverSecurity": {
       "signOut": "登出",
+      "credentialTitle": "使用獨立憑證登入",
+      "credentialDescription": "登出會清除此瀏覽器儲存的 Client 登入憑證，API Token 仍然有效。",
       "routerSignInTitle": "透過 Router 登入",
-      "routerSignInDescription": "此 Client 沒有獨立密碼。請在 Router 帳號頁管理密碼與登入方式。"
+      "routerSignInDescription": "在 Router 帳號頁管理密碼與登入方式。要登出帳號，請在 Router 使用者選單中選擇「登出」。"
     },
     "serverVersion": {
       "adminFallbackHint": "目前僅顯示基礎版本資訊；線上升級需伺服器支援升級介面。",

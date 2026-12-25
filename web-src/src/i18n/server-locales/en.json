@@ -436,6 +436,8 @@
     "endedHelp": "Access to this workspace has ended. View the rental record in Router.",
     "signIn": "Sign in to the workspace",
     "routerHelp": "Use the Router account that rented this Client.",
+    "leaveWorkspace": "Leave workspace",
+    "leaveHint": "Leaving ends this window’s session. Your lease and Router login stay active.",
     "reenter": "Open in Router",
     "listed": "Listed in Client Market. Renting restarts the Client and freezes your workspace. Owner identity and Router settings are locked while listed. The outbound proxy is locked during a lease.",
     "daysLeft": "{{count}} d remaining",
@@ -1592,6 +1594,7 @@
         "sendCode": "Send code",
         "verificationCode": "Verification code",
         "reopenTopLevel": "Open this Client in its own window to sign in on the Router.",
+        "signedOut": "Signed out of this Client in this browser. Sign in again through the Router.",
         "routerUnavailable": "The Router sign-in page did not open. Check that the Router is reachable, then try again.",
         "redirecting": "Taking you to the Router to sign in…",
         "openInNewWindow": "Open in new window",
@@ -1834,8 +1837,10 @@
     },
     "serverSecurity": {
       "signOut": "Sign out",
+      "credentialTitle": "Signed in with a separate credential",
+      "credentialDescription": "Signing out clears the Client credential saved in this browser. Your API token stays valid.",
       "routerSignInTitle": "Signed in through the Router",
-      "routerSignInDescription": "This Client has no password of its own. Manage your password and sign-in on the Router account page."
+      "routerSignInDescription": "Manage your password and sign-in methods on the Router account page. To sign out, choose Logout in the Router user menu."
     },
     "serverVersion": {
       "adminFallbackHint": "Showing basic version info only. Online upgrade requires server upgrade API support.",

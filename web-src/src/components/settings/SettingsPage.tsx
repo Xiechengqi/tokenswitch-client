@@ -344,7 +344,7 @@ export const SettingsPage = forwardRef<
                       onChange={(lang) => handleAutoSave({ language: lang })}
                     />
                     <ThemeSettings />
-                    {tenant ? <TenantSessionSettings /> : <ServerSecuritySettings />}
+                    {tenant ? <TenantSessionSettings /> : <ServerSecuritySettings independentLogin={!!onSignOut} />}
                     <ServerVersionSettings />
                     {tenant ? (
                       <HostLockedCard
@@ -568,16 +568,20 @@ export const SettingsPage = forwardRef<
                 className="flex-shrink-0 pt-4 border-t border-border-default"
                 style={{ backgroundColor: "hsl(var(--background))" }}
               >
-                <div className="flex items-center justify-end gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-3">
+                  {tenant && (
+                    <p className="mr-auto text-xs text-muted-foreground">
+                      {t("lease.leaveHint")}
+                    </p>
+                  )}
                   <Button
                     type="button"
-                    variant="destructive"
-                    onClick={() => onSignOut()}
+                    variant="outline"
+                    className="h-11 focus-visible:ring-inset"
+                    onClick={onSignOut}
                   >
-                    <LogOut className="mr-2 h-4 w-4" />
-                    {t("settings.serverSecurity.signOut", {
-                      defaultValue: "登出",
-                    })}
+                    <LogOut className="h-4 w-4" aria-hidden />
+                    {tenant ? t("lease.leaveWorkspace") : t("settings.serverSecurity.signOut")}
                   </Button>
                 </div>
               </div>

@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/components/theme-provider";
 import i18n from "@/i18n";
 import * as embeddedAuth from "@/lib/embeddedAuth";
+import * as auth from "@/lib/api/auth";
+import * as clientBinding from "@/lib/clientBinding";
+import { readToken, writeToken } from "@/lib/runtime";
+import { setRouterApiToken, readRouterAccessToken } from "@/lib/routerAuth";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import type { WorkspaceRole } from "@/lib/workspaceScope";
 import App from "./App";
@@ -28,7 +32,7 @@ let root: Root;
 let client: QueryClient;
 let requests: string[];
 
-async function mount(role: WorkspaceRole, bundles: typeof bundle[] = [], shares: typeof share[] | null = []) {
+async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [], shares: typeof share[] | null = []) {
   const tenant = role === "tenant";
   await act(async () => root.render(null));
   client.clear();
@@ -40,6 +44,7 @@ async function mount(role: WorkspaceRole, bundles: typeof bundle[] = [], shares:
       case "/web-api/context":
         return Response.json({
           mode: "local-admin", status: "authenticated",
+          localOwner: role === "local",
           router: { domain: "router.example.test:8443", url: "https://internal.example.test" },
           workspaceRole: tenant ? "tenant" : null, leaseId: tenant ? "lease-1" : null,
           runtime: { language: "en", enableWebTerminal: true },
@@ -79,6 +84,13 @@ function dialog() {
   return document.querySelector<HTMLElement>('[role="dialog"]')!;
 }
 
+function exitButtons() {
+  const labels = [i18n.t("settings.serverSecurity.signOut"), i18n.t("lease.leaveWorkspace")];
+  return Array.from(dialog().querySelectorAll("button")).filter(
+    button => labels.includes(button.textContent ?? ""),
+  );
+}
+
 async function closeDialog() {
   const close = dialog().querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.close")}"]`)!;
   await act(async () => close.click());
@@ -108,6 +120,7 @@ beforeEach(async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(embeddedAuth, "reportTenantProvider");
+  vi.spyOn(clientBinding, "initializeClientBinding").mockResolvedValue(undefined);
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -259,7 +272,7 @@ describe("Client console role parity", () => {
     expect(window.location.search + window.location.hash).toBe("?embed=1#test");
   });
 
-  it("keeps Settings navigation and sign-out common while isolating host controls", async () => {
+  it("keeps Settings navigation common while isolating host controls", async () => {
     const tabs = [];
     for (const role of ["owner", "tenant"] as const) {
       await mount(role);
@@ -268,20 +281,92 @@ describe("Client console role parity", () => {
       expect(currentTabs).toHaveLength(4);
       expect(currentTabs).not.toContain(i18n.t("settings.tabAuth"));
       tabs.push(currentTabs);
-      const buttons = Array.from(dialog().querySelectorAll("button")).filter(
-        button => button.textContent === i18n.t("settings.serverSecurity.signOut"),
-      );
-      expect(buttons).toHaveLength(1);
       expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(role === "owner");
       expect(requests.includes("/web-api/market/workspace")).toBe(role === "tenant");
       if (role === "tenant") {
         expect(dialog().querySelector('input[type="password"]')).toBeNull();
-        await act(async () => buttons[0].click());
-        expect(container.querySelector("h1")?.textContent).toBe(i18n.t("lease.signIn"));
-        expect(client.getQueryCache().getAll()).toHaveLength(0);
       }
     }
     expect(tabs[1]).toEqual(tabs[0]);
+  });
+
+  it.each(["/", "/?embed=1&view=settings"])("leaves Router account logout to the Router at %s", async path => {
+    window.history.replaceState(null, "", path);
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    // A saved API token on the same host must not override this window's SSO.
+    setRouterApiToken("previous-login");
+    vi.spyOn(embeddedAuth, "embeddedSessionToken").mockReturnValue("current-window");
+    vi.spyOn(embeddedAuth, "embeddedAuthHeaders").mockResolvedValue({
+      "x-tokenswitch-client-web-session": "current-window",
+    });
+    await mount("owner");
+    if (!dialog()) await navigate(i18n.t("common.settings"));
+    expect(dialog().textContent).toContain(i18n.t("settings.serverSecurity.routerSignInDescription"));
+    expect(exitButtons()).toHaveLength(0);
+    await closeDialog();
+    expect(requests).not.toContain("/web-api/auth/router-logout");
+    expect(requests).not.toContain("/v1/auth/session/logout");
+  });
+
+  it.each(["/", "/?embed=1"])("leaves only the tenant workspace at %s", async path => {
+    window.history.replaceState(null, "", path);
+    const clear = vi.spyOn(embeddedAuth, "clearEmbeddedSession");
+    writeToken("local-owner");
+    await mount("tenant");
+    await navigate(i18n.t("common.settings"));
+    expect(exitButtons().map(button => button.textContent)).toEqual(["Leave workspace"]);
+    expect(dialog().textContent).toContain(i18n.t("lease.leaveHint"));
+    await act(async () => exitButtons()[0].click());
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("h1")?.textContent).toBe(i18n.t("lease.signIn"));
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    expect(readToken()).toBe("local-owner");
+    expect(requests.filter(path => path === "/web-api/context")).toHaveLength(1);
+    expect(requests).not.toContain("/v1/auth/session/logout");
+  });
+
+  it("can still clear independent local credentials", async () => {
+    window.history.replaceState(null, "", "/");
+    writeToken("local-owner");
+    await mount("local");
+    await navigate(i18n.t("common.settings"));
+    expect(exitButtons().map(button => button.textContent)).toEqual(["Sign out"]);
+    expect(dialog().textContent).not.toContain(i18n.t("settings.serverSecurity.routerSignInTitle"));
+    await act(async () => exitButtons()[0].click());
+    expect(readToken()).toBeNull();
+    expect(container.textContent).toContain(i18n.t("server.auth.openRouterConsole"));
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+  });
+
+  it("clears a standalone API token without immediately re-entering Router sign-in", async () => {
+    window.history.replaceState(null, "", "/");
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    setRouterApiToken("fixture");
+    await mount("owner");
+    await navigate(i18n.t("common.settings"));
+    expect(exitButtons().map(button => button.textContent)).toEqual(["Sign out"]);
+    await act(async () => exitButtons()[0].click());
+    expect(readRouterAccessToken()).toBeNull();
+    expect(container.textContent).toContain(i18n.t("server.auth.clientWeb.signedOut"));
+    expect(requests.filter(path => path === "/web-api/context")).toHaveLength(1);
+    expect(requests).not.toContain("/v1/auth/session/logout");
+  });
+
+  it("ignores a background context response that arrives after sign-out", async () => {
+    window.history.replaceState(null, "", "/");
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    setRouterApiToken("fixture");
+    await mount("owner");
+    await navigate(i18n.t("common.settings"));
+    let complete!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(vi.mocked(fetch).mock.calls.at(-1)?.[0]).toBe("/web-api/context");
+    await act(async () => exitButtons()[0].click());
+    await act(async () => complete(Response.json({ mode: "local-admin", status: "authenticated" })));
+    expect(container.textContent).toContain(i18n.t("server.auth.clientWeb.signedOut"));
+    expect(toolbarButton(i18n.t("common.settings"))).toBeUndefined();
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
   });
 
   it.each(["/", "/?embed=1&view=terminal"])("denies stored and requested tenant terminal views at %s", async path => {
