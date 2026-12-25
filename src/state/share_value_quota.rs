@@ -29,12 +29,12 @@ pub(crate) const MARKET_TRIAL_VALUE_CHECK: &str = "market_trial_value";
 /// Margin added to the longest provider request timeout before a pending
 /// attempt counts as stuck (sweeper and `set` reconcile share it).
 const STALE_ATTEMPT_MARGIN_MS: i64 = 5 * 60 * 1000;
-mod conversion;
 pub(super) mod capacity;
+mod conversion;
 mod daily;
-pub(super) mod whole;
 mod initialization;
 mod tariff;
+pub(super) mod whole;
 pub(crate) use initialization::{InitializedShareSnapshot, ValueUsageInitializationRequest};
 pub(super) fn scope(
     config: &ServerConfig,
