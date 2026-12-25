@@ -58966,6 +58966,9 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[tokio::test]
     async fn codex_images_first_event_timeout_is_one_budget_across_headers_and_stream() {
+        // Headers take 400 ms and the event another 800 ms. One 900 ms budget
+        // runs out first; a budget restarted at the headers or at the first
+        // poll would see the completed image instead.
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -58973,9 +58976,9 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         let app = axum::Router::new().route(
             "/v1/responses",
             axum::routing::post(|| async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 let body = futures_util::stream::once(async move {
-                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
                     Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
                         b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"image_generation_call\",\"result\":\"iVBORw0KGgo=\"}]}}\n\n",
                     ))
@@ -58996,8 +58999,8 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         )
         .await;
         let plan = std::sync::Arc::make_mut(&mut execution.plan);
-        plan.transport_policy.stream_first_byte_timeout_ms = Some(180);
-        plan.transport_policy.stream_idle_timeout_ms = Some(500);
+        plan.transport_policy.stream_first_byte_timeout_ms = Some(900);
+        plan.transport_policy.stream_idle_timeout_ms = Some(2_500);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let prepared = codex_images_generation_request(
@@ -59018,15 +59021,19 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         .unwrap();
         let mut body = response.into_body().into_data_stream();
         assert_eq!(body.next().await.unwrap().unwrap(), b": connected\n\n"[..]);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let failure = tokio::time::timeout(Duration::from_millis(80), body.next())
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        // The failed request is written to the database before the error is
+        // sent, so a slow disk may delay it.
+        let failure = tokio::time::timeout(Duration::from_secs(10), body.next())
             .await
-            .expect("the absolute first-event deadline must not restart when the body is polled")
+            .expect("the first-event deadline must end the stream")
             .unwrap()
             .unwrap();
-        assert!(String::from_utf8(failure.to_vec())
-            .unwrap()
-            .contains("first event timeout"));
+        let failure = String::from_utf8(failure.to_vec()).unwrap();
+        assert!(
+            failure.contains("first event timeout"),
+            "the first-event deadline must not restart: {failure}"
+        );
         server.abort();
     }
 
