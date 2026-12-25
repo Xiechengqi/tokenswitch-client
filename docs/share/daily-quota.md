@@ -27,8 +27,13 @@ Router 心跳声明 `dailyQuotaV1` 后，Client 在价目同步的 `supportedTar
 
 本地历史丢失的日期不提交，避免把未知用量报成 0。
 
+## 容量参考
+
+每小时一次，`send_daily_capacity` 为每个启用的 Share 找到绑定账号，取最近一次额度查询中的 `seven_day` 或 `30_day` 窗口，把窗口开始到查询时刻之间、经过本机且属于该账号的请求按平台价计价，签名 `share_daily_capacity` 并提交到 Router 的 `POST /v1/shares/daily-capacity`。已用不足 5%、窗口已结束或没有价目时不提交。没有平台价的模型不计入，所以结果只会偏低。Router 只把它显示给卖家。
+
 ## 代码与验收
 
+- `src/repository/server_sqlite/value_quota/capacity.rs`、`src/state/share_value_quota/capacity.rs`：容量参考。
 - `src/repository/server_sqlite/value_quota/daily.rs`：游标、应交报表和拒绝卖家自定价模型。
 - `src/state/share_value_quota/daily.rs`：签名、分批和提交。
 - `src/state/share_value_quota/daily_tests.rs`：单元测试。

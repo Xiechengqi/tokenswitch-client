@@ -14,14 +14,19 @@ struct SqliteUsageHistory {
     >,
 }
 
-pub(super) fn attach(config_dir: &Path, store: &mut UsageStore) -> anyhow::Result<()> {
-    let history = Arc::new(SqliteUsageHistory {
+/// Every durable request detail, independent of the store's recent cache.
+pub(super) fn open(config_dir: &Path) -> Arc<dyn UsageHistory> {
+    Arc::new(SqliteUsageHistory {
         config_dir: config_dir.into(),
         connection: None,
         retention_cutoff_ms: crate::infra::time::now_ms()
             .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS),
         statistics: Mutex::new(BTreeMap::new()),
-    });
+    })
+}
+
+pub(super) fn attach(config_dir: &Path, store: &mut UsageStore) -> anyhow::Result<()> {
+    let history = open(config_dir);
     store.warm_recent(
         history.as_ref(),
         crate::domain::usage::store::UsageCacheLimits::current(),

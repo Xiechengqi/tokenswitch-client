@@ -30,6 +30,7 @@ pub(crate) const MARKET_TRIAL_VALUE_CHECK: &str = "market_trial_value";
 /// attempt counts as stuck (sweeper and `set` reconcile share it).
 const STALE_ATTEMPT_MARGIN_MS: i64 = 5 * 60 * 1000;
 mod conversion;
+pub(super) mod capacity;
 mod daily;
 mod initialization;
 mod tariff;

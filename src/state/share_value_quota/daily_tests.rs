@@ -297,4 +297,26 @@ mod daily_quota_tests {
             .get("dailyQuota")
             .is_none());
     }
+
+    #[tokio::test]
+    async fn the_account_behind_a_share_is_weighed_against_its_reported_percentage() {
+        use super::super::share_value_quota::capacity::reading;
+        let now = now_ms_i64();
+        let account = |tiers: Value, refreshed: i64| -> crate::domain::accounts::store::Account {
+            serde_json::from_value(json!({"id":"a","providerType":"codex_oauth",
+                "quotaRefreshedAt":refreshed,"quota":{"success":true,"tiers":tiers}}))
+            .unwrap()
+        };
+        let week = |used: f64, ends: i64| json!([{"name":"five_hour","utilization":0.9,"resetsAt":now+1000},
+            {"name":"seven_day","utilization":used,"resetsAt":ends}]);
+        let found = reading(&account(week(0.4, now + 3 * DAY), now - 10), now).unwrap();
+        assert_eq!((found.days, found.from_ms), (7, now - 4 * DAY));
+        assert!((found.used - 0.4).abs() < 1e-9);
+        let percent = reading(&account(week(40.0, now + 3 * DAY), now - 10), now).unwrap();
+        assert!((percent.used - 0.4).abs() < 1e-9);
+        // Too little used, a window that is over, a reading from before it.
+        assert!(reading(&account(week(0.02, now + 3 * DAY), now), now).is_none());
+        assert!(reading(&account(week(0.4, now - 1), now - 10), now).is_none());
+        assert!(reading(&account(week(0.4, now + 3 * DAY), now - 5 * DAY), now).is_none());
+    }
 }

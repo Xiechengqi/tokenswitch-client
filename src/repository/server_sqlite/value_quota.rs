@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) mod breakdown;
+pub(crate) mod capacity;
 pub(crate) mod conversion;
 pub(crate) mod daily;
 pub(crate) mod evidence;

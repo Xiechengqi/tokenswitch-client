@@ -1134,6 +1134,7 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
     let statements = state.clone();
     tokio::spawn(async move {
         let mut shutdown = statements.subscribe_shutdown();
+        let mut passes = 0_u32;
         while !statements.is_shutting_down() {
             tokio::select! {
                 _=sleep(Duration::from_secs(60))=>{},
@@ -1142,6 +1143,13 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
             if let Err(error) = statements.send_daily_statements().await {
                 tracing::debug!(%error, "daily quota statements pending");
             }
+            // Reads a week of requests, so only once an hour.
+            if passes % 60 == 1 {
+                if let Err(error) = statements.send_daily_capacity().await {
+                    tracing::debug!(%error, "account capacity was not reported");
+                }
+            }
+            passes = passes.wrapping_add(1);
         }
     });
     tokio::spawn(async move {
