@@ -610,6 +610,15 @@ impl ShareUserGrant {
         }
         self.policy.parallel_limit
     }
+    /// Access without any quota of its own that was bought on the Router: the
+    /// whole Share, or a rental from the time of seats. The Router knows which.
+    pub(crate) fn is_unmetered_rental(&self) -> bool {
+        self.manager == ShareGrantManager::RouterShareMarket
+            && self.active
+            && self.entitlement_id.is_some()
+            && self.policy.value_quota.is_none()
+            && self.policy.token_limit.is_none()
+    }
     /// An active block of daily quota bought on the Router.
     pub(crate) fn is_daily_quota(&self) -> bool {
         self.manager == ShareGrantManager::RouterShareMarket

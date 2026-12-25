@@ -70,7 +70,14 @@
     "connected": "接続済み",
     "advanced": "接続と権限（任意）",
     "automatic": "自動生成",
-    "seats": "貸出中 {{count}} 席"
+    "seats": "貸出中 {{count}} 席",
+    "wholeSelfUse": "貸切中 · 本日の自己確認 {{used}} / {{allowance}}",
+    "wholeSelfUseOver": "本日これ以上使うと私用として記録されます",
+    "wholeLimit": "公式の{{window}}上限に達しました。{{time}} にリセット",
+    "wholeLimitUnknown": "公式の{{window}}上限に達しました",
+    "wholeWindow_five_hour": "5時間",
+    "wholeWindow_seven_day": "週次",
+    "wholeWindow_30_day": "月次"
   },
   "upstreamChecks": {
     "intro": "この Client が保存済みのプロバイダー設定で上流に直接リクエストします。Router と Share は経由しません。Share テストと比べることで、障害が上流か転送経路かを判断できます。",

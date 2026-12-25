@@ -6,7 +6,7 @@ use crate::domain::providers::runtime::authoritative_managed_account;
 
 /// Below this the provider's rounded percentage says too little.
 const MIN_USED: f64 = 0.05;
-const DAY_MS: i64 = 86_400_000;
+pub(super) const DAY_MS: i64 = 86_400_000;
 
 /// The longest account-wide window the provider reports.
 #[derive(Debug, Clone, Copy, PartialEq)]

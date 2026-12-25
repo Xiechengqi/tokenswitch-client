@@ -1143,6 +1143,12 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
             if let Err(error) = statements.send_daily_statements().await {
                 tracing::debug!(%error, "daily quota statements pending");
             }
+            // The renter sees it, so it follows the requests by minutes.
+            if passes % 5 == 2 {
+                if let Err(error) = statements.send_self_use().await {
+                    tracing::debug!(%error, "use of rented accounts was not reported");
+                }
+            }
             // Reads a week of requests, so only once an hour.
             if passes % 60 == 1 {
                 if let Err(error) = statements.send_daily_capacity().await {

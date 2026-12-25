@@ -70,7 +70,14 @@
     "connected": "Connected",
     "advanced": "Access and permissions (optional)",
     "automatic": "Generated automatically",
-    "seats": "{{count}} rented seats"
+    "seats": "{{count}} rented seats",
+    "wholeSelfUse": "Rented out · your checks today {{used}} / {{allowance}}",
+    "wholeSelfUseOver": "Further requests today count as private use",
+    "wholeLimit": "Official {{window}} limit used up, resets {{time}}",
+    "wholeLimitUnknown": "Official {{window}} limit used up",
+    "wholeWindow_five_hour": "5-hour",
+    "wholeWindow_seven_day": "weekly",
+    "wholeWindow_30_day": "monthly"
   },
   "upstreamChecks": {
     "intro": "This Client calls the upstream directly with the saved provider configuration, bypassing Router and the Share. Compare it with the Share test to tell upstream faults from forwarding faults.",

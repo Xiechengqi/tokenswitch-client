@@ -230,6 +230,8 @@ export interface ShareRecord {
   routerLastSyncError?: string | null;
   /** Server-reported sync status on save, list and detail responses. Older servers may omit it. */
   routerSync?: ShareRouterSync;
+  /** Present while the Share is rented out as a whole. */
+  wholeRental?: ShareWholeRental;
   allowPersonalCredits: boolean;
   autoConsumeBankedReset: boolean;
   bankedResetExpiryLeadMinutes: number;
@@ -238,6 +240,13 @@ export interface ShareRecord {
   capabilityConsent?: CapabilityConsent;
   grokMediaPolicy?: GrokMediaPolicy;
   userGrants: ShareUserGrantMap;
+}
+
+/** What the seller used of a rented account today, as the Router counts it. */
+export interface ShareWholeRental {
+  countedUsd: number;
+  allowanceUsd: number;
+  windows: { name: string; usedMilli: number; resetsAtMs: number | null }[];
 }
 
 export type ShareRouterSyncStatus =

@@ -16,6 +16,7 @@ import {
   type GrokMediaPolicy,
   type ShareRouterSync,
   type ShareRouterSyncStatus,
+  type ShareWholeRental,
 } from "@/lib/api/share";
 import {
   normalizeShareLimitValue,
@@ -401,6 +402,25 @@ function normalizeGrokMediaPolicy(value: unknown): GrokMediaPolicy | undefined {
   return { imageGenerationEnabled, imageEditEnabled, videoGenerationEnabled };
 }
 
+function normalizeWholeRental(raw: unknown): ShareWholeRental | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as RawRecord;
+  const counted = readNumber(record, "countedPicos");
+  const allowance = readNumber(record, "allowancePicos");
+  if (counted == null || allowance == null) return undefined;
+  const windows = Array.isArray(record.windows) ? (record.windows as RawRecord[]) : [];
+  return {
+    countedUsd: counted / 1e12,
+    allowanceUsd: allowance / 1e12,
+    windows: windows.flatMap((window) => {
+      const name = readString(window, "name");
+      const usedMilli = readNumber(window, "usedMilli");
+      if (!name || usedMilli == null) return [];
+      return [{ name, usedMilli, resetsAtMs: readNumber(window, "resetsAtMs") ?? null }];
+    }),
+  };
+}
+
 function normalizeExpiresAt(raw: RawRecord): string {
   const iso = readString(raw, "expiresAt", "expires_at");
   if (iso) return iso;
@@ -490,6 +510,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     routerLastSyncError:
       readString(record, "routerLastSyncError", "router_last_sync_error") ?? null,
     routerSync: normalizeShareRouterSync(record.routerSync ?? record.router_sync),
+    wholeRental: normalizeWholeRental(record.wholeRental),
     allowPersonalCredits:
       readBool(record, "allowPersonalCredits", "allow_personal_credits") ?? false,
     autoConsumeBankedReset:

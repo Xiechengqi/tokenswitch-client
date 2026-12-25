@@ -762,18 +762,19 @@ async fn web_invoke_dispatch(
         "list_shares" | "export_all_shares" => {
             let config = state.config_snapshot().await;
             let shares = state.shares.read().await.shares.clone();
-            Ok(Value::Array(
-                shares
-                    .iter()
-                    .map(|share| {
-                        if command == "list_shares" {
-                            web_share_status_json(&config, share)
-                        } else {
-                            web_share_json(&config, share)
-                        }
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ))
+            let mut listed = Vec::with_capacity(shares.len());
+            for share in &shares {
+                listed.push(if command == "list_shares" {
+                    let mut value = web_share_status_json(&config, share)?;
+                    if let Some(rental) = state.whole_rental(&share.id).await {
+                        value["wholeRental"] = rental;
+                    }
+                    value
+                } else {
+                    web_share_json(&config, share)?
+                });
+            }
+            Ok(Value::Array(listed))
         }
         "list_share_reuse_candidates" => {
             let value = web_payload(&args, &["params", "input"]);

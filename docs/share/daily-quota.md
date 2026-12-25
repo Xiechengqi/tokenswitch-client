@@ -31,10 +31,24 @@ Router 心跳声明 `dailyQuotaV1` 后，Client 在价目同步的 `supportedTar
 
 每小时一次，`send_daily_capacity` 为每个启用的 Share 找到绑定账号，取最近一次额度查询中的 `seven_day` 或 `30_day` 窗口，把窗口开始到查询时刻之间、经过本机且属于该账号的请求按平台价计价，签名 `share_daily_capacity` 并提交到 Router 的 `POST /v1/shares/daily-capacity`。已用不足 5%、窗口已结束或没有价目时不提交。没有平台价的模型不计入，所以结果只会偏低。Router 只把它显示给卖家。
 
+## 整租期间的自用计量
+
+Router 声明 `wholeShareV1` 后，Client 也在 `supportedTariffPolicies` 中声明它，Share 才能整个租出。整租授权没有 `valueQuota` 和 `tokenLimit`，并发是 Share 自身的上限。
+
+每 5 分钟一次，`send_self_use` 为每个这样的授权统计当天同一个账号或密钥的请求（可能来自多个供应商配置），签名 `share_self_use` 并提交到 `POST /v1/shares/self-use`：
+
+- 租客经被租 Share 的请求算租客用量，账号上的其他请求都算卖家用量，按平台价计价。
+- 健康检查、连接测试和图片测试不计。没有平台价的模型只计次数。
+- 从授权开始计。UTC 日结束后 1 小时内补报前一天。
+- 同时上报官方的 5 小时、每周和每月窗口。已过重置时间的窗口报 0。
+
+卖家用量不会被拦截。Router 返回已计入的金额和每日上限，供应商卡片显示“整租中 · 今日自查 $0.80 / $5.00”；官方限额用完时显示重置时间，便于和故障区分。
+
 ## 代码与验收
 
 - `src/repository/server_sqlite/value_quota/capacity.rs`、`src/state/share_value_quota/capacity.rs`：容量参考。
 - `src/repository/server_sqlite/value_quota/daily.rs`：游标、应交报表和拒绝卖家自定价模型。
 - `src/state/share_value_quota/daily.rs`：签名、分批和提交。
+- `src/state/share_value_quota/whole.rs`、`web-src/src/server/providers/bundles/WholeRentalNote.tsx`：整租期间的自用计量和显示。
 - `src/state/share_value_quota/daily_tests.rs`：单元测试。
 - `scripts/smoke/daily_quota_scenario.py`：真实 Router、Client 和 SSH 隧道的整条流程，用 libfaketime 跨日，只能在验收机运行。

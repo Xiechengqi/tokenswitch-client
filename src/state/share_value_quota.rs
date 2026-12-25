@@ -32,6 +32,7 @@ const STALE_ATTEMPT_MARGIN_MS: i64 = 5 * 60 * 1000;
 mod conversion;
 pub(super) mod capacity;
 mod daily;
+pub(super) mod whole;
 mod initialization;
 mod tariff;
 pub(crate) use initialization::{InitializedShareSnapshot, ValueUsageInitializationRequest};
@@ -1349,6 +1350,22 @@ impl ServerStateInner {
                         .is_some_and(|identity| identity.installation_id == *id)
             })
     }
+    /// The Router rents out whole Shares.
+    pub(crate) async fn whole_share_router_negotiated(&self) -> bool {
+        let config = self.config_snapshot().await;
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, id, at, supported)| {
+                supported.whole_share
+                    && at.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|identity| identity.installation_id == *id)
+            })
+    }
     pub(crate) async fn resource_value_router_negotiated(&self) -> bool {
         let config = self.config_snapshot().await;
         self.router_quota_capability
@@ -1932,6 +1949,9 @@ impl ServerStateInner {
         }
         if self.daily_quota_router_negotiated().await {
             policies.push(daily::CAPABILITY);
+            if self.whole_share_router_negotiated().await {
+                policies.push(whole::CAPABILITY);
+            }
         }
         if !policies.is_empty() {
             payload["supportedTariffPolicies"] = serde_json::json!(policies);

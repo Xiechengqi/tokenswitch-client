@@ -47,6 +47,21 @@ mod daily_quota_tests {
         Json(mock.answer.lock().await.clone())
     }
 
+    /// Knows every rental but the one of `yearly`.
+    async fn self_use(
+        AxumState(mock): AxumState<MockRouter>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        assert!(request["signature"].as_str().is_some_and(|s| !s.is_empty()));
+        let mut answers = Vec::new();
+        for item in request["items"].as_array().unwrap() {
+            mock.items.lock().await.push(item.clone());
+            answers.push(json!({"entitlementId":item["entitlementId"],"day":item["day"],
+                "ok":item["entitlementId"] == "whole","countedPicos":"0","allowancePicos":"5000000000000"}));
+        }
+        Json(json!({"items":answers}))
+    }
+
     async fn setup(
         installation: &str,
     ) -> (
@@ -63,6 +78,7 @@ mod daily_quota_tests {
         let app = Router::new()
             .route("/v1/shares/daily-statements", post(statements))
             .route("/v1/shares/value-pricing/fetch", post(pricing))
+            .route("/v1/shares/self-use", post(self_use))
             .with_state(mock.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = test_state();
@@ -307,8 +323,10 @@ mod daily_quota_tests {
                 "quotaRefreshedAt":refreshed,"quota":{"success":true,"tiers":tiers}}))
             .unwrap()
         };
-        let week = |used: f64, ends: i64| json!([{"name":"five_hour","utilization":0.9,"resetsAt":now+1000},
-            {"name":"seven_day","utilization":used,"resetsAt":ends}]);
+        let week = |used: f64, ends: i64| {
+            json!([{"name":"five_hour","utilization":0.9,"resetsAt":now+1000},
+            {"name":"seven_day","utilization":used,"resetsAt":ends}])
+        };
         let found = reading(&account(week(0.4, now + 3 * DAY), now - 10), now).unwrap();
         assert_eq!((found.days, found.from_ms), (7, now - 4 * DAY));
         assert!((found.used - 0.4).abs() < 1e-9);
@@ -318,5 +336,96 @@ mod daily_quota_tests {
         assert!(reading(&account(week(0.02, now + 3 * DAY), now), now).is_none());
         assert!(reading(&account(week(0.4, now - 1), now - 10), now).is_none());
         assert!(reading(&account(week(0.4, now + 3 * DAY), now - 5 * DAY), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_use_of_a_rented_account_is_reported_and_shown_to_the_seller() {
+        use super::super::share_value_quota::whole::windows;
+        let (state, mock, _, _, server) = setup("whole-share").await;
+        let grant = |id: &str, quota: bool| -> ShareUserGrant {
+            let mut grant: ShareUserGrant = serde_json::from_value(json!({
+                "email":"renter@example.test","active":true,"entitlementId":id,"policy":{}}))
+            .unwrap();
+            grant.manager = ShareGrantManager::RouterShareMarket;
+            if quota {
+                grant.policy = serde_json::from_value(json!({"tokenPeriod":"day","dailyQuota":true,
+                    "valueQuota":{"limitUsdMicros":"30000000","tariffPolicyId":"api-equivalent-v1"}}))
+                .unwrap();
+            }
+            grant
+        };
+        assert!(grant("whole", false).is_unmetered_rental());
+        assert!(!grant("daily", true).is_unmetered_rental());
+        let shares = [
+            ("a", "whole", false),
+            ("b", "yearly", false),
+            ("c", "daily", true),
+        ]
+        .map(|(id, entitlement, quota)| {
+            let mut share = share(id, true, true, "active");
+            share
+                .user_grants
+                .insert("renter@example.test".into(), grant(entitlement, quota));
+            share
+        });
+        state
+            .mutate_shares(|store| store.shares.extend(shares))
+            .await;
+        // An older Router does not take the report.
+        state.send_self_use().await.unwrap();
+        assert!(mock.items.lock().await.is_empty());
+        let config = state.config_snapshot().await;
+        state
+            .record_router_quota_capability(
+                &config,
+                client::RouterShareCapabilities {
+                    share_contract_version: 13,
+                    capabilities: vec![
+                        "usdEquivalentQuotaV1".into(),
+                        "dailyQuotaV1".into(),
+                        "wholeShareV1".into(),
+                    ],
+                },
+            )
+            .await;
+        state.send_self_use().await.unwrap();
+        let today = now_ms_i64().div_euclid(DAY);
+        let items = mock.items.lock().await.clone();
+        let sent: std::collections::BTreeSet<_> = items
+            .iter()
+            .filter(|item| item["day"] == today)
+            .map(|item| item["entitlementId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(sent, ["whole", "yearly"].map(String::from).into());
+        assert!(items
+            .iter()
+            .all(|item| item["selfPicos"] == "0" && item["renterRequests"] == 0));
+        assert_eq!(
+            state.whole_rental("a").await.unwrap()["allowancePicos"],
+            "5000000000000"
+        );
+        assert!(state.whole_rental("b").await.is_none(), "not a whole Share");
+        // The rental is over.
+        state
+            .mutate_shares(|store| store.shares.iter_mut().for_each(|s| s.user_grants.clear()))
+            .await;
+        state.send_self_use().await.unwrap();
+        assert!(state.whole_rental("a").await.is_none());
+
+        let now = now_ms_i64();
+        let account: crate::domain::accounts::store::Account =
+            serde_json::from_value(json!({"id":"a","providerType":"codex_oauth",
+                "quota":{"success":true,"tiers":[
+                    {"name":"five_hour","utilization":0.9,"resetsAt":now - 1},
+                    {"name":"seven_day","utilization":41.5,"resetsAt":now + DAY}]}}))
+            .unwrap();
+        assert_eq!(
+            windows(&account, now),
+            [
+                json!({"name":"five_hour","usedMilli":0,"resetsAtMs":null}),
+                json!({"name":"seven_day","usedMilli":415,"resetsAtMs":now + DAY}),
+            ]
+        );
+        server.abort();
     }
 }

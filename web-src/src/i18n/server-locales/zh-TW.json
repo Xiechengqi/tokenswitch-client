@@ -70,7 +70,14 @@
     "connected": "已接入",
     "advanced": "接入與授權（選填）",
     "automatic": "自動產生",
-    "seats": "已出租 {{count}} 個座位"
+    "seats": "已出租 {{count}} 個座位",
+    "wholeSelfUse": "整租中 · 今日自查 {{used}} / {{allowance}}",
+    "wholeSelfUseOver": "今天繼續使用會記為違規",
+    "wholeLimit": "官方{{window}}限額已用完，{{time}} 重設",
+    "wholeLimitUnknown": "官方{{window}}限額已用完",
+    "wholeWindow_five_hour": " 5 小時",
+    "wholeWindow_seven_day": "每週",
+    "wholeWindow_30_day": "每月"
   },
   "upstreamChecks": {
     "intro": "由本機 Client 使用已儲存的供應商設定直接請求上游，不經過 Router 和 Share。與 Share 測試對照，可判斷故障出在上游還是轉發鏈路。",

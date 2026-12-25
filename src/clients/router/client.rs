@@ -1067,6 +1067,11 @@ impl RouterShareCapabilities {
     pub fn daily_quota(&self) -> bool {
         self.capabilities.iter().any(|c| c == "dailyQuotaV1")
     }
+    /// The Router rents out whole Shares and takes reports of what else runs
+    /// on their accounts.
+    pub fn whole_share(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "wholeShareV1")
+    }
     /// Share request logs may carry the recognised `clientFamily` and
     /// `clientVersion`.
     pub fn request_client_identity(&self) -> bool {

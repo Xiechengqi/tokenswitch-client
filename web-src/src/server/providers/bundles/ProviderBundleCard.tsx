@@ -31,6 +31,7 @@ import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
+import { WholeRentalNote } from "./WholeRentalNote";
 import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
 import { getProviderSharePhase } from "@/utils/shareUtils";
 import {
@@ -285,9 +286,10 @@ export function ProviderBundleCard({
                   : authorized.length
                     ? t("providerEdit.grants", { count: authorized.length })
                     : t("bundleActions.onlyMe")}
-                {seats > 0 && " · " + t("bundleActions.seats", { count: seats })}
+                {seats > 0 && !share.wholeRental && " · " + t("bundleActions.seats", { count: seats })}
               </p>
             )}
+            {share?.wholeRental ? <WholeRentalNote rental={share.wholeRental} /> : null}
             <AgentLogos coverage={bundleClientCoverage(bundle, accounts)} onOpen={onClients} />
           </div>
         </div>

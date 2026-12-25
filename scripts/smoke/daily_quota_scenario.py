@@ -6,6 +6,8 @@ synthetic supplier and a moving clock. Disposable data only, no real money.
     python3 -B daily_quota_scenario.py --router-bin R --client-bin C
 
 Both processes are restarted at a later time to pass midnight or a month.
+`--part whole` runs the shorter story of a Share rented out as a whole instead.
+Both parts can run at the same time.
 """
 import argparse
 import concurrent.futures
@@ -28,6 +30,7 @@ spec.loader.exec_module(golden)
 MODEL = "gpt-6.3-astra"
 OWN = "seller-house-model"
 SHARE = "dailyshare"
+TWIN = "twinshare"
 UNITS = 8_640_000
 DAY = 86_400
 
@@ -186,6 +189,17 @@ class World:
             raise RuntimeError(f"check failed: {label}")
 
 
+def add_provider(w, token, id):
+    """Every provider uses the same key, so they are one account."""
+    w.client_http.post("/api/providers", {
+        "app": "codex", "profileId": "codex.custom_http",
+        "customBinding": {"upstreamProtocol": "open_ai_responses", "authScheme": "bearer"},
+        "provider": {"id": id, "name": "Synthetic supplier", "settingsConfig": {
+            "env": {"OPENAI_BASE_URL": f"http://127.0.0.1:{w.upstream.server_port}/v1", "OPENAI_MODEL": MODEL},
+            "modelMapping": {"mode": "passthrough"}}},
+        "credentialPatches": {"/settingsConfig/apiKey": {"action": "replace", "value": "synthetic"}}}, token=token, ok=(200, 201))
+
+
 def install(w):
     w.start_router()
     w.users = golden.seed_router_users(w.db, "seller@example.test", "buyer@example.test", include_owner=True)
@@ -210,13 +224,7 @@ def install(w):
         c.commit()
     w.start_client()
     token = w.client_http.post("/api/auth/login", {"method": "api_token", "apiToken": golden.API_TOKEN_SECRET})[1]["token"]
-    w.client_http.post("/api/providers", {
-        "app": "codex", "profileId": "codex.custom_http",
-        "customBinding": {"upstreamProtocol": "open_ai_responses", "authScheme": "bearer"},
-        "provider": {"id": "daily-provider", "name": "Synthetic supplier", "settingsConfig": {
-            "env": {"OPENAI_BASE_URL": f"http://127.0.0.1:{w.upstream.server_port}/v1", "OPENAI_MODEL": MODEL},
-            "modelMapping": {"mode": "passthrough"}}},
-        "credentialPatches": {"/settingsConfig/apiKey": {"action": "replace", "value": "synthetic"}}}, token=token, ok=(200, 201))
+    add_provider(w, token, "daily-provider")
     w.client_http.post("/api/shares", {
         "id": SHARE, "app": "codex", "providerId": "daily-provider", "providerType": "codex", "displayName": "Daily Share",
         "status": "active", "enabled": True, "autoStart": True, "tunnelSubdomain": SHARE, "parallelLimit": 9}, token=token, ok=(200, 201))
@@ -225,13 +233,17 @@ def install(w):
     w.step("installed")
 
 
-def sell(w):
+def open_sales(w):
     policy = w.api("owner", "GET", "/v1/admin/share-daily")["policy"]
     w.check(not policy["salesEnabled"], "sales start switched off")
     w.check(w.api("buyer", "GET", "/v1/share-daily/catalog?daily=30")["items"] == [], "nothing is offered before")
     fields = ("version", "minDailyUsd", "maxBuyers", "maxParallel", "outageMinutes", "outageFailures", "trialUsdMicros", "trialHours")
     w.api("owner", "PUT", "/v1/admin/share-daily/policy",
           {**{k: policy[k] for k in fields}, "salesEnabled": True, "outageMinutes": 1})
+
+
+def sell(w):
+    open_sales(w)
 
     def candidate():
         items = w.api("seller", "GET", "/v1/share-daily/me/candidates")["items"]
@@ -420,11 +432,94 @@ def payout(w):
     w.step("seller paid", seller=w.balance("seller")[0] / UNITS, commission=total["commission"] / UNITS, buyerPaid=gone / UNITS)
 
 
+def rent_out(w):
+    """All of it to one renter; a second Share, free for all, runs on the same account."""
+    token = w.client_http.post("/api/auth/login", {"method": "api_token", "apiToken": golden.API_TOKEN_SECRET})[1]["token"]
+    add_provider(w, token, "twin-provider")
+    w.client_http.post("/api/shares", {
+        "id": TWIN, "app": "codex", "providerId": "twin-provider", "providerType": "codex", "displayName": "Twin Share",
+        "status": "active", "enabled": True, "autoStart": True, "tunnelSubdomain": TWIN,
+        "parallelLimit": 2, "freeAccess": True}, token=token, ok=(200, 201))
+    w.client_http.post(f"/api/shares/{TWIN}/tunnel/start", {}, token=token, ok=(200, 201, 202, 409))
+    open_sales(w)
+
+    def candidate():
+        items = {i["shareId"]: i for i in w.api("seller", "GET", "/v1/share-daily/me/candidates")["items"]}
+        if items[SHARE]["wholeBlockedReason"] is None and TWIN in items:
+            return items
+        raise RuntimeError(items)
+    w.wait("a Share that can be rented out", candidate, 240)
+    twin = w.wait("the other Share", lambda: w.sql("SELECT subdomain FROM shares WHERE share_id=?", (TWIN,)))[0]["subdomain"]
+    w.subdomain, w.twin = twin, w.subdomain
+    w.wait("free access", lambda: w.call("owner", "hello")[0] == 200)
+    w.subdomain, w.twin = w.twin, w.subdomain
+    terms = {"totalDailyUsd": 10, "minDailyUsd": 10, "rateMilli": 150, "trialEnabled": False, "whole": True}
+    w.offer = w.api("seller", "POST", "/v1/share-daily/me/offers", {"shareId": SHARE, "terms": terms})["id"]
+
+    def listed():
+        item = w.api("buyer", "GET", "/v1/share-daily/catalog?daily=30")["items"][0]
+        if item["blockedReason"] is None:
+            return item
+        raise RuntimeError(item)
+    item = w.wait("the first health check of the Share", listed, 400)
+    w.check(item["whole"] and item["maxParallel"] == 9, item)
+    quote = w.api("buyer", "POST", "/v1/share-daily/quotes", {"offerId": w.offer, "dailyUsd": 10, "start": "now"})
+    w.check(int(quote["amountUnits"]) == 45 * UNITS, quote)
+    w.sub = w.api("buyer", "POST", "/v1/share-daily/subscriptions", {"quoteId": quote["id"], "requestKey": str(uuid.uuid4())})["id"]
+    w.wait("the rental", lambda: subscription(w)["status"] == "active")
+    policy = w.wait("the grant", lambda: policy_on_client(w))
+    w.check(not policy.get("valueQuota") and policy.get("parallelLimit") is None, policy)
+    w.check(w.balance("buyer") == (155 * UNITS, 0), w.balance("buyer"))
+    w.ledger()
+    w.step("rented out as a whole", paid="$45")
+
+
+def only_the_renter(w):
+    w.wait("the first call", lambda: w.call("buyer", "hello")[0] == 200)
+    concurrency(w, 9)
+    w.subdomain, w.twin = w.twin, w.subdomain
+    status, answer = w.call("owner", "hello")
+    w.check(status == 403 and "share_rented_whole" in json.dumps(answer), (status, answer))
+    w.subdomain, w.twin = w.twin, w.subdomain
+    w.check(w.api("seller", "POST", "/v1/share-daily/me/offers", {"shareId": TWIN, "terms": {
+        "totalDailyUsd": 60, "minDailyUsd": 15, "rateMilli": 50, "trialEnabled": False}}, ok=(409,))[0] == 409, "not for sale either")
+    w.step("the account serves nobody else", refusal=status)
+
+
+def self_use(w):
+    """The seller's requests go through, are counted, and are told to both."""
+    def today():
+        return (subscription(w)["account"] or {}).get("today")
+    w.check(w.call("buyer", "spend=100000 mine")[0] == 200, "the renter works")
+    w.check(w.call("seller", "spend=60000 check")[0] == 200, "the seller may check")
+    first = w.wait("the first report", lambda: (lambda t: t if t and int(t["selfPicos"]) > 1e11 else None)(today()), 420)
+    w.check(int(first["renterPicos"]) > int(first["selfPicos"]), first)
+    w.check(not subscription(w)["exit"]["allowed"], "checking is no reason to leave")
+    for _ in range(12):
+        w.check(w.call("seller", "spend=400000 work")[0] == 200, "nothing is blocked")
+    leave = w.wait("the private use", lambda: (lambda s: s if s["exit"]["allowed"] else None)(subscription(w)), 420)
+    w.check(leave["exit"]["reason"] == "private_use" and leave["account"]["violations"], leave["exit"])
+    before = w.balance("buyer")[0]
+    w.api("buyer", "POST", f"/v1/share-daily/me/subscriptions/{w.sub}/exit", {})
+    w.wait("access to be gone", lambda: subscription(w)["status"] == "ended")
+    back = w.balance("buyer")[0] - before
+    w.check(back == 45 * UNITS // 30 * 29, back)
+    w.check(w.call("buyer", "hello")[0] in (401, 403), "no access afterwards")
+    w.ledger()
+    w.step("left over private use", firstReport=int(first["selfPicos"]) / 1e12, counted=int(today()["selfPicos"]) / 1e12, refund=back / UNITS)
+
+
+PARTS = {"quota": (install, sell, trial, purchase, own_price, lambda w: concurrency(w, 5), expand, lambda w: settle(w, spend(w)),
+                   exhausted, outage, leave, payout),
+         "whole": (install, rent_out, only_the_renter, self_use)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--router-bin", type=Path, required=True)
     parser.add_argument("--client-bin", type=Path, required=True)
     parser.add_argument("--faketime", default=os.environ.get("LD_PRELOAD_FAKETIME"), help="libfaketimeMT.so.1")
+    parser.add_argument("--part", choices=PARTS, default="quota")
     parser.add_argument("--keep", action="store_true", help="leave the data and logs behind")
     args = parser.parse_args()
     if not args.faketime or not Path(args.faketime).is_file():
@@ -434,15 +529,8 @@ def main():
     w = World(args)
     failed = True
     try:
-        for part in (install, sell, trial, purchase, own_price):
+        for part in PARTS[args.part]:
             part(w)
-        concurrency(w, 5)
-        expand(w)
-        settle(w, spend(w))
-        exhausted(w)
-        outage(w)
-        leave(w)
-        payout(w)
         failed = False
     finally:
         w.stop()

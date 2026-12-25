@@ -1038,6 +1038,7 @@ struct NegotiatedShareCapabilities {
     token_market_execution: bool,
     watermark_batch: bool,
     daily_quota: bool,
+    whole_share: bool,
     unpriced_policy: bool,
     client_identity: bool,
 }
@@ -1253,6 +1254,8 @@ pub struct ServerStateInner {
     reported_public_ip: RwLock<Option<String>>,
     installation_heartbeat_wakeup: Notify,
     router_quota_capability: RwLock<Option<CachedRouterShareCapabilities>>,
+    /// What the Router last answered about Shares rented out as a whole.
+    whole_rentals: RwLock<std::collections::HashMap<String, Value>>,
     /// Serializes USD watermark projection syncs (heartbeat and push).
     value_watermark_sync: tokio::sync::Mutex<()>,
     /// Signalled after a USD settlement changes a projection; the push loop
@@ -8139,6 +8142,7 @@ impl ServerStateInner {
             reported_public_ip: RwLock::new(None),
             installation_heartbeat_wakeup: Notify::new(),
             router_quota_capability: RwLock::new(None),
+            whole_rentals: RwLock::new(std::collections::HashMap::new()),
             value_watermark_sync: tokio::sync::Mutex::new(()),
             value_watermark_dirty: tokio::sync::Notify::new(),
         }))
@@ -21643,6 +21647,7 @@ impl ServerStateInner {
                                 .any(|c| c == "shareGrantCapabilitiesV1"),
                         watermark_batch: capability.value_quota_watermark_batch(),
                         daily_quota: capability.daily_quota(),
+                        whole_share: capability.whole_share(),
                         unpriced_policy: capability.value_quota_unpriced_policy(),
                         client_identity: capability.request_client_identity(),
                     },
