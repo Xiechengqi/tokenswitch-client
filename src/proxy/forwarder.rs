@@ -24750,6 +24750,7 @@ async fn permit_market_generation(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_codebuddy_generation(
     state: &ServerState,
     execution: &ProviderExecution,
