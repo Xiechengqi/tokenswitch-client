@@ -161,6 +161,9 @@ fn trae_raw_images_and_opt_in_tool_contract_preserve_history_and_parameters() {
     assert!(build_raw_payload(&request, &caps.id, &caps, false)
         .unwrap_err()
         .contains("explicit"));
+    let history_only = json!({"messages":request["messages"]});
+    assert!(build_raw_payload(&history_only, &caps.id, &caps, false).is_err());
+    assert!(build_raw_payload(&history_only, &caps.id, &caps, true).is_ok());
     let (body, contract) = build_raw_payload(&request, &caps.id, &caps, true).unwrap();
     assert!(body.get("function").is_none());
     assert!(body.get("config_name").is_none());

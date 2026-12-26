@@ -29,43 +29,73 @@ pub struct QoderUpstreamError {
     pub code: Option<String>,
     pub message: String,
     pub agent_limit_reset_at_ms: Option<i64>,
-    pub retry_after_ms: Option<i64>,
+    queued: bool,
+    retry_until_ms: Option<i64>,
 }
 
 impl QoderUpstreamError {
     pub fn from_status_body(status: u16, body: &[u8]) -> Self {
+        Self::parse(status, body, None)
+    }
+
+    fn parse(status: u16, body: &[u8], header_ms: Option<i64>) -> Self {
         let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
         let encoded_message = qoder_error_field(&value, "message", 0)
             .and_then(Value::as_str)
             .filter(|message| message.len() <= 64 * 1024)
             .and_then(|message| serde_json::from_str::<Value>(message).ok());
-        let code =
-            recognized_qoder_error_code(qoder_error_field(&value, "code", 0).or_else(|| {
+        let field = |key: &str| {
+            qoder_error_field(&value, key, 0).or_else(|| {
                 encoded_message
                     .as_ref()
-                    .and_then(|message| qoder_error_field(message, "code", 0))
-            }));
+                    .and_then(|message| qoder_error_field(message, key, 0))
+            })
+        };
+        let code = recognized_qoder_error_code(field("code"));
+        let queued = !matches!(code.as_deref(), Some("112" | "115"))
+            && (code.as_deref() == Some("10605")
+                || field("isQueued").and_then(Value::as_bool) == Some(true));
         let message = qoder_error_field(&value, "message", 0)
             .and_then(Value::as_str)
             .map(sanitize_error_message)
             .filter(|message| !message.is_empty())
             .unwrap_or_else(|| format!("Qoder upstream returned HTTP {status}"));
-        let agent_limit_reset_at_ms = qoder_error_field(&value, "agentLimitResetTime", 0)
-            .or_else(|| {
-                encoded_message
-                    .as_ref()
-                    .and_then(|message| qoder_error_field(message, "agentLimitResetTime", 0))
-            })
+        let agent_limit_reset_at_ms = field("agentLimitResetTime")
             .and_then(integer_value)
-            .filter(|value| *value > 0);
+            .filter(|v| *v > 0 && !queued && code.as_deref() != Some("112"));
+        let now = qoder_now_ms();
+        // Use the addressed Agent reset first, then the HTTP transport hint,
+        // then a structured body delay. Never charge a queue to a subscription.
+        let retry_until_ms = (code.as_deref() != Some("112")
+            && (queued
+                || status == 429
+                || code.as_deref() == Some("115")
+                || agent_limit_reset_at_ms.is_some()))
+        .then(|| {
+            let delay = agent_limit_reset_at_ms
+                .filter(|v| *v > now)
+                .map(|v| v - now)
+                .or(header_ms.filter(|v| *v > 0))
+                .or_else(|| {
+                    field("retryAfterSeconds")
+                        .and_then(integer_value)
+                        .filter(|v| *v > 0)
+                        .map(|v| v.saturating_mul(1000))
+                })
+                .unwrap_or(if queued { 1_000 } else { 60_000 });
+            now.saturating_add(delay.clamp(1000, 86_400_000))
+        });
         let error = Self {
             status,
             code,
             message,
             agent_limit_reset_at_ms,
-            retry_after_ms: None,
+            queued,
+            retry_until_ms,
         };
-        crate::metrics::record_qoder_error(if error.is_image_conversion_timeout() {
+        crate::metrics::record_qoder_error(if queued {
+            "queued"
+        } else if error.is_image_conversion_timeout() {
             "image_conversion_timeout"
         } else if error.is_agent_limited() {
             "rate_limited"
@@ -82,12 +112,17 @@ impl QoderUpstreamError {
     }
 
     pub fn from_response(status: u16, headers: &axum::http::HeaderMap, body: &[u8]) -> Self {
-        let mut error = Self::from_status_body(status, body);
-        error.retry_after_ms = parse_qoder_retry_after_ms(headers);
-        error
+        Self::parse(status, body, parse_qoder_retry_after_ms(headers))
+    }
+
+    pub(crate) fn account_limit_until_ms(&self) -> Option<i64> {
+        self.retry_until_ms.filter(|_| !self.queued)
     }
 
     pub fn downstream_status(&self) -> axum::http::StatusCode {
+        if self.queued {
+            return axum::http::StatusCode::TOO_MANY_REQUESTS;
+        }
         if self.is_image_conversion_timeout() {
             return axum::http::StatusCode::GATEWAY_TIMEOUT;
         }
@@ -103,7 +138,10 @@ impl QoderUpstreamError {
     }
 
     pub fn is_authentication_failure(&self) -> bool {
-        self.status == 401 && !matches!(self.code.as_deref(), Some("112" | "115"))
+        self.status == 401
+            && !self.queued
+            && !self.is_agent_limited()
+            && !self.is_entitlement_denied()
     }
 
     pub fn is_image_conversion_timeout(&self) -> bool {
@@ -134,29 +172,25 @@ impl QoderUpstreamError {
 
     pub fn into_proxy_error(self) -> ProxyError {
         let downstream_status = self.downstream_status();
-        let rate_limited = self.is_agent_limited() || downstream_status.as_u16() == 429;
+
         let message = match self.code.as_deref() {
+            _ if self.queued => "Qoder is temporarily busy (queued)".to_owned(),
             Some(code) => format!("Qoder upstream error {code}: {}", self.message),
             None => self.message,
         };
-        if rate_limited {
-            let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-            let retry_after_ms = self.retry_after_ms.or_else(|| {
-                self.agent_limit_reset_at_ms
-                    .map(|reset| reset.saturating_sub(now_ms))
-            });
-            let seconds = retry_after_ms
-                .unwrap_or(1_000)
-                .clamp(1_000, 24 * 60 * 60 * 1_000)
-                .saturating_add(999) as u64
-                / 1_000;
-            return ProxyError::rate_limited(message, seconds.max(1));
+        if let Some(until) = self.retry_until_ms {
+            let remaining = until.saturating_sub(qoder_now_ms()).max(1) as u64;
+            return ProxyError::rate_limited(message, remaining.div_ceil(1000));
         }
         ProxyError {
             status: downstream_status,
             message,
         }
     }
+}
+
+fn qoder_now_ms() -> i64 {
+    crate::infra::time::now_ms().min(i64::MAX as u128) as i64
 }
 
 fn qoder_error_field<'a>(value: &'a Value, field: &str, depth: usize) -> Option<&'a Value> {
@@ -208,6 +242,7 @@ impl From<ProxyError> for QoderSseDecodeError {
 
 #[derive(Debug, Default)]
 pub struct QoderSseDecoder {
+    retry_header_ms: Option<i64>,
     buffer: Vec<u8>,
     saw_terminal: bool,
     saw_meaningful: bool,
@@ -225,6 +260,10 @@ pub struct QoderSseDecoder {
 }
 
 impl QoderSseDecoder {
+    pub(crate) fn set_retry_header(&mut self, headers: &axum::http::HeaderMap) {
+        self.retry_header_ms = parse_qoder_retry_after_ms(headers);
+    }
+
     pub(crate) fn set_output_contract(
         &mut self,
         contract: &QoderOutputContract,
@@ -509,9 +548,11 @@ impl QoderSseDecoder {
             }
         };
         if status >= 400 {
-            return Err(QoderSseDecodeError::Upstream(
-                QoderUpstreamError::from_status_body(status, inner.as_bytes()),
-            ));
+            return Err(QoderSseDecodeError::Upstream(QoderUpstreamError::parse(
+                status,
+                inner.as_bytes(),
+                self.retry_header_ms,
+            )));
         }
         if inner.is_empty() {
             return Ok(());
@@ -521,10 +562,18 @@ impl QoderSseDecoder {
         }
         let value = serde_json::from_str::<Value>(inner)
             .map_err(|error| ProxyError::bad_gateway(format!("invalid Qoder SSE body: {error}")))?;
-        if value.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(QoderSseDecodeError::Upstream(
-                QoderUpstreamError::from_status_body(502, inner.as_bytes()),
-            ));
+        if value.get("error").is_some_and(|error| !error.is_null())
+            || value["isQueued"] == true
+            || matches!(
+                recognized_qoder_error_code(value.get("code")).as_deref(),
+                Some("10605" | "112" | "115")
+            )
+        {
+            return Err(QoderSseDecodeError::Upstream(QoderUpstreamError::parse(
+                502,
+                inner.as_bytes(),
+                self.retry_header_ms,
+            )));
         }
         let mut projected = canonicalize_qoder_inner(&value)?;
         let is_message_stop = matches!(
@@ -1898,11 +1947,12 @@ fn recognized_qoder_error_code(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(value) => {
             let code = value.trim();
-            matches!(code, "112" | "115").then(|| code.to_string())
+            matches!(code, "112" | "115" | "10605").then(|| code.to_string())
         }
         Value::Number(value) => match value.as_u64() {
             Some(112) => Some("112".to_string()),
             Some(115) => Some("115".to_string()),
+            Some(10605) => Some("10605".to_string()),
             _ => None,
         },
         _ => None,
@@ -1921,8 +1971,9 @@ fn parse_qoder_retry_after_ms(headers: &axum::http::HeaderMap) -> Option<i64> {
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|delay| *delay > 0)
     {
-        return Some(value.clamp(0, MAX_RETRY_AFTER_MS));
+        return Some(value.min(MAX_RETRY_AFTER_MS));
     }
     let value = headers
         .get(axum::http::header::RETRY_AFTER)?
@@ -2303,12 +2354,55 @@ mod tests {
     }
 
     #[test]
+    fn qoder_structured_queue_uses_bounded_delays_without_account_cooldown() {
+        for (body, seconds) in [
+            (json!({"code":10605,"retryAfterSeconds":30}), 30),
+            (
+                json!({"code":"10605","isQueued":true,"retryAfterSeconds":-2}),
+                1,
+            ),
+            (json!({"isQueued":true,"retryAfterSeconds":i64::MAX}), 86400),
+            (
+                json!({"error":{"code":"10605","retryAfterSeconds":"20"}}),
+                20,
+            ),
+        ] {
+            let err = QoderUpstreamError::from_status_body(403, body.to_string().as_bytes());
+            assert!(!err.is_agent_limited() && !err.is_authentication_failure());
+            assert_eq!(err.account_limit_until_ms(), None);
+            assert_eq!(err.into_proxy_error().retry_after_seconds(), Some(seconds));
+        }
+        let text = QoderUpstreamError::from_status_body(403, br#"{"message":"10605 isQueued"}"#);
+        assert_eq!(text.into_proxy_error().status.as_u16(), 403);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("retry-after", "10".parse().unwrap());
+        for invalid in ["0", "-2"] {
+            headers.insert("retry-after-ms", invalid.parse().unwrap());
+            assert_eq!(parse_qoder_retry_after_ms(&headers), Some(10_000));
+        }
+        let until = qoder_now_ms() + 40_000;
+        let agent = json!({"code":"115","agentLimitResetTime":until,"retryAfterSeconds":1});
+        let err = QoderUpstreamError::from_response(429, &headers, agent.to_string().as_bytes());
+        assert_eq!(err.account_limit_until_ms(), Some(until));
+        assert_eq!(err.into_proxy_error().retry_after_seconds(), Some(40));
+        let mut decoder = QoderSseDecoder::default();
+        decoder.set_retry_header(&headers);
+        let error = decoder
+            .push_classified(wrapped_qoder_event(
+                200,
+                r#"{"code":10605,"retryAfterSeconds":2}"#,
+            ))
+            .unwrap_err();
+        assert_eq!(error.into_proxy_error().retry_after_seconds(), Some(10));
+    }
+
+    #[test]
     fn qoder_error_retry_after_and_recursive_redaction_are_bounded() {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("retry-after-ms", "2500".parse().unwrap());
         let limited =
             QoderUpstreamError::from_response(429, &headers, br#"{"message":"slow down"}"#);
-        assert_eq!(limited.retry_after_ms, Some(2_500));
+        assert_eq!(limited.into_proxy_error().retry_after_seconds(), Some(3));
 
         let secret = r#"{"message":"safe","securityOauthToken":"oauth-secret","nested":{"refresh_token":"refresh-secret","uid":"user-secret","body":"{\"cosy-key\":\"cosy-secret\",\"organizationId\":\"org-secret\"}"},"headers":{"Authorization":"Bearer bearer-secret","Set-Cookie":"session=cookie-secret"}}"#;
         let sanitized = sanitize_error_message(secret);

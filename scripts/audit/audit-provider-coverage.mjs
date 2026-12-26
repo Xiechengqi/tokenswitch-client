@@ -5,6 +5,7 @@ import process from "node:process";
 
 import {
   assertRequiredProviderCoverage,
+  ingressAndAccountInventory,
 } from "./provider-profile-coverage.mjs";
 import {
   auditQoderCliOracle,
@@ -205,6 +206,11 @@ function expectedProviderType(app, preset) {
 }
 
 function toMarkdown(coverage) {
+  const inventory = ingressAndAccountInventory(
+    providerRegistry,
+    JSON.parse(fs.readFileSync(path.join(repoRoot, "tests/fixtures/gemini-ingress-v1.json"), "utf8")),
+    fs.readFileSync(path.join(repoRoot, "src/domain/accounts/managers.rs"), "utf8"),
+  );
   const lines = [];
   lines.push("# Provider Coverage");
   lines.push("");
@@ -221,11 +227,11 @@ function toMarkdown(coverage) {
   );
   lines.push("");
   lines.push(
-    "Gemini client requests require Google Gemini API Key or an explicit Custom HTTP binding. All other Gemini client Profiles are retired. Model names and upstream wire formats do not grant an ingress. The Server-owned requirements and Rust Provider Registry are authoritative. Legacy preset fixtures exist only for S1 data and older Web clients during the published compatibility window.",
+    `Active Gemini client Profiles include ${inventory.gemini}. All support generateContent and streamGenerateContent. Only the native Gemini driver accepts countTokens, embedContent and batchEmbedContents. Profile and driver together determine ingress. Legacy preset fixtures remain limited to S1 data and older Web clients.`,
     "Native Gemini and generic HTTP model discovery share a 16-page, 8 MiB cumulative limit and one deadline. Gemini List/Get advertise the supported actions declared for each model. Fixed Custom native actions and embedded model resources use the compiled target.",
   );
   lines.push("");
-  lines.push("Account manager inventory (`accounts/managers.rs::account_provider_types`): 24 stored types include 20 active types (16 native OAuth and four static-credential compatibility types) and the archived DeepSeek Web account. The three reader-only types are Gemini CLI, Cursor OAuth and Cursor SDK Key. Zen is MetadataOnly in the ownership helper but is outside this 24-type account inventory; its public/free Provider rail has no OAuth Account. Profile/Driver support and Provider-owned static credentials must be assessed separately from Account counts.");
+  lines.push(`The Rust account manager lists ${inventory.stored} stored types. These include ${inventory.managed} active managed account types (including Muse Web), ${inventory.metadata} static credential compatibility types, ${inventory.archived} archived type and ${inventory.readers} reader-only types. Zen is outside this inventory. Its public free channel has no OAuth Account.`);
   lines.push("");
   lines.push("## Provider Types");
   lines.push("");
@@ -327,6 +333,7 @@ function serverEvidenceNotes(qoderVerification) {
     "",
     `- The Registry contains ${providerRegistry.profiles.length} Profiles, including 20 typed \`codingPlan\` Profiles across Claude and Codex. Both Kimi Key Profiles read the dedicated coding directory with their own credentials. Other plans retain dated Registry catalogs pending plan-specific evidence. Each contract fixes origin, upstream protocol, credential slot/auth scheme, route, reference model catalog, quota adapter, cache-token semantics, stream terminal, error envelope, and same-credential retry policy. These are Provider-owned credentials and never participate in Account pooling, rotation, quota selection, or cross-Provider fallback.`,
     "- `assets/contract/coding-plan-source-baseline.json` pins the reviewed OmniRoute and 9router commits plus every evidence-file SHA-256. `scripts/audit/audit-coding-plan-registry.mjs` derives a checked-in manifest and fails on any unreviewed Family, missing Claude/Codex surface, non-HTTPS/fixed route, credential-policy mismatch, model/quota/terminal drift, retry expansion, or stale generated output. `--check-sources` additionally verifies the available external repositories byte-for-byte. The manifest exposes region, maturity, `fixture_verified`/`live_pending`, model modality/context, and quota provenance; tools remain `not_inferred_without_explicit_model_evidence`.",
+    "- MiMo China uses the personal Token Plan credits endpoint and the bound tp- credential. The explicit UTC billing period bounds both fresh and stale snapshots. Singapore stays unavailable. Volcengine uses GetCodingPlanUsage only. GLM separates resource and duration, and MiniMax displays the general bucket only. Regional acceptance remains live_pending.",
     "- Alibaba Coding Plan is split into China and Global/Singapore Families. Claude uses `x-api-key` against `/apps/anthropic/v1/messages`; Codex uses Bearer against `/v1/chat/completions`. Both regions have fixed DashScope Coding origins and reviewed catalogs. No stable official quota endpoint was evidenced, so the quota adapter is explicitly `unavailable` rather than inferred from console cookies or a different Alibaba Token Plan.",
     "- Within the Provider-owned Zhipu Coding Plan, `glm-5.3` is advertised only by the China and Global Codex Profiles. The reviewed 9router live receipt covers the OpenAI-compatible Coding endpoint and `reasoning_content`; it does not establish an Anthropic Messages rail, so the two Claude Profiles deliberately stop at their separately evidenced catalogs. Qoder independently maps a same-named model under the separate Qoder entitlement and never supplies Zhipu credentials.",
     "- Registry and fixture verification establish only a local contract. Alibaba and the expanded GLM catalog remain `experimental` / `live_pending` in this Server until each region and Surface has a real inference receipt; checked-in fixtures never claim live success.",

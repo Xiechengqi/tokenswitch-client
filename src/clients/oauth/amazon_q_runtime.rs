@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -547,7 +547,7 @@ async fn fetch_catalog(
 ) -> Result<Arc<AmazonQModelCatalogData>, DiscoveryFailure> {
     let endpoint = runtime_endpoint(&identity.region, endpoint_override)?;
     let mut descriptors = Vec::new();
-    let mut seen_models = BTreeSet::new();
+    let mut seen_models = BTreeMap::new();
     let mut seen_tokens = BTreeSet::new();
     let mut next_token: Option<String> = None;
     let mut default_model_id = None;
@@ -616,23 +616,44 @@ async fn fetch_catalog(
             .ok_or_else(|| {
                 DiscoveryFailure::unavailable("Amazon Q ListAvailableModels response lacks models")
             })?;
-        if page == 0 {
-            default_model_id = value
-                .get("defaultModel")
-                .and_then(|model| model.get("modelId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            if !models.is_empty() && default_model_id.is_none() {
+        if !value["error"].is_null() || value["success"] == false {
+            return Err(DiscoveryFailure::unavailable(
+                "Amazon Q catalog returned a failure",
+            ));
+        }
+        if let Some(default) = value.get("defaultModel").filter(|v| !v.is_null()) {
+            let id = default["modelId"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+                .ok_or_else(|| {
+                    DiscoveryFailure::unavailable("Amazon Q catalog has invalid defaultModel")
+                })?;
+            if default_model_id
+                .as_deref()
+                .is_some_and(|previous| previous != id)
+            {
                 return Err(DiscoveryFailure::unavailable(
-                    "Amazon Q ListAvailableModels response lacks defaultModel",
+                    "Amazon Q catalog has conflicting defaultModel declarations",
                 ));
             }
+            default_model_id = Some(id.to_owned());
+        }
+        if !models.is_empty() && default_model_id.is_none() {
+            return Err(DiscoveryFailure::unavailable(
+                "Amazon Q ListAvailableModels response lacks defaultModel",
+            ));
         }
         for model in models {
             let descriptor = parse_model(model)?;
-            if seen_models.insert(descriptor.model_id.to_ascii_lowercase()) {
+            let key = descriptor.model_id.to_ascii_lowercase();
+            if let Some(&index) = seen_models.get(&key) {
+                if descriptors[index] != descriptor {
+                    return Err(DiscoveryFailure::unavailable(
+                        "Amazon Q catalog has conflicting duplicate model descriptors",
+                    ));
+                }
+            } else {
+                seen_models.insert(key, descriptors.len());
                 descriptors.push(descriptor);
                 if descriptors.len() > MAX_MODELS {
                     return Err(DiscoveryFailure::unavailable(
@@ -641,18 +662,25 @@ async fn fetch_catalog(
                 }
             }
         }
-        next_token = value
-            .get("nextToken")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+        next_token = match value.get("nextToken") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(token)) if token.is_empty() => None,
+            Some(Value::String(token))
+                if token.trim() == token && !token.chars().any(char::is_control) =>
+            {
+                Some(token.clone())
+            }
+            _ => {
+                return Err(DiscoveryFailure::unavailable(
+                    "Amazon Q catalog has invalid nextToken",
+                ))
+            }
+        };
         let Some(token) = next_token.as_ref() else {
-            if default_model_id.as_ref().is_some_and(|default| {
-                !descriptors
-                    .iter()
-                    .any(|model| model.model_id.eq_ignore_ascii_case(default))
-            }) {
+            if default_model_id
+                .as_ref()
+                .is_some_and(|default| !descriptors.iter().any(|model| &model.model_id == default))
+            {
                 return Err(DiscoveryFailure::unavailable(
                     "Amazon Q defaultModel is not present in the paginated model catalog",
                 ));
@@ -677,10 +705,10 @@ async fn fetch_catalog(
         }
         let lookup_bytes =
             seen_models
-                .iter()
+                .keys()
                 .chain(seen_tokens.iter())
                 .fold(0_usize, |n, value| {
-                    n.saturating_add(crate::infra::resident_flights::node_bytes::<String, ()>(
+                    n.saturating_add(crate::infra::resident_flights::node_bytes::<String, usize>(
                         value.capacity(),
                     ))
                 });
@@ -741,7 +769,23 @@ fn parse_model(value: &Value) -> Result<AmazonQModelDescriptor, DiscoveryFailure
         ));
     }
     let token_limits = value.get("tokenLimits");
-    let supported_input_types = value
+    if token_limits.is_some_and(|v| !v.is_object())
+        || value
+            .get("supportsPromptCache")
+            .is_some_and(|v| !v.is_boolean())
+        || value.get("supportedInputTypes").is_some_and(|v| {
+            !v.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|s| s.as_str().is_some_and(|v| !v.trim().is_empty()))
+            })
+        })
+    {
+        return Err(DiscoveryFailure::unavailable(
+            "Amazon Q catalog has malformed model capabilities",
+        ));
+    }
+    let mut supported_input_types = value
         .get("supportedInputTypes")
         .and_then(Value::as_array)
         .map(|values| {
@@ -754,6 +798,8 @@ fn parse_model(value: &Value) -> Result<AmazonQModelDescriptor, DiscoveryFailure
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    supported_input_types.sort_unstable();
+    supported_input_types.dedup();
     Ok(AmazonQModelDescriptor {
         model_id: model_id.to_string(),
         display_name: optional_bounded_string(value.get("modelName"), 512)?,
@@ -1086,6 +1132,58 @@ mod tests {
             .iter()
             .all(|request| request.contains("AmazonQ-For-CLI")));
         assert!(requests.iter().all(|request| !request.contains("KIRO_CLI")));
+    }
+
+    #[tokio::test]
+    async fn amazon_q_conflicts_and_malformed_pages_never_become_authoritative() {
+        let a = json!({"modelId":"a","supportsPromptCache":true});
+        let b = json!({"modelId":"a","supportsPromptCache":false});
+        let page = |rows: Value| json!({"models":rows,"defaultModel":{"modelId":"a"}});
+        let mut first = page(json!([a]));
+        first["nextToken"] = json!("p");
+        let mut cases = vec![
+            vec![json!({"models":[a],"defaultModel":{"modelId":"a"},"nextToken":123})],
+            vec![first.clone(), first.clone()],
+            vec![
+                first.clone(),
+                json!({"models":[{"modelId":"b"}],"defaultModel":{"modelId":"b"}}),
+            ],
+            vec![json!({"models":[a],"defaultModel":{"modelId":"A"}})],
+        ];
+        for (left, right) in [(&a, &b), (&b, &a)] {
+            let mut head = page(json!([left]));
+            head["nextToken"] = json!("p");
+            cases.push(vec![page(json!([left, right]))]);
+            cases.push(vec![head.clone(), page(json!([right]))]);
+            head["models"] = json!([]);
+            cases.push(vec![head, page(json!([left, right]))]);
+        }
+        for (i, pages) in cases.into_iter().enumerate() {
+            let count = pages.len();
+            let (endpoint, server) = spawn_pages(pages).await;
+            let catalog = model_catalog(
+                &reqwest::Client::new(),
+                &account(
+                    ProviderType::AmazonQOAuth,
+                    1,
+                    &format!("amazon-q-invalid-{i}"),
+                ),
+                Some(&endpoint),
+            )
+            .await;
+            assert_eq!(server.await.unwrap().len(), count);
+            assert!(catalog.descriptors.is_empty(), "case {i}");
+            assert!(catalog.fetched_at_ms.is_none());
+        }
+        let (endpoint, server) = spawn_pages(vec![first, page(json!([a]))]).await;
+        let catalog = model_catalog(
+            &reqwest::Client::new(),
+            &account(ProviderType::AmazonQOAuth, 1, "amazon-q-equal"),
+            Some(&endpoint),
+        )
+        .await;
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert_eq!(catalog.descriptors.len(), 1);
     }
 
     #[tokio::test]

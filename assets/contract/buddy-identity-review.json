@@ -6,28 +6,28 @@
       "site": "cn",
       "baseline": "codebuddy:cli:2.142.0:v1",
       "status": "live_pending",
-      "comparison": "codebuddy:cn:cli:2.191.3"
+      "comparison": "codebuddy:cn:cli:2.191.9"
     },
     {
       "product": "codebuddy",
       "site": "intl",
       "baseline": "codebuddy:cli:2.142.0:v1",
       "status": "live_pending",
-      "comparison": "codebuddy:intl:cli:2.191.3"
+      "comparison": "codebuddy:intl:cli:2.191.9"
     },
     {
       "product": "workbuddy",
       "site": "cn",
       "baseline": "workbuddy:cli:2.142.0:v1",
       "status": "live_pending",
-      "comparison": "workbuddy:desktop:5.13.1:cli:2.185.0"
+      "comparison": "workbuddy:desktop:5.13.2:cli:2.191.9"
     },
     {
       "product": "workbuddy",
       "site": "intl",
       "baseline": "workbuddy:cli:2.142.0:v1",
       "status": "live_pending",
-      "comparison": "workbuddy:desktop:5.12.5:cli:2.181.0"
+      "comparison": "workbuddy:desktop:5.13.4:cli:2.191.9"
     }
   ],
   "candidates": {
@@ -57,7 +57,11 @@
     "toolRoundTrip",
     "imageInput",
     "billing",
-    "conversation"
+    "conversation",
+    "gzip",
+    "cacheRetention",
+    "firstFrame",
+    "terminalUsage"
   ],
   "textContracts": {
     "cn": {

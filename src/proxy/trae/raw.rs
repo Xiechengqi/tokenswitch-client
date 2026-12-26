@@ -26,7 +26,12 @@ pub(crate) fn build_raw_payload(
     let contract = TraeToolContract::from_payload(&Value::Object(request.clone()))?;
     let mut tools = request.remove("tools").unwrap_or(json!([]));
     let has_tools = tools.as_array().is_some_and(|tools| !tools.is_empty());
-    if has_tools && !simulate_tools {
+    let tool_history = request["messages"].as_array().is_some_and(|items| {
+        items.iter().any(|m| {
+            m["role"] == "tool" || m["tool_calls"].as_array().is_some_and(|v| !v.is_empty())
+        })
+    });
+    if (has_tools || tool_history) && !simulate_tools {
         return Err("Trae raw_chat tools require explicit traeToolSimulationEnabled; native tools are unavailable".into());
     }
     let choice = request.remove("tool_choice").unwrap_or(json!("auto"));

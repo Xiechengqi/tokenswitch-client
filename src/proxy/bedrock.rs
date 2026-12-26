@@ -61,6 +61,30 @@ fn observed_stop_sequence(value: &Value) -> Result<Option<String>, ProxyError> {
     }
 }
 
+// Converse reports cache writes separately. Only project a complete, reconciled split.
+// An unknown tier or broken detail must not discard a valid aggregate or assistant turn.
+fn cache_creation_details(usage: &Map<String, Value>) -> Option<Value> {
+    let total = usage.get("cacheWriteInputTokens")?.as_u64()?;
+    let rows = usage.get("cacheDetails")?.as_array()?;
+    if rows.is_empty() {
+        return None;
+    }
+    let (mut five_minutes, mut one_hour) = (0u64, 0u64);
+    for row in rows {
+        let bucket = match row.get("ttl")?.as_str()? {
+            "5m" => &mut five_minutes,
+            "1h" => &mut one_hour,
+            _ => return None,
+        };
+        *bucket = bucket.checked_add(row.get("inputTokens")?.as_u64()?)?;
+    }
+    (five_minutes.checked_add(one_hour)? == total).then(|| {
+        json!({
+            "ephemeral_5m_input_tokens":five_minutes, "ephemeral_1h_input_tokens":one_hour,
+        })
+    })
+}
+
 fn usage(value: &Value) -> Result<Value, ProxyError> {
     let object = value.as_object().ok_or_else(invalid)?;
     let mut result = Map::new();
@@ -83,6 +107,9 @@ fn usage(value: &Value) -> Result<Value, ProxyError> {
             None if required => return Err(invalid()),
             None => {}
         }
+    }
+    if let Some(detail) = cache_creation_details(object) {
+        result.insert("cache_creation".into(), detail);
     }
     Ok(Value::Object(result))
 }
@@ -609,7 +636,7 @@ pub(crate) mod tests {
          frame("contentBlockDelta",json!({"contentBlockIndex":0,"delta":{"text":"hello"}})),
          frame("contentBlockStop",json!({"contentBlockIndex":0})),
          frame("messageStop",json!({"stopReason":"end_turn"})),
-         frame("metadata",json!({"usage":{"inputTokens":11,"outputTokens":2,"totalTokens":13,"cacheReadInputTokens":7,"cacheWriteInputTokens":3}}))].concat()
+         frame("metadata",json!({"usage":{"inputTokens":11,"outputTokens":2,"totalTokens":13,"cacheReadInputTokens":7,"cacheWriteInputTokens":3,"cacheDetails":[{"ttl":"1h","inputTokens":2},{"ttl":"5m","inputTokens":1}]}}))].concat()
     }
 
     #[test]
@@ -787,6 +814,33 @@ pub(crate) mod tests {
         let mut huge = vec![0; 12];
         huge[..4].copy_from_slice(&((MAX_FRAME_BYTES + 1) as u32).to_be_bytes());
         assert!(stream.push(&huge).is_err());
+    }
+
+    #[test]
+    fn bedrock_cache_details_must_explain_the_entire_observed_write_count() {
+        let mut raw =
+            json!({"inputTokens":4,"outputTokens":5,"totalTokens":9,"cacheWriteInputTokens":10});
+        for bad in [
+            json!([]),
+            json!([{"ttl":"5m","inputTokens":7}]),
+            json!([{"ttl":"5m","inputTokens":10},{"ttl":"unknown","inputTokens":0}]),
+            json!([{"ttl":"1h","inputTokens":12}]),
+            json!([{"ttl":"1h","inputTokens":"10"}]),
+            json!([{"ttl":"1h","inputTokens":u64::MAX},{"ttl":"5m","inputTokens":11}]),
+            json!([{"ttl":"5m","inputTokens":u64::MAX},{"ttl":"5m","inputTokens":11}]),
+        ] {
+            raw["cacheDetails"] = bad;
+            let normalized = usage(&raw).unwrap();
+            assert_eq!(normalized["cache_creation_input_tokens"], 10);
+            assert!(normalized.get("cache_creation").is_none());
+        }
+        raw["cacheDetails"] = json!([{"ttl":"5m","inputTokens":2},{"ttl":"1h","inputTokens":5},{"ttl":"5m","inputTokens":3}]);
+        assert_eq!(
+            usage(&raw).unwrap()["cache_creation"],
+            json!({"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":5})
+        );
+        raw.as_object_mut().unwrap().remove("cacheWriteInputTokens");
+        assert!(usage(&raw).unwrap().get("cache_creation").is_none());
     }
 
     #[test]

@@ -146,12 +146,11 @@ pub struct OllamaCloudSnapshot {
 
 impl OllamaCloudSnapshot {
     pub fn observed_at_ms(&self) -> Option<i64> {
-        self.account
+        // A newer identity refresh cannot make an older balance look fresh.
+        self.balance
             .observed_at_ms
-            .into_iter()
-            .chain(self.usage.observed_at_ms)
-            .chain(self.balance.observed_at_ms)
-            .max()
+            .or(self.usage.observed_at_ms)
+            .or(self.account.observed_at_ms)
     }
 }
 

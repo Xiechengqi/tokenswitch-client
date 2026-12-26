@@ -393,9 +393,10 @@ pub(in crate::api) async fn web_fetch_devin_account_models(
     let models: Vec<_> = catalog
         .models()
         .flat_map(|model| {
-            model.exact_uids().map(
-                move |(uid, effort)| json!({"id":uid,"displayName":model.label,"effort":effort}),
-            )
+            model.exact_uids().map(move |(uid, effort)| {
+                json!({"id":uid,"displayName":model.label,"effort":effort,
+                    "defaultUid":model.uid(None).ok(),"defaultSource":model.default_source()})
+            })
         })
         .collect();
     Ok(json!({

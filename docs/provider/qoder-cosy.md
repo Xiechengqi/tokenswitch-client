@@ -94,7 +94,8 @@ Global/CN alias 表集中维护，但只有对应 live-enabled route 才会发�
 - decoder 和非流 Chat 聚合器一旦在 `push` 拒绝任何数据，后续空块、其他数据与 `finish` 都保持失败；decoder 的完成状态也不再可见。第一次错误仍保留原有上游/本地协议分类，之后只返回固定的本地协议错误，避免已拒绝的终态后数据被最终聚合洗白。
 - 下游业务输出提交前的 401 可按上述一次预算恢复；提交后的 401、断流、重复或畸形 terminal 只能结束当前流，不能重放。
 - OAuth 与数据面错误区分 invalid grant、authentication、permission、rate limit、temporary 与 protocol。只有明确 invalid-grant 证据或 401 触发重新登录；普通 400 与默认 403 不伪装成凭据失效。`retry-after-ms`、`Retry-After` 秒数/HTTP-date 统一解析并限制在 24 小时。上游 JSON 错误按深度/节点上限递归脱敏 token、Authorization/Cookie、COSY key、machine token、uid/aid/org id，日志和指标只记录有限分类，不记录敏感值或 IP。
-- 上游错误的 `code` 是不可信输入，只有已用于本地分类的 `112`（无权限）和 `115`（限额）会进入下游错误 JSON 与文本；其他文本、数字（包括六位验证码形状）、超长值及非整数一律不回显，仍保留上游 HTTP 状态与经过脱敏的 message。该约束不改变 401 恢复预算，也不推断新的厂商错误码。
+- 上游错误只识别结构化的 `112`（无权限）、`115`（限额）和 `10605`（排队）。明确的 `112` 或 `115` 优先。`10605` 或 `isQueued=true` 表示临时排队，下游收到 429 和重试时间，不写账号冷却，不补发。错误正文提到数字不能作为排队证据。未知代码不回显。
+- HTTP 与 SSE 包裹错误共用一个绝对截止时间。订阅限额优先取未来的 `agentLimitResetTime`，再取正数 `retry-after-ms`、有效 `Retry-After` 和正数 `retryAfterSeconds`。没有可用提示时排队取 1 秒，订阅限额取 60 秒。延时限制在 1 秒到 24 小时，返回剩余秒数向上取整，账号冷却采用相同截止时间。
 - 错误体的顶层、`error` 和 `data` 别名按优先级读取，最多深入 8 层；外层显式 `null` 可回退，非 null 值仍优先，即使是未知错误码也不能被内层 `115` 覆盖。首个 message 若是至多 64 KiB 的 JSON 字符串，也可作为缺失错误码和限额重置时间的后备证据；其文本仍走脱敏，未知错误码仍不回显。此项修复本地嵌套分类，不改变 401 重试预算或推断新的厂商错误码。
 
 ## 验收边界

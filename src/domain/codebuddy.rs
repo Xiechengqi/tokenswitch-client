@@ -213,23 +213,23 @@ impl BuddyClientIdentity {
     pub const fn comparison(self, site: CodeBuddySite) -> BuddyCatalogComparison {
         match (self, site) {
             (Self::WorkBuddyCli, CodeBuddySite::Cn) => BuddyCatalogComparison {
-                revision: "workbuddy:desktop:5.13.1:cli:2.185.0",
-                user_agent: "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0",
-                desktop: Some(("WorkBuddy", "5.13.1")),
+                revision: "workbuddy:desktop:5.13.2:cli:2.191.9",
+                user_agent: "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.191.9",
+                desktop: Some(("WorkBuddy", "5.13.2")),
             },
             (Self::WorkBuddyCli, CodeBuddySite::Intl) => BuddyCatalogComparison {
-                revision: "workbuddy:desktop:5.12.5:cli:2.181.0",
-                user_agent: "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0",
-                desktop: Some(("workbuddy-ai", "5.12.5")),
+                revision: "workbuddy:desktop:5.13.4:cli:2.191.9",
+                user_agent: "WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.191.9",
+                desktop: Some(("workbuddy-ai", "5.13.4")),
             },
             (Self::CodeBuddyCli, CodeBuddySite::Cn) => BuddyCatalogComparison {
-                revision: "codebuddy:cn:cli:2.191.3",
-                user_agent: "CLI/2.191.3 CodeBuddy/2.191.3",
+                revision: "codebuddy:cn:cli:2.191.9",
+                user_agent: "CLI/2.191.9 CodeBuddy/2.191.9",
                 desktop: None,
             },
             (Self::CodeBuddyCli, CodeBuddySite::Intl) => BuddyCatalogComparison {
-                revision: "codebuddy:intl:cli:2.191.3",
-                user_agent: "CLI/2.191.3 CodeBuddy/2.191.3",
+                revision: "codebuddy:intl:cli:2.191.9",
+                user_agent: "CLI/2.191.9 CodeBuddy/2.191.9",
                 desktop: None,
             },
         }

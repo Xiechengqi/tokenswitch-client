@@ -2673,9 +2673,20 @@ pub fn gemini_response_to_anthropic(input: &Value) -> Result<Value, TransformErr
         .get("candidates")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("gemini candidates must be an array"))?;
+    super::gemini_semantics::check_bridge_candidates(candidates).map_err(TransformError::new)?;
     let first = candidates
-        .first()
+        .iter()
+        .find(|candidate| candidate["index"].as_i64() == Some(0))
+        .or_else(|| candidates.first())
         .ok_or_else(|| TransformError::new("gemini candidates must not be empty"))?;
+    if candidates.len() > 1
+        && super::gemini_semantics::finish_reason(first) == Some("STOP")
+        && !super::gemini_semantics::candidate_has_output(first)
+    {
+        return Err(TransformError::new(
+            "selected Gemini candidate stopped without output",
+        ));
+    }
     let finish_reason = first
         .get("finishReason")
         .or_else(|| first.get("finish_reason"))

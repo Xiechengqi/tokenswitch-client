@@ -39,6 +39,12 @@
         "sha256": "b8b8e8bb0de471c95f9d7a6a98ee5904b1149219588509dfe4b0ce24c186d077",
         "bytes": 73063,
         "use": "schema_evidence_only_no_live_provider_receipt"
+      },
+      {
+        "url": "https://mimo.mi.com/docs/zh-CN/api/asset/credits-get.md",
+        "sha256": "7ddf334e14dc01f742a86e8dc6fe1a4d176187cb0a63866527177efd112507df",
+        "bytes": 2448,
+        "use": "schema_evidence_only_no_live_provider_receipt"
       }
     ],
     "rejectedReferencePolicy": "Converse exceptions or raw EOF must not synthesize finish/[DONE]; do not copy tool-history pruning or infer OAuth rights"
@@ -70,9 +76,10 @@
       "initialUsage": "message_start zero is a streaming placeholder; final metadata supplies observed counters; missing cache fields stay unknown",
       "terminalReasons": "preserve model_context_window_exceeded and observed stop_sequence; malformed_model_output/tool_use fail closed",
       "maxHeaderBytes": 4096,
-      "httpErrorBodies": "fixed sanitized payload on the ordinary error path and shared HTTP 429 early return; retain rate-limit observations before redaction and never carry upstream Content-Encoding"
+      "httpErrorBodies": "fixed sanitized payload on the ordinary error path and shared HTTP 429 early return; retain rate-limit observations before redaction and never carry upstream Content-Encoding",
+      "cacheDetails": "Split observed 5m and 1h writes only when the full breakdown matches cacheWriteInputTokens"
     },
-    "quota": "existing exact-scope adapters or honest unavailable; no console Cookie or PAYG borrowing",
+    "quota": "MiMo China personal Token Plan credits require a tp- key. Singapore and both Bailian sites remain unavailable. Volcengine Coding uses only GetCodingPlanUsage.",
     "performanceClaim": false
   },
   "cases": [
@@ -127,7 +134,8 @@
         "bedrock_r5_stream_rejects_crc_truncation_missing_terminal_and_post_terminal_data",
         "bedrock_r5_stream_exception_is_sanitized_and_never_a_success_terminal",
         "bedrock_r5_stream_rejects_bad_tools_indices_usage_and_unknown_content",
-        "bedrock_r5_http_errors_and_corrupt_stream_never_replay_or_leak_provider_payload"
+        "bedrock_r5_http_errors_and_corrupt_stream_never_replay_or_leak_provider_payload",
+        "bedrock_cache_details_must_explain_the_entire_observed_write_count"
       ]
     },
     {
@@ -146,7 +154,11 @@
         "contract_rejects_cross_app_routes_and_auxiliary_inference_slots",
         "coding_plan_quota_credentials_do_not_satisfy_the_inference_slot",
         "quota_cache_is_exact_across_revision_generation_and_runtime",
-        "coding_plan_quota_reports_mimo_as_contract_unavailable_without_network"
+        "coding_plan_quota_unsupported_regions_do_not_request_credentials_or_network",
+        "mimo_china_accepts_only_plan_keys_and_parses_the_documented_receipt",
+        "mimo_credits_use_explicit_utc_period_and_never_create_a_weekly_reset",
+        "volcengine_requests_are_bound_to_coding_only",
+        "coding_plan_profiles_pin_wire_auth_and_keep_two_turn_tool_history"
       ]
     },
     {
@@ -154,7 +166,9 @@
       "tests": [
         "claude_nvidia_contract_uses_openai_chat_transform",
         "codex_responses_to_non_ollama_openai_chat_preserves_xhigh_reasoning_effort",
-        "gemini_cross_protocol_to_openai_preserves_content_tools_usage_and_terminal"
+        "gemini_cross_protocol_to_openai_preserves_content_tools_usage_and_terminal",
+        "nvidia_chat_keeps_model_parameters_and_terminal_usage_without_inferring_an_allowlist",
+        "deepseek_api_key_preserves_native_thinking_and_tool_turns_without_filling_history"
       ]
     }
   ],
@@ -962,8 +976,14 @@
           }
         ],
         "quota": {
-          "adapter": "unavailable",
-          "credentialSlots": [],
+          "adapter": "mimo",
+          "endpoint": "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan",
+          "credentialSlots": [
+            {
+              "role": "inference_credential",
+              "slot": "/settingsConfig/apiKey"
+            }
+          ],
           "cacheTtlMs": 60000,
           "staleTtlMs": 900000
         },
@@ -2134,8 +2154,14 @@
           }
         ],
         "quota": {
-          "adapter": "unavailable",
-          "credentialSlots": [],
+          "adapter": "mimo",
+          "endpoint": "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan",
+          "credentialSlots": [
+            {
+              "role": "inference_credential",
+              "slot": "/settingsConfig/apiKey"
+            }
+          ],
           "cacheTtlMs": 60000,
           "staleTtlMs": 900000
         },

@@ -8,8 +8,18 @@ async fn gemini_native_signed_catalog_paginates_and_projects_model_actions() {
     let observed = posts.clone();
     let upstream = Router::new().route("/v1beta/models", get(|Query(params):Query<std::collections::HashMap<String,String>>| async move {
         match params.get("pageToken").map(String::as_str) {
-            None => Json(json!({"models":[{"name":"models/embed-only","supportedGenerationMethods":["embedContent","bidiGenerateContent"]},{"name":"models/text","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"next +/"})),
-            Some("next +/") => Json(json!({"models":[{"name":"models/text","supportedGenerationMethods":["generateContent"]},{"name":"models/count","supportedGenerationMethods":["countTokens"]},{"name":"models/unknown"}]})),
+            None => Json(json!({"models":[
+                {"name":"models/embed-only","supportedGenerationMethods":["embedContent","bidiGenerateContent"]},
+                {"name":"models/text","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/deny-first","disabled":true},{"name":"models/deny-last"},
+                {"name":"models/same-page"},{"name":"same-page","enabled":false}
+            ],"nextPageToken":"next +/"})),
+            Some("next +/") => Json(json!({"models":[
+                {"name":"models/text","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/count","supportedGenerationMethods":["countTokens"]},{"name":"models/unknown"},
+                {"name":"models/embed-only","supportedGenerationMethods":["bidiGenerateContent","embedContent"]},
+                {"name":"deny-first"},{"name":"models/deny-last","disabled":true}
+            ]})),
             _ => panic!("unexpected page token"),
         }
     })).fallback(post(move |uri:axum::http::Uri| {
@@ -78,13 +88,15 @@ async fn gemini_native_signed_catalog_paginates_and_projects_model_actions() {
                 .await
             );
         }
-        signed_catalog_get(
-            &state,
-            "gemini-catalog",
-            "/v1beta/models/configured-only",
-            StatusCode::NOT_FOUND,
-        )
-        .await;
+        for id in ["configured-only", "deny-first", "deny-last", "same-page"] {
+            signed_catalog_get(
+                &state,
+                "gemini-catalog",
+                &format!("/v1beta/models/{id}"),
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+        }
         let requested = rows
             .iter()
             .find(|r| r["name"] == "models/embed-only")

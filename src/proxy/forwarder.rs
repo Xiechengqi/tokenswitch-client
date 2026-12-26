@@ -3942,6 +3942,7 @@ async fn forward_with_attempt_inner(
         let mut claude_cli_source = None;
         let explicit_claude_session_id = request_context.session_id.clone();
         let mut kimi_replay_credential = None;
+        let mut kimi_catalog = None;
         let (mut adapter_request, url, mut target_headers) = if execution
             .driver_is("oauth.claude_messages")
         {
@@ -3969,7 +3970,7 @@ async fn forward_with_attempt_inner(
                 prepared.headers,
             )
         } else {
-            execution
+            kimi_catalog = execution
                 .finalize_bound_request(&state, &mut adapter_request)
                 .await?;
             if public_responses {
@@ -4805,6 +4806,9 @@ async fn forward_with_attempt_inner(
                 return Err(ProxyError::conflict("market execution scope changed"));
             }
         }
+        execution
+            .ensure_kimi_catalog_current(&state, kimi_catalog.as_ref())
+            .await?;
         let send_timing = attempt_context.timing.get();
         if let Some(timing) = &send_timing {
             timing.mark(Milestone::SendStarted);
@@ -20838,8 +20842,11 @@ async fn prepare_codex_http_fallback_target_with_client_headers(
     } else if !grok {
         adapter_request.body = clear_codex_responses_lite_marker_bytes(&adapter_request.body)?;
     }
-    execution
+    let kimi_catalog = execution
         .finalize_bound_request(state, &mut adapter_request)
+        .await?;
+    execution
+        .ensure_kimi_catalog_current(state, kimi_catalog.as_ref())
         .await?;
     let codex_policy = if !grok {
         let final_model = codex_model_from_body(&adapter_request.body)
@@ -23552,9 +23559,19 @@ async fn maybe_mark_upstream_rate_limited(
     if provider_type == ProviderType::GrokOAuth {
         // Only the credential that sent the request may update the account.
         if let Some(wire) = execution.grok_wire {
-            state
+            let (model_match, category) = super::grok::limit_evidence(body, model);
+            let (_, reset_source) = super::grok::grok_limit_deadline(headers, now);
+            let applied = state
                 .mark_grok_cooldown(account_id, wire, until, message)
-                .await;
+                .await
+                .is_some();
+            tracing::debug!(
+                model_match,
+                category,
+                reset_source,
+                applied,
+                "Grok 429 evidence"
+            );
         }
         return None;
     }
@@ -26155,7 +26172,11 @@ async fn forward_trae_metered(
             .unwrap_or(false);
         let (payload, tool_contract) = match if provider_type == ProviderType::TraeSolo {
             super::trae::build_trae_payload(&canonical_chat_request, &model_id, capability)
-                .and_then(|payload| {
+                .and_then(|mut payload| {
+                    if let Some(session) = runtime.scope.solo_session(&request_context, capability)
+                    {
+                        payload["session_id"] = Value::String(session);
+                    }
                     let contract = super::trae::TraeToolContract::from_payload(&payload)?;
                     Ok((payload, contract))
                 })
@@ -28040,9 +28061,10 @@ async fn send_qoder_generation(
         ));
     }
 
-    let mut inner = response.bytes_stream().boxed();
     let mut decoder = super::qoder::QoderSseDecoder::with_request_memory(request_memory.cloned())
         .map_err(QoderForwardAttemptError::Proxy)?;
+    decoder.set_retry_header(response.headers());
+    let mut inner = response.bytes_stream().boxed();
     decoder
         .set_output_contract(&payload.output_contract)
         .map_err(QoderForwardAttemptError::Proxy)?;
@@ -30663,7 +30685,11 @@ async fn forward_claude_kiro_inner_metered(
                 tracing::debug!(
                     ?requested,
                     ?effective,
-                    reason = "kiro_model_capabilities",
+                    reason = match (&requested, &effective) {
+                        (Some(_), Some(_)) => "kiro_nearest_supported_effort",
+                        (_, None) => "kiro_effort_omitted",
+                        _ => "kiro_implicit_effort",
+                    },
                     "Applied Kiro reasoning settings"
                 );
             }
@@ -34976,7 +35002,7 @@ pub(super) fn normalize_codex_oauth_compact_body_bytes(body: &Bytes) -> Result<B
         message: format!("invalid codex oauth compact body: {error}"),
     })?;
     if let Some(object) = value.as_object_mut() {
-        object.remove("prompt_cache_key");
+        // Compact receives no derived session key. Keep any explicit caller key.
         object.remove("stream_options");
     }
     super::codex_tools::normalize(&mut value)?;
@@ -53729,7 +53755,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         let value: Value = serde_json::from_slice(&normalized).unwrap();
         assert_eq!(value.get("stream"), Some(&json!(true)));
         assert_eq!(value.get("store"), Some(&json!(false)));
-        assert!(value.get("prompt_cache_key").is_none());
+        assert_eq!(value["prompt_cache_key"], "pck");
         assert!(value.get("instructions").is_none());
         assert!(value.get("temperature").is_none());
         assert_eq!(value["max_output_tokens"], 128);

@@ -4,7 +4,7 @@
   "capturedAt": "2026-08-30T00:00:00Z",
   "generatedFrom": {
     "providerRegistry": "assets/contract/provider-registry.json",
-    "providerRegistrySha256": "d1da4f4045ae7a6ef228b2a7db235d7f53c29980d547bf8d10b5b9ea84780b76",
+    "providerRegistrySha256": "eb444df8ce46863319f6970b7bb452f2646d09e59b54ea8fde9284df3e4c9038",
     "sourceBaseline": "assets/contract/coding-plan-source-baseline.json",
     "sourceBaselineSha256": "ce7e20e698f3dd1e455fe677a678983f1e3962637048519e562768640b178840",
     "sourceCommits": {
@@ -2147,10 +2147,15 @@
             ]
           },
           "quota": {
-            "adapter": "unavailable",
-            "provenance": "explicit_unavailable_no_console_cookie",
-            "endpoint": null,
-            "credentialSlots": [],
+            "adapter": "mimo",
+            "provenance": "reviewed_plan_api",
+            "endpoint": "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan",
+            "credentialSlots": [
+              {
+                "role": "inference_credential",
+                "slot": "/settingsConfig/apiKey"
+              }
+            ],
             "cacheTtlMs": 60000,
             "staleTtlMs": 900000
           },
@@ -2220,10 +2225,15 @@
             ]
           },
           "quota": {
-            "adapter": "unavailable",
-            "provenance": "explicit_unavailable_no_console_cookie",
-            "endpoint": null,
-            "credentialSlots": [],
+            "adapter": "mimo",
+            "provenance": "reviewed_plan_api",
+            "endpoint": "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan",
+            "credentialSlots": [
+              {
+                "role": "inference_credential",
+                "slot": "/settingsConfig/apiKey"
+              }
+            ],
             "cacheTtlMs": 60000,
             "staleTtlMs": 900000
           },

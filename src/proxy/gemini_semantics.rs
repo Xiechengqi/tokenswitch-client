@@ -327,7 +327,21 @@ fn nonempty(value: Option<&Value>) -> bool {
         .is_some_and(|text| !text.trim().is_empty())
 }
 
-fn candidate_has_output(candidate: &Value) -> bool {
+/// Single-output bridges cannot disambiguate two entries for one index
+/// in the same event. Separate events for the same index remain legal.
+pub(super) fn check_bridge_candidates(candidates: &[Value]) -> Result<(), &'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (position, candidate) in candidates.iter().enumerate() {
+        let index =
+            candidate_index(candidate, position).map_err(|_| "invalid Gemini candidate index")?;
+        if !seen.insert(index) || seen.len() > MAX_CANDIDATES {
+            return Err("ambiguous or excessive Gemini candidates in a single bridge event");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn candidate_has_output(candidate: &Value) -> bool {
     if [
         "/groundingMetadata/groundingChunks",
         "/grounding_metadata/grounding_chunks",

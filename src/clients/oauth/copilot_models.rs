@@ -89,6 +89,8 @@ impl CopilotModelDescriptor {
 pub struct CopilotModelCatalogData {
     pub models: Vec<String>,
     pub descriptors: Vec<CopilotModelDescriptor>,
+    // Never included in selectable models or inference plans.
+    pub(crate) interactions_only: Vec<CopilotModelDescriptor>,
     pub api_origin: Option<String>,
     pub github_domain: Option<String>,
     _memory: Option<ResidentMemoryReservation>,
@@ -99,6 +101,7 @@ impl PartialEq for CopilotModelCatalogData {
     fn eq(&self, other: &Self) -> bool {
         self.models == other.models
             && self.descriptors == other.descriptors
+            && self.interactions_only == other.interactions_only
             && self.api_origin == other.api_origin
             && self.github_domain == other.github_domain
     }
@@ -165,6 +168,7 @@ impl CopilotModelFetchError {
 #[derive(Debug)]
 pub struct FetchedCopilotModels {
     descriptors: Vec<CopilotModelDescriptor>,
+    interactions_only: Vec<CopilotModelDescriptor>,
     _memory: Option<ResidentMemoryReservation>,
 }
 
@@ -251,37 +255,48 @@ async fn fetch_copilot_models_with_parent(
             status: Some(status),
             message: format!("Copilot model response is not valid JSON: {error}"),
         })?;
-    if !payload.get("data").is_some_and(Value::is_array)
-        && !payload.get("models").is_some_and(Value::is_array)
-    {
-        return Err(CopilotModelFetchError {
+    let (descriptors, interactions_only) =
+        parse_copilot_catalog(&payload).map_err(|reason| CopilotModelFetchError {
             capacity_rejected: false,
             status: Some(status),
-            message: "Copilot model response does not contain a data/models array".to_string(),
-        });
-    }
-    let descriptors = parse_copilot_models(&payload);
+            message: format!("Copilot model discovery failed: {reason}"),
+        })?;
     let retained = memory
         .payload(
             resident::descriptors_bytes(&descriptors)
+                .saturating_add(resident::descriptors_bytes(&interactions_only))
                 .saturating_add(std::mem::size_of::<FetchedCopilotModels>()),
         )
         .ok_or_else(CopilotModelFetchError::capacity)?;
     Ok(FetchedCopilotModels {
         descriptors,
+        interactions_only,
         _memory: Some(retained),
     })
 }
 
+fn parse_copilot_catalog(
+    payload: &Value,
+) -> Result<(Vec<CopilotModelDescriptor>, Vec<CopilotModelDescriptor>), &'static str> {
+    let rows = crate::domain::providers::model_catalog::single_page_rows(payload, false)?;
+    if rows.iter().any(|row| model_identifier(row).is_none()) {
+        return Err("invalid model identifier");
+    }
+    Ok(classify_rows(rows))
+}
+
+// Legacy callers use this as a descriptor filter, never for publishing a snapshot.
 pub fn parse_copilot_models(payload: &Value) -> Vec<CopilotModelDescriptor> {
-    let items = payload
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| payload.get("models").and_then(Value::as_array));
+    crate::domain::providers::model_catalog::single_page_rows(payload, false)
+        .map(|rows| classify_rows(rows).0)
+        .unwrap_or_default()
+}
+
+fn classify_rows(items: &[Value]) -> (Vec<CopilotModelDescriptor>, Vec<CopilotModelDescriptor>) {
     // Duplicate rows are not independent permissions. A denied or conflicting
     // row must never be hidden by sorting/filtering an enabled row first.
     let mut models: BTreeMap<String, Option<CopilotModelDescriptor>> = BTreeMap::new();
-    for item in items.into_iter().flatten() {
+    for item in items {
         let Some(id) = model_identifier(item) else {
             continue;
         };
@@ -304,7 +319,10 @@ pub fn parse_copilot_models(payload: &Value) -> Vec<CopilotModelDescriptor> {
             })
             .or_insert(descriptor);
     }
-    models.into_values().flatten().collect()
+    models
+        .into_values()
+        .flatten()
+        .partition(|model| model.supported_endpoints.as_slice() != ["/interactions"])
 }
 
 // A metadata-free duplicate adds no endpoint/policy permission. Preserve an
@@ -326,6 +344,17 @@ fn copilot_legacy_descriptor(descriptor: &CopilotModelDescriptor) -> bool {
 
 fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor> {
     let model_id = model_identifier(item)?;
+    if !crate::domain::providers::model_catalog::enabled(item)
+        || crate::domain::providers::model_catalog::text_output(item) == Some(false)
+        || item
+            .get("model_picker_enabled")
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        || item
+            .pointer("/policy/state")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.trim().is_empty()))
+    {
+        return None;
+    }
     let capabilities = item.get("capabilities").filter(|value| value.is_object());
     let model_picker_enabled = item.get("model_picker_enabled").and_then(Value::as_bool);
     if model_picker_enabled == Some(false) {
@@ -378,13 +407,16 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
     if let Some(metadata) = endpoint_metadata {
         // Only an omitted field is the reviewed legacy Chat contract. An
         // explicit empty/invalid declaration cannot grant a protocol instead.
-        if !metadata.is_array()
-            || supported_endpoints.is_empty()
-            || crate::domain::accounts::copilot::CopilotEndpoint::select(
-                &supported_endpoints,
-                crate::domain::accounts::copilot::CopilotEndpoint::Chat,
-            )
-            .is_err()
+        if !metadata.as_array().is_some_and(|rows| {
+            rows.iter()
+                .all(|row| row.as_str().is_some_and(|s| !s.trim().is_empty()))
+        }) || supported_endpoints.is_empty()
+            || (supported_endpoints.as_slice() != ["/interactions"]
+                && crate::domain::accounts::copilot::CopilotEndpoint::select(
+                    &supported_endpoints,
+                    crate::domain::accounts::copilot::CopilotEndpoint::Chat,
+                )
+                .is_err())
         {
             return None;
         }
@@ -484,7 +516,7 @@ fn model_identifier(value: &Value) -> Option<String> {
             return raw
                 .as_str()
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|value| crate::domain::providers::model_catalog::valid_id(value))
                 .map(str::to_string);
         }
     }
@@ -558,6 +590,7 @@ pub fn public_static_catalog() -> CopilotModelCatalog {
     CopilotModelCatalog {
         account_tier: None,
         data: Arc::new(CopilotModelCatalogData {
+            interactions_only: Vec::new(),
             models: descriptors
                 .iter()
                 .map(|descriptor| descriptor.model_id.clone())
@@ -795,6 +828,38 @@ mod tests {
             ["model-a", "model-b"]
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn copilot_rejects_incomplete_success_envelopes_before_filtering() {
+        use axum::{routing::get, Json, Router};
+        for payload in [
+            json!({"data":[], "error":{"code":"temporary"}}),
+            json!({"data":[], "success":false}),
+            json!({"data":[{"id":"ok"}],"has_more":true}),
+            json!({"models":[], "pagination":{"nextCursor":"more"}}),
+            json!({"models":[], "links":{"next":"https://invalid.test/"}}),
+            json!({"data":[{"id":"ok"},{}]}),
+            json!({"data":[{"id":"ok"},{"id":"   "}]}),
+            json!({"data":[{"id":"ok"},{"not_a_model":"ignored"}]}),
+            json!({"data":[{"id":"*"}]}),
+            json!({"data":[], "models":[{"id":"shadow"}]}),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/models", listener.local_addr().unwrap());
+            let value = payload.clone();
+            let app = Router::new().route("/models", get(move || async move { Json(value) }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = fetch_copilot_models(
+                &reqwest::Client::new(),
+                &url,
+                "test",
+                Duration::from_secs(2),
+            )
+            .await;
+            server.abort();
+            assert!(result.is_err_and(|e| !e.is_transient()), "{payload}");
+        }
     }
 
     #[tokio::test]

@@ -243,6 +243,7 @@ export type CodingPlanQuotaAdapter =
   | "kimi"
   | "zhipu"
   | "minimax"
+  | "mimo"
   | "volcengine"
   | "unavailable";
 

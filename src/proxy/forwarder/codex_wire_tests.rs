@@ -551,6 +551,87 @@ async fn codex_wire_subscription_limit_cools_both_shares_after_one_generation() 
 }
 
 #[tokio::test]
+async fn codex_wire_pairs_oauth_cache_hints_without_changing_the_caller_key() {
+    for (app, path) in [
+        (AppKind::Codex, "/v1/responses"),
+        (AppKind::Codex, "/v1/chat/completions"),
+        (AppKind::Claude, "/v1/messages"),
+    ] {
+        let upstream = spawn_test_overflow_upstream(vec![summary_success_reply(); 2]).await;
+        let name = format!("hints-wire-{}", path.rsplit('/').next().unwrap());
+        let state = codex_wire_share(&name, &format!("http://{}", upstream.address), app).await;
+        let native = path == "/v1/responses";
+        for explicit in [false, true] {
+            let mut body = json!({"model":"gpt-6.2-sol","prompt_cache_key":"caller:key"});
+            let mut msg = json!({"role":"user","content":"prompt_cache_breakpoint in user text"});
+            if explicit {
+                body["prompt_cache_options"] = json!({"mode":"explicit"});
+                body["prompt_cache_breakpoint"] = json!({"mode":"explicit"});
+                msg["prompt_cache_breakpoint"] = json!(true);
+            }
+            if app == AppKind::Claude {
+                body["max_tokens"] = json!(1024);
+            }
+            body[if native { "input" } else { "messages" }] = json!([msg]);
+            let res = codex_wire_post(&state, "wire-a", path, body, &[]).await;
+            let status = res.status();
+            let bytes = collect_response_body(res).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        let requests = upstream.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (index, request) in requests.iter().enumerate() {
+            let wire = &request.body;
+            assert_eq!(wire["prompt_cache_key"], "caller:key", "{path}");
+            for key in ["prompt_cache_options", "prompt_cache_breakpoint"] {
+                assert_eq!(
+                    wire.get(key).is_some(),
+                    native && index == 1,
+                    "{path} {key}"
+                );
+            }
+            assert!(wire["input"]
+                .to_string()
+                .contains("prompt_cache_breakpoint in user text"));
+            assert!(wire["input"][0].get("prompt_cache_breakpoint").is_none());
+        }
+        upstream.server.abort();
+    }
+}
+
+#[test]
+fn codex_compact_preserves_caller_keys_and_business_fields_across_replay() {
+    for explicit in [false, true] {
+        let mut raw = json!({"model":"gpt-5.5","prompt_cache_key":"caller:key",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"keep","prompt_cache_breakpoint":true}]},
+                {"type":"function_call","name":"f","call_id":"call-1","arguments":"{\"prompt_cache_breakpoint\":7}"}]});
+        if explicit {
+            raw["prompt_cache_options"] = json!({"mode":"explicit"});
+            raw["prompt_cache_breakpoint"] = json!(true);
+        }
+        let once = normalize_codex_oauth_compact_body_bytes(&Bytes::from(raw.to_string())).unwrap();
+        let twice = normalize_codex_oauth_compact_body_bytes(&once).unwrap();
+        let wire: Value = serde_json::from_slice(&once).unwrap();
+        assert_eq!(wire, serde_json::from_slice::<Value>(&twice).unwrap());
+        assert_eq!(wire["prompt_cache_key"], "caller:key");
+        assert_eq!(wire["prompt_cache_options"], raw["prompt_cache_options"]);
+        assert_eq!(
+            wire["prompt_cache_breakpoint"],
+            raw["prompt_cache_breakpoint"]
+        );
+        assert!(wire["input"][0]["content"][0]
+            .get("prompt_cache_breakpoint")
+            .is_none());
+        assert_eq!(wire["input"][1]["arguments"], raw["input"][1]["arguments"]);
+    }
+}
+
+#[tokio::test]
 async fn codex_wire_scopes_sessions_and_preserves_explicit_keys() {
     let upstream = spawn_test_overflow_upstream(vec![summary_success_reply(); 6]).await;
     let state = codex_wire_share(
@@ -836,6 +917,10 @@ async fn codex_wire_ws_and_fallback_share_scope_but_apply_their_own_schema_rules
         let mut body = template.clone();
         if let Some(key) = explicit {
             body["prompt_cache_key"] = json!(key);
+            body["prompt_cache_options"] = json!({"mode":"explicit"});
+            body["prompt_cache_breakpoint"] = json!(true);
+            body["text"]["format"]["schema"]["properties"]["prompt_cache_breakpoint"] =
+                json!({"type":"string"});
         }
         let intent = super::super::codex_request_policy::extract_intent(&body);
         let (frame, _) = prepare_codex_responses_websocket_request(
@@ -863,6 +948,19 @@ async fn codex_wire_ws_and_fallback_share_scope_but_apply_their_own_schema_rules
         let http: Value = serde_json::from_slice(&target.body).unwrap();
         for wire in [&ws, &http] {
             assert_eq!(wire["prompt_cache_key"], explicit.unwrap_or(&derived));
+            assert_eq!(
+                wire.get("prompt_cache_options").is_some(),
+                explicit.is_some()
+            );
+            assert_eq!(
+                wire.get("prompt_cache_breakpoint").is_some(),
+                explicit.is_some()
+            );
+            assert_eq!(
+                wire.pointer("/text/format/schema/properties/prompt_cache_breakpoint")
+                    .is_some(),
+                explicit.is_some()
+            );
             assert_eq!(
                 wire.pointer("/text/format/schema/default/maxLength"),
                 Some(&json!("value"))

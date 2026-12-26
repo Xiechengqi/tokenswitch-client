@@ -536,11 +536,13 @@ supportsToolCall, tags[], temperature, top_p, vendor
 1. 每次编辑页预览读取绑定账号生成身份的 `GET /v3/config`。支持数组和按名称索引的 agents。生成仅接受当前 CLI 通道与主表中启用条目的交集。产品专属通道只用于说明差异，显式空列表仍然权威。
 2. [审核契约](../../assets/contract/buddy-identity-review.json) 的 `bindings` 绑定产品、站点与基线版本。`textContracts.legacyCompatible` 只用于旧格式。`explicitCli` 和 `candidates` 保留为研究记录，两者都不限制新格式的原生 ID 集合。`deepseek-v4.1-flash` 仍受 CB-N4 单独验收约束。禁止自动合并付费、区域和预览后缀。
 3. 能力字段读取同一条目内的 `reasoning.defaultEffort`、`reasoning.effort` 或唯一支持档位，也识别顶层 `defaultEffort`、`reasoningEffort` 和 `supportedEfforts`。冲突字段拒绝使用。带通道的目录逐项隔离不兼容能力。推理未知、缺少默认档位或处于冷却时，模型保留提示并禁止选择。图片与工具仍须分别声明。
-4. 预览主表非空且带 agents 时，最多增加一次同账号、同站点、同主机的只读目录对照。CodeBuddy 使用独立 CLI 2.191.3，WorkBuddy 国内使用 Desktop 5.13.1 和内置 CLI 2.185.0，国际使用 Desktop 5.12.5 和内置 CLI 2.181.0。对照占用剩余请求预算且不超过三秒。失败只影响差异展示，不触发凭据轮换或重放。
+4. 预览主表非空且带 agents 时，最多增加一次同账号、同站点、同主机的只读目录对照。CodeBuddy 使用独立 CLI 2.191.9，WorkBuddy 国内使用 Desktop 5.13.2，国际使用 Desktop 5.13.4，二者的内置 CLI 均为 2.191.9。各站点的生成身份仍为各自的 CLI 2.142.0。对照占用剩余请求预算且不超过三秒。失败只影响差异展示，不触发凭据轮换或重放。
 5. 管理命令 `fetch_buddy_account_models` 在现有 `models` 和 `catalogExclusions` 旁提供 `discovery`。其中 `active` 按主通道列出启用项，`rows` 标明禁用、通道外、缺少兼容证据、缺少元数据、能力异常或仅对照端可见。`comparison` 按 ID 记录增减和已审模型的能力变化。比较用的原始响应、凭据及提示词均不进入投影。对照数据不进入生成、公开模型目录或计费。
 6. 预览发现有效模型、顺序或能力变化时，撤销相同账号快照下不一致的旧转发目录。正在回源的请求若迟到且与同期预览主目录冲突，也不能写入缓存。回源时各 Provider 仍自行获取主目录。Router 在下一次运行时同步时识别预览版本变化，所有者手动刷新另可请求签名回源复核。原来的刷新间隔、过滤策略和单模型约束保持有效。
 
 ### 6.3 站点模型集差异
+
+管理端账单的 `coverage` 给出时区、已观察的首末时刻、未核实区间和缺口原因。`partial` 与 `stalled` 不提供完整消费结论。首末时刻也不保证中间数据连续。
 
 本节记录原版 CLI 2.142.0 的历史样本。2.191.3 的样本规模与当前准入规则见[模型发现记录](protocol-evidence.md#2026-12-22-buddy-账号模型目录只读对照与-share-刷新)。
 

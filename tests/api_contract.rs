@@ -8289,7 +8289,7 @@ async fn coding_plan_quota_web_invoke_uses_the_exact_provider_contract() {
         .expect("MiMo provider id");
     assert_eq!(
         resource["runtime"]["codingPlan"]["quota"]["adapter"],
-        "unavailable"
+        "mimo"
     );
     assert!(resource["runtime"]["runtimeFingerprint"].as_str().is_some());
     assert!(!serde_json::to_string(resource).unwrap().contains(secret));
@@ -8314,8 +8314,13 @@ async fn coding_plan_quota_web_invoke_uses_the_exact_provider_contract() {
             resource["runtime"]["runtimeFingerprint"]
         );
         assert_eq!(snapshot["profileId"], "codex.xiaomi_mimo_token_plan");
+        // A non-Token Plan key is rejected locally, even for forced refresh.
         assert_eq!(snapshot["source"], "contract");
-        assert_eq!(snapshot["quota"]["state"], "unavailable");
+        assert_eq!(snapshot["quota"]["state"], "unknown");
+        assert!(snapshot["quota"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tp-"));
         assert!(snapshot["quota"]["windows"].as_array().unwrap().is_empty());
         assert!(!serde_json::to_string(&snapshot).unwrap().contains(secret));
     }

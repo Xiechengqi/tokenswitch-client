@@ -87,8 +87,16 @@ impl CopilotModelCatalogCache {
                 .iter()
                 .filter(|descriptor| descriptor.allows_tier(tier))
         };
+        let diagnostics = || {
+            catalog
+                .interactions_only
+                .iter()
+                .filter(|d| d.allows_tier(tier))
+        };
         let count = permitted().count();
-        if count == catalog.descriptors.len() {
+        let diagnostic_count = diagnostics().count();
+        if count == catalog.descriptors.len() && diagnostic_count == catalog.interactions_only.len()
+        {
             return Some(catalog);
         }
         let bytes = permitted().fold(
@@ -105,6 +113,11 @@ impl CopilotModelCatalogCache {
                 )
             },
         );
+        let bytes = diagnostics().fold(bytes, |n, d| {
+            n.saturating_add(
+                std::mem::size_of::<CopilotModelDescriptor>() + descriptor_heap_bytes(d),
+            )
+        });
         let Some(memory) = self.parent.reserve(bytes) else {
             crate::metrics::record_resident_retention_refused("copilot_catalog");
             return None;
@@ -115,7 +128,10 @@ impl CopilotModelCatalogCache {
             descriptors.push(descriptor.clone());
             models.push(descriptor.model_id.clone());
         }
+        let mut interactions_only = Vec::with_capacity(diagnostic_count);
+        interactions_only.extend(diagnostics().cloned());
         catalog.data = Arc::new(CopilotModelCatalogData {
+            interactions_only,
             descriptors,
             models,
             api_origin: catalog.api_origin.clone(),
@@ -172,6 +188,7 @@ impl CopilotModelCatalogCache {
         self.insert_fetched(
             key,
             FetchedCopilotModels {
+                interactions_only: Vec::new(),
                 descriptors,
                 _memory: None,
             },
@@ -188,6 +205,7 @@ impl CopilotModelCatalogCache {
     ) -> Option<CopilotModelCatalog> {
         let FetchedCopilotModels {
             descriptors,
+            interactions_only,
             _memory: payload_memory,
         } = fetched;
         let mut catalogs = self.catalogs.write().await;
@@ -212,6 +230,7 @@ impl CopilotModelCatalogCache {
                 .saturating_add(std::mem::size_of::<usize>() * 2)
                 .saturating_add(if payload_memory.is_none() {
                     descriptors_bytes(&descriptors)
+                        .saturating_add(descriptors_bytes(&interactions_only))
                 } else {
                     0
                 })
@@ -238,6 +257,7 @@ impl CopilotModelCatalogCache {
         let catalog = CopilotModelCatalog {
             account_tier: None,
             data: Arc::new(CopilotModelCatalogData {
+                interactions_only,
                 models,
                 descriptors,
                 api_origin: Some(key.api_origin.clone()),

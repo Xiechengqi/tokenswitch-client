@@ -22,7 +22,7 @@
 | MiniMax | China | Anthropic Messages | OpenAI Responses | MiniMax plan API |
 | MiniMax | Global | Anthropic Messages | OpenAI Responses | MiniMax plan API |
 | Volcengine Coding Plan | China/Beijing | Anthropic Messages | OpenAI Responses | Volcengine plan API |
-| Xiaomi MiMo Token Plan | China | Anthropic Messages | OpenAI Responses | unavailable |
+| Xiaomi MiMo Token Plan | China | Anthropic Messages | OpenAI Responses | 个人版 Token Plan 积分 |
 | Xiaomi MiMo Token Plan | Singapore | Anthropic Messages | OpenAI Responses | unavailable |
 
 同名模型不能跨 Family、region 或 Surface 外推。manifest 只从每个 Profile 明示的模型读取 context window 与 text/image modality；没有独立字段时 tools 固定为 `not_inferred_without_explicit_model_evidence`。例如 GLM-5.3 只在有 OpenAI Coding rail evidence 的 Zhipu Codex Profiles 发布，不自动进入 Claude 或 Qoder rail。
@@ -49,13 +49,22 @@ AWS Bedrock 两种已保存凭据均可读取绑定区域的 `ListFoundationMode
 - Claude stream 必须以 `message_stop` 终止；OpenAI Chat 以 `[DONE]`，Responses 以 `response.completed`。terminal 前错误为 fatal，terminal 后数据失败关闭；typed Coding Plan 当前不在 401 或提交后重放，绝不通过另一个 Key、region、Surface 或 Provider 恢复。
 - pricing/source/capturedAt 是协议与套餐证据时间，不是 live success。所有 20 个 Profile 当前仍为 `experimental`、`fixture_verified` / `live_pending`。
 
+### 额度归属与周期
+
+- 火山北京站 `/api/coding` 的两个绑定只签名请求 `GetCodingPlanUsage`，使用独立的 AK/SK。`GetAFPUsage` 属于另一产品。已有额度缓存仅在进程内，重启后重新读取，历史消费记录保持原值。
+- 智谱国内、国际站分别展示 `credits` 与 `tokens`。`unit=3` 读取小时数，只有 `number=5` 标为五小时。周窗必须有明确的周单位或七天声明。多条周窗不产生共享周重置，旧回执缺少单位时只显示原值和来源。重复窗口的数值冲突会使本次刷新失败。Share 只展示当前绑定新鲜的 GLM 窗口，沿用管理端的资源、比例和重置时间。不会上传原始套餐字段，也不会将这些窗口写成账号级调度信号。过期、重置或换钥后撤回对应读数，构造 Share 描述不会触发上游请求。
+- MiniMax 两站只使用唯一的 `general` 通用桶。仅返回模型分项时显示原因及未知状态。通用桶和分项没有已核实的可加关系。
+- [MiMo 国内个人版协议](https://mimo.mi.com/docs/zh-CN/api/asset/credits-get)使用 `GET https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan`，仅允许该绑定自身的 `tp-` 专属 Key 通过 Bearer 发送。`total_credits` 已含补偿。已用量可以由总量和剩余量推导，两者并存时剩余量须等于 `max(0, 总量 - 已用量)`。比例上限为 100%，保留原始整数。无时区时间按 UTC，当前时刻须位于 `[start_at, end_at)`，跨期后连旧缓存也不再展示。周期按回执确定，不推断月付或周重置。新加坡及百炼两站额外额度请求为零。
+- Bedrock Converse 的 `cacheDetails` 仅在全部 TTL 都是 `5m` 或 `1h`、计数合法且合计等于 `cacheWriteInputTokens` 时进入缓存成本明细。缺失、未知或冲突时只保留已观察的总数。
+
 ## Ollama Cloud
 
 Claude 和 Codex 可使用 **Ollama API Key** 或实验性的 **Ollama Subscription**。一个 Bundle 的两个 Surface 共享凭据与账号绑定。Claude Messages、Codex Responses 和 Chat 都经 Ollama Cloud 的 `/v1/chat/completions` 转发。
 
 - API Key 通过 Bearer 认证。订阅设备授权要求 S2 加密存储。在 Provider 页面创建并保存 Ollama Subscription，点击「绑定 Ollama 设备」和「打开 Ollama 授权页」，完成官网绑定，再回到卡片点击「验证登录」。Server 核对 `POST /api/me` 的账号 UUID 后启用模型发现和推理。设备私钥保存在 Bundle 的凭据槽，每次请求对方法及最终 URI 签名。
 - 从卡片撤销授权会向 Ollama 注销该设备。再次授权时沿用同一 Bundle 已确认的账号。账号检查发现设备已在官网退出，或返回了其他账号时，转为等待授权。
-- 管理端并发访问固定的 `https://ollama.com` 上的 `POST /api/me`（空请求体）、`GET /api/usage?range=7d&group_by=model` 和 `GET /api/balance`。各请求超时 15 秒，响应大小上限为 512 KiB。用量接口提供七天合计、分桶和模型明细。余额接口分别提供套餐内和购买余额，旧套餐返回会话与周窗口及重置时间。
+- 管理端先向固定的 `https://ollama.com` 发送空请求体的 `POST /api/me`，复核当前绑定和授权后并发查询 `GET /api/usage?range=7d&group_by=model` 与 `GET /api/balance`。各请求超时 15 秒，响应大小上限为 512 KiB。用量接口提供七天合计、分桶和模型明细。余额接口分别提供套餐内和购买余额，旧套餐返回会话与周窗口及重置时间。
+- 同一进程内，两个 GET 接口各按已核实的账号 ID 共享每分钟 10 次的滑动窗口与 429 截止时间。不同凭据只共享请求预算。无法确定同一主体时不根据邮箱、团队或展示名合并。设备身份不符或认证拒绝时停止后续查询。Share 有余额时采用余额本身的查询时间，任一仍在显示的分项过期都会标明旧数据。
 - 三部分各自保存快照。新鲜快照保留五分钟，限流及临时错误可展示同一凭据一小时内的观察值。手动刷新也遵循对应接口的 `Retry-After`。认证失败会清除快照。删除或轮换凭据后，在途的旧响应不能写入新快照。
 - Share 沿用 Router 的 `ollama_cloud` 展示类型。现有 `tiers` 传递可计算的套餐用量及重置时间。购买余额在 Server 管理卡片和接口中完整展示。Server 始终按 Share 绑定的凭据推理。
 

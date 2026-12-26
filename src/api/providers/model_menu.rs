@@ -264,7 +264,7 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
                 .iter()
                 .filter(|item| {
                     match item.note {
-                        Some("not_selectable") => return false,
+                        Some("not_selectable" | "interactions_unsupported") => return false,
                         Some("directory_only") => {
                             return verified.contains(item.upstream_model.as_str())
                         }
@@ -283,8 +283,10 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
                 diagnostic: items
                     .iter()
                     .filter(|item| {
-                        matches!(item.note, Some("directory_only" | "not_selectable"))
-                            && !verified.contains(item.upstream_model.as_str())
+                        matches!(
+                            item.note,
+                            Some("directory_only" | "not_selectable" | "interactions_unsupported")
+                        ) && !verified.contains(item.upstream_model.as_str())
                     })
                     .collect(),
             },
@@ -818,6 +820,7 @@ async fn fetch_account_catalog(
                 models
                     .into_iter()
                     .map(|m| ModelMenuItem {
+                        note: m.capabilities.effort_policy(),
                         kiro: Some(m.capabilities),
                         ..ModelMenuItem::new(m.model_id, m.display_name)
                     })
@@ -885,7 +888,10 @@ async fn fetch_account_catalog(
                         .or_else(|| model.raw.get("display_name"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    ModelMenuItem::new(model.id.clone(), label)
+                    ModelMenuItem {
+                        kimi: Some(Box::new(model.capabilities())),
+                        ..ModelMenuItem::new(model.id.clone(), label)
+                    }
                 })
                 .collect();
             Ok(ModelMenuCatalog::observed(models, "kimi_coding_models"))
@@ -944,7 +950,12 @@ async fn fetch_account_catalog(
                                 || model.label.clone(),
                                 |effort| format!("{} · {effort}", model.label),
                             );
-                            ModelMenuItem::new(id.to_string(), Some(label))
+                            let mut item = ModelMenuItem::new(id.to_string(), Some(label));
+                            if model.uid(None).ok() == Some(id) {
+                                item.note = Some(model.default_source());
+                                item.upstream_default = model.default_effort().is_none();
+                            }
+                            item
                         })
                     })
                     .collect(),
@@ -1059,6 +1070,12 @@ async fn read_copilot_catalog(
             }
             item
         })
+        .chain(catalog.interactions_only.iter().map(|model| {
+            let mut item = ModelMenuItem::new(model.model_id.clone(), model.display_name.clone());
+            item.note = Some("interactions_unsupported");
+            item.apps = Some(Vec::new());
+            item
+        }))
         .collect();
     let mut response = ModelMenuCatalog::observed(rows, "copilot_models_api");
     response.stale = catalog.stale;

@@ -126,6 +126,8 @@ async fn trae_live_solo_evidence_probe() {
         observed_at_ms: crate::infra::time::now_ms() as i64,
         images,
         lines: false,
+        omit_config_name_pair_sha256: None,
+        stable_session_pair_sha256: None,
         stream_sha256: String::new(),
     };
     let catalog = trae_runtime::parse_sources(

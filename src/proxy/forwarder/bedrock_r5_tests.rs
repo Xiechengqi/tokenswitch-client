@@ -34,7 +34,7 @@ async fn bedrock_r5_bearer_actual_forwarder_normalizes_json_and_fragmented_event
                     let chunks:Vec<_>=bytes.chunks(37).map(|part|Ok::<Bytes,std::io::Error>(Bytes::copy_from_slice(part))).collect();
                     Response::builder().header(CONTENT_TYPE,"application/vnd.amazon.eventstream").body(Body::from_stream(stream::iter(chunks))).unwrap()
                 }else{
-                    Response::builder().header(CONTENT_TYPE,"application/json").body(Body::from(json!({"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":2,"totalTokens":13}}).to_string())).unwrap()
+                    Response::builder().header(CONTENT_TYPE,"application/json").body(Body::from(json!({"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},"stopReason":"end_turn","usage":{"inputTokens":11,"outputTokens":2,"totalTokens":13,"cacheWriteInputTokens":3,"cacheDetails":[{"ttl":"5m","inputTokens":1},{"ttl":"1h","inputTokens":2}]}}).to_string())).unwrap()
                 }
             }
         });
@@ -57,6 +57,13 @@ async fn bedrock_r5_bearer_actual_forwarder_normalizes_json_and_fragmented_event
         );
         let bytes = collect_response_body(response).await;
         let text = String::from_utf8(bytes.to_vec()).unwrap();
+        for (key, count) in [
+            ("cache_creation_input_tokens", 3),
+            ("ephemeral_5m_input_tokens", 1),
+            ("ephemeral_1h_input_tokens", 2),
+        ] {
+            assert_eq!(text.matches(&format!("\"{key}\":{count}")).count(), 1);
+        }
         if stream {
             assert_eq!(text.matches("event: message_stop\n").count(), 1);
             assert!(text.contains("hello"));

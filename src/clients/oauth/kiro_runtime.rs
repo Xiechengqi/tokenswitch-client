@@ -136,6 +136,18 @@ struct AvailableModelsResponse {
     models: Vec<AvailableModel>,
     #[serde(default)]
     next_token: Option<String>,
+    #[serde(default)]
+    default_model: Option<AvailableDefault>,
+    #[serde(default)]
+    error: Value,
+    #[serde(default)]
+    success: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AvailableDefault {
+    model_id: String,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +821,7 @@ async fn read_models_pages(
     let mut remaining = MAX_MODEL_CATALOG_BYTES;
     let mut seen = BTreeSet::new();
     let mut cursor: Option<String> = None;
+    let mut default_model: Option<String> = None;
     for page in 0..MAX_MODEL_CATALOG_PAGES {
         let mut next = request.try_clone().expect("Kiro catalog GET has no body");
         if let Some(token) = &cursor {
@@ -868,6 +881,23 @@ async fn read_models_pages(
         let payload: AvailableModelsResponse = serde_json::from_slice(&bytes).map_err(|_| {
             ModelDiscoveryFailure::unavailable("incomplete Kiro catalog: invalid models page")
         })?;
+        if !payload.error.is_null() || payload.success == Some(false) {
+            return Err(ModelDiscoveryFailure::unavailable(
+                "incomplete Kiro catalog: upstream failure",
+            ));
+        }
+        if let Some(default) = payload.default_model {
+            if !valid_model_id(&default.model_id)
+                || default_model
+                    .as_ref()
+                    .is_some_and(|prev| prev != &default.model_id)
+            {
+                return Err(ModelDiscoveryFailure::unavailable(
+                    "incomplete Kiro catalog: invalid or conflicting default model",
+                ));
+            }
+            default_model = Some(default.model_id);
+        }
         if payload
             .models
             .iter()
@@ -880,20 +910,24 @@ async fn read_models_pages(
         for descriptor in model_descriptors(payload.models) {
             let key = descriptor.model_id.to_ascii_lowercase();
             if let Some(existing) = models.get_mut(&key) {
-                if existing != &descriptor && page > 0 {
-                    return Err(ModelDiscoveryFailure::unavailable(
-                        "incomplete Kiro catalog: conflicting model descriptors",
-                    ));
-                }
                 merge_descriptor(existing, &descriptor);
             } else {
                 models.insert(key, descriptor);
             }
         }
         let Some(token) = payload.next_token.filter(|token| !token.is_empty()) else {
+            if default_model.is_some_and(|id| !models.contains_key(&id.to_ascii_lowercase())) {
+                return Err(ModelDiscoveryFailure::unavailable(
+                    "incomplete Kiro catalog: missing default model",
+                ));
+            }
             return Ok(models.into_values().collect());
         };
-        if token.len() > 4096 || !seen.insert(token.clone()) {
+        if token.len() > 4096
+            || token.trim() != token
+            || token.chars().any(char::is_control)
+            || !seen.insert(token.clone())
+        {
             return Err(ModelDiscoveryFailure::unavailable(
                 "incomplete Kiro catalog: invalid continuation token",
             ));
@@ -936,10 +970,16 @@ fn model_capabilities(model: &AvailableModel) -> crate::domain::providers::kiro:
             .filter(|&&s| values.iter().any(|v| v.as_str() == Some(s)))
             .map(|s| s.to_string())
             .collect();
-        if !supported.is_empty() {
+        if !supported.is_empty() || caps.reasoning_efforts.is_none() {
             caps.effort_field = Some(field);
             caps.reasoning_efforts = Some(supported);
-            break;
+            if caps
+                .reasoning_efforts
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+            {
+                break;
+            }
         }
     }
     caps
@@ -1055,6 +1095,8 @@ fn merge_descriptor(target: &mut KiroModelDescriptor, source: &KiroModelDescript
     if let Some(allowed) = &other.reasoning_efforts {
         if let Some(current) = &mut caps.reasoning_efforts {
             current.retain(|e| caps.effort_field == other.effort_field && allowed.contains(e));
+            // A field conflict yields no usable effort. Keep this stable under reversal.
+            caps.effort_field = caps.effort_field.min(other.effort_field);
         } else {
             caps.reasoning_efforts = Some(allowed.clone());
             caps.effort_field = other.effort_field;
@@ -1200,6 +1242,22 @@ mod tests {
                             query.get("nextToken").map(String::as_str),
                             query["case"].as_str(),
                         ) {
+                            (token, case @ ("same" | "second" | "split" | "reverse" | "default")) => {
+                                let a = json!({"modelId":"a","supportedInputTypes":["image","text"],"rateMultiplier":2,
+                                    "tokenLimits":{"maxInputTokens":8192},"additionalModelRequestFieldsSchema":{"properties":{"reasoning":{"properties":{"effort":{"enum":["medium","low"]}}}}}});
+                                let b = json!({"modelId":"a","supportedInputTypes":["text"],"rateMultiplier":1,
+                                    "tokenLimits":{"maxInputTokens":2048},"additionalModelRequestFieldsSchema":{"properties":{"reasoning":{"properties":{"effort":{"enum":["medium","high"]}}}}}});
+                                let rows = match (case,token.is_some()) {
+                                    ("same",_) | ("second",true) => json!([a,b]),
+                                    ("second",false) => json!([]),
+                                    ("reverse",false) | ("split",true) => json!([b]),
+                                    _ => json!([a]),
+                                };
+                                let mut page = json!({"models":rows,"defaultModel":{"modelId":"a"}});
+                                if token.is_none() && case != "same" {page["nextToken"]=json!("p+/=");}
+                                if case == "default" && token.is_some(){page["defaultModel"]["modelId"]=json!("b");}
+                                Json(page).into_response()
+                            }
                             (None, _) => {
                                 Json(json!({"models":[{"modelId":"model-one"}],"nextToken":"p+/="}))
                                     .into_response()
@@ -1244,6 +1302,18 @@ mod tests {
                 .await
             }
         };
+        let same = fetch("same").await.unwrap();
+        for case in ["split", "second", "reverse"] {
+            assert_eq!(fetch(case).await.unwrap(), same);
+        }
+        assert_eq!(same[0].max_input_tokens, Some(2048));
+        assert_eq!(same[0].supported_input_types.as_ref().unwrap(), &["text"]);
+        assert_eq!(
+            same[0].capabilities.reasoning_efforts.as_ref().unwrap(),
+            &["medium"]
+        );
+        assert!(same[0].capabilities.rate_multiplier.is_none());
+        assert!(fetch("default").await.is_err());
         let models = fetch("complete").await.unwrap();
         assert_eq!(
             models

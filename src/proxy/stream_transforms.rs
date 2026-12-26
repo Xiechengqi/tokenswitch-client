@@ -677,6 +677,12 @@ impl StreamBridgeState {
     }
 
     fn transform(&mut self, input: &Value) -> Result<Vec<StreamFrame>, ProxyError> {
+        if matches!(self, Self::GeminiAnthropic(_) | Self::GeminiOpenAi(_)) {
+            if let Some(candidates) = input["candidates"].as_array() {
+                super::gemini_semantics::check_bridge_candidates(candidates)
+                    .map_err(ProxyError::bad_gateway)?;
+            }
+        }
         Ok(match self {
             Self::GrokResponsesTools(state) => state.transform(input),
             Self::ResponsesAnthropic(state) => {
@@ -2204,6 +2210,7 @@ struct GeminiAnthropicState {
     buffered_web_search_inputs: Vec<Value>,
     next_block_index: u64,
     selected_candidate_index: Option<i64>,
+    saw_other_candidate: bool,
     message_started: bool,
     text_block: Option<BlockState>,
     text_seen: String,
@@ -2372,29 +2379,12 @@ impl GeminiAnthropicState {
                 .flat_map(|buffered| self.transform(buffered))
                 .collect();
         }
-        let candidates = input.get("candidates").and_then(Value::as_array);
-        let candidate = candidates.and_then(|candidates| {
-            let selected = self.selected_candidate_index;
-            candidates
-                .iter()
-                .enumerate()
-                .find(|(position, candidate)| {
-                    let index = gemini_candidate_index(candidate, *position);
-                    selected.map_or(index == 0, |selected| selected == index)
-                })
-                .or_else(|| {
-                    selected
-                        .is_none()
-                        .then(|| candidates.iter().enumerate().next())
-                        .flatten()
-                })
-                .map(|(position, candidate)| {
-                    let index = gemini_candidate_index(candidate, position);
-                    self.selected_candidate_index.get_or_insert(index);
-                    (index, candidate)
-                })
-        });
-        if let Some((_, candidate)) = candidate {
+        let candidate = selected_gemini_candidate(input, self.selected_candidate_index);
+        self.saw_other_candidate |= input["candidates"]
+            .as_array()
+            .is_some_and(|rows| rows.len() > usize::from(candidate.is_some()));
+        if let Some((index, candidate)) = candidate {
+            self.selected_candidate_index.get_or_insert(index);
             self.grounding.observe_candidate(candidate);
         }
         if self.pending_finish_reason.is_some() {
@@ -2941,6 +2931,16 @@ impl GeminiAnthropicState {
         let finish_reason = self.pending_finish_reason.take().ok_or_else(|| {
             ProxyError::bad_gateway("Gemini stream ended before candidate.finishReason")
         })?;
+        if self.saw_other_candidate
+            && finish_reason == "STOP"
+            && !self.pending_blocked_prompt
+            && !self.saw_content
+            && !self.grounding.has_web_grounding()
+        {
+            return Err(ProxyError::bad_gateway(
+                "selected Gemini candidate stopped without output",
+            ));
+        }
         frames.extend(self.finish(&finish_reason));
         Ok(frames)
     }
@@ -7974,6 +7974,36 @@ mod tests {
             "tool_use"
         );
         assert!(state.completed);
+    }
+
+    #[test]
+    fn gemini_bridge_never_borrows_a_siblings_output_or_merges_duplicate_indices() {
+        let output =
+            json!({"index":1,"content":{"parts":[{"text":"sibling"}]},"finishReason":"STOP"});
+        let empty = json!({"index":0,"finishReason":"STOP"});
+        for document in [
+            json!({"candidates":[output,empty]}),
+            json!({"candidates":[empty,output]}),
+            json!({"candidates":[output,output]}),
+        ] {
+            assert!(transforms::gemini_response_to_anthropic(&document).is_err());
+            let mut bridge = StreamBridgeState::GeminiAnthropic(GeminiAnthropicState::default());
+            assert!(bridge.transform(&document).is_err() || bridge.finish_eof().is_err());
+        }
+        let mut bridge = StreamBridgeState::GeminiAnthropic(GeminiAnthropicState::default());
+        for document in [
+            json!({"candidates":[output,{"index":0,"content":{"parts":[{"text":"selected"}]}}]}),
+            json!({"candidates":[empty]}),
+            json!({"usageMetadata":{"totalTokenCount":5}}),
+        ] {
+            bridge.transform(&document).unwrap();
+        }
+        assert!(bridge.finish_eof().is_ok());
+        let refusal = json!({"candidates":[output,{"index":0,"finishReason":"SAFETY"}]});
+        assert_eq!(
+            transforms::gemini_response_to_anthropic(&refusal).unwrap()["stop_reason"],
+            "refusal"
+        );
     }
 
     #[test]

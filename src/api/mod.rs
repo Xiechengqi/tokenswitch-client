@@ -2056,6 +2056,7 @@ async fn unfiltered_models_in_store(
         for descriptor in &catalog.descriptors {
             data.push(OpenAiModel {
                 route_details: ModelRouteDetails {
+                    reasoning_effort_policy: descriptor.capabilities.effort_policy(),
                     rate_multiplier: descriptor.capabilities.rate_multiplier.clone(),
                     rate_unit: descriptor.capabilities.rate_unit.clone(),
                     ..Default::default()
@@ -2640,76 +2641,22 @@ fn kimi_share_rows(
     let mut data = Vec::new();
     let owner = model_owner(provider);
     for (alias, row) in crate::proxy::kimi::catalog_aliases(models, policy) {
-        let raw = &row.raw;
-        let k3 = row.id == crate::domain::kimi_cli::KIMI_K3_MODEL;
-        let declared = raw
-            .pointer("/think_efforts/valid_efforts")
-            .or_else(|| raw.pointer("/reasoning/effort/valid"))
-            .and_then(Value::as_array);
-        let efforts = declared
-            .filter(|_| {
-                raw["supports_reasoning"] != false
-                    && raw.pointer("/think_efforts/support") != Some(&Value::Bool(false))
-            })
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| {
-                        matches!(*s, "low" | "high" | "max")
-                            || (!k3 && matches!(*s, "minimal" | "medium" | "xhigh"))
-                    })
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
-        let image = raw["supports_image_in"].as_bool();
-        let modalities = raw
-            .pointer("/modalities/input")
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| *s == "text" || (*s == "image" && image != Some(false)))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .or_else(|| {
-                image.map(|on| {
-                    if on {
-                        vec!["text".into(), "image".into()]
-                    } else {
-                        vec!["text".into()]
-                    }
-                })
-            });
+        let caps = row.capabilities();
         data.push(OpenAiModel {
             route_details: ModelRouteDetails {
-                upstream_default_reasoning_effort: raw
-                    .pointer("/think_efforts/default_effort")
-                    .or_else(|| raw.pointer("/reasoning/effort/default"))
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned),
-                default_reasoning_effort: k3.then_some(crate::proxy::kimi::K3_DEFAULT_EFFORT),
+                upstream_default_reasoning_effort: caps.upstream_default_reasoning_effort,
+                default_reasoning_effort: caps.default_reasoning_effort,
                 ..Default::default()
             },
             gemini_methods: None,
             id: alias.to_owned(),
             object: "model",
             owned_by: owner.clone(),
-            reasoning_efforts: efforts,
-            input_modalities: modalities,
-            context_window: raw["context_length"]
-                .as_u64()
-                .filter(|n| *n > 0)
-                .or_else(|| {
-                    raw.pointer("/limit/context")
-                        .and_then(Value::as_u64)
-                        .filter(|n| *n > 0)
-                }),
-            supports_tools: raw["supports_tools"].as_bool(),
-            max_output_tokens: None,
+            reasoning_efforts: caps.reasoning_efforts,
+            input_modalities: caps.input_modalities,
+            context_window: caps.context_window,
+            supports_tools: caps.supports_tools,
+            max_output_tokens: caps.max_output_tokens,
         });
     }
     data.sort_by(|left, right| left.id.cmp(&right.id));
@@ -6006,7 +5953,7 @@ mod grok_catalog_provider_tests {
                     Json(json!({
                         "data": [
                             {"id": "kimi-for-coding"},
-                            {"id": "k3", "display_name": "Kimi K3", "protocol": "anthropic", "context_length":1048576,
+                            {"id": "k3", "display_name": "Kimi K3", "protocol": "anthropic", "context_length":1048576,"supports_tool_use":true,
                              "think_efforts":{"valid_efforts":["low","high","max","future"],"default_effort":"high"},"modalities":{"input":["text","image","video"]}},
                             {"id": "future-unreviewed-model"}
                         ]
@@ -6148,6 +6095,7 @@ mod grok_catalog_provider_tests {
             .find(|r| r["id"] == "kimi-k3")
             .unwrap();
         assert_eq!(k3["contextWindow"], 1048576);
+        assert_eq!(k3["supportsTools"], true);
         assert_eq!(k3["upstreamDefaultReasoningEffort"], "high");
         assert_eq!(k3["defaultReasoningEffort"], "max");
         assert_eq!(k3["reasoningEfforts"], json!(["low", "high", "max"]));
@@ -6203,6 +6151,42 @@ mod grok_catalog_provider_tests {
         assert_eq!(generations.lock().unwrap().as_slice(), expected);
         assert_eq!(observed.lock().unwrap().len(), 2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn kimi_admission_cannot_survive_catalog_withdrawal_and_restore() {
+        use crate::proxy::kimi_runtime::{KimiCredentialScope, KimiModelCatalogScope};
+        let state = catalog_test_state("kimi-admission");
+        let provider = "kimi-prepared";
+        configure_kimi_catalog_fixture(
+            &state,
+            provider,
+            "http://127.0.0.1:1/models".into(),
+            &[("account", "synthetic")],
+            "account",
+            None,
+            None,
+        )
+        .await;
+        let providers = state.providers_snapshot().await;
+        let plan = providers.runtime_plan(AppKind::Codex, provider).unwrap();
+        let accounts = state.accounts_snapshot().await;
+        let credential = KimiCredentialScope::from_store(&accounts, "account").unwrap();
+        let scope = KimiModelCatalogScope::for_plan(&plan, &credential);
+        let now = crate::infra::time::now_ms() as i64;
+        let insert = |models| state.kimi_model_catalogs.insert(scope.clone(), models, now);
+        let old = insert(vec!["k3".into()]).await;
+        let snapshot = old.weak_snapshot();
+        assert!(state.kimi_catalog_snapshot_current(&plan, &snapshot).await);
+        insert(vec![]).await;
+        assert!(!state.kimi_catalog_snapshot_current(&plan, &snapshot).await);
+        let restored = insert(vec!["k3".into()]).await;
+        assert!(!state.kimi_catalog_snapshot_current(&plan, &snapshot).await);
+        assert!(
+            state
+                .kimi_catalog_snapshot_current(&plan, &restored.weak_snapshot())
+                .await
+        );
     }
 
     #[tokio::test]

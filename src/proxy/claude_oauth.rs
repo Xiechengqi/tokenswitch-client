@@ -3422,6 +3422,31 @@ mod tests {
                             ["prefix_mismatch_behavior"],
                         "error"
                     );
+                    input["messages"] = json!([
+                        {"role":"user","content":"ping"},
+                        {"role":"assistant","content":[{"type":"thinking","thinking":"trace","signature":"opaque"},{"type":"tool_use","id":"t1","name":"read","input":{}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"read","input":{}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}
+                    ]);
+                    input["tools"] = json!([{"name":"read","input_schema":{"type":"object"}}]);
+                    for changed in [false, true] {
+                        if changed {
+                            input["tools"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({"name":"write","input_schema":{"type":"object"}}));
+                        }
+                        let wire = apply(input.clone()).unwrap();
+                        assert_eq!(wire["messages"][1]["content"][0]["signature"], "opaque");
+                        assert_eq!(
+                            wire["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+                            "error"
+                        );
+                        let mut forced = input.clone();
+                        forced["tool_choice"] = json!({"type":"tool","name":"read"});
+                        assert!(apply(forced).is_err());
+                    }
                     input["speed"] = json!("fast");
                     assert!(apply(input).is_err());
                 }

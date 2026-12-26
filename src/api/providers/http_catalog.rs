@@ -312,6 +312,11 @@ pub(super) async fn read_pages(
                     {
                         return Err(incomplete("duplicate model has conflicting methods"));
                     }
+                    // A later disabled row revokes the entire ID, including a
+                    // previously parsed page. Never let a later grant undo it.
+                    if !crate::domain::providers::model_catalog::enabled(&row.raw) {
+                        models[index] = row;
+                    }
                 } else if old != &row.raw {
                     return Err(incomplete("duplicate model has conflicting descriptors"));
                 }

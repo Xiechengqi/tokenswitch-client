@@ -29,6 +29,8 @@ pub(crate) struct Admission {
     pub lines: bool,
     pub images: bool,
     pub expires_at: i64,
+    pub omit_config_name: bool,
+    pub stable_session: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,6 +44,12 @@ pub(crate) struct Receipt {
     pub lines: bool,
     pub images: bool,
     pub stream_sha256: String,
+    // Optional operator evidence for paired probes on this exact row.
+    // Existing receipts grant neither wire exception.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_config_name_pair_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_session_pair_sha256: Option<String>,
 }
 
 pub(crate) fn binding(profile: &TraeAccountProfile, account_id: &str, generation: u64) -> String {
@@ -92,10 +100,15 @@ pub(crate) fn admitted(input: &str, binding: &str, now: i64) -> Vec<Receipt> {
         {
             continue;
         }
+        if row.omit_config_name_pair_sha256.is_some() && row.function != Function::SoloAgentRemote {
+            return Vec::new();
+        }
         if validate_raw_model_name(&row.model).is_err()
             || !seen.insert(row.model.to_ascii_lowercase())
             || [&row.stream_sha256, &row.row_sha256]
-                .iter()
+                .into_iter()
+                .chain(row.omit_config_name_pair_sha256.as_ref())
+                .chain(row.stable_session_pair_sha256.as_ref())
                 .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Vec::new();
@@ -114,6 +127,9 @@ impl Receipt {
             lines: self.lines,
             images: self.images,
             expires_at: self.observed_at_ms.saturating_add(DAY_MS),
+            omit_config_name: self.function == Function::SoloAgentRemote
+                && self.omit_config_name_pair_sha256.is_some(),
+            stable_session: self.stable_session_pair_sha256.is_some(),
         })
     }
 }

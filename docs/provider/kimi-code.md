@@ -63,6 +63,8 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 - 缓存和并发取数按 App、Provider 版本及运行配置、账号实例、身份与 token 代次、实际 Bearer 及设备身份摘要隔离。目录请求结束、同账号 401 恢复、缓存返回和能力观察写入都会核对绑定。容量不足时，管理端返回 503，Share 的来源为 `kimi_models_capacity_rejected`。[账号目录](../../src/state.rs) · [发现解析](../../src/proxy/kimi_runtime.rs)
 - 生成先应用 Provider 策略，再核对同一绑定的新鲜目录并解析目标。缓存未过期时复用快照。空目录、已撤销、缺失或仅有过期目录时不会发送生成请求。目录中的协议、effort、图片或工具是上游声明。[选模](../../src/proxy/kimi.rs) · [管理与签名 Share 回归](../../src/api/mod.rs)
 
+- [能力解析](../../src/proxy/kimi_runtime/capabilities.rs)同时读取 `supports_tools` 和 `supports_tool_use`，显式禁用优先，未声明保持未知。冲突的启用行、损坏的能力类型或嵌套续页不能作为完整快照发布。工具、图片和推理档位在最终请求上复核，显式拒绝时不会发送生成。发包前再次检查账号实例、设备、凭据代次及目录对象，目录撤回后同名模型重新出现也不能授权旧请求。
+
 ## Thinking 与工具续接
 
 - K3 reasoning effort 只允许规范化后的 `low`、`high`、`max`，缺省为 `max`；启用 thinking 时固定 `thinking.keep=all`。

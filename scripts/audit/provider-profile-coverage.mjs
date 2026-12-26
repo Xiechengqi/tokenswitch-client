@@ -11,6 +11,51 @@ const requirements = JSON.parse(
 );
 const tuple = ({ id, label, apps }) => [id, label, apps];
 
+// Cross-check the same wire matrix exercised by GeminiIngress in Rust.
+export function ingressAndAccountInventory(registry, wireRows, managers) {
+  const active = registry.profiles.filter(
+    (p) => p.visibility === "visible" && p.creationPolicy === "create_allowed",
+  );
+  const gemini = active.filter((p) => p.app === "gemini");
+  const covered = new Set(wireRows.map((row) => row.profileId));
+  if (gemini.length !== covered.size || gemini.some((p) => !covered.has(p.profileId))) {
+    throw new Error("Gemini active Profiles disagree with the ingress wire matrix");
+  }
+  for (const row of wireRows) {
+    const profile = gemini.find((p) => p.profileId === row.profileId);
+    const native = row.driverId === "http.gemini_native";
+    if (!profile || (profile.driverBinding.kind === "fixed" &&
+        (profile.driverBinding.driverId !== row.driverId ||
+         profile.compatibilityProviderType !== row.providerType)) ||
+        row.countTokens !== native || row.embedContent !== native) {
+      throw new Error(`Invalid Gemini action or driver grant for ${row.profileId}`);
+    }
+  }
+  const array = managers.match(/fn account_provider_types\(\)[^{]*\{\s*\[([^\]]+)\]/)?.[1];
+  if (!array) throw new Error("Missing Rust account_provider_types");
+  const stored = [...array.matchAll(/ProviderType::(\w+)/g)].map(([, variant]) => {
+    const provider = requirements.providerTypes.find((item) => item.variant === variant);
+    if (!provider) throw new Error(`Unknown stored ProviderType ${variant}`);
+    return provider;
+  });
+  const managed = new Set(active.filter((p) => p.credentialPolicy.mode === "managed_account")
+    .map((p) => p.credentialPolicy.accountProviderType));
+  const readers = stored.filter((p) => p.coverageClass === "legacy_reader");
+  const archived = stored.filter((p) => p.coverageClass === "archived");
+  const current = stored.filter((p) => !readers.includes(p) && !archived.includes(p));
+  for (const id of managed) {
+    if (!current.some((p) => p.id === id)) throw new Error(`Missing active managed account ${id}`);
+  }
+  return {
+    gemini: gemini.map((p) => `\`${p.profileId}\` (${p.label}, ${p.maturity})`).join(", "),
+    stored: stored.length,
+    managed: managed.size,
+    metadata: current.length - managed.size,
+    readers: readers.length,
+    archived: archived.length,
+  };
+}
+
 export const requiredProviderTypes = Object.freeze(
   requirements.providerTypes
     .filter((entry) => entry.coverageClass === "core")

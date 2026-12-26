@@ -2112,6 +2112,46 @@ mod tests {
     }
 
     #[test]
+    fn hidden_sessions_and_historical_readers_stay_out_of_the_subscription_catalog() {
+        let mut session_profiles = 0;
+        let mut historical = std::collections::BTreeSet::new();
+        for profile in &provider_registry().profiles {
+            let Some(kind) = profile.compatibility_provider_type else {
+                continue;
+            };
+            if kind.is_retired() || kind.is_archived() {
+                assert_eq!(profile.visibility, ProfileVisibility::Hidden);
+                assert_eq!(profile.creation_policy, CreationPolicy::ExistingOnly);
+                assert!(profile.coding_plan.is_none());
+                if kind.is_retired() {
+                    assert!(kind.ensure_active().is_err());
+                }
+                historical.insert(kind.as_str());
+            } else if matches!(&profile.driver_binding, DriverBinding::Fixed {driver_id}
+                if matches!(driver_id.as_str(), "special.grok_web_session" | "special.perplexity_web_session"))
+            {
+                assert_eq!(profile.visibility, ProfileVisibility::Hidden);
+                assert_eq!(profile.maturity, ProfileMaturity::Experimental);
+                assert_eq!(profile.model_policy, ModelPolicyKind::Single);
+                assert!(profile.coding_plan.is_none());
+                session_profiles += 1;
+            }
+        }
+        assert_eq!(session_profiles, 4);
+        assert_eq!(
+            historical,
+            std::collections::BTreeSet::from([
+                "gemini_cli",
+                "cursor_oauth",
+                "cursor_apikey",
+                "antigravity_oauth",
+                "agy_oauth",
+                "deepseek_account"
+            ])
+        );
+    }
+
+    #[test]
     fn cursor_profiles_default_to_the_agentservice_default_selector() {
         for profile_id in [
             "claude.cursor_oauth",

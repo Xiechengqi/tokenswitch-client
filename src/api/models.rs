@@ -178,6 +178,17 @@ pub(super) async fn discovered_share_models_for_execution(
     let owner = model_owner(provider);
     let native = execution.driver_is("http.gemini_native");
     let codex = execution.driver_is("oauth.openai_codex");
+    let devin_targets = execution.driver_is("special.devin_oauth").then(|| {
+        let mut targets = BTreeMap::new();
+        for (alias, target) in crate::proxy::adapters::configured_model_aliases(
+            &provider.provider.settings_config,
+            provider.app,
+            provider.provider_type,
+        ) {
+            targets.entry(alias).or_insert(target);
+        }
+        targets
+    });
     let local = generic.then(|| codex::configured_descriptors(provider));
     let public_api =
         execution.plan.profile_id.as_str() == crate::domain::providers::openai_account::PROFILE;
@@ -246,6 +257,36 @@ pub(super) async fn discovered_share_models_for_execution(
                     .or_else(|| claude.map(|c| c.max_output_tokens)),
                 supports_tools: caps["tools"].as_bool().or_else(|| claude.map(|_| true)),
             };
+            if let Some(targets) = &devin_targets {
+                use crate::domain::devin::catalog::{selector, uid_effort};
+                let target = match &execution.plan.model_policy {
+                    RuntimeModelPolicy::Single { upstream_model } => upstream_model.as_str(),
+                    _ => targets.get(&row.id).map_or(row.id.as_str(), String::as_str),
+                };
+                let (base, suffix) = selector(target);
+                let explicit = raw["modelVariants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|v| v.eq_ignore_ascii_case(base.strip_prefix("devin/").unwrap_or(base)))
+                    .or_else(|| raw["uidByEffort"].get(suffix?)?.as_str());
+                if let Some(uid) = explicit.or_else(|| raw["modelUid"].as_str()) {
+                    let effort = uid_effort(uid);
+                    row.route_details.default_uid = Some(uid.into());
+                    row.route_details.default_reasoning_effort = effort;
+                    row.route_details.selection = Some(if explicit.is_some() {
+                        "explicit_variant"
+                    } else if effort.is_some() {
+                        "variant_preference"
+                    } else {
+                        "base_uid"
+                    });
+                    if explicit.is_some() {
+                        row.reasoning_efforts = effort.map(|v| vec![v.to_owned()]);
+                    }
+                }
+            }
             if let Some(local) = &local {
                 codex::apply_http_capabilities(
                     &mut row,
@@ -430,9 +471,13 @@ fn visible_catalog_rows<'a>(
                     .iter()
                     .map(|model| (model.id.clone(), model))
                     .collect();
+                let mut seen = std::collections::BTreeSet::new();
                 for (alias, target) in aliases {
-                    if let Some(row) = find(&target) {
-                        rows.insert(alias, row);
+                    if seen.insert(alias.clone()) {
+                        rows.remove(&alias);
+                        if let Some(row) = find(&target) {
+                            rows.insert(alias, row);
+                        }
                     }
                 }
                 rows

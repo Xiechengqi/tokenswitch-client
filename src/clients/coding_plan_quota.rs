@@ -11,9 +11,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::domain::providers::coding_plan::{
-    parse_kimi_quota, parse_minimax_quota, parse_volcengine_afp_quota,
-    parse_volcengine_coding_quota, parse_zhipu_quota, volcengine_afp_has_active_window,
-    CodingPlanQuotaAdapter, CodingPlanQuotaSpec, CodingPlanQuotaView,
+    parse_kimi_quota, parse_mimo_quota, parse_minimax_quota, parse_volcengine_coding_quota,
+    parse_zhipu_quota, CodingPlanQuotaAdapter, CodingPlanQuotaSpec, CodingPlanQuotaView,
+    MIMO_QUOTA_ENDPOINT,
 };
 
 const QUOTA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,10 +64,6 @@ pub struct CodingPlanQuotaFetchError {
 impl CodingPlanQuotaFetchError {
     pub fn is_transient(&self) -> bool {
         self.kind == CodingPlanQuotaFetchErrorKind::Transient
-    }
-
-    fn is_plan_probe_miss(&self) -> bool {
-        self.kind == CodingPlanQuotaFetchErrorKind::PlanProbeMiss
     }
 
     pub fn public_message(&self) -> &str {
@@ -136,6 +132,7 @@ pub async fn fetch_coding_plan_quota(
         }
         CodingPlanQuotaAdapter::Kimi
         | CodingPlanQuotaAdapter::Zhipu
+        | CodingPlanQuotaAdapter::Mimo
         | CodingPlanQuotaAdapter::Minimax => {
             let request = build_standard_request(client, quota, credentials)?;
             let expected_url = request.url().clone();
@@ -151,6 +148,7 @@ fn parse_standard_quota(
     observed_at_ms: i64,
 ) -> Result<CodingPlanQuotaView, CodingPlanQuotaFetchError> {
     let parsed = match adapter {
+        CodingPlanQuotaAdapter::Mimo => parse_mimo_quota(body, observed_at_ms),
         CodingPlanQuotaAdapter::Kimi => parse_kimi_quota(body, observed_at_ms),
         CodingPlanQuotaAdapter::Zhipu => parse_zhipu_quota(body, observed_at_ms),
         CodingPlanQuotaAdapter::Minimax => parse_minimax_quota(body, observed_at_ms),
@@ -160,7 +158,10 @@ fn parse_standard_quota(
             ))
         }
     };
-    parsed.map_err(|_| {
+    parsed.map_err(|error| {
+        if error.is::<crate::domain::providers::coding_plan::MinimaxModelBalancesOnly>() {
+            return CodingPlanQuotaFetchError::invalid_response(error.to_string());
+        }
         CodingPlanQuotaFetchError::invalid_response(
             "the coding-plan quota response did not match its reviewed contract",
         )
@@ -188,7 +189,17 @@ fn build_standard_request(
         CodingPlanQuotaAdapter::Zhipu => {
             headers.insert(AUTHORIZATION, sensitive_header(secret)?);
         }
-        CodingPlanQuotaAdapter::Minimax => {
+        CodingPlanQuotaAdapter::Mimo | CodingPlanQuotaAdapter::Minimax => {
+            if quota.adapter == CodingPlanQuotaAdapter::Mimo
+                && (endpoint.as_str() != MIMO_QUOTA_ENDPOINT
+                    || !secret
+                        .strip_prefix("tp-")
+                        .is_some_and(|key| !key.is_empty() && !key.contains(char::is_whitespace)))
+            {
+                return Err(CodingPlanQuotaFetchError::contract(
+                    "MiMo China quota requires the dedicated Token Plan key (tp-)",
+                ));
+            }
             let bearer = Zeroizing::new(format!("Bearer {secret}"));
             headers.insert(AUTHORIZATION, sensitive_header(&bearer)?);
         }
@@ -232,42 +243,8 @@ async fn fetch_volcengine_quota(
         "Volcengine Secret Access Key is not configured",
     )?;
 
-    let afp_request = build_volcengine_request(
-        client,
-        quota,
-        access_key_id,
-        secret_access_key,
-        "GetAFPUsage",
-        Utc::now(),
-    )?;
-    let expected_url = afp_request.url().clone();
-    let afp = match execute_json_request(
-        client,
-        afp_request,
-        &expected_url,
-        CodingPlanQuotaAdapter::Volcengine,
-    )
-    .await
-    {
-        Ok(afp) => Some(afp),
-        Err(error) if error.is_plan_probe_miss() => None,
-        Err(error) => return Err(error),
-    };
-    if let Some(afp) = afp {
-        let has_afp_window = volcengine_afp_has_active_window(&afp).map_err(|_| {
-            CodingPlanQuotaFetchError::invalid_response(
-                "the Volcengine Agent Plan quota response did not match its reviewed contract",
-            )
-        })?;
-        if has_afp_window {
-            return parse_volcengine_afp_quota(&afp, observed_at_ms).map_err(|_| {
-                CodingPlanQuotaFetchError::invalid_response(
-                    "the Volcengine Agent Plan quota response did not match its reviewed contract",
-                )
-            });
-        }
-    }
-
+    // Both registered routes use /api/coding. Agent Plan is a separate
+    // subscription, even when the same control-plane credentials can read it.
     let coding_request = build_volcengine_request(
         client,
         quota,
@@ -509,7 +486,7 @@ fn volcengine_canonical_query(
     action: &str,
     region: &str,
 ) -> Result<String, CodingPlanQuotaFetchError> {
-    if !matches!(action, "GetAFPUsage" | "GetCodingPlanUsage") {
+    if action != "GetCodingPlanUsage" {
         return Err(CodingPlanQuotaFetchError::contract(
             "Volcengine quota action is not allowed by the fixed contract",
         ));
@@ -630,6 +607,7 @@ fn sanitize_error_code(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use std::net::Ipv4Addr;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -718,18 +696,92 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mimo_china_accepts_only_plan_keys_and_parses_the_documented_receipt() {
+        use crate::domain::providers::{
+            coding_plan::validate_profile_contract, registry::profile_by_id,
+        };
+        let client = test_client();
+        for app in ["codex", "claude"] {
+            let profile = profile_by_id(&format!("{app}.xiaomi_mimo_token_plan")).unwrap();
+            let mut spec = profile.coding_plan.clone().unwrap();
+            let quota = &spec.quota;
+            let credential = CodingPlanQuotaCredentials::inference("tp-synthetic".into());
+            let request = build_standard_request(&client, quota, &credential).unwrap();
+            assert_eq!(request.url().as_str(), MIMO_QUOTA_ENDPOINT);
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(request.headers()[AUTHORIZATION], "Bearer tp-synthetic");
+            assert!(request.headers()[AUTHORIZATION].is_sensitive());
+            for invalid in ["sk-payg", "tp-", "tp- with-space"] {
+                assert!(build_standard_request(
+                    &client,
+                    quota,
+                    &CodingPlanQuotaCredentials::inference(invalid.into())
+                )
+                .is_err());
+            }
+            let sgp = profile_by_id(&format!("{app}.xiaomi_mimo_token_plan_sgp")).unwrap();
+            spec.inference.fixed_origin = sgp
+                .coding_plan
+                .as_ref()
+                .unwrap()
+                .inference
+                .fixed_origin
+                .clone();
+            assert!(validate_profile_contract(profile.app, &spec).is_err());
+            spec.quota.endpoint = Some(format!(
+                "{}/v1/platform/token_plan",
+                spec.inference.fixed_origin
+            ));
+            assert!(build_standard_request(&client, &spec.quota, &credential).is_err());
+        }
+        let receipt = json!({"object":"token_plan","period":{"start_at":"2026-12-01 00:00:00","end_at":"2027-12-31 00:00:00"},
+            "quota":{"total_credits":10000000,"used_credits":1500000}});
+        let url = serve_once(200, &receipt.to_string()).await;
+        let raw = execute_json_request(
+            &client,
+            client.get(url.clone()).build().unwrap(),
+            &url,
+            CodingPlanQuotaAdapter::Mimo,
+        )
+        .await
+        .unwrap();
+        let view =
+            parse_standard_quota(CodingPlanQuotaAdapter::Mimo, &raw, 1_800_000_000_000).unwrap();
+        assert_eq!(view.windows[0].utilization, 15.);
+    }
+
+    #[test]
+    fn minimax_bucket_sources_are_never_added_together() {
+        let general = json!({"model_name":"general","current_interval_remaining_percent":75,"remains_time":1000});
+        let other = json!({"model_name":"MiniMax-M3","current_interval_remaining_percent":10,"remains_time":1000});
+        let parse = |rows: Value| {
+            parse_standard_quota(
+                CodingPlanQuotaAdapter::Minimax,
+                &json!({"model_remains":rows}),
+                1_800_000_000_000,
+            )
+        };
+        assert!(parse(json!([other]))
+            .unwrap_err()
+            .public_message()
+            .contains("model-specific"));
+        assert!(parse(json!([general, general])).is_err());
+        let view = parse(json!([other, general])).unwrap();
+        assert_eq!(view.windows.len(), 1);
+        assert_eq!(view.windows[0].scope.as_deref(), Some("general"));
+        assert_eq!(view.windows[0].utilization, 25.);
+    }
+
     #[test]
     fn volcengine_signature_matches_the_fixed_reviewed_vector() {
         let now = DateTime::parse_from_rfc3339("2024-06-21T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let query = volcengine_canonical_query("GetAFPUsage", VOLCENGINE_REGION).unwrap();
-        assert_eq!(
-            query,
-            "Action=GetAFPUsage&Region=cn-beijing&Version=2024-01-01"
-        );
+        // Historical signing vector only. The request builder rejects this action.
+        let query = "Action=GetAFPUsage&Region=cn-beijing&Version=2024-01-01";
         let signature =
-            volcengine_sign("AKLTtest", "secretkey", VOLCENGINE_REGION, &query, b"", now);
+            volcengine_sign("AKLTtest", "secretkey", VOLCENGINE_REGION, query, b"", now);
         assert_eq!(signature.x_date, "20240621T000000Z");
         assert_eq!(
             signature.x_content_sha256,
@@ -742,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn volcengine_requests_use_only_the_two_reviewed_actions() {
+    fn volcengine_requests_are_bound_to_coding_only() {
         let client = test_client();
         let quota = quota(
             CodingPlanQuotaAdapter::Volcengine,
@@ -751,17 +803,35 @@ mod tests {
         let now = DateTime::parse_from_rfc3339("2024-06-21T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let afp =
-            build_volcengine_request(&client, &quota, "AKLTtest", "secretkey", "GetAFPUsage", now)
-                .unwrap();
-        assert_eq!(afp.method(), Method::POST);
+        assert!(build_volcengine_request(
+            &client,
+            &quota,
+            "AKLTtest",
+            "secretkey",
+            "GetAFPUsage",
+            now
+        )
+        .is_err());
+        let coding = build_volcengine_request(
+            &client,
+            &quota,
+            "AKLTtest",
+            "secretkey",
+            "GetCodingPlanUsage",
+            now,
+        )
+        .unwrap();
+        assert_eq!(coding.method(), Method::POST);
         assert_eq!(
-            afp.url().as_str(),
-            "https://open.volcengineapi.com/?Action=GetAFPUsage&Region=cn-beijing&Version=2024-01-01"
+            coding.url().as_str(),
+            "https://open.volcengineapi.com/?Action=GetCodingPlanUsage&Region=cn-beijing&Version=2024-01-01"
         );
-        assert_eq!(afp.body().and_then(reqwest::Body::as_bytes), Some(&b""[..]));
         assert_eq!(
-            afp.headers().get(CONTENT_TYPE).unwrap(),
+            coding.body().and_then(reqwest::Body::as_bytes),
+            Some(&b""[..])
+        );
+        assert_eq!(
+            coding.headers().get(CONTENT_TYPE).unwrap(),
             VOLCENGINE_CONTENT_TYPE
         );
         assert!(build_volcengine_request(

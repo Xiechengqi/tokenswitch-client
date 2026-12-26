@@ -73,10 +73,16 @@ pub fn build_trae_payload(
 
     payload.remove("stream_options");
     payload.insert("model".to_string(), Value::String(model_id.to_string()));
-    payload.insert(
-        "config_name".to_string(),
-        Value::String(model_id.to_string()),
-    );
+    // Only the bound runtime can supply a session. Ignore unscoped caller IDs.
+    payload.remove("session_id");
+    if capability.solo.omit_config_name {
+        payload.remove("config_name");
+    } else {
+        payload.insert(
+            "config_name".to_string(),
+            Value::String(model_id.to_string()),
+        );
+    }
     payload.insert(
         "function".to_string(),
         Value::String(capability.solo.function.name().into()),

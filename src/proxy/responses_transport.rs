@@ -743,3 +743,25 @@ mod tests {
         ));
     }
 }
+
+#[test]
+fn codex_terminal_header_cannot_complete_a_different_json_event() {
+    for kind in [
+        "response.failed",
+        "response.output_text.delta",
+        "response.in_progress",
+    ] {
+        let mut decoder = ResponsesTransportDecoder::new(4096, 4096);
+        let prefix = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n";
+        assert_eq!(decoder.push(prefix).unwrap().len(), 1);
+        let body =
+            serde_json::json!({"type":kind,"response":{"id":"r","usage":{"total_tokens":12}}});
+        assert!(decoder
+            .push(b"event: response.completed\n")
+            .unwrap()
+            .is_empty());
+        assert!(decoder
+            .push(format!("data: {body}\n\n").as_bytes())
+            .is_err());
+    }
+}

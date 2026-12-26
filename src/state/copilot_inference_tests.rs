@@ -47,6 +47,71 @@ async fn seed_copilot_inference_catalog(
 }
 
 #[tokio::test]
+async fn copilot_bad_refresh_cannot_publish_or_renew_a_seat_and_empty_revokes_it() {
+    use crate::domain::accounts::copilot::CopilotEndpoint;
+    use axum::{routing::get, Json, Router};
+    let state = test_state();
+    let key = seed_copilot_inference_catalog(&state).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/models", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/models/error", get(||async{ Json(json!({"error":{"message":"private detail"},"data":[]})) }))
+        .route("/models/empty", get(||async{ Json(json!({"data":[]})) }))
+        .route("/models/new", get(||async{ Json(json!({"data":[{"id":"other"},{"id":"ix","supported_endpoints":["/interactions"]}]})) }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let timeout = Duration::from_secs(2);
+    let prepared = state
+        .prepare_copilot_inference_plan(
+            &key.account_id,
+            1,
+            "opaque-model",
+            CopilotEndpoint::Chat,
+            timeout,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let [error, empty, next] = ["error", "empty", "new"].map(|path| format!("{url}/{path}"));
+    let refresh = |endpoint| {
+        state.copilot_model_menu_catalog(&key.account_id, 1, timeout, true, Some(endpoint))
+    };
+    assert!(
+        matches!(refresh(error.as_str()).await,Err(CopilotModelCatalogError::Discovery {status_code:502,message}) if !message.contains("private detail"))
+    );
+    let current = state
+        .copilot_model_catalogs
+        .fresh(&key, crate::infra::time::now_ms() as i64)
+        .await
+        .unwrap();
+    assert_eq!(current.fetched_at_ms, prepared.catalog.fetched_at_ms);
+    assert_eq!(current.models, ["opaque-model"]);
+    assert!(refresh(empty.as_str()).await.unwrap().models.is_empty());
+    assert!(state
+        .ensure_copilot_inference_plan_current(&prepared)
+        .await
+        .is_err());
+    let new = refresh(next.as_str()).await.unwrap();
+    assert_eq!(new.models, ["other"]);
+    assert_eq!(new.interactions_only[0].model_id, "ix");
+    for id in ["opaque-model", "ix"] {
+        assert!(state
+            .prepare_copilot_inference_plan(
+                &key.account_id,
+                1,
+                id,
+                CopilotEndpoint::Chat,
+                timeout,
+                false,
+                None
+            )
+            .await
+            .is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn copilot_inference_plan_revalidates_capabilities_and_all_token_scope_components() {
     use crate::domain::accounts::copilot::CopilotEndpoint;
     let state = test_state();

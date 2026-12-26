@@ -2,6 +2,67 @@
 //! entitlement by itself. The caller must still bind the product and account.
 use serde_json::Value;
 
+pub(crate) const UNVERIFIED_CONTINUATION: &str =
+    "incomplete model catalog: upstream continuation is unverified";
+
+/// For protocols with no reviewed next-page request. Check the envelope
+/// before interpreting an empty array as a withdrawal of all permissions.
+pub(crate) fn single_page_rows(
+    raw: &Value,
+    allow_bare_array: bool,
+) -> Result<&[Value], &'static str> {
+    if allow_bare_array {
+        if let Some(rows) = raw.as_array() {
+            return Ok(rows);
+        }
+    }
+    if !raw["error"].is_null()
+        || raw["type"] == "error"
+        || raw["object"] == "error"
+        || raw.get("success").is_some_and(|v| v != true)
+        || raw
+            .get("errors")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("upstream reported a catalog error");
+    }
+    for page in [Some(raw), raw.get("pagination"), raw.get("links")]
+        .into_iter()
+        .flatten()
+    {
+        if page.is_null() {
+            continue;
+        }
+        if !page.is_object()
+            || ["has_more", "hasMore"]
+                .iter()
+                .any(|key| page.get(*key).is_some_and(|v| v != false))
+            || [
+                "next",
+                "next_page",
+                "nextPage",
+                "next_cursor",
+                "nextCursor",
+                "next_page_token",
+                "nextPageToken",
+                "nextToken",
+                "next_token",
+            ]
+            .iter()
+            .any(|key| {
+                page.get(*key)
+                    .is_some_and(|v| !v.is_null() && v != "" && v != false)
+            })
+        {
+            return Err(UNVERIFIED_CONTINUATION);
+        }
+    }
+    match (raw.get("data"), raw.get("models")) {
+        (Some(Value::Array(rows)), None) | (None, Some(Value::Array(rows))) => Ok(rows),
+        _ => Err("expected a single data/models array"),
+    }
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256

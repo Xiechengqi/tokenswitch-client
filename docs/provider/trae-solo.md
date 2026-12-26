@@ -213,6 +213,8 @@ Chat 的流式用量仅在请求指定 `stream_options.include_usage=true` 且�
 
 默认仅使用 `solo_work_lite` 和具名 SSE。扩展能力需要受信任的部署管理员提供本机探针产生的记录。记录的信任边界是进程配置，摘要用于核对内容和版本，没有厂商签名。请勿接受调用方、Provider 表单或目录返回的记录。进程环境变量 `TOKENSWITCH_TRAE_SOLO_RECEIPTS` 是 JSON 数组，默认空，最多 128 条、64 KiB。每条记录绑定账号 ID、稳定身份、身份代次、端点、客户端版本、模型、function 和目录行摘要，有效期 24 小时。重复、过期、目录变更或身份不符的记录不能授权扩展能力。目录与在途请求另受实例、凭据代次和 R7 撤权检查保护。
 
+- 每条记录可独立附加 `omitConfigNamePairSha256` 和 `stableSessionPairSha256`。前者仅适用于 `solo_agent_remote`，要求同一模型与目录行仅改变 `config_name` 有无的配对结果。后者要求两轮同会话与跨用户对照结果。值为管理员保存的脱敏配对记录的 64 位十六进制 SHA-256 摘要。现有自动探针不产生这两项证明。缺少对应证明时保留 `config_name`，也不发送派生会话 ID。
+- 启用稳定会话后，以当前运行作用域、模型、函数、Share、用户和调用方会话共同派生标识。任一必要字段缺失时省略该标识。两种 raw_chat 的工具历史也要求显式开启工具模拟，单纯的用户图片无需开启。
 - 有 agent 记录时才查询同账号 `GET /api/remote/v1/models?functions=solo_agent_remote`。仅接纳当前目录中匹配记录的可用模型。已有 work 模型优先，不按静态名单路由，推理端点仍是 `llm_utils_chat`。数据面拒绝时不试其他分组。
 - 行式 SOLO 按单个 `data:` 行解码，允许按任意字节分片，必须恰好收到一个 `[DONE]` 并正常读到 EOF。未验证时保留具名 SSE，两个解码器不会在生产请求中互相重试。
 - 仅通过视觉挑战且无目录否决的模型允许用户消息携带内嵌 PNG、JPEG、WebP 或 GIF。最多 8 张，单张解码上限 5 MiB，合计 10 MiB。校验 Base64、文件签名、角色与转换前后的顺序，仍受请求体和内存预算约束。禁止远程图片、工具回执图片及其他角色图片。raw 的既有图片策略独立。Registry 保守默认值保持关闭，模型列表通过 `channelAcceptsImages`、`images`、`inlineUserImagesOnly` 展示实际范围。

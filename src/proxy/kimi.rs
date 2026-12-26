@@ -69,16 +69,17 @@ pub(super) fn finalize_with_models(
             .or(request.requested_model.as_deref())
             .ok_or_else(|| ProxyError::bad_request("Kimi request is missing model"))?,
     };
-    let model = if let Some(rows) = models {
+    let (model, caps) = if let Some(rows) = models {
         let row = resolve_catalog_row(candidate, rows).ok_or_else(|| ProxyError {
             status: reqwest::StatusCode::FORBIDDEN,
             message: "Kimi model is not enabled in the bound account catalog".into(),
         })?;
-        row.id.as_str()
+        (row.id.as_str(), Some(row.capabilities()))
     } else {
-        resolve_model(candidate)?
+        (resolve_model(candidate)?, None)
     };
-    request.body = normalize_request(&request.body, model, plan.provider_key.app)?;
+    request.body =
+        normalize_bound_request(&request.body, model, plan.provider_key.app, caps.as_ref())?;
     let model = model.to_owned();
     request.model = Some(model.clone());
     request.actual_model = Some(model);
@@ -191,7 +192,17 @@ fn resolve_model(model: &str) -> Result<&str, ProxyError> {
     Ok(wire_model(&model.to_ascii_lowercase()).unwrap_or(model))
 }
 
+#[cfg(test)]
 fn normalize_request(body: &Bytes, model: &str, app: AppKind) -> Result<Bytes, ProxyError> {
+    normalize_bound_request(body, model, app, None)
+}
+
+fn normalize_bound_request(
+    body: &Bytes,
+    model: &str,
+    app: AppKind,
+    caps: Option<&super::kimi_runtime::KimiCapabilities>,
+) -> Result<Bytes, ProxyError> {
     let mut value = serde_json::from_slice::<Value>(body)
         .map_err(|error| ProxyError::bad_request(format!("invalid Kimi request JSON: {error}")))?;
     let object = value
@@ -205,9 +216,75 @@ fn normalize_request(body: &Bytes, model: &str, app: AppKind) -> Result<Bytes, P
             tool_schema::normalize_chat_tools(object)?;
         }
     }
+    if let Some(caps) = caps {
+        check_catalog_capabilities(&value, caps)?;
+    }
     serde_json::to_vec(&value)
         .map(Bytes::from)
         .map_err(|error| ProxyError::bad_request(format!("encode Kimi request: {error}")))
+}
+
+fn check_catalog_capabilities(
+    body: &Value,
+    caps: &super::kimi_runtime::KimiCapabilities,
+) -> Result<(), ProxyError> {
+    let nonempty = |v: &Value| v.as_array().is_some_and(|items| !items.is_empty());
+    let messages = body["messages"].as_array().into_iter().flatten();
+    let parts = messages
+        .clone()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten());
+    if caps.supports_tools == Some(false)
+        && (nonempty(&body["tools"])
+            || messages
+                .clone()
+                .any(|m| nonempty(&m["tool_calls"]) || m["role"] == "tool")
+            || parts
+                .clone()
+                .any(|part| matches!(part["type"].as_str(), Some("tool_use" | "tool_result"))))
+    {
+        return Err(ProxyError::bad_request(
+            "bound Kimi model explicitly disallows tool use",
+        ));
+    }
+    let image = |part: &Value| {
+        matches!(
+            part["type"].as_str(),
+            Some("image" | "image_url" | "input_image")
+        )
+    };
+    if caps
+        .input_modalities
+        .as_ref()
+        .is_some_and(|v| !v.iter().any(|s| s == "image"))
+        && parts.clone().any(|p| {
+            image(p)
+                || (p["type"] == "tool_result"
+                    && p["content"].as_array().is_some_and(|v| v.iter().any(image)))
+        })
+    {
+        return Err(ProxyError::bad_request(
+            "bound Kimi model explicitly disallows image input",
+        ));
+    }
+    if body["thinking"]["type"] == "enabled" {
+        if caps.supports_reasoning == Some(false) {
+            return Err(ProxyError::bad_request(
+                "bound Kimi model explicitly disallows reasoning",
+            ));
+        }
+        let effort = body
+            .pointer("/thinking/effort")
+            .or_else(|| body.pointer("/output_config/effort"))
+            .and_then(Value::as_str);
+        if caps
+            .reasoning_efforts
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || effort.is_some_and(|e| !v.iter().any(|s| s == e)))
+        {
+            return Err(ProxyError::bad_request("reasoning effort is unavailable for the bound Kimi model; select a listed effort or disable thinking"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +616,58 @@ mod tests {
 
     fn plan(policy: RuntimeModelPolicy) -> ProviderRuntimePlan {
         plan_for(AppKind::Codex, policy)
+    }
+
+    #[test]
+    fn kimi_bound_requests_use_the_selected_rows_declarations() {
+        let row = CatalogRow {
+            id: "k3".into(),
+            raw: json!({"supports_tools":true,"supports_tool_use":false,
+            "supports_image_in":false, "modalities":{"input":["image","text"]},
+            "think_efforts":{"valid_efforts":["high"],"default_effort":"high"}}),
+        };
+        let caps = row.capabilities();
+        assert_eq!(caps.default_reasoning_effort, None);
+        assert_eq!(
+            caps.upstream_default_reasoning_effort.as_deref(),
+            Some("high")
+        );
+        for app in [AppKind::Codex, AppKind::Claude] {
+            let normalize = |v: Value| {
+                normalize_bound_request(&Bytes::from(v.to_string()), "k3", app, Some(&caps))
+            };
+            assert!(normalize(json!({"messages":[]}))
+                .unwrap_err()
+                .message
+                .contains("effort"));
+            normalize(json!({"messages":[],"reasoning_effort":"high"})).unwrap();
+            normalize(json!({"messages":[],"thinking":{"type":"disabled"}})).unwrap();
+            let image = json!({"type":"image","source":{}});
+            assert!(
+                normalize(json!({"messages":[{"role":"user","content":[image]}]}))
+                    .unwrap_err()
+                    .message
+                    .contains("image")
+            );
+            assert!(
+                normalize(json!({"messages":[{"role":"tool","content":"x"}]}))
+                    .unwrap_err()
+                    .message
+                    .contains("tool")
+            );
+            let unknown = CatalogRow {
+                id: "k3".into(),
+                raw: json!({}),
+            }
+            .capabilities();
+            normalize_bound_request(
+                &Bytes::from_static(br#"{"messages":[]}"#),
+                "k3",
+                app,
+                Some(&unknown),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

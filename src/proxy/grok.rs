@@ -1774,9 +1774,7 @@ pub(super) fn parse_cooldown_until_ms(
     } else if status == StatusCode::FORBIDDEN {
         now_ms.saturating_add(30 * 60_000)
     } else if status == StatusCode::TOO_MANY_REQUESTS {
-        grok_retry_after_until_ms(headers, now_ms)
-            .or_else(|| rate_limit_reset_until_ms(headers, now_ms))
-            .unwrap_or_else(|| now_ms.saturating_add(60_000))
+        grok_limit_deadline(headers, now_ms).0
     } else {
         return None;
     };
@@ -4279,6 +4277,28 @@ mod tests {
     }
 
     #[test]
+    fn grok_limit_observation_uses_only_exact_structured_evidence() {
+        let body = br#"{"error":{"model":"A","code":"model_quota_exceeded"}}"#;
+        assert_eq!(limit_evidence(body, Some("A")), ("exact", "model"));
+        assert_eq!(limit_evidence(body, Some("a")), ("different", "model"));
+        assert_eq!(limit_evidence(body, Some("B")), ("different", "model"));
+        assert_eq!(
+            limit_evidence(br#"{"message":"A model_quota_exceeded team"}"#, Some("A")),
+            ("unknown", "unknown")
+        );
+        assert_eq!(
+            limit_evidence(br#"{"model":"B","error":{"model":"A"}}"#, Some("A")).0,
+            "different"
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ratelimit-reset-tokens", "300".parse().unwrap());
+        headers.insert("retry-after", "invalid".parse().unwrap());
+        assert_eq!(grok_limit_deadline(&headers, 0), (300000, "window_reset"));
+        headers.insert("retry-after", "15".parse().unwrap());
+        assert_eq!(grok_limit_deadline(&headers, 0), (15000, "retry_after"));
+    }
+
+    #[test]
     fn cooldown_parses_retry_after_http_date() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -4931,7 +4951,46 @@ fn grok_retry_after_until_ms(headers: &HeaderMap, now_ms: i64) -> Option<i64> {
     (until > now_ms).then_some(until)
 }
 
-fn rate_limit_reset_until_ms(headers: &HeaderMap, now_ms: i64) -> Option<i64> {
+// Observations are deliberately low-cardinality. Never retain the error text,
+// model identifier, or an upstream-defined quota label.
+pub(super) fn limit_evidence(body: &[u8], sent: Option<&str>) -> (&'static str, &'static str) {
+    let Some(value) = (body.len() <= 64 * 1024)
+        .then(|| serde_json::from_slice::<Value>(body).ok())
+        .flatten()
+    else {
+        return ("unknown", "unknown");
+    };
+    let model_match = match (
+        value
+            .pointer("/error/model")
+            .or_else(|| value.get("model"))
+            .and_then(Value::as_str),
+        sent.filter(|s| !s.is_empty()),
+    ) {
+        (Some(id), Some(sent)) if id == sent && value.get("model").is_none_or(|v| v == sent) => {
+            "exact"
+        }
+        (Some(_), Some(_)) => "different",
+        _ => "unknown",
+    };
+    let category = match value
+        .pointer("/error/code")
+        .or_else(|| value.get("code"))
+        .and_then(Value::as_str)
+    {
+        Some("model_quota_exceeded" | "model_rate_limit_exceeded") => "model",
+        Some("insufficient_quota" | "quota_exceeded") => "quota",
+        Some("rate_limit_exceeded") => "rate",
+        _ => "unknown",
+    };
+    (model_match, category)
+}
+
+pub(super) fn grok_limit_deadline(headers: &HeaderMap, now_ms: i64) -> (i64, &'static str) {
+    if let Some(until) = grok_retry_after_until_ms(headers, now_ms) {
+        return (until, "retry_after");
+    }
+
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
     let reset = |name: &str, alias: &str| {
         [name, alias]
@@ -4962,19 +5021,22 @@ fn rate_limit_reset_until_ms(headers: &HeaderMap, now_ms: i64) -> Option<i64> {
             reset("x-ratelimit-reset-tokens", "x-rate-limit-reset-tokens"),
         ),
     ];
-    let fallback = generic.unwrap_or_else(|| now_ms.saturating_add(60_000));
+    let fallback = generic
+        .map(|until| (until, "generic_reset"))
+        .unwrap_or_else(|| (now_ms.saturating_add(60_000), "default"));
     windows
         .iter()
         .filter(|(remaining, _)| *remaining == Some(0))
-        .map(|(_, until)| until.unwrap_or(fallback))
-        .max()
+        .map(|(_, until)| until.map(|v| (v, "window_reset")).unwrap_or(fallback))
+        .max_by_key(|(v, _)| *v)
         .or_else(|| {
             windows
                 .into_iter()
-                .filter_map(|(_, until)| until)
-                .chain(generic)
-                .min()
+                .filter_map(|(_, v)| v.map(|n| (n, "window_reset")))
+                .chain(generic.map(|n| (n, "generic_reset")))
+                .min_by_key(|(n, _)| *n)
         })
+        .unwrap_or(fallback)
 }
 
 fn grok_reset_deadline(value: &str, now_ms: i64) -> Option<i64> {

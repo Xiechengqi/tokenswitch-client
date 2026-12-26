@@ -498,8 +498,39 @@ async fn trae_raw_images_survive_all_four_client_bridges_and_solo_rejects_them()
             });
             let state = provider_api_test_state(&format!("trae-image-{provider_type:?}-{route:?}"));
             let dir = state.config_dir.clone();
-            let execution =
-                install_trae_channel_execution(&state, origin, app, provider_type, false).await;
+            let has_tool_history = request.pointer("/messages/0/role") == Some(&json!("assistant"))
+                || request.pointer("/input/0/type") == Some(&json!("function_call"));
+            if has_tool_history && provider_type != ProviderType::TraeSolo {
+                let disabled = install_trae_channel_execution(
+                    &state,
+                    origin.clone(),
+                    app,
+                    provider_type,
+                    false,
+                )
+                .await;
+                let error = Box::pin(proxy::forward_provider_test(
+                    state.clone(),
+                    route,
+                    disabled,
+                    None,
+                    HeaderMap::new(),
+                    Bytes::from(request.to_string()),
+                ))
+                .await
+                .unwrap_err();
+                assert_eq!(error.status, StatusCode::BAD_REQUEST);
+                assert!(error.message.contains("traeToolSimulationEnabled"));
+                assert_eq!(generated.load(std::sync::atomic::Ordering::SeqCst), 0);
+            }
+            let execution = install_trae_channel_execution(
+                &state,
+                origin,
+                app,
+                provider_type,
+                has_tool_history && provider_type != ProviderType::TraeSolo,
+            )
+            .await;
             let path = (route == proxy::ProxyRoute::Gemini)
                 .then(|| "models/DeepSeek-V4-Pro-Official:generateContent".to_string());
             let result = Box::pin(proxy::forward_provider_test(

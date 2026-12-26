@@ -19,6 +19,7 @@ use crate::api::web::coverage::ProviderCoverage;
 use crate::cli::Cli;
 use crate::clients::coding_plan_quota::{
     build_coding_plan_quota_client, fetch_coding_plan_quota, CodingPlanQuotaCredentials,
+    CodingPlanQuotaFetchErrorKind,
 };
 use crate::clients::oauth::amazon_q_device::{AmazonQDeviceFlowStore, PendingAmazonQDeviceFlow};
 use crate::clients::oauth::codebuddy::{
@@ -2762,7 +2763,7 @@ struct OllamaCloudTarget {
 }
 
 #[derive(Debug, Clone)]
-struct OllamaCloudShareProjection {
+struct ProviderQuotaProjection {
     account_email: Option<String>,
     quota: ShareUpstreamQuota,
 }
@@ -2778,7 +2779,8 @@ fn ollama_cloud_share_projection(
     account: Option<&OllamaCloudObserved<OllamaCloudAccountView>>,
     usage: Option<&OllamaCloudObserved<OllamaCloudUsageView>>,
     balance: Option<&OllamaCloudObserved<OllamaCloudBalance>>,
-) -> Option<OllamaCloudShareProjection> {
+    stale: bool,
+) -> Option<ProviderQuotaProjection> {
     if account.is_none() && usage.is_none() && balance.is_none() {
         return None;
     }
@@ -2802,12 +2804,12 @@ fn ollama_cloud_share_projection(
                     .and_then(|activity| trimmed_ollama_value(activity.cost.as_deref()))
             })
         });
-    let queried_at = account
-        .into_iter()
-        .map(|item| item.observed_at_ms)
-        .chain(usage.into_iter().map(|item| item.observed_at_ms))
-        .chain(balance.map(|b| b.observed_at_ms))
-        .max();
+    // The Router has a single timestamp. Prefer the source of the visible
+    // quota over an unrelated successful /api/me refresh.
+    let queried_at = balance
+        .map(|v| v.observed_at_ms)
+        .or_else(|| usage.map(|v| v.observed_at_ms))
+        .or_else(|| account.map(|v| v.observed_at_ms));
     // Purchased credit has no denominator or reset time. Only the included
     // allowance and the older usage windows can be represented by Router tiers.
     let tiers = match balance.map(|b| &b.data.included) {
@@ -2857,10 +2859,10 @@ fn ollama_cloud_share_projection(
             })
             .collect(),
     };
-    Some(OllamaCloudShareProjection {
+    Some(ProviderQuotaProjection {
         account_email,
         quota: ShareUpstreamQuota {
-            status: "ok".to_string(),
+            status: if stale { "stale" } else { "ok" }.to_string(),
             plan,
             activity_cost,
             queried_at,
@@ -2879,17 +2881,17 @@ fn ollama_cloud_share_projection(
     })
 }
 
-fn apply_ollama_projection_to_upstream(
+fn apply_quota_projection_to_upstream(
     provider: &mut ShareUpstreamProvider,
-    projection: &OllamaCloudShareProjection,
+    projection: &ProviderQuotaProjection,
 ) {
     provider.account_email = projection.account_email.clone();
     provider.quota = Some(projection.quota.clone());
 }
 
-fn apply_ollama_projection_to_app_provider(
+fn apply_quota_projection_to_app_provider(
     provider: &mut ShareAppProvider,
-    projection: &OllamaCloudShareProjection,
+    projection: &ProviderQuotaProjection,
 ) {
     provider.account_email = projection.account_email.clone();
     provider.quota = Some(projection.quota.clone());
@@ -3006,6 +3008,7 @@ fn coding_plan_quota_credentials_from_store(
         match target.quota.adapter {
             CodingPlanQuotaAdapter::Kimi
             | CodingPlanQuotaAdapter::Zhipu
+            | CodingPlanQuotaAdapter::Mimo
             | CodingPlanQuotaAdapter::Minimax => credential(
                 CodingPlanQuotaCredentialRole::InferenceCredential,
                 "coding-plan API key",
@@ -4772,6 +4775,7 @@ fn copilot_model_fetch_error(
     CopilotModelCatalogError::Discovery {
         status_code: error
             .status
+            .filter(|s| !s.is_success())
             .unwrap_or(reqwest::StatusCode::BAD_GATEWAY)
             .as_u16(),
         message: error.message,
@@ -10450,7 +10454,7 @@ impl ServerStateInner {
     }
 
     pub async fn coding_plan_quota_snapshot(
-        &self,
+        self: &Arc<Self>,
         provider_key: ProviderKey,
         force_refresh: bool,
     ) -> anyhow::Result<Result<CodingPlanQuotaSnapshot, ProviderCommandError>> {
@@ -10502,7 +10506,10 @@ impl ServerStateInner {
                     drop(refresh_guard);
                     continue;
                 }
-                if let Some(result) = refresh_flight.completed_result() {
+                if let Some(result) = refresh_flight
+                    .completed_result()
+                    .filter(|r| !r.quota.period_ended(now_ms_i64()))
+                {
                     return Ok(Ok(coding_plan_quota_snapshot(
                         &target,
                         result.source,
@@ -10558,12 +10565,11 @@ impl ServerStateInner {
             )
             .await;
 
-            let current = {
-                let providers = self.providers.read().await;
-                match coding_plan_quota_target_from_store(&providers, &provider_key) {
-                    Ok(target) => target,
-                    Err(error) => return Ok(Err(error)),
-                }
+            // Keep the generation stable until the cache write is complete.
+            let providers = self.providers.read().await;
+            let current = match coding_plan_quota_target_from_store(&providers, &provider_key) {
+                Ok(target) => target,
+                Err(error) => return Ok(Err(error)),
             };
             if current.cache_key != target.cache_key {
                 drop(refresh_guard);
@@ -10571,6 +10577,13 @@ impl ServerStateInner {
             }
 
             let (source, view) = match result {
+                Ok(view) if view.period_ended(now_ms_i64()) => {
+                    self.invalidate_coding_plan_quota_cache(&target.cache_key);
+                    (
+                        CodingPlanQuotaSource::Contract,
+                        CodingPlanQuotaView::unknown("the quota period ended during refresh"),
+                    )
+                }
                 Ok(view) => {
                     self.cache_supported_coding_plan_quota(target.cache_key.clone(), view.clone())?;
                     (CodingPlanQuotaSource::Live, view)
@@ -10590,12 +10603,19 @@ impl ServerStateInner {
                 }
                 Err(error) => {
                     self.invalidate_coding_plan_quota_cache(&target.cache_key);
-                    (
-                        CodingPlanQuotaSource::Live,
-                        CodingPlanQuotaView::unknown(error.public_message()),
-                    )
+                    let source = match error.kind {
+                        CodingPlanQuotaFetchErrorKind::Contract => CodingPlanQuotaSource::Contract,
+                        _ => CodingPlanQuotaSource::Live,
+                    };
+                    (source, CodingPlanQuotaView::unknown(error.public_message()))
                 }
             };
+            drop(providers);
+            if target.quota.adapter == CodingPlanQuotaAdapter::Zhipu
+                && source != CodingPlanQuotaSource::StaleCache
+            {
+                self.schedule_glm_projection_sync(&target, &view);
+            }
             refresh_flight.complete(source, view.clone());
             return Ok(Ok(coding_plan_quota_snapshot(&target, source, view)));
         }
@@ -10684,7 +10704,7 @@ impl ServerStateInner {
         app: AppKind,
         provider_id: &str,
         now_ms: i64,
-    ) -> Option<OllamaCloudShareProjection> {
+    ) -> Option<ProviderQuotaProjection> {
         let provider_key = ProviderKey::new(app, provider_id.to_string()).ok()?;
         let target = ollama_cloud_target_from_store(providers, &provider_key).ok()?;
         let cache = self
@@ -10695,13 +10715,71 @@ impl ServerStateInner {
         let account = entry.account.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
         let usage = entry.usage.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
         let balance = entry.balance.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
-        ollama_cloud_share_projection(account.as_ref(), usage.as_ref(), balance.as_ref())
+        let stale = (balance.is_some() && entry.balance.fresh(now_ms).is_none())
+            || (usage.is_some() && entry.usage.fresh(now_ms).is_none())
+            || (account.is_some() && entry.account.fresh(now_ms).is_none());
+        ollama_cloud_share_projection(account.as_ref(), usage.as_ref(), balance.as_ref(), stale)
     }
 
-    pub(crate) fn apply_ollama_cloud_share_projections(
+    fn glm_share_projection(
+        &self,
+        providers: &ProviderStore,
+        app: AppKind,
+        provider_id: &str,
+        now_ms: i64,
+    ) -> Option<ProviderQuotaProjection> {
+        use crate::domain::providers::coding_plan::CodingPlanQuotaWindowKind;
+        let plan = providers.runtime_plan(app, provider_id)?;
+        if plan.coding_plan.as_ref()?.quota.adapter != CodingPlanQuotaAdapter::Zhipu {
+            return None;
+        }
+        let target = coding_plan_quota_target_from_store(providers, &plan.provider_key).ok()?;
+        let view = self.fresh_coding_plan_quota_cache(&target, now_ms)?;
+        // Only parser-generated resource scopes. Missing scope would default to
+        // an account scheduling signal in the Router. Never publish raw plan data.
+        let tiers = view
+            .windows
+            .into_iter()
+            .filter_map(|window| {
+                let scope = window.scope?;
+                let label = match window.kind {
+                    CodingPlanQuotaWindowKind::FiveHour => "5h",
+                    CodingPlanQuotaWindowKind::Weekly => "weekly",
+                    CodingPlanQuotaWindowKind::Other => "other",
+                    _ => return None,
+                };
+                if window.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
+                    return None;
+                }
+                Some(ShareUpstreamQuotaTier {
+                    label: format!("{label} ({})", scope.replace('_', " ")),
+                    utilization: window.utilization,
+                    resets_at: window
+                        .resets_at_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+                    used: window.used,
+                    limit: window.limit,
+                    unit: window.unit,
+                    scope: Some(scope),
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>();
+        (!tiers.is_empty()).then_some(ProviderQuotaProjection {
+            account_email: None,
+            quota: ShareUpstreamQuota {
+                status: "ok".into(),
+                queried_at: view.observed_at_ms,
+                tiers,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub(crate) fn apply_provider_quota_projections(
         &self,
         descriptor: &mut ShareDescriptor,
-        share: &Share,
         providers: &ProviderStore,
     ) {
         let now_ms = now_ms_i64();
@@ -10711,12 +10789,10 @@ impl ServerStateInner {
             .map(|(app, provider_id)| (*app, provider_id.clone()))
             .collect::<Vec<_>>();
         for (app, provider_id) in bindings {
-            let Some(projection) = self.ollama_cloud_share_projection_for_provider(
-                providers,
-                app,
-                &provider_id,
-                now_ms,
-            ) else {
+            let Some(projection) = self
+                .ollama_cloud_share_projection_for_provider(providers, app, &provider_id, now_ms)
+                .or_else(|| self.glm_share_projection(providers, app, &provider_id, now_ms))
+            else {
                 continue;
             };
             let runtime = match app {
@@ -10725,7 +10801,7 @@ impl ServerStateInner {
                 AppKind::Gemini => descriptor.app_runtimes.gemini.as_mut(),
             };
             if let Some(runtime) = runtime {
-                apply_ollama_projection_to_upstream(runtime, &projection);
+                apply_quota_projection_to_upstream(runtime, &projection);
             }
             let app_providers = match app {
                 AppKind::Claude => &mut descriptor.app_providers.claude,
@@ -10736,14 +10812,72 @@ impl ServerStateInner {
                 .iter_mut()
                 .find(|provider| provider.id == provider_id)
             {
-                apply_ollama_projection_to_app_provider(provider, &projection);
+                apply_quota_projection_to_app_provider(provider, &projection);
             }
-            if share.app == app {
-                if let Some(provider) = descriptor.upstream_provider.as_mut() {
-                    apply_ollama_projection_to_upstream(provider, &projection);
-                }
+            if let Some(provider) = descriptor
+                .upstream_provider
+                .as_mut()
+                .filter(|p| p.app == app.as_str())
+            {
+                apply_quota_projection_to_upstream(provider, &projection);
             }
         }
+    }
+
+    fn schedule_glm_projection_sync(
+        self: &Arc<Self>,
+        target: &CodingPlanQuotaTarget,
+        view: &CodingPlanQuotaView,
+    ) {
+        let state = Arc::downgrade(self);
+        let key = target.cache_key.clone();
+        let observed = view.observed_at_ms;
+        // Only wake for a boundary within the cache lifetime. A newer receipt
+        // owns its own deadlines and cancels any earlier withdrawal.
+        let mut deadlines = BTreeSet::from([0]);
+        if let Some(now) = observed {
+            let ttl = now
+                .saturating_add(target.quota.cache_ttl_ms as i64)
+                .saturating_add(1);
+            deadlines.insert(ttl);
+            deadlines.extend(
+                view.windows
+                    .iter()
+                    .filter_map(|w| w.resets_at_ms)
+                    .filter(|reset| now < *reset && *reset < ttl),
+            );
+        }
+        tokio::spawn(async move {
+            for at in deadlines {
+                sleep_until_wall_clock_ms(at).await;
+                let Some(state) = state.upgrade() else { return };
+                if !state.config.read().await.has_registered_router_identity()
+                    || state.is_shutting_down()
+                {
+                    return;
+                }
+                if state
+                    .coding_plan_quota_cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .observed_at_ms(&key)
+                    != observed
+                {
+                    return;
+                }
+                let ids = state
+                    .shares
+                    .read()
+                    .await
+                    .share_ids_for_provider(key.provider_key.app, &key.provider_key.provider_id);
+                if !ids.is_empty() {
+                    if let Err(error) = sync_shares_to_router_with_policy(&state, &ids, true).await
+                    {
+                        tracing::warn!(%error, "GLM quota display sync to Router failed");
+                    }
+                }
+            }
+        });
     }
 
     async fn ollama_cloud_share_ids_for_cache_key(
@@ -10872,14 +11006,48 @@ impl ServerStateInner {
             };
 
             let client = self.ollama_cloud_client.read().await.clone();
-            let retry = self
+            let (mut retry, previous_id) = self
                 .ollama_cloud_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .get(&target.cache_key)
-                .map(|entry| entry.retry_after(now_ms_i64()))
+                .map(|entry| {
+                    (
+                        entry.retry_after(now_ms_i64()),
+                        entry
+                            .account
+                            .observed(now_ms_i64(), OLLAMA_CLOUD_STALE_TTL_MS)
+                            .and_then(|v| v.data.id),
+                    )
+                })
                 .unwrap_or_default();
-            let mut fetched = client.fetch_sections(credentials.auth(), retry).await;
+            let account = client
+                .fetch_account(&credentials.auth(), retry.account)
+                .await;
+            // /me can outlive a rotation or deletion. Recheck the flight before
+            // issuing either credential-bearing follow-up, without holding a lock over I/O.
+            {
+                let providers = self.providers.read().await;
+                let current = match ollama_cloud_target_from_store(&providers, &provider_key) {
+                    Ok(target) => target,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if current.cache_key != target.cache_key
+                    || !self.ollama_cloud_flight_current(&current.cache_key, &refresh_flight)
+                {
+                    continue;
+                }
+            }
+            let changed = account
+                .as_ref()
+                .is_ok_and(|view| previous_id.is_some() && view.id != previous_id);
+            if changed {
+                retry.usage = None;
+                retry.balance = None;
+            }
+            let mut fetched = client
+                .fetch_sections(credentials.auth(), retry, previous_id.as_deref(), account)
+                .await;
             if let OllamaProviderCredential::Device(key) = credentials {
                 let suspend = match &fetched.account {
                     Ok(account) => {
@@ -10929,6 +11097,9 @@ impl ServerStateInner {
                 .ollama_cloud_cache
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
+            if changed {
+                cache.remove(&target.cache_key);
+            }
             if denied {
                 cache.remove(&target.cache_key);
                 fetched.account = Err(OllamaCloudFetchError::authentication());
@@ -18327,6 +18498,7 @@ impl ServerStateInner {
         if catalog
             .descriptors
             .iter()
+            .chain(&catalog.interactions_only)
             .any(|model| !model.restricted_to.is_empty())
         {
             let tier = self.copilot_catalog_tier(&key).await?;
@@ -18535,7 +18707,12 @@ impl ServerStateInner {
             }
             Err(error) => {
                 tracing::warn!(account_id, error = %error, "GitHub Copilot model discovery failed");
-                if error.capacity_rejected {
+                if error.capacity_rejected
+                    || matches!(
+                        error.status,
+                        Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+                    )
+                {
                     self.copilot_model_catalogs.invalidate(&key).await;
                     return Err(copilot_model_fetch_error(error));
                 }
@@ -18593,8 +18770,16 @@ impl ServerStateInner {
             .position(|descriptor| descriptor.model_id == model)
             .ok_or_else(|| CopilotModelCatalogError::Discovery {
                 status_code: 400,
-                message: "requested Copilot model is absent or denied in the authenticated catalog"
-                    .into(),
+                message: if catalog
+                    .interactions_only
+                    .iter()
+                    .any(|row| row.model_id == model)
+                {
+                    "requested Copilot model requires the unsupported Interactions endpoint"
+                } else {
+                    "requested Copilot model is absent or denied in the authenticated catalog"
+                }
+                .into(),
             })?;
         let endpoint = crate::domain::accounts::copilot::CopilotEndpoint::select(
             &catalog.descriptors[descriptor_index].supported_endpoints,
@@ -18812,15 +18997,8 @@ impl ServerStateInner {
         };
         let account_id = &before.id;
         let generation = before.auth_identity_generation;
-        let catalog_scope = |credential: &KimiCredentialScope| {
-            KimiModelCatalogScope::derive(
-                plan.provider_key.app.as_str(),
-                &plan.provider_key.provider_id,
-                plan.provider_revision,
-                &plan.runtime_fingerprint,
-                credential,
-            )
-        };
+        let catalog_scope =
+            |credential: &KimiCredentialScope| KimiModelCatalogScope::for_plan(plan, credential);
         let now = || crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
         let cache = &self.kimi_model_catalogs;
         let before_credential = KimiCredentialScope::capture(&before, incarnation);
@@ -19007,6 +19185,28 @@ impl ServerStateInner {
             }
         }
         unavailable_catalog()
+    }
+
+    // Recheck the credential-bound cache immediately before dispatch. Never
+    // refetch here: a later, even identical, response is a new admission.
+    pub(crate) async fn kimi_catalog_snapshot_current(
+        &self,
+        plan: &crate::domain::providers::runtime::ProviderRuntimePlan,
+        prepared: &std::sync::Weak<crate::proxy::kimi_runtime::KimiModelCatalogData>,
+    ) -> bool {
+        use crate::proxy::kimi_runtime::{KimiCredentialScope, KimiModelCatalogScope};
+        let Some((account, incarnation)) = self.kimi_catalog_account(plan).await else {
+            return false;
+        };
+        let credential = KimiCredentialScope::capture(&account, incarnation);
+        let scope = KimiModelCatalogScope::for_plan(plan, &credential);
+        self.kimi_model_catalogs
+            .fresh(&scope, now_ms_i64())
+            .await
+            .is_some_and(|latest| prepared.ptr_eq(&latest.weak_snapshot()))
+            && self
+                .kimi_catalog_credential_matches(plan, &credential)
+                .await
     }
 
     async fn kimi_catalog_account(
@@ -24354,7 +24554,7 @@ pub(crate) async fn authoritative_share_descriptor(
             state.resource_value_router_negotiated().await,
             state.value_unpriced_policy_router_negotiated().await,
         )?;
-        state.apply_ollama_cloud_share_projections(&mut descriptor, &share, &providers);
+        state.apply_provider_quota_projections(&mut descriptor, &providers);
         let share_id = share_id.to_string();
         let prepared = state
             .try_mutate_shares_immediate(|store| {
@@ -26048,11 +26248,7 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                             resources_supported,
                             unpriced_policy_supported,
                         )?;
-                        state.apply_ollama_cloud_share_projections(
-                            &mut descriptor,
-                            share,
-                            &providers,
-                        );
+                        state.apply_provider_quota_projections(&mut descriptor, &providers);
                         Ok((share.id.clone(), descriptor, fingerprint))
                     })
                     .collect::<anyhow::Result<Vec<_>>>()
@@ -26944,7 +27140,7 @@ async fn issue_share_tunnel_lease(
     state
         .project_router_provider_identity(&mut descriptor)
         .await;
-    state.apply_ollama_cloud_share_projections(&mut descriptor, &share, &providers);
+    state.apply_provider_quota_projections(&mut descriptor, &providers);
     descriptor.subdomain = client::canonicalize_share_subdomain(&config, &descriptor.subdomain)?;
     let requested_subdomain = descriptor.subdomain.clone();
     let http_client = state.http_client().await;
@@ -32530,7 +32726,7 @@ mod tests {
             .describe_share(&share, &providers, &accounts)
             .await
             .unwrap();
-        state.apply_ollama_cloud_share_projections(&mut descriptor, &share, &providers);
+        state.apply_provider_quota_projections(&mut descriptor, &providers);
 
         let runtime = descriptor.app_runtimes.codex.as_ref().unwrap();
         let quota = runtime.quota.as_ref().unwrap();
@@ -32538,6 +32734,46 @@ mod tests {
         assert_eq!(quota.plan.as_deref(), Some("free"));
         assert_eq!(quota.activity_cost.as_deref(), Some("0.00000"));
         assert_eq!(quota.queried_at, Some(observed_at_ms));
+        {
+            let old = observed_at_ms - 50 * 60_000;
+            let mut cache = state.ollama_cloud_cache.lock().unwrap();
+            let previous = cache.entry(&cache_key).clone();
+            let entry = cache.entry(&cache_key);
+            entry.balance.accept(
+                OllamaCloudBalance {
+                    included: OllamaIncludedBalance::Credits {
+                        balance_usd: 5.,
+                        allowance_usd: 20.,
+                        from: "start".into(),
+                        until: "end".into(),
+                    },
+                    purchased_usd: 99.,
+                },
+                old,
+            );
+            entry.usage.fail(
+                OllamaCloudErrorKind::RateLimited,
+                "busy",
+                Some(1000),
+                false,
+                observed_at_ms,
+            );
+            drop(cache);
+            let view = state
+                .ollama_cloud_share_projection_for_provider(
+                    &providers,
+                    AppKind::Codex,
+                    provider_id,
+                    observed_at_ms,
+                )
+                .unwrap();
+            assert_eq!(view.quota.status, "stale");
+            assert_eq!(view.quota.queried_at, Some(old));
+            assert_eq!(view.quota.tiers.len(), 1);
+            assert_eq!(view.quota.tiers[0].utilization, 75.);
+            let mut cache = state.ollama_cloud_cache.lock().unwrap();
+            *cache.entry(&cache_key) = previous;
+        }
         assert_eq!(quota.tiers[0].label, "session");
         assert_eq!(quota.tiers[0].utilization, 0.1);
         assert_eq!(quota.tiers[1].label, "weekly");
@@ -32844,7 +33080,9 @@ mod tests {
         if old {
             mock.old_started.fetch_add(1, AtomicOrdering::SeqCst);
             mock.old_started_notify.notify_one();
-            mock.release_old.notified().await;
+            if mock.old_started.load(AtomicOrdering::SeqCst) == 1 {
+                mock.release_old.notified().await;
+            }
         }
         old
     }
@@ -32903,6 +33141,7 @@ mod tests {
             let app = Router::new()
                 .route("/api/me", post(ollama_rotation_me))
                 .route("/api/usage", get(ollama_rotation_usage))
+                .route("/api/balance", get(ollama_rotation_usage))
                 .with_state(mock.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -32917,7 +33156,7 @@ mod tests {
                 refresh_state.ollama_cloud_snapshot(refresh_key, true).await
             });
             tokio::time::timeout(Duration::from_secs(2), async {
-                while mock.old_started.load(AtomicOrdering::SeqCst) < 2 {
+                while mock.old_started.load(AtomicOrdering::SeqCst) < 1 {
                     mock.old_started_notify.notified().await;
                 }
             })
@@ -32952,8 +33191,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            mock.release_old.notify_waiters();
+            mock.release_old.notify_one();
             let snapshot = refresh.await.unwrap().unwrap().unwrap();
+            assert_eq!(
+                mock.old_started.load(AtomicOrdering::SeqCst),
+                1,
+                "old credential must stop after /api/me"
+            );
             assert_eq!(snapshot.provider_revision, updated.resource.revision);
             assert_eq!(
                 snapshot.credential_generation,
@@ -32968,36 +33212,174 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coding_plan_quota_reports_mimo_as_contract_unavailable_without_network() {
+    async fn glm_share_quota_matches_both_sites_and_never_crosses_bindings_or_generations() {
+        use crate::domain::providers::coding_plan::parse_zhipu_quota;
         let state = test_state();
-        let provider_id = "mimo-quota-unavailable";
-        state
-            .upsert_provider_command(
-                AppKind::Codex,
-                test_provider(provider_id, "MiMo Token Plan"),
-                Some(ProfileId::parse("codex.xiaomi_mimo_token_plan").unwrap()),
-                None,
-                Some("mimo-quota-unavailable-create".to_string()),
-                test_api_key_credential(),
-            )
-            .await
+        let mut share = share("glm-share", false, true, "active");
+        let now = now_ms_i64();
+        let reset = now + 30_000;
+        for (app, region, used) in [(AppKind::Claude, "cn", 25), (AppKind::Codex, "global", 65)] {
+            let id = format!("glm-{region}");
+            let profile = format!("{}.zhipu_glm_{region}", app.as_str());
+            state
+                .upsert_provider_command(
+                    app,
+                    test_provider(&id, &id),
+                    Some(ProfileId::parse(profile).unwrap()),
+                    None,
+                    Some(format!("create-{id}")),
+                    test_api_key_credential(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let key = ProviderKey::new(app, &id).unwrap();
+            let target = {
+                let providers = state.providers.read().await;
+                let provider = providers
+                    .providers
+                    .iter()
+                    .find(|p| p.app == app && p.provider.id == id)
+                    .unwrap();
+                share.bindings.push(ShareBinding {
+                    app,
+                    provider_id: id.clone(),
+                    provider_type: provider.provider_type,
+                });
+                coding_plan_quota_target_from_store(&providers, &key).unwrap()
+            };
+            let view = parse_zhipu_quota(&json!({"data":{"level":"never-export-raw-plan", "limits":[
+                {"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":used, "nextResetTime":reset},
+                {"type":"TOKENS_LIMIT","unit":3,"number":24,"percentage":12}
+            ]}}), now).unwrap();
+            state
+                .cache_supported_coding_plan_quota(target.cache_key.clone(), view.clone())
+                .unwrap();
+            let snapshot = state
+                .coding_plan_quota_snapshot(key, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.source, CodingPlanQuotaSource::FreshCache);
+            assert_eq!(snapshot.quota, view);
+            let providers = state.providers.read().await;
+            let after_reset = state
+                .glm_share_projection(&providers, app, &id, reset)
+                .unwrap();
+            assert_eq!(after_reset.quota.tiers.len(), 1);
+            assert_eq!(
+                after_reset.quota.tiers[0].scope.as_deref(),
+                Some("24h_tokens")
+            );
+            assert!(state
+                .glm_share_projection(
+                    &providers,
+                    app,
+                    &id,
+                    now + target.quota.cache_ttl_ms as i64 + 1
+                )
+                .is_none());
+        }
+        let providers = state.providers_snapshot().await;
+        let mut descriptor =
+            descriptor_for_share_with_accounts_and_usage(&share, &providers, None, None);
+        state.apply_provider_quota_projections(&mut descriptor, &providers);
+        assert!(!serde_json::to_string(&descriptor)
             .unwrap()
-            .unwrap();
-
-        let snapshot = state
-            .coding_plan_quota_snapshot(
-                ProviderKey::new(AppKind::Codex, provider_id).unwrap(),
-                true,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(snapshot.source, CodingPlanQuotaSource::Contract);
+            .contains("never-export-raw-plan"));
+        for (runtime, list, used) in [
+            (
+                descriptor.app_runtimes.claude.as_ref(),
+                &descriptor.app_providers.claude,
+                25.0,
+            ),
+            (
+                descriptor.app_runtimes.codex.as_ref(),
+                &descriptor.app_providers.codex,
+                65.0,
+            ),
+        ] {
+            let runtime = runtime.unwrap();
+            assert_eq!(runtime.quota_blocked, None);
+            assert_eq!(runtime.quota_percent, None);
+            for quota in [
+                runtime.quota.as_ref().unwrap(),
+                list[0].quota.as_ref().unwrap(),
+            ] {
+                assert_eq!(quota.queried_at, Some(now));
+                assert_eq!(quota.tiers.len(), 2);
+                assert_eq!(quota.tiers[0].label, "5h (credits)");
+                assert_eq!(quota.tiers[0].unit.as_deref(), Some("credits"));
+                assert_eq!(quota.tiers[0].scope.as_deref(), Some("credits"));
+                assert_eq!(quota.tiers[0].utilization, used);
+                assert_eq!(
+                    chrono::DateTime::parse_from_rfc3339(
+                        quota.tiers[0].resets_at.as_deref().unwrap()
+                    )
+                    .unwrap()
+                    .timestamp_millis(),
+                    reset
+                );
+                assert_eq!(quota.tiers[1].label, "other (24h tokens)");
+                assert_eq!(quota.tiers[1].unit.as_deref(), Some("tokens"));
+                assert_eq!(quota.tiers[1].utilization, 12.);
+            }
+        }
         assert_eq!(
-            snapshot.quota.state,
-            crate::domain::providers::coding_plan::CodingPlanQuotaState::Unavailable
+            descriptor.upstream_provider.unwrap().quota.unwrap().tiers[0].utilization,
+            65.
         );
-        assert!(snapshot.quota.windows.is_empty());
+        let mut changed = providers.clone();
+        changed
+            .providers
+            .iter_mut()
+            .find(|p| p.app == AppKind::Codex)
+            .unwrap()
+            .resource
+            .credential_generation += 1;
+        let mut descriptor =
+            descriptor_for_share_with_accounts_and_usage(&share, &changed, None, None);
+        state.apply_provider_quota_projections(&mut descriptor, &changed);
+        assert!(descriptor.upstream_provider.unwrap().quota.is_none());
+        assert!(descriptor.app_runtimes.codex.unwrap().quota.is_none());
+        assert!(descriptor.app_runtimes.claude.unwrap().quota.is_some());
+    }
+
+    #[tokio::test]
+    async fn coding_plan_quota_unsupported_regions_do_not_request_credentials_or_network() {
+        let state = test_state();
+        for (app, name) in [(AppKind::Codex, "codex"), (AppKind::Claude, "claude")] {
+            for family in [
+                "xiaomi_mimo_token_plan_sgp",
+                "bailian_coding_plan_cn",
+                "bailian_coding_plan_global",
+            ] {
+                let id = format!("{name}-{family}");
+                state
+                    .upsert_provider_command(
+                        app,
+                        test_provider(&id, family),
+                        Some(ProfileId::parse(format!("{name}.{family}")).unwrap()),
+                        None,
+                        Some(format!("create-{id}")),
+                        test_api_key_credential(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let snapshot = state
+                    .coding_plan_quota_snapshot(ProviderKey::new(app, &id).unwrap(), true)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(snapshot.source, CodingPlanQuotaSource::Contract);
+                assert_eq!(
+                    snapshot.quota.state,
+                    crate::domain::providers::coding_plan::CodingPlanQuotaState::Unavailable
+                );
+                assert!(snapshot.quota.windows.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

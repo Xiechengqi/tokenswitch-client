@@ -19,7 +19,11 @@ test("four independent Buddy bindings retain their reviewed identity", () => {
   for (const b of review.bindings) {
     assert.equal(b.status, "live_pending");
     assert.ok(source.includes('"' + b.baseline + '"'));
+    assert.ok(source.includes('"' + b.comparison + '"'));
     const input = fixture(b);
+    const comparison = structuredClone(input);
+    comparison.candidate.revision = b.comparison;
+    assert.equal(compareBuddyIdentity(comparison).decision, "retain_baseline");
     input.candidate.models.push({ ...input.candidate.models[0], id: "deepseek-v4.1-flash" });
     const result = compareBuddyIdentity(input);
     assert.equal(result.decision, "manual_review");

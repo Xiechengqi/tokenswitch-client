@@ -39,6 +39,9 @@ pub(crate) fn parse_claude_quota_headers(
     fable_request: bool,
     now_ms: i64,
 ) -> Vec<AccountQuotaWindowObservationDraft> {
+    if conflicting_quota_headers(headers) {
+        return Vec::new();
+    }
     let fable_entitlement_evidence = if status.is_success() && fable_request {
         Some(ClaudeFableEntitlementEvidence::SuccessfulFableRequest)
     } else if status == StatusCode::TOO_MANY_REQUESTS
@@ -82,8 +85,24 @@ pub(crate) fn parse_claude_quota_headers(
         .collect()
 }
 
+pub(crate) fn conflicting_quota_headers(headers: &HeaderMap) -> bool {
+    headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("anthropic-ratelimit-unified-"))
+        .any(|name| {
+            let mut values = headers.get_all(name).iter();
+            let first = values.next().and_then(|v| v.to_str().ok()).map(str::trim);
+            values.any(|v| {
+                !first
+                    .zip(v.to_str().ok())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b.trim()))
+            })
+        })
+}
+
 pub(crate) fn claude_fable_only_rejected(headers: &HeaderMap, fable_request: bool) -> bool {
     fable_request
+        && !conflicting_quota_headers(headers)
         && header_lower(headers, "anthropic-ratelimit-unified-7d_oi-status").as_deref()
             == Some("rejected")
         && claude_shared_window_explicitly_healthy(

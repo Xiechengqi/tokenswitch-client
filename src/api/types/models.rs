@@ -37,6 +37,8 @@ pub(in crate::api) struct OpenAiModelsResponse {
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct ModelRouteDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) reasoning_effort_policy: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api) rate_multiplier: Option<serde_json::Number>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api) rate_unit: Option<String>,
@@ -46,6 +48,8 @@ pub(in crate::api) struct ModelRouteDetails {
     pub(in crate::api) default_reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api) max_mode_context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) default_uid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(in crate::api) selection: Option<&'static str>,
 }

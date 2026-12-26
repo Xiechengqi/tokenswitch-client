@@ -296,6 +296,14 @@ pub(crate) fn classify_rate_limit(
             until: None,
         };
     }
+    if super::super::claude_quota_headers::conflicting_quota_headers(headers) {
+        return RateLimitDecision {
+            scope: RateLimitScope::ExactModel,
+            reason: "anthropic_conflicting_window_evidence",
+            evidence: RateLimitEvidence::Conflicting,
+            until: Some(now.saturating_add(DEFAULT_UPSTREAM_RATE_LIMIT_COOLDOWN_MS)),
+        };
+    }
     let unified = header_lower(headers, "anthropic-ratelimit-unified-status");
     let status_5h = header_lower(headers, "anthropic-ratelimit-unified-5h-status");
     let status_7d = header_lower(headers, "anthropic-ratelimit-unified-7d-status");
@@ -480,9 +488,10 @@ fn organization_entitlement_refusal(body: &[u8]) -> bool {
     .flatten()
     .map(str::to_ascii_lowercase)
     .any(|value| {
-        value.contains("org_spend_cap_reached")
-            || value.contains("organization_spend_cap_reached")
-            || value.contains("overage_disabled")
+        matches!(
+            value.trim(),
+            "org_spend_cap_reached" | "organization_spend_cap_reached" | "overage_disabled"
+        )
     });
     is_entitlement
 }
@@ -498,9 +507,15 @@ fn fast_credit_refusal(body: &[u8]) -> bool {
         })
         .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
         .to_ascii_lowercase();
-    message.contains("fast request rejected")
-        || (message.contains("fast")
-            && (message.contains("usage credits") || message.contains("credits are required")))
+    let message = message.trim();
+    !message.contains('?')
+        && !message
+            .split_whitespace()
+            .any(|s| matches!(s, "not" | "no" | "never"))
+        && (message.starts_with("fast request rejected")
+            || (message.starts_with("fast ")
+                && (message.contains("usage credits are required")
+                    || message.contains("credits are required"))))
 }
 
 pub(crate) fn transport_replay_safe(
@@ -525,6 +540,72 @@ mod tests {
             headers.insert(*name, HeaderValue::from_static(value));
         }
         headers
+    }
+
+    #[test]
+    fn claude_fable_window_evidence_is_consistent_and_order_independent() {
+        let now = 1_790_121_600_000;
+        let mut h = headers(&[
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "3600"),
+        ]);
+        let decide = |headers: &HeaderMap| classify_rate_limit(headers, b"{}", true, now);
+        assert_eq!(decide(&h).scope, RateLimitScope::ExactModel);
+        assert_eq!(decide(&h).until, Some(now + 60000));
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.2"),
+        );
+        assert_eq!(decide(&h).scope, RateLimitScope::FablePool);
+        h.remove("anthropic-ratelimit-unified-5h-utilization");
+        let status = "anthropic-ratelimit-unified-5h-status";
+        for pair in [
+            ["allowed", "allowed"],
+            ["allowed", "rejected"],
+            ["rejected", "allowed"],
+            ["rejected", "rejected"],
+        ] {
+            let mut h = h.clone();
+            for v in pair {
+                h.append(status, HeaderValue::from_static(v));
+            }
+            h.insert(
+                "anthropic-ratelimit-unified-5h-reset",
+                HeaderValue::from_static("1200"),
+            );
+            let d = decide(&h);
+            if pair[0] != pair[1] {
+                assert_eq!(d.scope, RateLimitScope::ExactModel);
+                assert_eq!(d.evidence, RateLimitEvidence::Conflicting);
+                assert!(
+                    parse_claude_quota_headers(&h, StatusCode::TOO_MANY_REQUESTS, true, now)
+                        .is_empty()
+                );
+            } else if pair[0] == "allowed" {
+                assert_eq!(d.scope, RateLimitScope::FablePool);
+                assert_eq!(d.until, Some(now + 3600000));
+            } else {
+                assert_eq!(d.scope, RateLimitScope::AccountSharedWindow);
+                assert_eq!(d.until, Some(now + 1200000));
+            }
+        }
+        for message in [
+            "not org_spend_cap_reached",
+            "not overage_disabled",
+            "Fast request not rejected: no usage credits required",
+            "rate limit per minute",
+        ] {
+            let body = serde_json::json!({"error":{"message":message}}).to_string();
+            let decision = classify_rate_limit(
+                &headers(&[("retry-after", "15")]),
+                body.as_bytes(),
+                true,
+                now,
+            );
+            assert_eq!(decision.scope, RateLimitScope::ExactModel);
+            assert_eq!(decision.until, Some(now + 15000));
+        }
     }
 
     #[test]

@@ -109,6 +109,8 @@ mod tests {
             observed_at_ms: 1,
             lines: true,
             images: true,
+            omit_config_name_pair_sha256: None,
+            stable_session_pair_sha256: None,
             stream_sha256: "b".repeat(64),
         };
         let input = serde_json::to_string(&[&receipt]).unwrap();
@@ -146,6 +148,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["function"], AGENT);
+        assert_eq!(body["config_name"], "Agent");
+        assert!(body.get("session_id").is_none());
+        let mut paired = receipt.clone();
+        paired.omit_config_name_pair_sha256 = Some("d".repeat(64));
+        paired.stable_session_pair_sha256 = Some("e".repeat(64));
+        let verified = catalog(
+            &row,
+            admitted(
+                &serde_json::to_string(&[paired]).unwrap(),
+                &receipt.binding,
+                1,
+            ),
+        );
+        let cap = &verified.capabilities["Agent"];
+        let body = crate::proxy::trae::build_trae_payload(&json!({"config_name":"spoof","session_id":"spoof","messages":[{"role":"user","content":"hi"}]}),"Agent",cap).unwrap();
+        assert!(body.get("config_name").is_none() && body.get("session_id").is_none());
+        let mut ctx = crate::domain::usage::store::UsageLogContext {
+            share_id: Some("a".into()),
+            user_email: Some("owner@test".into()),
+            session_id: Some("one".into()),
+            ..Default::default()
+        };
+        let first_session = scope.solo_session(&ctx, cap).unwrap();
+        assert_eq!(scope.solo_session(&ctx, cap).unwrap(), first_session);
+        assert_ne!(
+            TraeRuntimeScope("other-generation".into())
+                .solo_session(&ctx, cap)
+                .unwrap(),
+            first_session
+        );
+        ctx.user_email = Some("other@test".into());
+        assert_ne!(scope.solo_session(&ctx, cap).unwrap(), first_session);
+        ctx.user_email = Some("owner@test".into());
+        ctx.share_id = Some("other".into());
+        assert_ne!(scope.solo_session(&ctx, cap).unwrap(), first_session);
+        ctx.session_id = None;
+        assert!(scope.solo_session(&ctx, cap).is_none());
         cache
             .insert_catalog(scope.clone(), catalog(&changed, accept()), 86_400_000)
             .await

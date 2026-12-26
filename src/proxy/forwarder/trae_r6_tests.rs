@@ -629,6 +629,8 @@ async fn trae_verified_group_images_and_lines_reach_all_public_clients() {
             observed_at_ms: crate::infra::time::now_ms() as i64,
             lines: true,
             images: true,
+            omit_config_name_pair_sha256: None,
+            stable_session_pair_sha256: None,
             stream_sha256: "c".repeat(64),
         };
         let output = std::process::Command::new(std::env::current_exe().unwrap())

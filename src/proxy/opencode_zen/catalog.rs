@@ -756,7 +756,10 @@ fn endpoint(row: &Value, id: &str) -> Option<CatalogEndpoint> {
 }
 
 fn parse_model(row: &Value) -> Option<CatalogModel> {
-    let id = row.as_str().or_else(|| row.get("id")?.as_str())?.trim();
+    if !row["error"].is_null() || row["success"] == false {
+        return None;
+    }
+    let id = row.as_str().or_else(|| row.get("id")?.as_str())?;
     if !valid_id(id) {
         return None;
     }
@@ -771,28 +774,26 @@ fn parse_model(row: &Value) -> Option<CatalogModel> {
         Some(value) => value.as_str().unwrap_or("unknown"),
     };
     let (pricing, pricing_source) = pricing(row, id);
+    let allowed = crate::domain::providers::model_catalog::enabled(row);
+    let reviewed_endpoint = if allowed { endpoint(row, id) } else { None };
     Some(CatalogModel {
         id: id.into(),
         name: name.into(),
         model_type: kind.chars().take(32).collect(),
         pricing,
         pricing_source,
-        endpoint: endpoint(row, id),
+        endpoint: reviewed_endpoint,
         context_window: limit(row.get("context_window"))
             .or_else(|| limit(row.pointer("/limit/context"))),
         max_output_tokens: limit(row.get("max_output_tokens"))
             .or_else(|| limit(row.pointer("/limit/output"))),
-        capabilities: declared_capabilities(row, endpoint(row, id)),
+        capabilities: declared_capabilities(row, reviewed_endpoint),
     })
 }
 
 fn parse_catalog(payload: &Value, fetched_at_ms: i64) -> Result<CatalogSnapshot, String> {
-    let rows = payload
-        .get("data")
-        .or_else(|| payload.get("models"))
-        .unwrap_or(payload)
-        .as_array()
-        .ok_or("OpenCode Zen catalog has an unsupported shape")?;
+    let rows = crate::domain::providers::model_catalog::single_page_rows(payload, true)
+        .map_err(|reason| format!("OpenCode Zen catalog: {reason}"))?;
     if rows.len() > MAX_MODELS {
         return Err("OpenCode Zen catalog exceeds 512 models".into());
     }
@@ -1228,6 +1229,11 @@ mod tests {
         paid["cost"]["text"]["output"]["price"] = json!(1);
         for data in [
             json!({"data":[free,paid]}),
+            json!({"data":[free],"success":false}),
+            json!({"data":[],"error":{"code":"unavailable"}}),
+            json!({"data":[free],"has_more":true}),
+            json!({"data":[free],"pagination":{"nextCursor":"p"}}),
+            json!({"data":[free,{"id":"two-free","error":"denied"}]}),
             json!({"data":[{"id":"invalid id-free"}]}),
             json!({"unexpected":[]}),
             json!({"data":vec![json!("one-free");513]}),
@@ -1461,6 +1467,25 @@ mod tests {
                 .ids(),
             ["big-pickle"]
         );
+        let path = directory.join("opencode-zen-catalog.json");
+        let before = std::fs::read(&path).unwrap();
+        let original_time = catalog_fetched_at_ms();
+        for payload in [
+            json!({"data":[],"error":{"code":"unavailable"}}),
+            json!({"data":[zero_model("new-free")],"links":{"next":"p"}}),
+        ] {
+            clear_catalog(); // reload the last successful disk snapshot
+            *data.lock().unwrap() = payload;
+            let view = refresh_model_catalog_at(&client, &directory, true, &origin)
+                .await
+                .unwrap();
+            assert!(view.stale);
+            assert_eq!(catalog_fetched_at_ms(), original_time);
+            assert_eq!(current_catalog().unwrap(), ["big-pickle"]);
+            assert!(generation_allowed("new-free").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        RETRY_AT.store(0, Ordering::Relaxed);
         *data.lock().unwrap() = json!({"data":[]});
         LAST_ATTEMPT.store(0, Ordering::Relaxed);
         assert!(refresh_model_catalog_at(&client, &directory, true, &origin)

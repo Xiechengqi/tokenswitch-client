@@ -1316,7 +1316,16 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
                     1 => Json(json!({"data":[{"id":"Next-V2"},{"id":"revoked","disabled":true}]}))
                         .into_response(),
                     2 => Json(json!({"data":[]})).into_response(),
-                    _ => StatusCode::FORBIDDEN.into_response(),
+                    3 => StatusCode::FORBIDDEN.into_response(),
+                    4 => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    5 => StatusCode::NOT_IMPLEMENTED.into_response(),
+                    6 => {
+                        Json(json!({"data":[],"pagination":{"nextCursor":"more"}})).into_response()
+                    }
+                    7 => Json(json!({"data":[],"error":{"code":"temporary"}})).into_response(),
+                    8 => StatusCode::UNAUTHORIZED.into_response(),
+                    9 => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 }
             }
         }),
@@ -1397,6 +1406,22 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
     }
     state.provider_model_menus.clear().await;
     signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::FORBIDDEN).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    for _ in [405, 501] {
+        state.provider_model_menus.clear().await;
+        let menu = signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::OK).await;
+        assert_eq!(menu["source"], "registry_coding_plan");
+        assert_eq!(menu_slugs(&menu), vec!["kimi-for-coding"]);
+    }
+    state.provider_model_menus.clear().await;
+    for expected in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::BAD_GATEWAY,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::TOO_MANY_REQUESTS,
+        StatusCode::BAD_GATEWAY,
+    ] {
+        signed_catalog_get(&state, share, SHARE_MENU_PATH, expected).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 11);
     server.abort();
 }

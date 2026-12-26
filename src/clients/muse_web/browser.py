@@ -213,19 +213,31 @@ def references(command, page):
     return files
 
 
-def media_diagnosis(text):
-    # Never send model-generated text in diagnostics. Explicit pending or
-    # recovered messages are insufficient evidence for a rejection.
-    text = " ".join(text.lower().split())[:2000]
-    if re.search(r"(?:still (?:generating|rendering)|generation in progress|正在(?:生成|渲染)|生成中)", text):
+def media_diagnosis(text, error_code=None):
+    # Read a service code only from the current assistant container. Model
+    # prose containing the literal error code is not a service response.
+    text = " ".join(unicodedata.normalize("NFKC", text).lower().split())
+    if len(text) > 2000 or re.search(
+        r"\?|[“”「」『』\"`]|(?:^|\s)>|\b(?:quoted?|said|says|example|if|whether|(?<!could )not|never|hasn['’]t|haven['’]t|isn['’]t)\b"
+        r"|(?:并非|並非|尚可|例如|如果|引用|是否|吗|嗎|尚未|还没|還沒|暂未|暫未)"
+        r"|(?:未|没|沒)(?:有)?(?:用完|达到|達到|耗尽|耗盡|用尽|用盡|超过|超過|触及|觸及)"
+        r"|(?:额度|額度|配额|配額|限额|限額).{0,8}(?:未|没|沒)(?!能)", text
+    ):
         return None
-    if re.search(r"(?:额度|額度|quota|limit).{0,12}(?:已恢复|已恢復|restored|available again)", text):
+    if re.search(
+        r"\b(?:generating|rendering(?! failed)|pending|queued|in progress|has reset|restored|available again|resumed)\b"
+        r"|正在(?:生成|渲染)|生成中|渲染中|排队|排隊|已恢复|已恢復|已重置|可继续|可繼續", text
+    ):
         return None
-    if re.search(r"(?:video|media|daily|rolling 24\s*h).{0,25}(?:quota|limit).{0,10}(?:exhausted|reached|exceeded|used up)|(?:视频|視頻|影片|媒体|媒體|滚动\s*24|滾動\s*24).{0,32}(?:额度|額度|配额|配額|限额|限額).{0,12}(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text):
+    if error_code == "video_weekly_budget_exhausted" or re.search(
+        r"\b(?:video|media|daily|rolling 24\s*h).{0,25}(?:quota|limit)\s+(?:(?:has been|is|was)\s+)?(?:exhausted|reached|exceeded|used up)\b"
+        r"|\byou(?:['’]ve| have)? (?:reached|exceeded|used up) your (?:weekly |daily )?(?:video|media)(?: generation)? (?:limit|quota)\b"
+        r"|(?:视频|視頻|影片|媒体|媒體|滚动\s*24|滾動\s*24).{0,32}(?:额度|額度|配额|配額|限额|限額)(?:已经|已經|已)?(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text
+    ):
         return (429, "muse_media_quota_exhausted")
     if re.search(r"service (?:is )?(?:busy|unavailable)|(?:服务|服務|系统|系統).{0,6}(?:繁忙|忙碌|暂不可用)", text):
         return (503, "muse_media_busy")
-    if re.search(r"(?:could not|cannot|unable to|failed to|can't) (?:be )?(?:generate|create|provide|render)|(?:upload|generation|rendering) failed|(?:没有|无法|無法|不能|没|未能|不支持).{0,8}(?:生成|提供视频|提供影片)|(?:生成|上传|上傳|製作|渲染).{0,6}(?:失败|失敗|未成功)", text):
+    if re.search(r"(?:could not|cannot|unable to|failed to|can't) (?:be )?(?:generate|create|provide|render)|(?:upload|generation|rendering) failed|(?:无法|無法|不能|未能|不支持).{0,8}(?:生成|提供视频|提供影片)|(?:生成|上传|上傳|製作|渲染).{0,6}(?:失败|失敗|未成功)", text):
         return (422, "muse_media_refused")
     return None
 
@@ -269,7 +281,7 @@ def viewer_asset(page, poster, baseline, thread):
             page.keyboard.press("Escape")
 
 
-def turn_text(page, baseline):
+def turn_text(page, baseline, media=False):
     # Keep every new assistant bubble following the last user message. Read
     # them in a single snapshot so DOM re-rendering cannot mix two polls.
     parts = page.locator(BUBBLE).evaluate_all("""(els,[sel,n])=>{
@@ -277,14 +289,24 @@ def turn_text(page, baseline):
         return els.slice(n).filter(el=>(!user||(user.compareDocumentPosition(el)&4))
             && !el.closest('[role=status],[aria-hidden=true]') && el.getClientRects().length)
             .map(el=>{
+                const code = el.getAttribute("data-error-code");
                 if (!el.querySelector('[role=status],[aria-hidden=true],[data-testid*=generation-status]'))
-                    return el.innerText.trim();
+                    return [el.innerText.trim(),code];
                 const copy=el.cloneNode(true);
                 copy.querySelectorAll('[role=status],[aria-hidden=true],[data-testid*=generation-status]').forEach(e=>e.remove());
-                return copy.textContent.trim();
-            }).filter(Boolean);
+                return [copy.textContent.trim(),code];
+            });
     }""", [USER,baseline["messages"]])
-    return "\n\n".join(parts)
+    if media:
+        return media_turn(parts, baseline["previous"])
+    return "\n\n".join(text for text, _ in parts if text)
+
+
+def media_turn(parts, previous):
+    fresh = [(text, code) for text, code in parts if (text or code) and fingerprint(text) not in previous]
+    message = "\n\n".join(text for text, _ in fresh)
+    code = fresh[-1][1] if fresh else None
+    return (message, code), media_diagnosis(message, code)
 
 
 
@@ -473,8 +495,7 @@ def run(context, command):
                                     return result
                             next_viewer = time.monotonic() + 10
                 if prompts and fresh and not direct and not posters:
-                    message = turn_text(page, baseline)
-                    failure = media_diagnosis(message) if fingerprint(message) not in baseline["previous"] else None
+                    message, failure = turn_text(page, baseline, media=True)
                     stable = stable + 1 if failure and message == previous else 0
                     previous = message
                     if failure and stable >= 5:

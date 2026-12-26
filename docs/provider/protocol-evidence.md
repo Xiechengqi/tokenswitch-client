@@ -1,5 +1,14 @@
 # Protocol evidence policy
 
+## 2026-12-26 · 订阅反代增强的证据范围
+
+[增强计划实施表](enhancement-plan.md#实施结果)列出 29 个可新建订阅 Family、58 个 App 绑定和其他兼容入口。调研仓库只用于阅读。新增测试使用本仓构造的响应、签名请求、本机模拟上游、独立存储和纯文本。此轮没有新增真实订阅回执，未做 UI 自动化或部署测试。
+
+- **目录与授权。** [单页校验](../../src/domain/providers/model_catalog.rs)、[Gemini 签名发现](../../src/api/gemini_bound_catalog_tests.rs)、Amazon Q 和 Kiro 分页样例覆盖错误空表、重复行、游标及顺序。只有明确完整的空表可代表撤权。Copilot 的 Interactions 专属行仅供诊断。Kimi 还核对最终发送时的目录实例。以上均不能证明真实套餐包含某个模型。
+- **错误与计量。** Qoder 分离结构化排队和账号限额。Muse Code 用分块延时回执验证终态交付与一次计量。Muse Web 使用中文、英文文本和已提交任务重开样例，未启动浏览器。Ollama 的账号限额来自已核实主体，跨凭据预算用模拟时钟验证。Bedrock 仅在缓存子项合计与总数吻合时报告 TTL 明细。
+- **静态套餐。** 已核对[小米官方个人版接口](https://mimo.mi.com/docs/zh-CN/api/asset/credits-get.md)的国内域名、`tp-` 凭据角色、Bearer 认证、UTC 时间、补偿积分和剩余额公式。[静态合同](../../assets/contract/r5-static-profiles.json)保留公开文档摘要，仅修改两个国内 MiMo Profile 的额度合同。20 个套餐 Profile 仍标记 `fixture_verified` 和 `live_pending`。火山仅签 Coding 动作，GLM 仅将按资源区分且有效的窗口用于 Share 展示，MiniMax 没有唯一通用桶时不推算合计。未启用新加坡 MiMo 与百炼两站额度。
+- **保留现状的条件。** Grok 模型级冷却与 Claude 缺窗判定需要同账号其他模型的对照。Codex 顶层缓存提示、Buddy 生成身份及 Devin 默认档需要同模型、同客户端的配对响应。Trae SOLO 两项兼容例外各需未过期且与具体绑定匹配的记录。新能力不得由其他产品、区域或已退役账号的证据代替。
+
 ## 2026-12-23 · 上游安全拒绝与响应归因
 
 本地协议夹具验证了 HTTP 错误、Responses 文档、SSE 聚合和上游 WebSocket。识别位置是原生错误对象、停止原因、输入拦截原因和输出类型。对话正文中的相同字符串、普通权限失败、配额耗尽和输出长度上限都不能作为违规证据。Grok 仅在专用适配器确认内容拒绝时写入对应标识。Devin 的工具配置拒绝仍保持原有请求作用域，不归为内容违规。

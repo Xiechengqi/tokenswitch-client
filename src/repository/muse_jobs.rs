@@ -538,6 +538,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_reopened_thread_can_finish_once_after_transient_diagnosis() {
+        let path = std::env::temp_dir().join(format!("muse-late-media-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let jobs = Jobs(path.clone());
+        let reserve = || {
+            jobs.reserve(
+                "owner".into(),
+                "key".into(),
+                "digest".into(),
+                None,
+                "video".into(),
+                "account".into(),
+            )
+        };
+        let (job, _) = reserve().await.unwrap();
+        let id = job.id;
+        let mut log = UsageLog::new(
+            crate::domain::providers::model::AppKind::Codex,
+            "p".into(),
+            "provider".into(),
+            crate::domain::providers::model::ProviderType::MuseWeb,
+            200,
+            0,
+            Default::default(),
+            Default::default(),
+        );
+        log.media_task_id = Some(id.clone());
+        jobs.bind(id.clone(), log).await.unwrap();
+        let baseline = serde_json::json!({"prompt":"digest"});
+        assert!(jobs.begin(id.clone(), baseline.clone()).await.unwrap());
+        assert!(jobs.checkpoint(id.clone(), "thread".into()).await.unwrap());
+        assert!(jobs
+            .release_resume(id.clone(), "muse_media_busy")
+            .await
+            .unwrap());
+        assert!(!reserve().await.unwrap().1);
+        Connection::open(path.join("muse-media.sqlite"))
+            .unwrap()
+            .execute("UPDATE recovery SET next_ms=0 WHERE id=?", [&id])
+            .unwrap();
+        let restarted = Jobs(path.clone());
+        let (task, claimed) = restarted
+            .get("owner".into(), id.clone(), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(claimed);
+        assert_eq!(task.thread.as_deref(), Some("thread"));
+        assert!(!restarted.begin(id.clone(), baseline).await.unwrap());
+        assert_eq!(
+            restarted
+                .finish(
+                    id.clone(),
+                    Some(("video/mp4".into(), vec![1, 2, 3])),
+                    Some(5000),
+                    None
+                )
+                .await
+                .unwrap(),
+            "completed"
+        );
+        assert!(!restarted
+            .release_resume(id, "muse_media_busy")
+            .await
+            .unwrap());
+        assert_eq!(restarted.pending(None).await.unwrap().len(), 1);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn muse_submission_barrier_is_one_way_and_owner_scoped() {
         let path = std::env::temp_dir().join(format!("muse-outbox-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();

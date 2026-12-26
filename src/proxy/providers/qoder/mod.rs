@@ -25,7 +25,7 @@ use super::super::qoder_runtime::{self as runtime, PreparedQoderRuntime};
 use super::super::request_memory::{
     retained_json_bytes, RequestMemoryBudget, RequestMemoryComponent, RequestMemoryReservation,
 };
-use super::super::{bounded_upstream_rate_limit_until, ProxyError};
+use super::super::ProxyError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundAccountIdentity {
@@ -397,26 +397,14 @@ pub(crate) async fn record_limit_if_needed(
     execution: &ProviderExecution,
     error: &wire::QoderUpstreamError,
 ) {
-    if !error.is_agent_limited() && error.downstream_status() != StatusCode::TOO_MANY_REQUESTS {
+    let Some(until_ms) = error.account_limit_until_ms() else {
         return;
-    }
+    };
     let Some((ProviderType::QoderCosy, account_id, auth_identity_generation)) =
         execution.managed_account_identity_target()
     else {
         return;
     };
-    let now_ms = crate::infra::time::now_ms().min(i64::MAX as u128) as i64;
-    let until_ms = bounded_upstream_rate_limit_until(
-        now_ms,
-        error
-            .agent_limit_reset_at_ms
-            .or_else(|| {
-                error
-                    .retry_after_ms
-                    .map(|retry_after_ms| now_ms.saturating_add(retry_after_ms))
-            })
-            .unwrap_or_else(|| now_ms.saturating_add(60_000)),
-    );
     state
         .mark_account_rate_limited_until_if_current(
             account_id,

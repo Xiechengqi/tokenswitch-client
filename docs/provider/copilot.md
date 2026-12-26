@@ -8,6 +8,8 @@ Provider 固定绑定一个 `GitHubCopilot` ManagedAccount。GitHub OAuth token 
 
 模型发现按 account id、authIdentityGeneration、账号 token generation、内部 token generation、GitHub domain 和 validated API origin 缓存。发现 API 可在允许的临时失败下返回同 scope stale 观察结果，但**推理权限只接受 fresh 目录**。成功的空目录表示无可调用模型；policy/picker 禁用的模型不能借静态表或缓存恢复权限。重复 ID 不合并授权：明确 deny 或矛盾 capability 拒绝该模型，无元数据 bare ID 只作重复占位而不覆盖完整描述。
 
+`/models` 只接受完整的单页结果。错误对象、失败标记、续页信号、互斥候选数组或缺失 ID 都会阻止发布。401 和 403 会撤回对应缓存。带套餐限制的行在席位未知时沿用兼容规则，管理发现用 `planStatus=unverified` 标明。只声明 `/interactions` 的模型通过相同的席位过滤，管理菜单将其标为 `interactions_unsupported`，公开选项不包含该行。直接请求该模型时返回 400，生成请求数为零。
+
 ## 模型能力与协议选择
 
 运行时先按 Provider 权威单模型/显式模型映射及已审查拼写 alias 取得实际模型，再读取绑定账号的目录。精确模型必须存在；模型名字包含 Claude/Codex 不决定端点。只识别下面三条固定路径：

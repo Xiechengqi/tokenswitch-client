@@ -1,3 +1,5 @@
+mod limits;
+use limits::Resource;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +30,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 #[derive(Debug, Clone)]
 pub struct OllamaCloudClient {
     http: Client,
+    limits: std::sync::Arc<limits::Limits>,
     me_endpoint: Url,
     usage_endpoint: Url,
     balance_endpoint: Url,
@@ -154,6 +157,7 @@ impl OllamaCloudClient {
             .append_pair("group_by", "model");
         Ok(Self {
             http,
+            limits: Default::default(),
             me_endpoint: exact_endpoint(&origin, OLLAMA_ME_PATH)?,
             usage_endpoint,
             balance_endpoint: exact_endpoint(&origin, OLLAMA_BALANCE_PATH)?,
@@ -167,43 +171,123 @@ impl OllamaCloudClient {
 
     #[cfg(test)]
     pub async fn fetch(&self, api_key: &str) -> OllamaCloudFetchResult {
-        self.fetch_sections(OllamaAuth::ApiKey(api_key), OllamaRetryAfter::default())
+        let auth = OllamaAuth::ApiKey(api_key);
+        let account = self.fetch_account(&auth, None).await;
+        self.fetch_sections(auth, OllamaRetryAfter::default(), None, account)
             .await
     }
 
-    pub async fn fetch_sections(
+    pub(crate) async fn fetch_account(
+        &self,
+        auth: &OllamaAuth<'_>,
+        retry: Option<u64>,
+    ) -> Result<OllamaCloudAccountView, OllamaCloudFetchError> {
+        self.read_section(Method::POST, &self.me_endpoint, auth, retry, parse_account)
+            .await
+    }
+
+    pub(crate) async fn fetch_sections(
         &self,
         auth: OllamaAuth<'_>,
         retry: OllamaRetryAfter,
+        previous_id: Option<&str>,
+        account: Result<OllamaCloudAccountView, OllamaCloudFetchError>,
     ) -> OllamaCloudFetchResult {
-        let (account, usage, balance) = tokio::join!(
-            self.read_section(
-                Method::POST,
-                &self.me_endpoint,
-                &auth,
-                retry.account,
-                parse_account
-            ),
-            self.read_section(
-                Method::GET,
-                &self.usage_endpoint,
+        let denied = account
+            .as_ref()
+            .is_err_and(|e| e.kind == OllamaCloudErrorKind::Authentication);
+        let wrong_device = matches!(&auth, OllamaAuth::Device(key) if account.as_ref().is_ok_and(|view| {
+            let id=view.id.as_deref().and_then(|id|uuid::Uuid::parse_str(id).ok()).filter(|id| !id.is_nil());
+            id.is_none() || id!=key.account()
+        }));
+        if denied || wrong_device {
+            return OllamaCloudFetchResult {
+                account,
+                usage: Err(OllamaCloudFetchError::authentication()),
+                balance: Err(OllamaCloudFetchError::authentication()),
+            };
+        }
+        let current = account.as_ref().ok().and_then(|v| v.id.as_deref());
+        let device = match &auth {
+            OllamaAuth::Device(key) => key.account().map(|id| id.to_string()),
+            _ => None,
+        };
+        let subject = current
+            .or_else(|| {
+                if account.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.kind,
+                        OllamaCloudErrorKind::RateLimited | OllamaCloudErrorKind::Transient
+                    )
+                }) {
+                    previous_id.or(device.as_deref())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                uuid::Uuid::parse_str(s)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| s.to_owned())
+            });
+        let (usage, balance) = tokio::join!(
+            self.quota_section(
+                Resource::Usage,
+                subject.as_deref(),
                 &auth,
                 retry.usage,
                 parse_usage
             ),
-            self.read_section(
-                Method::GET,
-                &self.balance_endpoint,
+            self.quota_section(
+                Resource::Balance,
+                subject.as_deref(),
                 &auth,
                 retry.balance,
                 parse_balance
-            )
+            ),
         );
         OllamaCloudFetchResult {
             account,
             usage,
             balance,
         }
+    }
+
+    async fn quota_section<T>(
+        &self,
+        resource: Resource,
+        subject: Option<&str>,
+        auth: &OllamaAuth<'_>,
+        retry: Option<u64>,
+        parse: fn(&serde_json::Value) -> Result<T, OllamaCloudFetchError>,
+    ) -> Result<T, OllamaCloudFetchError> {
+        if retry.is_some() {
+            return Err(OllamaCloudFetchError::rate_limited(retry));
+        }
+        if let Some(id) = subject {
+            self.limits
+                .reserve(id, resource, std::time::Instant::now())
+                .map_err(|wait| OllamaCloudFetchError::rate_limited(Some(wait)))?;
+        }
+        let endpoint = match resource {
+            Resource::Usage => &self.usage_endpoint,
+            Resource::Balance => &self.balance_endpoint,
+        };
+        let result = self
+            .read_section(Method::GET, endpoint, auth, None, parse)
+            .await;
+        if let (Some(id), Err(error)) = (subject, &result) {
+            if error.kind == OllamaCloudErrorKind::RateLimited {
+                self.limits.throttle(
+                    id,
+                    resource,
+                    std::time::Instant::now(),
+                    error.retry_after_ms,
+                );
+            }
+        }
+        result
     }
 
     async fn read_section<T>(
@@ -979,6 +1063,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_cloud_distinct_keys_share_only_the_verified_subjects_backoff() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = calls.clone();
+        let router = Router::new()
+            .route(
+                OLLAMA_ME_PATH,
+                post(|headers: AxumHeaderMap| async move {
+                    let id = if headers[AUTHORIZATION] == "Bearer other" {
+                        "b"
+                    } else {
+                        "a"
+                    };
+                    Json(json!({"ID":id,"Email":"shared@example.invalid"}))
+                }),
+            )
+            .route(
+                OLLAMA_USAGE_PATH,
+                get(move || {
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "80")]) }
+                }),
+            )
+            .route(
+                OLLAMA_BALANCE_PATH,
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let (origin, server) = test_server(router).await;
+        let client = OllamaCloudClient::for_test_origin(&origin).unwrap();
+        for key in ["first", "second", "other"] {
+            let result = client.clone().fetch(key).await;
+            assert_eq!(
+                result.usage.unwrap_err().kind,
+                OllamaCloudErrorKind::RateLimited
+            );
+            assert_eq!(
+                result.balance.unwrap_err().kind,
+                OllamaCloudErrorKind::Transient
+            );
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn redirects_are_not_followed() {
         let router = Router::new()
             .route(
@@ -1035,6 +1163,23 @@ mod tests {
         assert_eq!(account.kind, OllamaCloudErrorKind::Authentication);
         assert!(!account.to_string().contains("secret"));
         let usage = result.usage.unwrap_err();
+        assert_eq!(usage.kind, OllamaCloudErrorKind::Authentication);
+        assert_eq!(
+            result.balance.unwrap_err().kind,
+            OllamaCloudErrorKind::Authentication
+        );
+        // The same endpoint still classifies rate limits for an authorized subject.
+        let client = OllamaCloudClient::for_test_origin(&origin).unwrap();
+        let usage = client
+            .quota_section(
+                Resource::Usage,
+                Some("authorized"),
+                &OllamaAuth::ApiKey("synthetic"),
+                None,
+                parse_usage,
+            )
+            .await
+            .unwrap_err();
         assert_eq!(usage.kind, OllamaCloudErrorKind::RateLimited);
         assert_eq!(usage.retry_after_ms, Some(12_000));
         assert!(!usage.to_string().contains("secret"));

@@ -1480,6 +1480,25 @@ async fn copilot_restricted_models_use_one_bound_entitlement_for_discovery_and_g
                 .ensure_copilot_inference_plan_current(&prepared)
                 .await
                 .is_err());
+            assert!(!discover()
+                .await
+                .unwrap()
+                .models
+                .iter()
+                .any(|id| id == "opaque-model"));
+            state
+                .mutate_accounts_immediate(|accounts| {
+                    accounts.accounts[0].raw.as_mut().unwrap()["copilotUsage"]["copilot_plan"] =
+                        json!("business");
+                })
+                .await
+                .unwrap();
+            assert!(discover()
+                .await
+                .unwrap()
+                .models
+                .iter()
+                .any(|id| id == "opaque-model"));
             assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
         }
         server.abort();

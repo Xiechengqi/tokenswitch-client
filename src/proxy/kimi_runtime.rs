@@ -9,6 +9,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 
+mod capabilities;
+pub(crate) use capabilities::KimiCapabilities;
 mod resident;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,19 @@ impl KimiCredentialScope {
 pub struct KimiModelCatalogScope(String);
 
 impl KimiModelCatalogScope {
+    pub(crate) fn for_plan(
+        plan: &crate::domain::providers::runtime::ProviderRuntimePlan,
+        credential: &KimiCredentialScope,
+    ) -> Self {
+        Self::derive(
+            plan.provider_key.app.as_str(),
+            &plan.provider_key.provider_id,
+            plan.provider_revision,
+            &plan.runtime_fingerprint,
+            credential,
+        )
+    }
+
     pub fn derive(
         app: &str,
         provider_id: &str,
@@ -355,7 +370,7 @@ async fn fetch_kimi_models_with_parent(
     })?;
     let mut fetched = parse_kimi_models(&value).map_err(|message| KimiModelFetchError {
         capacity_rejected: false,
-        incomplete: kimi_catalog_incomplete(&value),
+        incomplete: message == crate::domain::providers::model_catalog::UNVERIFIED_CONTINUATION,
         status: Some(status),
         message,
     })?;
@@ -370,71 +385,62 @@ async fn fetch_kimi_models_with_parent(
     Ok(fetched)
 }
 
-fn kimi_catalog_incomplete(value: &Value) -> bool {
-    value
-        .get("has_more")
-        .is_some_and(|v| v.as_bool() != Some(false))
-        || [
-            "next_cursor",
-            "nextCursor",
-            "next_page_token",
-            "nextPageToken",
-            "next_page",
-            "next",
-            "hasMore",
-        ]
-        .iter()
-        .any(|key| {
-            value.get(*key).is_some_and(|v| {
-                !v.is_null() && v.as_str() != Some("") && v.as_bool() != Some(false)
-            })
-        })
-}
-
 pub fn parse_kimi_models(value: &Value) -> Result<FetchedKimiModelCatalog, String> {
-    if kimi_catalog_incomplete(value) {
-        return Err("incomplete Kimi model catalog: upstream continuation is unverified".into());
-    }
-    if !value["error"].is_null()
-        || value["type"] == "error"
-        || value["object"] == "error"
-        || value["success"] == false
-    {
-        return Err("Kimi model discovery returned an error object".into());
-    }
-    let entries = value
-        .get("data")
-        .or_else(|| value.get("models"))
-        .unwrap_or(value)
-        .as_array()
-        .ok_or_else(|| "Kimi model response does not contain an array catalog".to_string())?;
     use crate::domain::providers::model_catalog;
+    let entries = model_catalog::single_page_rows(value, true)?;
     // Duplicates must never turn a denied row into an enabled one.
     if entries.len() > 2048 {
         return Err("Kimi model catalog exceeds the row limit".into());
     }
-    let mut rows = BTreeMap::new();
+    let mut rows: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
     for entry in entries {
         let id = entry
             .as_str()
-            .or_else(|| entry.get("id").and_then(Value::as_str))
-            .or_else(|| entry.get("name").and_then(Value::as_str))
+            .or_else(|| {
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("name"))
+                    .and_then(Value::as_str)
+            })
             .filter(|id| model_catalog::valid_id(id))
             .ok_or_else(|| "Kimi model entry is missing a valid identifier".to_string())?;
-        let enabled =
-            model_catalog::enabled(entry) && model_catalog::text_output(entry) != Some(false);
-        rows.entry(id)
-            .and_modify(|(_, active): &mut (&Value, bool)| *active &= enabled)
-            .or_insert((entry, enabled));
+        rows.entry(id).or_default().push(entry);
     }
-    let models = rows
-        .into_iter()
-        .filter(|(_, (_, active))| *active)
-        .map(|(id, (row, _))| KimiCatalogModel {
+    let mut models = Vec::new();
+    for (id, mut group) in rows {
+        if group.iter().any(|row| {
+            !model_catalog::enabled(row) || model_catalog::text_output(row) == Some(false)
+        }) {
+            continue;
+        }
+        // Compare only after checking the entire group for denials.
+        if !group
+            .iter()
+            .all(|row| KimiCapabilities::valid_declarations(row))
+        {
+            return Err("invalid Kimi model capability declaration".into());
+        }
+        let row = group.pop().unwrap();
+        let caps = KimiCapabilities::from_row(id, row);
+        let mut chosen = row;
+        let label = |v: &Value| {
+            v.get("displayName")
+                .or_else(|| v.get("display_name"))
+                .is_some()
+        };
+        for other in group {
+            if caps != KimiCapabilities::from_row(id, other) {
+                return Err("conflicting capabilities for duplicate Kimi model".into());
+            }
+            if label(other) && !label(chosen) {
+                chosen = other;
+            }
+        }
+        models.push(KimiCatalogModel {
             id: id.to_owned(),
-            raw: row.clone(),
-        })
-        .collect();
+            raw: chosen.clone(),
+        });
+    }
     Ok(FetchedKimiModelCatalog {
         models,
         _memory: None,

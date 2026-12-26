@@ -239,6 +239,21 @@ impl DevinModel {
             .find_map(|(&effort, id)| (id == uid).then_some(effort))
     }
 
+    pub fn default_source(&self) -> &'static str {
+        if self.default_effort().is_some() {
+            "variant_preference"
+        } else {
+            "base_uid"
+        }
+    }
+
+    pub fn selection_by_effort(&self) -> BTreeMap<&'static str, &str> {
+        EFFORTS
+            .into_iter()
+            .filter_map(|e| Some((e, self.uid(Some(e)).ok()?)))
+            .collect()
+    }
+
     pub fn default_effort(&self) -> Option<&'static str> {
         self.effort_for_uid(&self.default_uid)
     }
@@ -287,6 +302,10 @@ impl DevinModel {
     }
 }
 
+pub(crate) fn uid_effort(uid: &str) -> Option<&'static str> {
+    split_uid(uid).1
+}
+
 fn split_uid(uid: &str) -> (String, Option<&'static str>) {
     let lower = uid.to_ascii_lowercase();
     for lane in ["-fast", "-priority", "-lightning", "-1m", ""] {
@@ -308,6 +327,49 @@ fn split_uid(uid: &str) -> (String, Option<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devin_group_defaults_are_independent_of_explicit_uids_and_fast_lanes() {
+        let catalog = DevinCatalog::build(
+            [
+                "gpt-5-low",
+                "gpt-5-high",
+                "gpt-5-none",
+                "gpt-5-low-fast",
+                "base",
+                "base-high",
+            ]
+            .into_iter()
+            .map(|uid| ModelConfig {
+                uid: uid.into(),
+                ..Default::default()
+            })
+            .collect(),
+            LIVE_SOURCE,
+            Some(1),
+        )
+        .unwrap();
+        for (name, expected) in [
+            ("gpt-5", "gpt-5-high"),
+            ("gpt-5(off)", "gpt-5-none"),
+            ("gpt-5-low:max", "gpt-5-low"),
+            ("gpt-5:medium", "gpt-5-low"),
+            ("gpt-5-fast:high", "gpt-5-low-fast"),
+            ("base", "base"),
+        ] {
+            let (model, explicit) = catalog.resolve(name).unwrap();
+            assert_eq!(model.uid(explicit).unwrap(), expected);
+            assert_eq!(
+                model.default_source(),
+                if name == "base" {
+                    "base_uid"
+                } else {
+                    "variant_preference"
+                }
+            );
+        }
+        assert!(catalog.resolve("gpt-5-priority").is_err());
+    }
 
     #[test]
     fn devin_selector_never_invents_a_variant_or_changes_a_lane() {

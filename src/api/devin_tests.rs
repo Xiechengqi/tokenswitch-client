@@ -494,8 +494,8 @@ async fn devin_model_picker_refresh_reads_exact_uids_for_the_selected_account() 
         assert_eq!(
             value["models"],
             json!([
-                {"id":"swe-2-1-low","displayName":"SWE-2.1","effort":"low"},
-                {"id":"swe-2-1-max","displayName":"SWE-2.1","effort":"max"},
+                {"id":"swe-2-1-low","displayName":"SWE-2.1","effort":"low","defaultUid":"swe-2-1-low","defaultSource":"variant_preference"},
+                {"id":"swe-2-1-max","displayName":"SWE-2.1","effort":"max","defaultUid":"swe-2-1-low","defaultSource":"variant_preference"},
             ])
         );
         assert_eq!(value["source"], devin::catalog::LIVE_SOURCE);
@@ -1098,6 +1098,9 @@ async fn devin_signed_shares_use_account_catalog_and_generate_on_each_surface() 
         .find(|row| row["id"] == "devin/swe-2")
         .unwrap();
     assert_eq!(row["reasoningEfforts"], json!(["low", "high"]));
+    assert_eq!(row["defaultUid"], "swe-2-high");
+    assert_eq!(row["defaultReasoningEffort"], "high");
+    assert_eq!(row["selection"], "variant_preference");
     assert!(!listing.to_string().contains("$fixture"));
     let grok_request = signed_catalog_request(
         Request::builder()

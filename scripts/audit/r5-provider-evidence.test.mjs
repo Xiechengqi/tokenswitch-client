@@ -237,6 +237,8 @@ test("Static R5 matrix detects actual Registry driver, key and regional-route dr
     (data)=>{data.profiles.find(p=>p.profileId==="codex.deepseek_api").credentialPolicy.slots=["account.api_key"];},
     (data)=>{data.profiles.find(p=>p.codingPlan).codingPlan.inference.fixedOrigin="https://other-region.invalid";},
     (data)=>{data.profiles.find(p=>p.codingPlan).codingPlan.routes[0].path="/wrong/messages";},
+    (data)=>{data.profiles.find(p=>p.profileId==="codex.xiaomi_mimo_token_plan").codingPlan.quota.endpoint="https://token-plan-sgp.xiaomimimo.com/v1/platform/token_plan";},
+    (data)=>{data.profiles.find(p=>p.profileId==="claude.xiaomi_mimo_token_plan").codingPlan.quota.credentialSlots[0].slot="/settingsConfig/payg";},
     (data)=>{data.families.find(p=>p.familyId==="family.nvidia").credentialSourceScope="surface";},
   ]) {
     const changed=structuredClone(registry);mutate(changed);

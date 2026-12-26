@@ -160,6 +160,20 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         assert!(!doc.to_string().contains("dca:fixture"));
         if !doc["previous_response_id"].is_null(){assert_eq!(doc["previous_response_id"],"upstream-id");}
         let completed=json!({"id":"upstream-id","object":"response","status":"completed","model":"muse-spark-1.3","output":[{"type":"message","id":"msg-fixture","role":"assistant","status":"completed","content":[{"type":"output_text","text":"fixture reply"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}});
+        if matches!(doc["input"].as_str(),Some("late-receipt" | "late-stream")) {
+            let percent = if doc["stream"] == true {18} else {17};
+            let terminal = json!({"type":"response.completed","response":completed});
+            let stream = async_stream::stream! {
+                yield Ok::<_,std::io::Error>(bytes::Bytes::from(format!("data: {terminal}\n\nevent: response.sub")));
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                yield Ok(bytes::Bytes::from_static(b"scription_usage\ndata: {\"subscription\":{}}\n\n"));
+                for n in [percent,91] {
+                    let receipt = json!({"type":"response.subscription_usage","subscription":{"tier":"private_late_plan","weekly":{"used_percent":n},"window":{"used_percent":45,"window_duration_mins":300}}});
+                    yield Ok(bytes::Bytes::from(format!("event: response.subscription_usage\ndata: {receipt}\n\n")));
+                }
+            };
+            return ([(axum::http::header::CONTENT_TYPE,"text/event-stream")], Body::from_stream(stream)).into_response();
+        }
         if doc["input"] == "fragmented" || doc["input"] == "truncated" {
             let mut terminal=completed.clone();
             let item=terminal["output"][0].take();
@@ -559,6 +573,45 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         s.contains("response.completed") && !s.contains("privatePlan"),
         "{s}"
     );
+    for (input, stream, percent) in [("late-receipt", false, 17.0), ("late-stream", true, 18.0)] {
+        let before = sends.load(Ordering::SeqCst);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"model":"muse-spark-1.3","input":input,"stream":stream}).to_string(),
+            ))
+            .unwrap();
+        let res = app_router(state.clone())
+            .oneshot(router_ingress_request(req, input, Some("muse-codex")).await)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let data = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let public = std::str::from_utf8(&data).unwrap();
+        assert!(
+            public.contains("fixture reply")
+                && !public.contains("private_late_plan")
+                && !public.contains("subscription_usage")
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while state
+                .find_account_by_id("muse-bound")
+                .await
+                .unwrap()
+                .quota_percent
+                != Some(percent)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+    }
     let rows = signed_catalog_get(&state, "muse-codex", "/muse-code/models", StatusCode::OK).await;
     assert!(rows["data"]
         .as_array()

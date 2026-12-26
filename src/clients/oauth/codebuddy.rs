@@ -1468,6 +1468,7 @@ async fn fetch_official_usage_inner(
     // Pages can arrive in either order. Keep a bounded top 100 by time and ID.
     let mut details = BTreeMap::new();
 
+    let mut observed: Option<(i64, i64)> = None;
     let scan_status = loop {
         let response = billing
             .fetch_with_limit(
@@ -1506,11 +1507,15 @@ async fn fetch_official_usage_inner(
             let projected = codebuddy_usage_row(row, timezone)?.ok_or_else(|| {
                 CodeBuddyClientError::protocol("CodeBuddy official usage has an invalid row")
             })?;
-            let timestamp = projected["requestTime"]
+            let (stamp, timestamp) = projected["requestTime"]
                 .as_str()
                 .and_then(|value| value.parse::<i64>().ok())
-                .and_then(|value| timezone.timestamp_millis_opt(value).single())
-                .map(|value| value.naive_local())
+                .and_then(|stamp| {
+                    timezone
+                        .timestamp_millis_opt(stamp)
+                        .single()
+                        .map(|value| (stamp, value.naive_local()))
+                })
                 .ok_or_else(|| {
                     CodeBuddyClientError::protocol("CodeBuddy usage timestamp is invalid")
                 })?;
@@ -1538,6 +1543,8 @@ async fn fetch_official_usage_inner(
             if !seen.insert(key) {
                 continue;
             }
+            observed =
+                Some(observed.map_or((stamp, stamp), |(lo, hi)| (lo.min(stamp), hi.max(stamp))));
             let credit = projected["credit"].as_f64().unwrap_or(0.0);
             credit_total += credit;
             if !credit_total.is_finite() {
@@ -1618,6 +1625,21 @@ async fn fetch_official_usage_inner(
         .collect::<Vec<_>>();
     Ok(json!({
         "status": scan_status,
+        // Observed extrema are not proof of contiguous coverage. Retain the
+        // inclusive start of the unverified window so holes remain visible.
+        "coverage": {
+            "timezone":timezone.name(),
+            "firstObservedAtMs":observed.map(|(first,_)| first),
+            "lastObservedAtMs":observed.map(|(_,last)| last),
+            "unverifiedFrom":(scan_status != "complete").then(||cursor.format("%Y-%m-%d %H:%M:%S").to_string()),
+            "unverifiedThrough":(scan_status != "complete").then(||range_end.format("%Y-%m-%d %H:%M:%S").to_string()),
+            "gapReason":match scan_status {
+                "stalled"=>Some("cursor_not_advancing"),
+                "partial" if page_number>=CODEBUDDY_USAGE_MAX_PAGES=>Some("page_limit"),
+                "partial"=>Some("reported_total_exceeds_rows"),
+                _=>None,
+            },
+        },
         "rangeStart": range_start.to_string(),
         "rangeEnd": today.to_string(),
         "reportedTotal": reported_total,
@@ -3352,6 +3374,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(usage["status"], "partial");
+        assert_eq!(
+            usage["coverage"]["gapReason"],
+            "reported_total_exceeds_rows"
+        );
+        assert!(usage["coverage"]["unverifiedFrom"].is_string());
         assert_eq!(usage["requestCount"], 1);
         server.abort();
     }
@@ -3778,15 +3805,17 @@ mod tests {
 
     #[tokio::test]
     async fn codebuddy_official_usage_sweeps_past_truncated_total_and_deduplicates_boundary() {
-        for stalled in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let start = (chrono::Utc::now().date_naive() - chrono::Duration::days(2))
-                .and_hms_opt(0, 0, 0)
-                .unwrap();
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let observed = Arc::clone(&requests);
-            let app = axum::Router::new().route(CODEBUDDY_USAGE_PATH, axum::routing::post(move |axum::Json(body):axum::Json<Value>| {
+        for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
+            for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
+                for stalled in [false, true] {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = listener.local_addr().unwrap();
+                    let start = (chrono::Utc::now().date_naive() - chrono::Duration::days(2))
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap();
+                    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let observed = Arc::clone(&requests);
+                    let app = axum::Router::new().route(CODEBUDDY_USAGE_PATH, axum::routing::post(move |axum::Json(body):axum::Json<Value>| {
                 let requests = Arc::clone(&requests);
                 async move {
                     let round = requests.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
@@ -3798,31 +3827,53 @@ mod tests {
                     axum::Json(json!({"code":0,"data":{"total":rows.len(),"data":rows}}))
                 }
             }));
-            let server = tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            let mut account = refresh_account("http://127.0.0.1:1", "uid-1");
-            account.raw.as_mut().unwrap()["testCodeBuddyBillingBaseUrl"] =
-                json!(format!("http://{address}"));
-            let result =
-                fetch_official_usage(&reqwest::Client::new(), &account, Duration::from_secs(10))
+                    let server = tokio::spawn(async move {
+                        axum::serve(listener, app).await.unwrap();
+                    });
+                    let mut account = refresh_account("http://127.0.0.1:1", "uid-1");
+                    account.provider_type = product;
+                    let profile = account.profile.as_mut().unwrap();
+                    profile["site"] = json!(site.as_str());
+                    profile["domain"] = json!(site.profile().domain);
+                    profile["productPlatform"] =
+                        json!(buddy_product_policy(product, site).unwrap().auth_platform);
+                    account.raw.as_mut().unwrap()["testCodeBuddyBillingBaseUrl"] =
+                        json!(format!("http://{address}"));
+                    let result = fetch_official_usage(
+                        &reqwest::Client::new(),
+                        &account,
+                        Duration::from_secs(10),
+                    )
                     .await;
-            if stalled {
-                let value = result.unwrap();
-                assert_eq!(value["status"], "stalled");
-                assert_eq!(value["requestCount"], 3000);
-                assert_eq!(value["requests"][0]["requestId"], "id-2999");
-            } else {
-                let value = result.unwrap();
-                assert_eq!(value["requests"][0]["requestId"], "id-4999");
-                assert_eq!(value["requests"][99]["requestId"], "id-4900");
-                assert_eq!(value["status"], "complete");
-                assert_eq!(value["requestCount"], 5000);
-                assert_eq!(value["usageTotal"], 5000.0);
-                assert_eq!(value["requests"].as_array().unwrap().len(), 100);
+                    if stalled {
+                        let value = result.unwrap();
+                        assert_eq!(value["status"], "stalled");
+                        assert_eq!(value["coverage"]["gapReason"], "cursor_not_advancing");
+                        assert!(value["coverage"]["unverifiedThrough"].is_string());
+                        assert_eq!(value["requestCount"], 3000);
+                        assert_eq!(value["requests"][0]["requestId"], "id-2999");
+                    } else {
+                        let value = result.unwrap();
+                        assert_eq!(value["requests"][0]["requestId"], "id-4999");
+                        assert_eq!(value["requests"][99]["requestId"], "id-4900");
+                        assert_eq!(value["status"], "complete");
+                        assert!(value["coverage"]["gapReason"].is_null());
+                        assert_eq!(
+                            value["coverage"]["timezone"],
+                            if site == CodeBuddySite::Cn {
+                                "Asia/Shanghai"
+                            } else {
+                                "UTC"
+                            }
+                        );
+                        assert_eq!(value["requestCount"], 5000);
+                        assert_eq!(value["usageTotal"], 5000.0);
+                        assert_eq!(value["requests"].as_array().unwrap().len(), 100);
+                    }
+                    assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 2);
+                    server.abort();
+                }
             }
-            assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 2);
-            server.abort();
         }
     }
 

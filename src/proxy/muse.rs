@@ -438,6 +438,82 @@ fn failed(doc: &Value) -> bool {
         || doc["response"]["error"].is_object()
 }
 
+fn subscription_event(event: &super::sse_transport::SseEvent, value: Option<&Value>) -> bool {
+    event.event.as_deref() == Some("response.subscription_usage")
+        || value.is_some_and(|v| {
+            v["type"] == "response.subscription_usage"
+                || (v["type"].is_null() && v["subscription"].is_object())
+        })
+}
+
+fn valid_subscription_receipt(value: &Value) -> bool {
+    crate::domain::muse::subscription_snapshot(
+        None,
+        &value["subscription"],
+        crate::infra::time::now_ms() as i64,
+    )
+    .is_some()
+}
+
+fn read_late_subscription(
+    mut source: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
+    decoder: SseEventDecoder,
+    observation: ModelObservation,
+) {
+    // The response has already succeeded. Do not delay delivery, replay, or
+    // retain the rest of the request while looking for a separate receipt.
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    const LIMIT: usize = 32 * 1024;
+    let Ok(permit) = READERS.try_acquire() else {
+        return;
+    };
+    let Some(mut decoder) = decoder.into_bounded_tail(LIMIT) else {
+        return;
+    };
+    let mut remaining = LIMIT - decoder.retained_bytes();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    let state = std::sync::Arc::downgrade(&observation.state);
+    let account = observation.account;
+    tokio::spawn(async move {
+        let _permit = permit;
+        let receipt = tokio::time::timeout_at(deadline, async {
+            for _ in 0..64 {
+                let chunk = source.next().await.transpose().ok()?;
+                let events = match chunk.as_ref() {
+                    Some(bytes) => {
+                        remaining = remaining.checked_sub(bytes.len())?;
+                        decoder.push(bytes).ok()?
+                    }
+                    None => decoder.finish().ok()?,
+                };
+                for event in events {
+                    if !event.has_data {
+                        continue;
+                    }
+                    let value: Value = serde_json::from_slice(&event.data).ok()?;
+                    if !subscription_event(&event, Some(&value)) {
+                        return None;
+                    }
+                    if valid_subscription_receipt(&value) {
+                        return Some(value);
+                    }
+                }
+                if chunk.is_none() || remaining == 0 {
+                    break;
+                }
+            }
+            None
+        })
+        .await;
+        drop(source);
+        if let (Ok(Some(value)), Some(state)) = (receipt, state.upgrade()) {
+            state
+                .observe_late_muse_subscription(&account, &value["subscription"])
+                .await;
+        }
+    });
+}
+
 async fn decode(
     mut response: reqwest::Response,
     scope: MuseScope,
@@ -515,6 +591,7 @@ async fn decode(
         let mut items = super::forwarder::CodexCompletedOutputPatcher::default();
         let mut retained_item_bytes = 0usize;
         let mut prefixes=TextPrefixes::default();
+        let mut saw_receipt = false;
         'frames: loop {
             let chunk = source.next().await.transpose().map_err(|_| io::Error::other("Muse stream interrupted"))?;
             let events = match chunk.as_ref() {
@@ -526,12 +603,11 @@ async fn decode(
             for event in events {
                 if !event.has_data || event.data == b"[DONE]"{continue;}
                 let value=serde_json::from_slice::<Value>(&event.data);
-                if event.event.as_deref()==Some("response.subscription_usage") ||
-                   value.as_ref().is_ok_and(|v|v["type"]=="response.subscription_usage" ||
-                       (v["type"].is_null() && v["subscription"].is_object())){
-                    if let Ok(v)=value{
-                        if v["subscription"].is_object(){
+                if subscription_event(&event,value.as_ref().ok()) {
+                    if let Ok(v) = value {
+                        if !saw_receipt && valid_subscription_receipt(&v) {
                             observation.state.observe_muse_subscription(&observation.account,&v["subscription"],None).await;
+                            saw_receipt = true;
                         }
                     }
                     continue;
@@ -579,11 +655,21 @@ async fn decode(
                 }
                 if streaming {
                     for frame in prefixes.observe(&doc)?{yield frame;}
-                    yield Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"));
-                } else if terminal {
-                    yield Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?);
                 }
-                if terminal { break 'frames; }
+                if terminal {
+                    let frame = if streaming {
+                        Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"))
+                    } else {
+                        Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?)
+                    };
+                    // The consumer may drop the stream immediately on receiving this frame.
+                    if !saw_receipt && chunk.is_some() {
+                        read_late_subscription(source,decoder,observation);
+                    }
+                    yield frame;
+                    break 'frames;
+                }
+                if streaming { yield Bytes::from(format!("event: {kind}\ndata: {doc}\n\n")); }
             }
             if chunk.is_none() { Err(io::Error::other("Muse stream ended before its terminal event"))?; }
         }

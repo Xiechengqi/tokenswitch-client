@@ -1,5 +1,327 @@
 # tokenswitch-client 订阅账号反代对比与增强计划
 
+## 当前增强计划
+
+**2026-12-26 · 已按产品逐项实施并复查。** 原 `client-enhance.md` 已[迁至本页](../README.md#旧路径映射)。本轮覆盖 29 个可新建订阅 Family 的 58 个 App 绑定（Claude 29、Codex 28、Gemini 1），另核对 Gemini 入口、其他 Key、实验能力和历史兼容。按产品分别处理，保留原有账号、站点和协议边界。文中“通过”限本地测试或审计，未用真实账号验证任何新能力。
+
+[实施结果](#实施结果) · [整体复查](#整体复查) · [调研基线](#调研基线与原验收条件) · [覆盖口径](#覆盖口径) · [验证记录](#本轮验证与复查方法) · [参考版本](#本轮参考快照)
+
+### 实施结果
+
+表内数量按 Family 和 App 绑定统计。相同上游的不同凭据仍分别验收。具体输入和原始差距见[基线对比](#调研基线与原验收条件)，协议证据等级见[证据记录](protocol-evidence.md)。
+
+| 产品 | Family / 绑定 | 已落地行为与验证位置 |
+| --- | --- | --- |
+| GitHub Copilot | 1 / 2 | [目录读取](../../src/clients/oauth/copilot_models.rs)拒绝错误空表、未完分页、互斥数组和坏 ID。合法空表撤权，重复项拒绝优先。未知席位显示未经核实。仅支持 Interactions 的行只出现在管理诊断，推理返回 400。[席位和发包复核](../../src/state/copilot_inference_tests.rs) |
+| Kimi Code OAuth | 1 / 2 | [统一能力声明](../../src/proxy/kimi_runtime/capabilities.rs)，工具双字段取保守值，区分缺失、显式关闭与 K3 省略默认。管理、Share、发包共用判断。撤权、换设备、换号及缓存替换后不复用旧准入。[最终请求](../../src/proxy/kimi.rs) |
+| Amazon Q Developer | 1 / 2 | [按 CLI 的分页规则](../../src/clients/oauth/amazon_q_runtime.rs)核对重复描述、精确默认模型、游标和 16 页上限。冲突不发布。 |
+| Kiro | 1 / 2 | [首页与后页](../../src/clients/oauth/kiro_runtime.rs)统一取能力交集和较小窗口，冲突费率撤回。管理与 Share 提供 `reasoningEffortPolicy`，请求记录区分所请求档位与实际准备档位，保留现有降档策略。 |
+| OpenCode Zen | 1 / 2 | [公开免费目录](../../src/proxy/opencode_zen/catalog.rs)区分错误与合法空表，覆盖冷启动、磁盘快照、并发更新和过期。故障不能延长旧目录有效期。 |
+| Qoder | 1 / 2 | [错误解析](../../src/proxy/qoder.rs)及[HTTP 与 SSE](../../src/proxy/forwarder/qoder_http_tests.rs)共用截止时间。排队为临时 429，不写账号冷却、不补发。订阅限额优先未来的 Agent 重置时间，再用有效响应头和正文延时，缺省 60 秒，限制在 1 秒到 24 小时。 |
+| Grok | 1 / 2 | [429 观测](../../src/proxy/grok.rs)只保留有限类别、是否精确命中模型和重置来源。未核实同账号其他模型可用前，维持原账号冷却。 |
+| Claude | 1 / 1 | [额度头](../../src/proxy/claude_quota_headers.rs)互斥时不写入不可信窗口，仅短暂限制精确模型。缺窗不扩大判定。补充[两轮工具、签名历史与强制工具](../../src/proxy/claude_oauth.rs)对照。 |
+| Muse Code | 1 / 3 | [终态与订阅回执](../../src/proxy/muse.rs)分开处理。先交付终态，后台读取上限为 250 毫秒、32 KiB、64 块、进程内 8 并发。首条有效回执受身份代次和观察时间保护，不追加生成或结算。[签名回环](../../src/api/muse_share_tests.rs) |
+| Muse Web | 1 / 2 | [媒体诊断](../../src/clients/muse_web/browser.py)排除否定、疑问、转述、进度和恢复，只采信当前答复中的确定错误。已提交任务中断后重开仍只提交一次。[纯文本样例](../../tests/muse_media_diagnosis.py)及[任务存储](../../src/repository/muse_jobs.rs) |
+| Codex OAuth | 1 / 2 | [显式 compact](codex-oauth.md)保留调用方的 `prompt_cache_key`，省略时不代填。以 [HTTP 和 WebSocket 报文](../../src/proxy/forwarder/codex_wire_tests.rs)及转换测试核对历史、预算和终态。顶层提示默认行为未改。 |
+| Trae SOLO、国内与国际 raw chat | 3 / 6 | [SOLO 配对证据](trae-solo.md)分别控制省略 `config_name` 和稳定会话，默认关闭。稳定会话隔离 Share、用户、会话、模型与函数。两种 raw 工具历史均要求显式模拟，国际目录验证过期不再授予可见性。 |
+| CodeBuddy、WorkBuddy | 2 / 4 | [只读客户端对照](codebuddy-oauth.md)更新到 CLI 2.191.9、国内 Desktop 5.13.2、国际 Desktop 5.13.4。生成身份仍为各自 CLI 2.142.0。四种产品站点组合验满页账单，区分首末观测、缺口和未核实区间。 |
+| Devin | 1 / 2 | [模型选择说明](../../src/domain/devin/catalog.rs)在管理与 Share 公开默认 UID、默认档位、选择来源和档位映射。显式变体优先。保留原有省略策略。[签名回归](../../src/api/devin_tests.rs) |
+| Ollama 设备、Cloud Key | 2 / 4 | [已核实主体的请求预算](../../src/clients/ollama_cloud/limits.rs)按用量、余额分别共享每分钟 10 次与 429 截止。凭据和缓存仍隔离。先核实身份，再查用量及余额。Share 使用实际展示项的观测时间，保留过期提示。 |
+| Kimi Coding Key | 1 / 2 | [独立目录](../../src/api/providers/http_catalog.rs)只在首次请求获 404、405 或 501 时允许内置范围。认证失败、限流、服务错误、空表和分页截断都不会扩大权限。 |
+| 智谱国内、国际 | 2 / 4 | [额度窗口](../../src/domain/providers/coding_plan.rs)分离积分和 token，明确 5 小时才标 5 小时。管理与 Share 使用同一绑定的有效读数。多个周窗不产生共用重置。 |
+| 百炼国内、国际 | 2 / 4 | 各站使用自己的固定地址和协议。无已验证的套餐额度端点，保持 `unavailable`，不额外访问控制台。 |
+| MiniMax 国内、国际 | 2 / 4 | 两站均只采用唯一 `general`，仅模型桶时说明原因，不合计重叠的额度。 |
+| 火山 Coding | 1 / 2 | [独立 AK/SK](../../src/clients/coding_plan_quota.rs)只签 `GetCodingPlanUsage`。移除 AFP 额度和[周重置来源](../../src/domain/sharing/quota_cycle_source.rs)，不改历史结算。 |
+| MiMo 国内、新加坡 | 2 / 4 | 按[官方个人版说明](https://mimo.mi.com/docs/zh-CN/api/asset/credits-get)接入国内 `tp-` Key，用总积分、已用和剩余相互校验。无时区按 UTC，跨期撤回快照。新加坡无额外请求。 |
+
+**其他入口。** [Gemini](../../src/api/gemini_bound_catalog_tests.rs)两个原生 Profile 的签名 List/Get 不再随禁用行顺序改变。单选桥拒绝重复 index 或借另一候选的正文结束，原生多选保留。覆盖审计从 Registry、账号归属和入口夹具导出 Muse 的两项生成能力。Gemini 入口已计入相应绑定，不另计 Family。
+
+**其他凭据。** [20 个套餐 Profile 的回归](../../src/proxy/provider_ops/static_r5_tests.rs)与[26 个静态 Profile 的冻结合同](../../assets/contract/r5-static-profiles.json)口径不同。[Bedrock](../../src/proxy/bedrock.rs)只在明细 TTL 全部可识别、求和无溢出且等于缓存写入总数时拆 5 分钟与 1 小时。AK/SK 用本地构造和响应解析，Bearer 使用回环。NVIDIA、独立 DeepSeek API、OpenRouter、通用 Key 和隐藏网页会话沿用各自协议。Cursor、Gemini CLI、Antigravity、Agy 保留历史兼容。归档的 DeepSeek 网页账号不恢复。
+
+### 整体复查
+
+- **撤权和轮换。** Kimi 在实际发送前再次核对目录实例，旧请求在同名模型重新出现后仍失效。Ollama 在身份查询返回后核对当前绑定和刷新任务，换钥及删除重建时旧凭据只发出身份查询。认证拒绝和设备不符均阻止后续查询。
+- **额度与同步。** 静态套餐写缓存前在同一 Provider 读锁内复核版本、凭据代次和运行指纹。GLM 仅同步带资源范围的新鲜窗口，重置及过期时更新 Share，未设置账号阻断、账号百分比或用户结算。MiMo 非专属 Key 在本地返回 `source=contract`。Ollama 购买余额没有分母，不生成百分比。
+- **终态与重试。** Muse Code 跨块收到空订阅对象后继续找首条有效回执。Muse Web 重新区分“尚未生成”与明确失败。Qoder 遇非正毫秒提示后继续读取有效的 `Retry-After`。Trae 关闭工具模拟时，含历史工具结果的请求不再出站。
+- **仍需独立实证。** 未取得真实绑定的新配对回执。Grok 精确模型局部冷却、Claude 缺窗扩大判断、Codex 默认删除顶层提示、Buddy 生成身份升级和 Devin 默认档调整保持原策略。Trae 两项开关要有各自有效配对摘要。Copilot Interactions 仍不可推理。百炼两站和 MiMo 新加坡未接额度。不得将本轮模拟通过数记入实号成功数。
+
+### 调研基线与原验收条件
+
+以下优先级、表格中“当前”“本轮返回”和原始观测均指 `da64970febf1` 的调研快照。保留修复前的复现条件和参考项目。仓内源码链接指向修改后的对应位置，复现旧行为须检出基线。现行行为以页首实施结果为准。12 月 20 日及更早记录在文末单独保留。
+
+| 顺序 | 用户可见的风险 | 首个可独立合入的改动 | 依据 |
+| --- | --- | --- | --- |
+| P1 · 1 | 同一目录换一下顺序，模型可见性或能力随之变化。错误空表也可能被当作账号撤权 | 先补合成响应样例，再分别修 Copilot、Kimi、Amazon Q、Gemini 和 Zen 的读取器，统一 Kiro 首页与后续页规则 | [目录与准入](#目录与准入) |
+| P1 · 2 | Qoder 的重试提示与本地封锁时间不一致。Grok 的局部限额可能影响其他模型 | 先统一 Qoder 的重试时间，区分排队与订阅耗尽。Grok、Claude 收集到足以判定范围的证据后再改冷却策略 | [排队与限流](#排队与限流) |
+| P1 · 3 | Muse Web 把“尚未用完”判成耗尽，已提交任务可能提前终结 | 修正诊断、验证任务能否继续查询。Muse Code 的订阅尾帧单独处理 | [Muse 两条链路](#muse-两条链路) |
+| P1 · 4 | 火山 Coding 绑定可能显示 Agent Plan 的额度。GLM 可能标错单位和时长 | 把查询动作、窗口归属与具体套餐对齐，先查清使用这些值的展示和计量路径 | [静态套餐](#静态套餐) |
+| P2 · 5 | Codex 缓存提示、Trae SOLO 参数、Buddy 版本和推理档位存在兼容差异 | 先做出站对照。一项差异一个回归，逐项决定启用范围 | [请求和工具往返](#请求和工具往返) |
+| P2 / P3 · 6 | 设备和 Key 共用限额，部分套餐还缺官方查询或真实订阅回执 | 补 Ollama 限流协调、MiMo 国区额度验证和各产品必要的实号验收 | [Ollama 两种凭据](#ollama-两种凭据) · [交付与验收](#交付与验收) |
+
+### 覆盖口径
+
+- **按订阅分组计数。** [Web 订阅分组](../../web-src/src/server/providers/bundles/familyCatalog.ts#L40) 列了 30 个 Family。逐一检查 [Registry](../../assets/contract/provider-registry.json) 中各分组的凭据 Profile，排除 `hidden / existing_only` 的 `family.google_oauth`，得到 **29 个可新建 Family、58 个 App 绑定**。其中 16 个托管账号类型、Ollama 两种凭据、Zen 和 10 个静态 Coding Plan。正文用 Family ID 时省略 `family.` 前缀。两种 Ollama 共用 `ollama_cloud`，Kimi OAuth 和 Kimi Coding Key 各自独立。Zen 在订阅菜单内，使用公开免费通道。
+- **按存储的账号类型复核。** [账号清单](../../src/domain/accounts/managers.rs#L1164) 有 24 项。[凭据归属](../../src/domain/accounts/managers.rs#L1319) 对应 16 个在用托管类型（含 Muse Web 会话）、4 个静态兼容类型、1 个归档网页账号和 3 个只读类型。托管不等于 OAuth。`ollama_cloud`、`aws_bedrock`、`nvidia`、`deepseek_api` 的实际凭据归 Provider。另有 [产品要求](../../assets/contract/server-provider-requirements.json) 的 32 个 ProviderType、49 个声明组合，分母不同。
+- **按入口验收。** Claude OAuth 只接 Claude。Muse OAuth 覆盖 Claude、Codex、Gemini。其余可新建订阅 Family 各有 Claude、Codex 两个 App。Chat 和 Responses 是同一 App 下的不同协议。某个共享转换器支持 Gemini 格式，不能据此给该账号增加 Gemini 入口。
+- **区分证据。** “回环”表示调用 Server 现有路径并使用本机模拟上游。“函数”表示直接执行解析器、分类器或构造器。“源码”表示核对调用和分支。“待证”表示尚缺相同账号产品、模型和协议的真实回执。本轮合成输入用于验证出错时的行为，不能据此估计线上发生率。所有比较都限于一个明确绑定的账号，保留原产品、站点、授权代次、配额归属及取消语义。
+
+### 目录与准入
+
+模型是否可用取决于目录完整性、账号准入、固定或透传策略和发包前复核。本轮在目录读取阶段发现多处差异。可参照本仓 [Grok 的错误对象、嵌套续页、重复与撤权处理](../../src/clients/oauth/grok_models.rs#L840)、[Buddy 的业务码和 CLI 名单交集](../../src/proxy/codebuddy_runtime.rs#L478) 及 [HTTP 分页预算](../../src/api/providers/http_catalog.rs#L257)。各协议保留自己的游标、额度和冲突规则。
+
+#### GitHub Copilot · `github_copilot`
+
+CLIProxyAPI 的 `internal/auth/copilot/catalog.go` 和 `sdk/cliproxy/copilot_catalogs.go` 将账号及凭据版本绑定到刷新任务，`copilot_executor.go` 据模型端点选路。magpie 的 `internal/provider/copilot_entitlement.go` 对照席位，`internal/gateway/copilot_interactions.go` 独立处理 Interactions。Server 已隔离 GitHub 凭据和短期推理令牌，按域、可信 origin、身份及两代令牌缓存，校验已知套餐和声明端点，原生优先走 Messages、Responses 或 Chat。[账号过滤](../../src/clients/oauth/copilot_models/resident.rs#L76) · [原生协议及回归](../../src/proxy/forwarder/copilot_native_tests.rs)
+
+**回环。** HTTP 200 下，[读取器](../../src/clients/oauth/copilot_models.rs#L259) 对五个响应分别得到以下结果。错误或部分数据经过这一层后已经丢失失败标记，缓存层无法再辨认。该实验停在抓取结果，没有模拟生产席位撤权。
+
+| 响应摘要 | 本轮返回 | 期望 |
+| --- | --- | --- |
+| `{"data":[]}` | 成功，0 项 | 保持权威空表 |
+| `{"error":{"code":"temporary"},"data":[]}` | 成功，0 项 | 发现失败，保留错误分类 |
+| `{"data":[{"id":"gpt-test"}],"has_more":true}` | 成功，1 项 | 标为未读完 |
+| `{"data":[{"id":"gpt-test"},{}]}` | 成功，1 项 | 区分合法非模型行与损坏数据，未证明可忽略的坏行阻止发布 |
+| `{"items":[]}` | 失败 | 保持失败 |
+
+**实施。** 在构造 `FetchedCopilotModels` 前校验外层和行结构，继续让同 ID 的禁用、矛盾策略优先。用“完整 → 故障 → 完整空表 → 换席位”验证缓存时间、可见列表、预备请求失效和实际发送次数。`allows_tier(None)` 当前放行未知套餐，属于已有兼容策略。补无套餐、明确不符、升级和降级四例，未知时单独标明未经套餐核实。Interactions 专属模型先列出不可调用原因，待端点、工具续轮和计量有独立证据后再讨论接入。
+
+#### Kimi OAuth · `kimi_code`
+
+cli2api 的 `internal/providers/kimi/catalog.go` 解析 `supports_tool_use`、输入模态及默认推理档，CLIProxyAPI 的 `kimi_executor.go`、`kimi_thinking_replay.go` 处理历史思考和工具续轮。Server 已按账号和用户隔离历史，支持 K3 别名、固定目标、显式关闭及省略档位的区别。[目录](../../src/proxy/kimi_runtime.rs#L390) · [固定策略与发包](../../src/proxy/kimi.rs#L58) · [Share 描述](../../src/api/mod.rs#L2644)
+
+- **函数。** `data=["k3"]` 加顶层 `has_more=true` 会报不完整。分别改放 `pagination.nextCursor="p"` 和 `links.next="p"` 均成功返回一行。两个启用的 `k3` 行只改变 `context_length`，`8192 → 2048` 保留 8192，倒序保留 2048。现有禁用优先逻辑仍有效。
+- **源码。** Share 读 `supports_tools`，参考客户端另读 `supports_tool_use`。`finalize_with_models` 取准入行的 ID 后按模型规范化请求，未将这行的全部能力传给规范化器。缺字段不能推断工具可用。目录向用户报告的默认档与本地省略时实发的档位要分别保留。
+- **实施。** 补嵌套续页及重复行能力比较，未审查的续页只报不完整，不跟随返回 URL。将两种工具字段、显式图片否定和档位声明归一后同时供管理预览、Share 和发包复核。先对明确冲突返回可解释错误。验证禁用优先、缺失保持未知、同名不同上下文、旧快照不可授权新模型、K3 省略与显式请求、两轮工具历史不跨用户。静态 Key 单独验收。
+
+#### Amazon Q Developer · `amazon_q_oauth` 与 Kiro · `kiro_oauth`
+
+`Kiro/kiro.rs/src/kiro/endpoint/cli.rs` 的注释提到 Amazon Q for CLI，但该实现和 `Codex/codex2api/proxy/kiro_upstream.go` 都写入 `KIRO_CLI`。它们只能用来对照共享消息。当前目录没有独立的 Amazon Q 官方 CLI 检出。Server 的 [Amazon Q 目录](../../src/clients/oauth/amazon_q_runtime.rs#L540) 使用 `CLI`、独立区域与设备授权，[Kiro 目录](../../src/clients/oauth/kiro_runtime.rs#L771) 另有产品身份和模型能力。保留独立的账号、权限和缓存。
+
+- **Amazon Q 回环。** 两页同一 `modelId=a`、同一默认模型，`supportsPromptCache` 先真后假得到真，先假后真得到假。两组各取 2 页，目录均标为新鲜。单页返回数值 `nextToken=123` 时发 1 次并发布为完整目录。根因是 [首次出现即收录，游标只取字符串](../../src/clients/oauth/amazon_q_runtime.rs#L646)。冲突时首行可能高估或低估能力。
+- **Kiro 源码。** Kiro 最多取 32 页。其 [合并逻辑](../../src/clients/oauth/kiro_runtime.rs#L906) 对第 1 页重复行做保守合并，对后页不同描述直接报错。相同记录落在不同分页位置会改变结论。`kiro.rs/src/kiro/model/available_models.rs` 的费率及 effort 枚举已在本仓落地，Server 还区分 `reasoning` 与 `output_config`。`src/anthropic/converter.rs` 的历史 ToolSearch 引用在本仓也有[现轮与历史分开校验](../../src/proxy/kiro.rs#L1882)，Amazon Q 对不支持的引用在发送前拒绝。
+- **实施。** 对两个产品分别定义重复行等价条件。同一组行在首页、第二页、跨页和逆序下应有相同准入结果。能力冲突不得取并集，冲突的默认模型、非字符串或重复游标均不得刷新成功时间。Amazon Q 维持 16 页上限、精确默认模型和同账号并发刷新合并。Kiro 用现有保守规则处理兼容差异，测输入模态、窗口、费率、推理字段和被撤销的预备请求。
+- **Kiro 函数。** 合成允许档 `[low, medium]` 时，[发包控制](../../src/proxy/kiro/model.rs#L268) 将 `high`、`max` 都映到 `medium`，`low` 保持原档。[转发器](../../src/proxy/forwarder.rs#L30671) 已写 requested/effective。下一步在选择、诊断和 Share 中解释降档原因，验收缺枚举、显式禁用和完全不能映射时的结果。暂不改变已有档位策略。
+
+#### Gemini · 入口、模型目录与候选结束条件
+
+`Gemini/gemini-web2api/internal/server/{session,handlers}.go` 维护网页 Cookie 与多轮会话，适用范围限于会话生命周期。原生请求另查 CLIProxyAPI `internal/runtime/executor/gemini_executor.go:201,569` 的动作路径和流式用量，以及 new-api `relay/channel/gemini/relay-gemini-native.go` 的嵌入计量。Server 应按 [实际入口](../../src/domain/providers/gemini_ingress.rs#L24) 区分四种绑定。
+
+| Profile 与驱动 | 支持范围 | 重点检查 |
+| --- | --- | --- |
+| `gemini.google_api_key`、`gemini.custom_http` 绑定 `http.gemini_native` | 生成、流式生成、计数、单次和批量嵌入 | List/Get 只展示模型声明与驱动允许的交集。验证固定目标对 URL、正文及批量子项的改写、嵌入用量只记一次 |
+| Custom 绑定 Messages、Chat 或 Responses | 生成与流式生成 | 计数和嵌入在出站前拒绝。工具结果、图片和收尾用量按各桥接协议验证 |
+| `gemini.muse_oauth` 绑定 `oauth.muse_responses` | 实验性，生成与流式生成 | 复用 Muse Code 的账号准入与用量处理。不能从 Gemini 原生能力推导额外动作 |
+
+- **目录回环。** 复用 [签名 Share 分页样例](../../src/api/gemini_bound_catalog_tests.rs#L3)，两页各给 `models/text` 声明 `generateContent`，只在其中一页加 `disabled=true`。两个原生 Profile 的表现一致。禁用行在第一页时模型消失，在第二页时模型仍可见。全程未发生成请求。[读取器](../../src/api/providers/http_catalog.rs#L306) 对已见 ID 只比较[方法集合](../../src/api/providers/gemini_catalog.rs#L36)，最后对首行做启用过滤。应把显式禁用纳入判定，冲突时两个顺序都不能增加可用模型。补同页重复、跨页重复、方法乱序但等价、方法冲突、第二页失败及 List/Get 一致性测试。
+- **候选函数。** [终态校验](../../src/proxy/gemini_semantics.rs#L241) 要求所有候选结束，整包至少有可交付内容或拒答。单个空 `STOP` 失败，另一个候选带正文时空 `STOP` 随整包成功。同一帧重复 index、第一项带正文，第二项另带正文和 `STOP` 时也成功。先记录单帧重复和混合空候选在原生转发、单选桥接中的差别，避免用别的 index 的内容补齐选中项。保留跨帧合法增量、明确安全拦截、仅用量尾帧和续写检查点。是否一律拒绝同帧重复待协议样本确认。
+- **覆盖审计。** [生成脚本](../../scripts/audit/audit-provider-coverage.mjs#L230) 仍写死 Gemini 只有 Google Key 与 Custom，另将 16 个在用托管类型统称 native OAuth。`--check` 能检查生成结果一致，却未发现与入口和 Muse Web 凭据类型的矛盾。改为从 Registry 和凭据归属派生，增测允许 Muse 两种动作、禁止其计数与嵌入、历史 Profile 不可新建，再重生成覆盖文档。
+
+#### OpenCode Zen · `opencode_zen`
+
+按目录指引只选 `OpenCode/zen-gate/internal/lane/catalog.go:54,412,455` 对照 `/zen/v1/models`、免费 ID 与模态声明。Server 的 [价格判断](../../src/proxy/opencode_zen/catalog.rs#L634)、[固定端点](../../src/proxy/opencode_zen/catalog.rs#L716) 和[错误分类](../../src/proxy/opencode_zen/errors.rs) 已区分付费、未知和免费通道拒绝。价格、模态声明和免密实际可用性各需独立证据。
+
+- **函数。** [抓取](../../src/proxy/opencode_zen/catalog.rs#L987) 在 HTTP 成功后把 JSON 传给 [parse_catalog](../../src/proxy/opencode_zen/catalog.rs#L794)。合法 `data=[]` 与 `data=[]` 同时带 `error.code=unavailable` 均成功返回 0 行。一条有效免费模型分别附 `has_more=true` 与 `success=false`，均成功返回 1 行。
+- **实施。** 先检查失败标志、错误对象和非终页信号，再校验每一行。合法空表仍立即撤回。故障不得把空表或截断表写成新快照。用冷启动、并发强刷、重启读盘及超过 8 分钟和 24 小时两道时限验证，失败不得延长新鲜期或开启新能力。保留 512 行、1 MiB 上限和固定出站地址，校验免费变付费、通道拒绝、限流及断流均不触发改走付费渠道。
+
+### 排队与限流
+
+#### Qoder · `qoder_cosy`
+
+`Qoder/qoder2api-hub/qoder_proxy.py:7928–8128,9912` 和 `tests/_test_issue189_qoder_0612.py` 将桌面端 0.6.12 出现的 `10605`、`isQueued`、`retryAfterSeconds` 与排队状态、结束请求分开处理。Server 还覆盖 Global/CN OAuth、Global PAT 和短效 job 凭据。[错误解析](../../src/proxy/qoder.rs#L36) 已区分 `112` 权益拒绝与 `115` Agent 限额。[重试提示](../../src/proxy/qoder.rs#L69) 和[账号截止时间](../../src/proxy/providers/qoder/mod.rs#L395) 分两处计算，Agent reset 与 HTTP 头的取值顺序也不同。
+
+**回环。** 扩展 [Qoder HTTP 样例](../../src/proxy/forwarder/qoder_http_tests.rs#L3520)，HTTP 200 的 SSE 内嵌错误带 `{"code":10605,"isQueued":true,"queueType":"p4","retryAfterSeconds":30}`。下表的提示是转发器错误中的重试秒数，尚未验证外层客户端收到的响应头。
+
+| 内嵌错误 | 转发器观察值 | 对绑定账号的影响 |
+| --- | --- | --- |
+| 400，数字码 | 400，通用错误 | 无冷却 |
+| 403，字符串码 `"10605"` | 403，通用错误 | 无冷却 |
+| 429，数字码 | 429，提示 1 秒 | 冷却约 60 秒 |
+| 对照组 `115`，重置约 60 秒 | 429，提示 60 秒 | 冷却约 60 秒 |
+
+每例只发一次生成请求，没有刷新凭据，其他账号未受影响。**先统一重试时间。** 解析结构化信号后只计算一次有界截止时间，客户端提示、状态写入和后续准入均读取同一决定。补 HTTP 直返、SSE 包裹、已输出首帧、负数、超大值、头与正文冲突、普通错误文本中出现数字和 `112/115` 的回归。无可信队列归属时仅返回临时繁忙，不把排队计作订阅耗尽。首帧后只结束本流，取消释放资源。每种授权渠道分别确认队列码和倒计时含义前，不接入轮询或结束接口，不自动重发生成。
+
+#### Grok · `grok_oauth`
+
+`Grok/grok2api/backend/internal/infra/provider/cli/normalize.go:77` 对 Unified 2.0.15 的有效工具补默认 `auto`。Server [已适配该行为](../../src/proxy/grok.rs#L2487)，[默认 1.0.13 与可选 Unified](../../src/domain/grok_cli.rs#L17) 仍需分别回归。参考的 `console/dashboard_quota.go` 属控制台产品。sub2api `backend/internal/service/{grok_model_quota_block,grok_team_rate_limit,openai_gateway_grok}.go` 分别处理明确点名模型的免费额度和团队限制。
+
+- **源码。** [429 入口](../../src/proxy/forwarder.rs#L23550) 按实际发送凭据校验后[写入绑定账号](../../src/state.rs#L16583)。[已有测试](../../src/proxy/forwarder/grok_r6_tests.rs#L409) 覆盖多窗口、旧凭据、跨 Share 的真实账号限额和短暂 5xx。若上游只限模型 A，模型 B 也可能受影响。尚缺本产品可稳定识别的局部限额样本。
+- **实施。** 先只记录能否明确匹配实际出站模型、额度类别和重置来源。确认同一账号 A 受限而 B 可用后，按账号实例、身份代次和精确模型增加局部冷却。未知范围维持原判，账号耗尽依旧约束两个 Share。排除从错误自由文本推断其他模型、团队和相邻账号。验收 A/B、两个 Share、旧令牌晚回、过期和冲突 `Retry-After`、5xx、HTTP 与 WebSocket 工具续轮，均不得改写模型权限或重发已交付内容。
+
+#### Claude · `claude_oauth`
+
+CLIProxyAPI `internal/runtime/executor/claude_executor_request.go:422` 按模型与思考模式决定是否允许绑定历史思考块。Server 已有 [Claude 5.6 请求约束](../../src/proxy/claude_compat.rs#L126)、[OAuth 历史块处理](../../src/proxy/claude_oauth.rs#L477)、[目录发现](../../src/api/providers/model_menu.rs#L1102) 和[配额头解析](../../src/proxy/claude_quota_headers.rs#L103)。本仓只对匹配条件的签名或脱敏思考块补充前缀不匹配策略，尊重调用方显式设置。应保留这一点，用两轮工具调用分别测前缀不变、工具清单变化、强制工具和显式错误策略。
+
+CLIProxyAPI `internal/runtime/executor/helps/claude_ratelimit.go:53,145` 对部分缺失的额度窗口和明确的分钟级限流允许例外。Server 更依赖显式窗口状态，因此短暂冷却后可能再次尝试已耗尽的独立额度。
+
+- **函数。** 给 [429 分类器](../../src/proxy/providers/claude/mod.rs#L285) 一个 Fable 请求，`7d=allowed`、`7d_oi=rejected` 且后者 3600 秒重置。缺 5h 时精确模型冷却 60 秒，补 `5h=allowed` 后 Fable 池冷却 3600 秒，改为 `5h=rejected` 且 1200 秒重置后共享窗口冷却 1200 秒。
+- **实施。** 保留缺窗时的保守判定。增加相同与互斥的重复头、无状态但有使用率、仅分钟限流、否定句、组织权限拒绝和额度外消费拒绝测试。分别采集两档套餐的窗口拒绝、同一身份其他模型成功与恢复时间。只有窄条件与恢复时间一致才扩大判断范围。检查跨 Share 的共享限额、Fable 与普通模型隔离，额度刷新不能覆盖新授权。
+
+### Muse 两条链路
+
+#### Muse Code · `muse_oauth`
+
+CLIProxyAPI `internal/auth/meta/meta.go` 与 `internal/runtime/executor/meta_executor{,_stream,_terminal_disconnect_test}.go` 可对照设备授权、换取推理凭据、隐藏订阅事件和终态后断线。Server 的[授权客户端](../../src/clients/oauth/muse.rs)和[签名 Share 测试](../../src/api/muse_share_tests.rs#L97)已限制发往推理端的密钥与续期。这里的差距出现在两个 SSE 事件跨读取批次时。
+
+**回环。** 用同一 `/v1/responses` 非流式请求和模拟上游 SSE，先发 `response.completed`，再发 `response.subscription_usage`，后者周已用 17%、300 分钟窗口已用 45%。分两个全新状态测试，响应结束后等 250 ms 读取账号。
+
+| 上游交付方式 | 下游与计量 | 账号 `quota_percent` |
+| --- | --- | --- |
+| 同一批 | 200，5 token，1 次发送，无订阅套餐名 | `Some(17.0)` |
+| 第二帧延后 80 ms | 200，5 token，1 次发送，无订阅套餐名 | `None` |
+
+[当前实现](../../src/proxy/muse.rs#L595) 有意先扫本批订阅事件，遇终态就退出。这保护了结束延迟，代价是迟到的观测可能缺失。实施时保持生成结果立即交付，优先评估独立的额度刷新能否补齐。确需读取迟到回执时，按时间、字节和并发给后台读取设上限，账户代次变化或取消时退出。补回执先到、同批、跨批、重复、永不抵达、终态后断线和流式三种 App 测试。缺回执保留上次观测时间，成功不翻转、计费一次、订阅原文不传给下游。
+
+#### Muse Web · `muse_web`
+
+`Muse/muse2api/engine.py:2126,2154` 分开识别周额度耗尽、进度、否定、疑问和已恢复。直接调用 [media_diagnosis](../../src/clients/muse_web/browser.py#L216) 得到以下 11 个结果。没有启动浏览器或发起媒体生成。
+
+| 文本 | 当前函数输出 | 验收 |
+| --- | --- | --- |
+| `Video limit reached`、`本周视频生成额度已耗尽` | 均为 429 | 保留肯定耗尽 |
+| `Video limit not reached`、`Video limit reached?`、`视频额度尚未用完` | 均为 429 | 三例均不能结束任务 |
+| `You've reached your weekly video generation limit.`、`video_weekly_budget_exhausted` | 均无诊断 | 分别补肯定周限额和受信错误码的解析，排除引用他人话语 |
+| `Video limit has reset`、`Video quota restored`、`Video limit reached. Still generating.`、`视频额度已恢复` | 均无诊断 | 保持可等待 |
+
+**影响与修复。** [页面轮询](../../src/clients/muse_web/browser.py#L498) 还要求新回复、没有新附件或海报、文案稳定计数至少 5 次。命中后[已提交任务](../../src/proxy/forwarder/muse_web.rs#L745)的耗尽错误走 `finish`，其他暂态可走 `release_resume`。因此优先排除否定、疑问、恢复及进度，再采用结构化业务码与明确的耗尽陈述。增加多气泡、先文字后附件、旧轮残留、繁忙、重启、取消和最终拒绝的作业测试。同一个任务只能提交一次，继续查询仍能取回稍后到达的成品。
+
+### 请求和工具往返
+
+#### Codex · `openai_oauth`（ProviderType `codex_oauth`）
+
+- **缓存提示。** `Codex/codex2api/proxy/{prompt_cache_hints_test.go:10,responses_compatibility.go,translator.go:1454}` 对 OAuth 的 HTTP、WebSocket 和 compact 同时去除顶层与协议项的显式断点，保留 `prompt_cache_key`、业务文本和工具参数。普通 OpenAI 中转保留调用方提示。Server 有[顶层清单](../../src/proxy/forwarder.rs#L34867)、[项级处理](../../src/proxy/forwarder.rs#L35406)和[明确保留顶层断点的测试](../../src/proxy/forwarder.rs#L52890)。
+- **回环。** 在 [签名 Share 样例](../../src/proxy/forwarder/codex_wire_tests.rs#L64)上给两个入口都传入 `prompt_cache_options` 与 `prompt_cache_breakpoint`，值均为 `{"mode":"explicit"}`，另给 `prompt_cache_key="caller:key"`。`/v1/responses` 的出站体保留两项顶层提示，消息项的断点消失。`/v1/chat/completions` 转换后两项顶层提示都消失。两路 key 均保留，各生成一次，模拟上游均返回 200。该差异没有证明真实上游会报 400。
+- **实施。** 先对同账号、模型与客户端版本做有无顶层提示的配对验证。证实不兼容后只改 OAuth 的规范化边界，连同旧断言一起更新。覆盖 Responses HTTP、WebSocket、compact、Chat 和 Claude 转换入口。断言二次规范化幂等，工具参数、schema 同名业务键、未知内容、普通 HTTP 代理以及显式缓存 key 原样保留。
+- **长轮次与终态。** CLIProxyAPI `internal/runtime/executor/helps/codex_persistent.go` 检查完整历史、SDK 已给预算和工具续轮。Server [已有清单与预算准入](../../src/proxy/codex_models.rs#L615)。补仅有 `previous_response_id`、完整历史回放、工具续轮、重连及计数不重置预算的测试。CLIProxyAPI `sdk/api/handlers/openai/openai_responses_handlers.go` 在 `2dcb868ce` 修复终态头覆盖正文类型，Server [拒绝冲突](../../src/proxy/responses_transport.rs#L406)。保留严格判定，补伪终态、已交付 ID 后中断及用量只结算一次的负例。
+
+#### Trae · 三种绑定分别验收
+
+`Trae/trae2api-hub/trae_proxy.py:154,187,222,7022,7082`、`test_solo_chat_streaming.py` 和 `trae_v5.py:158` 已比目录评估时多了按模型选择函数、部分 SOLO 参数例外、稳定会话、独立任务接口与图片处理。上游 `create_agent_task` 和 `llm_utils_chat` 的生命周期不同。只拿后者对照 Server 的 SOLO 请求。
+
+| 绑定 | Server 已有约束与差距 | 下一步和通过条件 |
+| --- | --- | --- |
+| `trae_solo` | [构造函数](../../src/proxy/trae.rs#L47)输入合成的已准入能力 `solo_agent_remote`、模型 `deepseek-v4.1-flash-1214` 和一条文本消息，仍写同名 `config_name`，没有自动产生 `session_id`。参考在这条 SOLO 路径对该 ID 省略前者，记录过 4001。实验只覆盖构造器 | 同账号、模型、函数和目录行下分别验证参数有无、两轮会话 ID 稳定性与缓存用量。确认后把例外绑定到[有效期 24 小时的操作员证据](../../src/domain/trae/evidence.rs#L85)。不同用户、Share、账号代次不能共用会话。功能变更或到期立即撤回 |
+| `trae_raw_chat` | 国内版[精确目录](../../src/proxy/trae_runtime.rs#L1008)与 [raw 请求](../../src/proxy/trae/raw.rs#L8)分离。工具需显式开启模拟，工具历史转成文本。参考的原生任务工具能力无法直接复用 | 测大小写、目录缺失、图片、模拟开关、分片参数、并行调用及错误回填。模拟关闭时带工具的请求不能产生上游流量。开启也不宣称原生支持 |
+| `trae_raw_chat_intl` | 国际版管理参考列表与[已验证 Share 列表](../../src/api/providers/model_menu.rs#L1301)分离。后者依赖同账号、同 App、[有效期内的成功测试](../../src/state/provider_model_menu.rs#L120)。[显式透传](../../src/proxy/forwarder/trae_r7_tests.rs#L171)允许未列出的合法模型 | 对照同名国内模型、Claude/Codex 分别成功、24 小时过期、重绑和清空目录。显式透传不能直接增加可发现权限，旧证据不能跨 App 生效 |
+
+[业务错误](../../src/domain/trae/failure.rs#L71) 已将 4001 分为请求错误、4011 分为限流。三条路径分别测 HTTP 错误、SSE 首帧及输出后错误，禁止自动跨协议补发。示例模型属于 Trae 上游，和已归档的 DeepSeek 网页账号无关。
+
+#### CodeBuddy · `codebuddy_oauth` 与 WorkBuddy · `workbuddy_oauth`
+
+`CodeBuddy/AGENTS.md` 的部分旧索引已拆分。当前 `workbuddy2api-hub/backend/wb_identity.py:74–95` 记录 CLI 2.191.9、Desktop 国内 5.13.2、国际 5.13.4。`wb_classic_upstream.py:470` 按身份和协议决定 gzip 与 `cache_retention=long`，`wb_classic_sse.py:275` 检查截断工具参数。cli2api `internal/providers/workbuddy/{catalog,mapping,client,sse}.go` 提供独立目录、别名和分帧对照。`codebuddy2openai/converter.py` 与 `WorkBuddy-Daily/workbuddy_intl_daily.py` 只补转换与国际站登录线索。
+
+Server [两个产品的生成身份](../../src/domain/codebuddy.rs#L163)均为各自的 CLI 2.142.0，[对照身份](../../src/domain/codebuddy.rs#L216)只读同站配置。登录、控制、推理和账单分别核对，不能把对照目录并入授权。下表按 [产品与站点路由](../../src/domain/codebuddy.rs#L251) 列出四个独立的验证对象。
+
+| 产品和站点 | 控制 → 推理 | 只读对照 | 风险最高的验证 |
+| --- | --- | --- | --- |
+| CodeBuddy 国内 | `copilot.tencent.com` → 同域 | CLI 2.191.3 | 与国内账单域区分，确认 CLI 名单收缩时旧模型撤回 |
+| CodeBuddy 国际 | `www.codebuddy.ai` → 同域 | CLI 2.191.3 | 同一模型的站点别名、图片和推理档，禁止借用国内凭据 |
+| WorkBuddy 国内 | `www.codebuddy.cn` → `copilot.tencent.com` | Desktop 5.13.1 | 与 CodeBuddy 共用生成主机时，产品凭据、客户端身份、目录和账单仍独立 |
+| WorkBuddy 国际 | `www.workbuddy.ai` → 同域 | Desktop 5.12.5 | `workbuddy-ai` 登录来源、续期、模型别名与工具参数完整性分开验证 |
+
+1. 先采同产品同站点下的只读差异。再逐项验证版本、压缩和缓存字段对 Chat 首帧、工具两轮、终态与计量的影响。保留 [CLI 名单与能力交集](../../src/proxy/codebuddy_runtime.rs#L478)、[工具约束](../../src/proxy/codebuddy/tool_contract.rs#L152)及[完整结束条件](../../src/proxy/codebuddy.rs#L648)。截断 JSON、缺结束原因、业务拒绝均不得补成功。仅未知的认证失败走原有同绑定刷新。
+2. `workbuddy-switch/crates/wb-switch-core/src/modules/{oauth,credits,official_usage}.rs` 指出 3000 行时服务端可能同时截断 total。Server [已有分窗、去重和 partial](../../src/clients/oauth/codebuddy.rs#L1596)。优先验证四种绑定的满页、重复边界、相同时间戳不推进、缺少去重标识及套餐积分对账。明细不全要显示覆盖区间和缺口，不能用目录推算额度或把 partial 计作完整消费。
+
+#### Devin · `devin_oauth`
+
+CLIProxyAPI `internal/runtime/executor/devin_executor.go:474` 和 `helps/devin_models.go:107,281` 保留 Claude 会话中的推理档位指令，GPT-5 系列同时提供 none 和 low 时倾向默认 low。Server [已读取最后一个有效 system 指令](../../src/proxy/devin/request.rs#L324)，[选择 UID](../../src/proxy/devin/request.rs#L718)时显式变体优先。[目录](../../src/domain/devin/catalog.rs#L136) 在没有基础 UID 时先找 high，显式档位按同一通道就近选择，等距取低档。[计量上下文](../../src/proxy/forwarder/devin.rs#L294) 已记录请求档和实际档。
+
+**源码推演。** 只列出 none、low、high 的同一 GPT-5 组，省略档位时两边可能分别发 low 和 high，成本与首段延迟可能不同。先让管理预览和 Share 能解释默认来源与实际 UID，再以省略、显式关闭、最新 system 指令、显式 UID、缺档、普通与 fast 两通道、目录撤回做矩阵。比较同订阅的实发 UID、延迟和用量。保留精确选模、禁止跨通道借档和策略拒绝不重试，暂不改默认档。
+
+### Ollama 两种凭据
+
+`Ollama/ollama/server/cloud_proxy.go:427` 是设备登录后逐请求签名的首选依据。官方 `docs/api/balance.mdx:72`、`docs/api/cloud-usage.mdx:252` 分别规定每位用户每分钟 10 次，跨设备与 Key 共享，推荐每分钟查询一次。团队共享余额，默认用量只查本人。两个接口各有明示的限制，不能由此推导推理接口也有相同限制。
+
+| 绑定 | 参考和 Server 的交集 | 应保留的边界 |
+| --- | --- | --- |
+| `ollama_device` | [设备授权与签名](../../src/domain/providers/ollama_device.rs#L96)覆盖最终 URI 和请求方法，核验账号后启用。9router 的 `ollama-local.js` 依赖已登录的本机实例 | 测撤销、换账号、同一设备重启、请求路径变化、旧设备回执晚到。不能自动换成 Key |
+| `ollama_cloud` | API Key 用 Bearer。sub2api `backend/internal/service/{openai_gateway_ollama_cloud_cc_reasoning,ollama_cloud_usage}.go` 有推理和用量对照，9router `open-sse/providers/registry/ollama.js` 用原生 Chat，`open-sse/services/usage/misc.js` 依赖旧 limits。ollacloud `internal/server/routes.go` 和 CLIProxyAPI `openai_compat_executor.go` 提供通用密钥代理 | Server 的 [Chat 桥接](../../src/proxy/ollama.rs)分别验 Messages、Responses、Chat 的显式关闭、工具两轮、首个小帧及时交付、结束原因、`[DONE]` 前的 usage 和取消。无需新增网页会话 |
+
+[管理请求](../../src/clients/ollama_cloud.rs#L153)分开读取账号、7 天按模型用量和[余额](../../src/clients/ollama_cloud.rs#L652)。已有套餐内、购买余额和旧窗口区分，[并发合并](../../src/state.rs#L10957)按[凭据来源与代次](../../src/state.rs#L3095)，[退避](../../src/domain/providers/ollama_cloud.rs#L379)按分项。仍需两项改进。
+
+1. **同一用户跨凭据限流。** 同一用户两个独立 Key 和一个设备可形成三组并发刷新。仅在服务端已核实同一主体时，按主体与接口协调请求预算和 429 截止时间。禁止按邮箱、展示名或团队余额猜身份。凭据、结果与失效状态保持独立。用模拟时钟并发手动刷新和后台刷新，检查每接口每分钟请求数、另一用户不受影响、续期与撤销后旧响应不落盘。
+2. **不同新鲜度的合并。** [Share 取值](../../src/state.rs#L10701)容许三项各自使用一小时内的观测，[投影](../../src/state.rs#L2809)却取三者最新时间并给出 `ok`。构造余额 50 分钟前、账号刚刷新、用量 429 的场景。展示余额时保留余额自己的时间和过期提示，兼容协议仅能给单一时间时避免新账号查询掩盖旧余额。购买余额无分母，不进入百分比层。认证失败必须撤回旧值。
+
+### 静态套餐
+
+以 [20 个 Profile](../../assets/contract/coding-plan-registry-manifest.json) 和 [API Key 套餐规则](api-key-coding-plans.md) 为准。数量是 Registry 内置数，按 Claude / Codex 排列，各配置独立验收。Claude 均走 Messages。Codex 使用的协议见表。只有 Kimi 会主动读取套餐模型目录。上游支持的协议和目录不等于具体持钥人的权益。
+
+| Family | Codex 协议与两侧内置数 | 参考依据 | 对照结果及优先级 |
+| --- | --- | --- | --- |
+| `kimi_coding_api_key` | Chat，1 / 1 | 9router `open-sse/services/usage/kimi.js` | 两个 App 按各自身份查 `/coding/v1/models`，额度用 `x-api-key` 查 `/coding/v1/usages`。P2 补 403 权限不足、空表、换 Key、OAuth 同名模型的互斥测试 |
+| `zhipu_glm_cn`、`zhipu_glm_global` | Chat，两站各 11 / 12 | 9router `open-sse/services/usage/glm.js:53` | `open.bigmodel.cn` 与 `api.z.ai` 分开。P1 修单位和时长。模型差集按 App 保留，不能把 GLM-5.3 的 Codex 证据移到 Claude |
+| `bailian_coding_plan_cn`、`bailian_coding_plan_global` | Chat，国内 7 / 8，国际 7 / 7 | 9router `open-sse/providers/registry/{alicode,alicode-intl}.js` | 国内 `coding.dashscope.aliyuncs.com` 与国际 `coding-intl.dashscope.aliyuncs.com` 各验工具、缓存字段和终态。P3 保持额度 `unavailable`，不能用通用平台目录或网页余额补齐 |
+| `minimax_cn`、`minimax_global` | Responses，两站各 5 / 5 | 9router `open-sse/services/usage/minimax.js:181` 与 桌面上游 `src-tauri/src/services/coding_plan.rs:741` | `api.minimaxi.com` 和 `api.minimax.io` 各验通用桶与按模型桶。P2 先解释来源，防止重复累计 |
+| `volcengine_coding_plan` | Responses，1 / 1 | magpie `internal/provider/volcengine_usage.go:64` 与 桌面上游 `src-tauri/src/services/coding_plan.rs:1886` | 北京站两个入口都属 Coding。P1 固定额度动作，阻止 Agent Plan 窗口进入 Coding 观察值 |
+| `xiaomi_mimo_token_plan`、`xiaomi_mimo_token_plan_sgp` | Responses，两站各 2 / 2 | 桌面上游 `src-tauri/src/services/coding_plan.rs:1004,1058,2774` | 当前两地均 `unavailable`。P2 国区有可核实的积分接口，P3 新加坡站待独立依据 |
+
+#### 火山与 GLM 的额度归属
+
+- **火山，源码。** `/api/coding/v1/messages` 与 `/api/coding/v3/responses` 都在 `ark.cn-beijing.volces.com`。两个参考均按 `/api/coding` 取 `GetCodingPlanUsage`，按 `/api/plan` 取 `GetAFPUsage`。Server [先查 AFP](../../src/clients/coding_plan_quota.rs#L224)，有活动窗口立即返回，特定未开通或无活动窗口时才查 Coding。若同一 AK/SK 能看两种套餐，就可能将 [AFP 绝对额度](../../src/domain/providers/coding_plan.rs#L1000) 当成该绑定的用量。[周重置来源](../../src/domain/sharing/quota_cycle_source.rs#L549) 也接受 AFP 周窗，需一并核对。
+- **火山，验收。** 将动作绑定到审核过的 Profile。两套餐各造不同已用比例和周重置时刻，两个 App 分别强刷，期望各自的独立请求仅含 Coding 动作，显示 [QuotaUsage 的 Level、Percent、ResetTimestamp](../../src/domain/providers/coding_plan.rs#L1076)。补仅 AFP、未开通、签名失败、429、5xx 和凭据轮换，另一动作调用数必须为零。沿用专用 AK/SK，禁止推理 Key 代替。升级时按动作隔离或失效旧快照，不能重置历史已用量。
+- **GLM，函数。** [解析器](../../src/domain/providers/coding_plan.rs#L807) 收到 `data.limits` 中单条 `unit=3, percentage=25`，将 `number` 分别设为 1、5、24，`type` 分别设为 `CREDIT_LIMIT`、`TOKENS_LIMIT`，六次均为 `FiveHour / tokens`。9router 根据 number 显示小时数。Server 还用窗口类型去重，积分和 token 同时出现时可能报重复。已确定显示层分类问题。[周重置读原始字段](../../src/domain/sharing/quota_cycle_source.rs#L490)，这些小时样本不能证明周结算错误。
+- **GLM，验收。** 分离资源种类、周期和单位，只有明确五小时才标五小时。沿用已证实的周单位与 7 天变体。补无 unit 的旧响应、同窗不同资源、重复且矛盾的值、多条周窗和异常百分比。周期不明时不猜固定周期，不产生新的周重置依据。两个站点、管理页和 Share 对同一回执的标签与数值一致。
+
+#### 其余套餐的启用条件
+
+- **MiniMax，函数。** 给 [解析器](../../src/domain/providers/coding_plan.rs#L903) 一条剩余 75%、`remains_time=1000` 的 `general`，返回已用 25%。仅改桶名为 `MiniMax-M3`，返回缺少唯一 general 的错误。9router 展开模型桶，桌面上游和 Server 依赖通用桶。单模型份额与总额能否相加没有依据。先补“仅模型桶”的可解释状态，确认各自额度分母后再考虑分项展示。保留多 general 拒绝、周状态开关、计数方向、零倒计时取未来结束时间和同一额度不重复入账。
+- **MiMo，待证。** 国区参考使用 `GET https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan`。总额 `quota.total_credits`、已用 `used_credits`、剩余 `remaining_credits`，周期 `period.start_at/end_at` 无时区格式按参考以 UTC 解析。先核验官方范围、凭据角色和响应合同，再从 [Registry 合同校验](../../src/domain/providers/coding_plan.rs#L347) 到[客户端](../../src/clients/coding_plan_quota.rs#L120)、缓存、管理展示逐层接入。用总额 1000 万、已用 150 万校验 15%，覆盖年付、仅剩余、补偿积分、零总额、矛盾值、时区与跨期，不推定月付或周重置。新加坡 `token-plan-sgp.xiaomimimo.com` 不沿用国区查询。
+- **Kimi 与百炼。** Kimi 的 [用量解析](../../src/domain/providers/coding_plan.rs#L734) 已复用同一窗口语义。验证 5 小时和周窗口、带 scope 的用量、旧字段与新字段并存。静态目录首次返回 404/405/501 的兼容处理与权限拒绝、空表和截断分开验收。百炼缺少已核实的专属额度端点，国内和国际均应显示不可查询且额外额度请求为零。四个无额度接口的 Family 均不能把未知显示成 0% 或无限。
+- **共同回归。** 各 Profile 核对最终主机、路径、凭据槽、两轮工具、缓存计数与真实终态。Messages 收到 `message_stop`，Chat 收到 `[DONE]`，Responses 收到 `response.completed`。补截断、401、429、5xx、凭据轮换，其他站点、另一 App 和托管账号的代发次数均为零。
+
+### 其他凭据与历史兼容
+
+以下类型与订阅共用部分实现，需要单独做回归。以 [RuntimePlan](../../src/domain/providers/runtime.rs#L1924)、[Web Session 约定](web-session.md)和 [Provider 需求](../../assets/contract/server-provider-requirements.json) 为准。
+
+| 类型 | 参考及差距 | 计划边界 |
+| --- | --- | --- |
+| `aws_bedrock` | LiteLLM `litellm/llms/bedrock/chat/converse_transformation.py:1895,1945` 按 5m / 1h 拆分缓存写入，并在其他输入格式兼容别名。[本仓 Converse](../../src/proxy/bedrock.rs#L88) 只提取已观察的读写总数 | Claude 的 AK/SK 和 Bearer 各验普通与 EventStream 响应。P2 只有明细和总数完全相等才分摊，未知 TTL 不补零，别名需先证实适用。区域目录不授权推理 |
+| `nvidia` | LiteLLM `litellm/llms/nvidia_nim/chat/transformation.py:23` 按模型列参数。Server 两个 App 都走 Chat | P3 取两个能力不同的模型验证 tools、格式控制和流式 usage。陈旧静态白名单不足以限制全部 NIM 型号 |
+| `deepseek_api` | new-api `relay/channel/deepseek/responses_reasoning.go:46` 处理 Responses 的工具前推理历史。Server 独立 Key 分别走 Messages 与 Chat | P3 仅在已支持的协议验证思考开关、工具回填和未知字段。禁止移植不同端点的历史占位规则。`DeepSeek/deepseek-web2api-free` 与 `Qwen/Qwen2API` 不用作 Key 套餐证据 |
+| `openrouter`、`claude`、`claude_auth`、`codex`、`gemini` 与 `custom_http` | 9router `open-sse/providers/registry/openrouter.js` 使用 Chat 和公开模型信息。Server 对 OpenRouter 绑定 Messages / Responses。通用 HTTP 另有[协议分页与预算](../../src/api/providers/http_catalog.rs#L257) | 作为变更对照组检查 Key / Bearer、协议选择、固定模型和透传。不继承订阅专属清洗、额度、目录权限及 OAuth 刷新。Gemini 动作按前述入口判断 |
+| `grok_web_session`、`perplexity_web_session` | 9router `open-sse/executors/{grok-web,perplexity-web}.js` 仅供对照。Server [四个隐藏实验 Profile](../../src/proxy/web_session.rs#L107) 使用 Provider 自有会话，静态文字目录，估算用量 | 继续隐藏。保留终态与 EOF、禁止跨站、授权失效及作用域隔离测试。与 Grok OAuth、Muse Web 各自独立 |
+| `cursor_oauth`、`cursor_apikey`、`gemini_cli`、`antigravity_oauth`、`agy_oauth` | Cursor 首选 OmniRoute 本地链接失效。Antigravity 的 CLIProxyAPI 和 `Antigravity-Manager/src-tauri/src/proxy/upstream/client.rs:2952` 仅作历史协议辨认 | 仅验证旧数据读取、退役响应、手动迁移和历史用量归属。[Cursor](cursor.md) 与 [Antigravity / Agy](antigravity-oauth.md) 不恢复新建或推理，不自动换绑 |
+| `deepseek_account` | [网页账号已归档](deepseek-web.md) | 仅历史兼容，不安排接入、恢复或实号测试。下方早期的网页账号计划全部失效 |
+
+### 交付与验收
+
+**推荐首批先为 Copilot 和 Gemini 加入能复现问题的测试。** 前者能在单次抓取中区分空表和错误，后者能在签名请求中直接观察模型是否暴露。用这两条路径建立可重复的验收，再按下表拆分提交。优先级表示风险与先后，实号缺失的项可先合夹具和诊断。
+
+| 工作批次 | 依赖和交付位置 | 通过条件 | 发生回归时 |
+| --- | --- | --- | --- |
+| P1 · 1 目录 | 先定每个协议合法空表、未知续页和冲突策略。客户端或协议读取器 → 原子更新快照 → 管理、Share、发包复核。同步修 Gemini 审计文案来源 | 交换顺序不改变准入。失败不更新时间，不发布半表。确认撤权或完整空表后，旧预备请求对已撤模型出站 0 次。冷热缓存、并发刷新、换号晚回分别通过 | 按产品回退解析变更，清除由错误解析产生的快照，重新取得完整证据。未恢复前不得用旧权限兜底 |
+| P1 · 2、3 限流与任务 | 与目录并行。先合 Qoder 的截止时间计算和 Muse Web 否定例。Grok、Claude 先补范围观测。Muse Code 独立评估迟到帧 | Qoder 有效重试提示与相应截止时间只差向上取整。跨账号误写 0 次。Muse 一次生成、至多一次结算，误终结 0 次，取消后资源释放 | 关停新增局部判据或尾帧读取，未知任务保留可查询状态，禁止重提。保留确定的订阅耗尽和已完成记录 |
+| P1 · 4 额度 | 先识别套餐、资源和时间窗，再改解析、缓存、管理 API 和 Share。逐项核对周重置的读取者 | 火山动作命中唯一套餐。GLM 显示与原始单位一致。未证实的时间窗不推动额度周期 | 仅失效受影响的额度快照，展示未知或最后可信时间，历史结算不回写 |
+| P2 · 5、6 兼容 | 按客户端、版本、站点与协议分别建样例。Ollama、MiMo、MiniMax 的额度任务独立推进 | 一次只改变一项变量。明确的拒绝或错误归属得到修正，原有正常请求、工具历史、首帧、终态、用量与取消无回归。证据不足则保持现状 | 按 Profile 撤回具体参数或新查询，已有同绑定认证和其他产品不变 |
+| P3 · 持续补证 | 仅限在用类型。优先选变更涉及的身份，再扩到两个 App、各站点与独立产品。实验入口继续标明限制 | 记录脱敏的版本、模型、实际动作、流式和非流式、工具两轮、终态、计量、错误分类与代次是否稳定。没有对应回执仍记待验证 | 停止推广该项，保持原有可见性和作用域 |
+
+**实现边界。** Rust Provider Registry 决定身份、Profile、Driver 和运行时策略。协议规则归所属模块，`domain` 不依赖 `api`、`clients` 或 `proxy`，转发层不直接依赖 `api/http` 或 `clients`。异步刷新、代次复核和持久化写入通过 `state.rs` 的域方法。保持单一明确绑定，无跨账号、站点或协议的自动补发。观测只记录有限的原因枚举、分支、时长与次数，不记录凭据、用户正文、原始回执或可识别账号的标签。配套核对 [协议证据](protocol-evidence.md) 和 [覆盖矩阵](coverage.md)，生成文档随源更新。外仓只作本轮只读研究，测试以本仓独立构造的数据运行。
+
+#### 本轮验证与复查方法
+
+- **实施前基线。** 在 `git archive da64970febf1` 的独立副本上离线跑 Rust 库测试，5230 通过、0 失败、18 忽略。在隔离副本添加的 15 个临时诊断用例均运行完成。用 Python 直接调用 Muse Web 分类函数比对 11 条文本。临时用例用于观察当前行为，未加入仓库，不能算作修复后的通过数。没有修改运行时代码、使用真实凭据、部署或执行真实订阅验收。
+- **调研时的静态审计。** `scripts/audit/` 下 `audit-provider-coverage`、`audit-ui-provider-matrix`、`audit-provider-conformance-evidence`、`audit-coding-plan-registry`、`audit-web-session-registry`、`audit-transform-coverage` 六个 `.mjs` 的 `--check` 通过。UI 矩阵统计 44 个 Family、103 个 Profile、51 个 UI 应用与 Provider 组合。协议证据按 13 个受审 Driver 的 242 个操作计，233 个 fixture、9 个历史、0 个 live。
+- **不能混用的证据。** [客户端兼容清单](../../assets/contract/provider-client-compatibility.json) 另有 17 条，9 个 fixture、4 个 replay、1 个 controlled、3 个 live。已有实号记录限 Devin 上的 Codex 0.175.0 和 CodeBuddy 2.191.1、Zen 上的 Codex 0.170.0。这三条不能证明相同客户端在其他账号、版本或动作上可用。
+- **实施后复验。** 本轮只使用后端测试、纯函数、静态审计和本机模拟上游。未执行 UI 自动化、部署测试、发布检查、冒烟脚本或实号调用。`scripts/audit/release-readiness.test.mjs` 会调用发布脚本，单独排除。未修改 Router 或任何参考仓库。
+- **合同复查。** 对比基线确认 Registry 仅改变国内 MiMo 两个 Profile 的额度合同。20 个套餐 Profile 中有 14 个声明专属查询，6 个保持不可查询。核对 Provider 状态写入与锁顺序，重新生成写入清单并通过 `--check`。Router 合同采用本机已固定的 `43ebea0ea20f7ab8be081d929c4fdd7cf79a40b1`，只读。
+- **Rust 全量。** `cargo test --locked --no-fail-fast` 通过 5,418 项，失败 0 项，按原配置忽略 18 项。库测试 5,259 项，主程序 1 项，API 合同 156 项，另有 2 项兼容和租约测试。API 合同子进程重复运行的一项未重复计数。首轮调试捕获遇到磁盘保护返回 507，迁移隔离构建缓存后重新运行通过，未调整阈值或断言。
+- **本地复验。** `cargo check --locked`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --check`、覆盖 `include!` 的独立 Rust 格式校验与 `git diff --check` 通过。36 个 Node 后端审计文件共 2,156 项通过，含写入清单 6 项。`python3 -B tests/muse_media_diagnosis.py` 通过 2 组纯函数测试。28 项独立静态检查通过，覆盖 Registry、协议、证据、产品边界、文档、生成结果与旧名称。
+
+#### 本轮参考快照
+
+以下以 `/data/projects/proxy` 为相对根。有指引的产品目录按其 `AGENTS.md` 选首选项目，同一项目的软链接只计一次。Gemini 目录没有单独指引，Copilot、Kimi、Amazon Q 没有同名独立目录，按正文说明选取同协议实现或标出证据缺口。下表标明本次读取的本地 HEAD。已核对 23 个仓库的 77 个参考文件，所列文件均无未提交改动。未运行外部服务。OmniRoute 缺失，未完成依赖该检出的 `--check-sources` 全量来源漂移复查。
+
+| 对照范围 | 本地项目与提交 |
+| --- | --- |
+| Claude、Codex、Copilot、Gemini、Devin、Muse Code、Kimi | `CLIProxyAPI 41c5a70072` · `Codex/codex2api c5f0b27642` · `Gemini/gemini-web2api 1f763c04cf` · `magpie c4f870c148` · `cli2api 7c19a08271` |
+| Grok、Kiro、Amazon Q 共享报文、Qoder、Trae | `Grok/grok2api 4bc094a2e8` · `sub2api ab99d56e96` · `Kiro/kiro.rs 01856e138b` · `Qoder/qoder2api-hub 7daeb2fda4` · `Trae/trae2api-hub d53da8a73b` |
+| CodeBuddy、WorkBuddy | `CodeBuddy/workbuddy2api-hub 73e9f1d102` · `CodeBuddy/workbuddy-switch 22b318c1f4` · `CodeBuddy/codebuddy2openai 8804ad6a77` · `CodeBuddy/WorkBuddy-Daily e1e1e5e1c6` · 同上 cli2api |
+| Ollama、Muse Web、Zen | `Ollama/ollama 09eb4b80af` · `Ollama/ollacloud 7991e16000` · `Muse/muse2api 05343edb9c` · `OpenCode/zen-gate 58fa1b7bd9` |
+| 静态套餐、通用协议、历史边界 | `9router eb712ca821` · [桌面上游](../legal/third-party-notices.md) `ad2d7333df` · `litellm 9a715df212` · `new-api 8ee27c64a8` · `Antigravity/Antigravity-Manager 0d7ccaf62d` |
+
+---
+
+**历史记录。** 以下保留原验收数据及当时实施状态。后续工作以页首 [当前增强计划](#当前增强计划) 为准。
+
 ## 2026-12-20 · DeepSeek Official 归档
 
 网页账号反代存在封控风险，停止后续接入和实号验收。下文的 DeepSeek Web 增强及验证条目只保留为历史记录。DeepSeek API Key 继续独立支持。[归档决定](deepseek-web.md)
@@ -16,7 +338,7 @@ Grok 普通 Share 目录按固定模型与透传策略展示。管理员保存�
 
 整体 review 验证了旧 Cursor Share 的签名请求返回 410、历史 Gemini 接口仍可预览、过期目录撤回能力声明，以及透传目录排除需要重新选模的旧选择器。本地 Rust 测试 4,730 项通过、8 项忽略，Web 测试 473 项通过，Node 审计 1,998 项和冒烟脚本测试 13 项通过。静态检查与二进制启动冒烟通过。离线发布检查为 `blocked_inputs`，真实订阅和部署验收待补。
 
-## 当前增强计划
+## 2026-12-02 至 12-03 增强与实施记录
 
 2026-12-02 按供应商目录的 `AGENTS.md` 复核了 20 个去重参考仓，并逐项对照 TokenSwitch Client 的本地实现。基线为 `7149228e5efb`，当前实施结果位于工作树。[各目录首选仓与提交](#参考快照与基线验证)
 

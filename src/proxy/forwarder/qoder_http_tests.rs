@@ -98,6 +98,10 @@ enum QoderGenerationReply {
     InvalidUsageTotal,
     Entitlement112,
     AgentLimit115,
+    QueuedHttp,
+    QueuedEmbedded,
+    QueuedAfterOutput,
+    PlainRateLimit,
 }
 
 #[derive(Debug, Clone)]
@@ -479,16 +483,13 @@ fn embedded_error(status: &'static str, body: Value) -> Response {
         .unwrap()
 }
 
-fn business_then_unauthorized() -> Response {
+fn business_then_error(status: &str, body: Value) -> Response {
     let chunks = vec![
         Ok::<_, std::convert::Infallible>(qoder_wrapper(
             json!("OK"),
             inner_success_chunk(Some("discard-me"), false),
         )),
-        Ok(qoder_wrapper(
-            json!("UNAUTHORIZED"),
-            json!({"message": "expired after first business chunk"}),
-        )),
+        Ok(qoder_wrapper(json!(status), body)),
     ];
     Response::builder()
         .status(StatusCode::OK)
@@ -639,7 +640,11 @@ async fn qoder_generation(
         QoderGenerationReply::EmbeddedUnauthorized => {
             embedded_error("UNAUTHORIZED", json!({"message": "embedded expired"}))
         }
-        QoderGenerationReply::FirstBusinessThenUnauthorized => business_then_unauthorized(),
+        QoderGenerationReply::FirstBusinessThenUnauthorized => business_then_error("UNAUTHORIZED", json!({"message": "expired after first business chunk"})),
+        QoderGenerationReply::QueuedAfterOutput => business_then_error("BAD_REQUEST",json!({"code":10605,"isQueued":true,"retryAfterSeconds":30})),
+        QoderGenerationReply::QueuedHttp => Response::builder().status(429).header("retry-after","20").body(Body::from(json!({"code":10605,"isQueued":true,"retryAfterSeconds":30}).to_string())).unwrap(),
+        QoderGenerationReply::QueuedEmbedded => embedded_error("FORBIDDEN",json!({"code":"10605","isQueued":true,"retryAfterSeconds":30})),
+        QoderGenerationReply::PlainRateLimit => Response::builder().status(429).body(Body::from("{}")).unwrap(),
         QoderGenerationReply::MalformedWrapper => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/event-stream")
@@ -2917,49 +2922,56 @@ fn qoder_stream_replays_auth_before_commit_but_never_after_business_output() {
             server.abort();
         }
 
-        let name = "qoder-stream-postcommit-401";
-        let (address, fixture, server) = spawn_qoder_upstream(
-            QoderFixtureRail::GlobalOauth,
-            vec![QoderGenerationReply::FirstBusinessThenUnauthorized],
-        )
-        .await;
-        let state = qoder_test_state(name);
-        let origin = format!("http://{address}");
-        let (provider_id, _) = install_qoder_provider(
-            &state,
-            name,
-            AppKind::Codex,
-            QoderFixtureRail::GlobalOauth,
-            &origin,
-        )
-        .await;
-        let share_id = format!("{name}-share");
-        install_qoder_share(
-            &state,
-            &share_id,
-            AppKind::Codex,
-            &provider_id,
-            "owner@example.com",
-        )
-        .await;
+        for (name, reply) in [
+            (
+                "qoder-stream-postcommit-401",
+                QoderGenerationReply::FirstBusinessThenUnauthorized,
+            ),
+            (
+                "qoder-stream-postcommit-queue",
+                QoderGenerationReply::QueuedAfterOutput,
+            ),
+        ] {
+            let (address, fixture, server) =
+                spawn_qoder_upstream(QoderFixtureRail::GlobalOauth, vec![reply]).await;
+            let state = qoder_test_state(name);
+            let origin = format!("http://{address}");
+            let (provider_id, _) = install_qoder_provider(
+                &state,
+                name,
+                AppKind::Codex,
+                QoderFixtureRail::GlobalOauth,
+                &origin,
+            )
+            .await;
+            let share_id = format!("{name}-share");
+            install_qoder_share(
+                &state,
+                &share_id,
+                AppKind::Codex,
+                &provider_id,
+                "owner@example.com",
+            )
+            .await;
 
-        let response = forward_qoder_surface(
-            state,
-            AppKind::Codex,
-            provider_id,
-            &share_id,
-            "owner@example.com",
-            "postcommit-session",
-            true,
-        )
-        .await
-        .unwrap();
-        let body = String::from_utf8(collect(response).await).unwrap();
-        assert!(body.contains("discard-me"), "{body}");
-        assert!(body.contains("response.failed"), "{body}");
-        assert_eq!(fixture.count(&fixture.generation_requests), 1);
-        assert_eq!(fixture.count(&fixture.refresh_requests), 0);
-        server.abort();
+            let response = forward_qoder_surface(
+                state,
+                AppKind::Codex,
+                provider_id,
+                &share_id,
+                "owner@example.com",
+                "postcommit-session",
+                true,
+            )
+            .await
+            .unwrap();
+            let body = String::from_utf8(collect(response).await).unwrap();
+            assert!(body.contains("discard-me"), "{body}");
+            assert!(body.contains("response.failed"), "{body}");
+            assert_eq!(fixture.count(&fixture.generation_requests), 1);
+            assert_eq!(fixture.count(&fixture.refresh_requests), 0);
+            server.abort();
+        }
     });
 }
 
@@ -3510,6 +3522,18 @@ fn qoder_112_does_not_refresh_and_115_cools_only_the_bound_account() {
         for (reply, expected_status) in [
             (QoderGenerationReply::Entitlement112, StatusCode::FORBIDDEN),
             (
+                QoderGenerationReply::PlainRateLimit,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                QoderGenerationReply::QueuedHttp,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                QoderGenerationReply::QueuedEmbedded,
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
                 QoderGenerationReply::AgentLimit115,
                 StatusCode::TOO_MANY_REQUESTS,
             ),
@@ -3563,10 +3587,24 @@ fn qoder_112_does_not_refresh_and_115_cools_only_the_bound_account() {
             assert_eq!(fixture.count(&fixture.refresh_requests), 0);
             let bound = state.find_account_by_id(&account_id).await.unwrap();
             let other = state.find_account_by_id(&other_account_id).await.unwrap();
-            if reply == QoderGenerationReply::AgentLimit115 {
-                assert!(bound.rate_limited_until.is_some());
+            if matches!(
+                reply,
+                QoderGenerationReply::AgentLimit115 | QoderGenerationReply::PlainRateLimit
+            ) {
+                let remaining = bound.rate_limited_until.unwrap() as i64
+                    - chrono::Utc::now().timestamp_millis();
+                assert!((remaining - 60_000).abs() < 2000);
+                assert_eq!(error.retry_after_seconds(), Some(60));
             } else {
                 assert!(bound.rate_limited_until.is_none());
+                assert_eq!(
+                    error.retry_after_seconds(),
+                    match reply {
+                        QoderGenerationReply::QueuedHttp => Some(20),
+                        QoderGenerationReply::QueuedEmbedded => Some(30),
+                        _ => None,
+                    }
+                );
             }
             assert!(other.rate_limited_until.is_none());
             server.abort();

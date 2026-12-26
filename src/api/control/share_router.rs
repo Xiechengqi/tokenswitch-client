@@ -139,7 +139,7 @@ pub(crate) async fn share_router_runtime(
         .describe_share(&share, &providers, &accounts)
         .await
         .map_err(ApiError::internal)?;
-    state.apply_ollama_cloud_share_projections(&mut descriptor, &share, &providers);
+    state.apply_provider_quota_projections(&mut descriptor, &providers);
     state
         .project_router_provider_identity(&mut descriptor)
         .await;

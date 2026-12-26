@@ -34,6 +34,33 @@ const HIDDEN_CONFIG_NAMES: &[&str] = &[
 pub struct TraeRuntimeScope(String);
 
 impl TraeRuntimeScope {
+    pub(crate) fn solo_session(
+        &self,
+        ctx: &crate::domain::usage::store::UsageLogContext,
+        cap: &TraeModelCapability,
+    ) -> Option<String> {
+        if !cap.solo.stable_session {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for part in [
+            "trae-solo-session-v1",
+            self.0.as_str(),
+            &cap.id,
+            cap.solo.function.name(),
+            ctx.share_id.as_deref()?.trim(),
+            &ctx.user_email.as_deref()?.trim().to_lowercase(),
+            ctx.session_id.as_deref()?.trim(),
+        ] {
+            if part.is_empty() {
+                return None;
+            }
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        Some(hex::encode(&hash.finalize()[..16]))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn derive(
         app: &str,

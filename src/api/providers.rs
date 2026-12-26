@@ -1726,6 +1726,7 @@ pub(in crate::api) async fn test_provider_inner(
             requested_stream,
         )
     };
+    let mut kimi_catalog = None;
     let (adapter_request, endpoint, mut target_headers) = if execution
         .driver_is("oauth.claude_messages")
     {
@@ -1745,13 +1746,15 @@ pub(in crate::api) async fn test_provider_inner(
             .enforce_model_policy(&mut adapter_request)
             .map_err(ApiError::proxy)?;
         if query.network.unwrap_or(false) {
-            execution
+            kimi_catalog = execution
                 .finalize_bound_request(state, &mut adapter_request)
                 .await
+                .map_err(ApiError::proxy)?;
         } else {
-            execution.finalize_request(&mut adapter_request)
+            execution
+                .finalize_request(&mut adapter_request)
+                .map_err(ApiError::proxy)?;
         }
-        .map_err(ApiError::proxy)?;
         let accounts = if execution.driver_is("oauth.kimi_code") && query.network.unwrap_or(false) {
             state.accounts_snapshot().await
         } else {
@@ -1858,6 +1861,10 @@ pub(in crate::api) async fn test_provider_inner(
                 &target_headers,
             );
         }
+        execution
+            .ensure_kimi_catalog_current(state, kimi_catalog.as_ref())
+            .await
+            .map_err(ApiError::proxy)?;
         match request.send().await {
             Ok(mut response) => {
                 let status = response.status().as_u16();
@@ -3910,6 +3917,8 @@ pub(in crate::api) async fn fetch_provider_catalog(
                 raw: json!({
                     "id":model.id,
                     "modelUid":model.uid(None).ok(),
+                    "defaultSource":model.default_source(),
+                    "uidByEffort":model.selection_by_effort(),
                     "modelVariants":variants,
                     "default":auto == Some(model.id.as_str()),
                     "capabilities":{
@@ -10275,9 +10284,7 @@ mod tests {
                             {"id": "claude-sonnet-5"},
                             {"id": "gpt-5.6-codex"},
                             {"id": "disabled-model", "policy": {"state": "disabled"}, "capabilities": {"type": "chat"}},
-                            {"id": "embedding-model", "capabilities": {"type": "embeddings"}},
-                            {"id": "   "},
-                            {"not_a_model": "ignored"}
+                            {"id": "embedding-model", "capabilities": {"type": "embeddings"}}
                         ]
                     }))
                 }

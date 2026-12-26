@@ -256,6 +256,26 @@ impl ServerStateInner {
         subscription: &serde_json::Value,
         reset: Option<i64>,
     ) {
+        self.record_muse_subscription(expected, subscription, reset, false)
+            .await;
+    }
+
+    pub(crate) async fn observe_late_muse_subscription(
+        &self,
+        expected: &Account,
+        subscription: &Value,
+    ) {
+        self.record_muse_subscription(expected, subscription, None, true)
+            .await;
+    }
+
+    async fn record_muse_subscription(
+        &self,
+        expected: &Account,
+        subscription: &Value,
+        reset: Option<i64>,
+        late: bool,
+    ) {
         let now = crate::infra::time::now_ms() as i64;
         let _ = self
             .try_mutate_accounts_immediate(|store| {
@@ -264,6 +284,9 @@ impl ServerStateInner {
                     .iter_mut()
                     .find(|a| a.id == expected.id && same_muse_credentials(a, expected))
                     .ok_or(())?;
+                if late && current.quota_refreshed_at != expected.quota_refreshed_at {
+                    return Err(()); // another response already refreshed this account
+                }
                 if let Some(until) =
                     reset.filter(|t| *t > current.rate_limited_until.unwrap_or(now))
                 {

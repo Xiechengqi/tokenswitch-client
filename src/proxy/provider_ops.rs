@@ -868,9 +868,11 @@ impl ProviderExecution {
         &self,
         state: &crate::state::ServerState,
         request: &mut AdapterRequest,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<Option<std::sync::Weak<super::kimi_runtime::KimiModelCatalogData>>, ProxyError>
+    {
         if !self.driver_is("oauth.kimi_code") {
-            return self.finalize_request(request);
+            self.finalize_request(request)?;
+            return Ok(None);
         }
         let timeout = self.request_timeout();
         let catalog = tokio::time::timeout(
@@ -897,7 +899,29 @@ impl ProviderExecution {
                 message: "Current Kimi account model catalog is unavailable".into(),
             });
         }
-        super::kimi::finalize_with_models(&self.plan, request, Some(&catalog.models))
+        super::kimi::finalize_with_models(&self.plan, request, Some(&catalog.models))?;
+        Ok(Some(catalog.weak_snapshot()))
+    }
+
+    pub(crate) async fn ensure_kimi_catalog_current(
+        &self,
+        state: &crate::state::ServerState,
+        prepared: Option<&std::sync::Weak<super::kimi_runtime::KimiModelCatalogData>>,
+    ) -> Result<(), ProxyError> {
+        if self.driver_is("oauth.kimi_code") {
+            if let Some(snapshot) = prepared {
+                if state
+                    .kimi_catalog_snapshot_current(&self.plan, snapshot)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            return Err(ProxyError::conflict(
+                "Kimi binding or catalog changed before dispatch",
+            ));
+        }
+        Ok(())
     }
 
     pub fn finalize_protocol_auth(
@@ -3370,6 +3394,127 @@ mod tests {
             paired_body["messages"][1]["content"][0]["tool_use_id"],
             call_id
         );
+    }
+
+    #[test]
+    fn coding_plan_profiles_pin_wire_auth_and_keep_two_turn_tool_history() {
+        use crate::domain::providers::registry::{provider_registry, AuthScheme};
+        let accounts = AccountStore::default();
+        let mut checked = 0;
+        for profile in &provider_registry().profiles {
+            let Some(contract) = &profile.coding_plan else {
+                continue;
+            };
+            let id = profile.profile_id.as_str();
+            let execution = typed_execution(
+                profile.app,
+                id,
+                Provider {
+                    id: id.into(),
+                    name: id.into(),
+                    settings_config: json!({"apiKey":"test-plan-key","env":{},"modelMapping":{"mode":"passthrough"}}),
+                    category: None,
+                    meta: None,
+                    extra: Default::default(),
+                },
+                &accounts,
+                1,
+            );
+            assert!(
+                execution.managed_account_identity_target().is_none(),
+                "{id}"
+            );
+            let stored = execution.runtime_stored_view();
+            let adapter = adapters::adapter_for(profile.app, stored.provider_type);
+            let model = &contract.models[0].id;
+            let (route, body, terminal) = match contract.inference.protocol {
+                UpstreamProtocol::AnthropicMessages => (
+                    ProxyRoute::ClaudeMessages,
+                    json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"time"},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"call_clock","name":"clock","input":{}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_clock","content":"clock-value"}]}]}),
+                    "message_stop",
+                ),
+                UpstreamProtocol::OpenAiChat => (
+                    ProxyRoute::CodexChatCompletions,
+                    json!({"model":model,"messages":[{"role":"user","content":"time"},
+                        {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"call_clock","function":{"name":"clock","arguments":"{}"}}]},
+                        {"role":"tool","tool_call_id":"call_clock","content":"clock-value"}]}),
+                    "[DONE]",
+                ),
+                UpstreamProtocol::OpenAiResponses => (
+                    ProxyRoute::CodexResponses,
+                    json!({"model":model,"input":[{"role":"user","content":"time"},
+                        {"type":"function_call","name":"clock","arguments":"{}","call_id":"call_clock"},
+                        {"type":"function_call_output","call_id":"call_clock","output":"clock-value"}]}),
+                    "response.completed",
+                ),
+                _ => panic!("unreviewed coding plan protocol {id}"),
+            };
+            let mut request = adapter
+                .transform_request_for_route(Bytes::from(body.to_string()), &stored, route, None)
+                .unwrap();
+            execution.enforce_model_policy(&mut request).unwrap();
+            execution.finalize_request(&mut request).unwrap();
+            let mut endpoint = execution.resolve_endpoint(route, None, &request).unwrap();
+            let mut headers = vec![];
+            let auth = execution.materialize_auth(&accounts).unwrap();
+            execution
+                .apply_auth(&mut headers, &mut endpoint, &auth)
+                .unwrap();
+            execution.finalize_outbound_identity(&mut headers).unwrap();
+            execution
+                .finalize_protocol_auth(&accounts, &mut request, &mut endpoint, &mut headers)
+                .unwrap();
+            execution
+                .guard_coding_plan_request(route, &request, &endpoint, None)
+                .unwrap();
+            assert!(execution
+                .guard_coding_plan_request(
+                    route,
+                    &request,
+                    "https://other.invalid/v1/messages",
+                    None
+                )
+                .is_err());
+            let path = &contract
+                .routes
+                .iter()
+                .find(|r| r.route == coding_plan_route(route).unwrap())
+                .unwrap()
+                .path;
+            assert_eq!(
+                endpoint,
+                format!("{}{path}", contract.inference.fixed_origin),
+                "{id}"
+            );
+            let expected = match contract.inference.auth_scheme {
+                AuthScheme::ApiKey => ("x-api-key", "test-plan-key"),
+                AuthScheme::Bearer => ("authorization", "Bearer test-plan-key"),
+                _ => panic!("unexpected credential rail {id}"),
+            };
+            assert_eq!(
+                headers
+                    .iter()
+                    .filter(|(name, value)| name.eq_ignore_ascii_case(expected.0)
+                        && value == expected.1)
+                    .count(),
+                1,
+                "{id}"
+            );
+            let wire = std::str::from_utf8(&request.body).unwrap();
+            assert!(
+                wire.contains("call_clock") && wire.contains("clock-value"),
+                "{id}"
+            );
+            assert_eq!(contract.stream.terminal_event, terminal, "{id}");
+            assert!(
+                contract.stream.error_before_terminal_is_fatal
+                    && !contract.error.retry_after_commit
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 20);
     }
 
     #[test]

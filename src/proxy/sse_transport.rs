@@ -98,6 +98,19 @@ impl SseEventDecoder {
         self.drain(true)
     }
 
+    /// Release the generation buffer before transferring a partial SSE event
+    /// to a small, separately bounded receipt reader.
+    pub(crate) fn into_bounded_tail(mut self, limit: usize) -> Option<Self> {
+        if self.retained_bytes() > limit {
+            return None;
+        }
+        self.pending.shrink_to_fit();
+        self.event.data.shrink_to_fit();
+        self.max_pending_bytes = limit;
+        self.max_event_bytes = limit;
+        Some(self)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.pending.len().saturating_add(self.event.wire_bytes)
     }

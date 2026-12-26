@@ -19,6 +19,16 @@ pub struct ModelCapabilities {
 pub(crate) const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 
 impl ModelCapabilities {
+    pub(crate) fn effort_policy(&self) -> Option<&'static str> {
+        self.reasoning_efforts.as_ref().map(|v| {
+            if v.iter().any(|s| s != "none") {
+                "nearest_supported_at_or_below_requested"
+            } else {
+                "no_supported_reasoning_effort"
+            }
+        })
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         self.rate_unit.as_ref().map_or(0, String::capacity)
             + self.reasoning_efforts.as_ref().map_or(0, |v| {

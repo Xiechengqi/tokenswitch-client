@@ -184,9 +184,7 @@ pub fn resolve_share_source_with_coding(
                 .runtime_plan(stored.app, &stored.provider.id)
                 .ok_or("profile_unsupported")?;
             let coding = plan.coding_plan.as_ref().ok_or("profile_unsupported")?;
-            if coding.quota.adapter
-                == crate::domain::providers::coding_plan::CodingPlanQuotaAdapter::Unavailable
-            {
+            if !supports_weekly_boundary(coding.quota.adapter) {
                 return Err("profile_unsupported");
             }
             let identity = super::credential_source::resolve_provider_credential_source(
@@ -461,21 +459,24 @@ pub fn kimi_observation(raw: &Value, observed_at_ms: i64) -> Option<QuotaWindowO
         .weekly_observation()
 }
 
+fn supports_weekly_boundary(
+    adapter: crate::domain::providers::coding_plan::CodingPlanQuotaAdapter,
+) -> bool {
+    use crate::domain::providers::coding_plan::CodingPlanQuotaAdapter::*;
+    match adapter {
+        Kimi | Zhipu | Minimax | Volcengine => true,
+        Mimo | Unavailable => false,
+    }
+}
+
 pub fn coding_plan_capability(
     adapter: crate::domain::providers::coding_plan::CodingPlanQuotaAdapter,
 ) -> AccountResetCapability {
-    use crate::domain::providers::coding_plan::CodingPlanQuotaAdapter::*;
-    let mut capability = AccountResetCapability::unavailable("quota_boundary_unavailable");
-    match adapter {
-        Kimi | Zhipu | Minimax | Volcengine => {
-            capability.support = "conditional".into();
-        }
-        Unavailable => {
-            capability.support = "unsupported".into();
-            capability.reason = Some("profile_unsupported".into());
-        }
-    }
-    capability
+    AccountResetCapability::unavailable(if supports_weekly_boundary(adapter) {
+        "quota_boundary_unavailable"
+    } else {
+        "profile_unsupported"
+    })
 }
 
 pub fn coding_plan_observation(
@@ -495,7 +496,10 @@ pub fn coding_plan_observation(
                     matches!(
                         window.get("type").and_then(Value::as_str),
                         Some("TOKENS_LIMIT" | "CREDIT_LIMIT")
-                    ) && (window.get("unit").and_then(declared_integer) == Some(6)
+                    ) && ((window.get("unit").and_then(declared_integer) == Some(6)
+                        && window
+                            .get("number")
+                            .is_none_or(|n| n.is_null() || declared_integer(n) == Some(1)))
                         || (window.get("unit").and_then(declared_integer) == Some(4)
                             && window.get("number").and_then(declared_integer) == Some(7)))
                 });
@@ -544,30 +548,23 @@ pub fn coding_plan_observation(
         }
         Volcengine => {
             let result = raw.get("Result").unwrap_or(raw);
-            if let Some(window) = result.get("AFPWeekly") {
-                if window.get("Quota")?.as_f64()? <= 0.0 {
-                    return None;
-                }
-                explicit_timestamp(window.get("ResetTime")?, false)?
-            } else {
-                let mut weekly = result
-                    .get("QuotaUsage")?
-                    .as_array()?
-                    .iter()
-                    .filter(|window| {
-                        window
-                            .get("Level")
-                            .and_then(Value::as_str)
-                            .is_some_and(|level| level.eq_ignore_ascii_case("weekly"))
-                    });
-                let window = weekly.next()?;
-                if weekly.next().is_some() {
-                    return None;
-                }
-                explicit_timestamp(window.get("ResetTimestamp")?, true)?
+            let mut weekly = result
+                .get("QuotaUsage")?
+                .as_array()?
+                .iter()
+                .filter(|window| {
+                    window
+                        .get("Level")
+                        .and_then(Value::as_str)
+                        .is_some_and(|level| level.eq_ignore_ascii_case("weekly"))
+                });
+            let window = weekly.next()?;
+            if weekly.next().is_some() {
+                return None;
             }
+            explicit_timestamp(window.get("ResetTimestamp")?, true)?
         }
-        Unavailable => return None,
+        Mimo | Unavailable => return None,
     };
     checked_observation(
         "shared_weekly",
@@ -744,13 +741,12 @@ mod tests {
         assert_eq!(coding_plan_observation(Minimax, &json!({"model_remains":[{"model_name":"general","current_weekly_status":1,"weekly_remains_time":10_000}]}), now).unwrap().ends_at_ms, now+10_000);
         let afp = json!({"Result":{"AFPWeekly":{"Quota":100,"ResetTime":now+100_000}}});
         let coding = json!({"Result":{"QuotaUsage":[{"Level":"weekly","ResetTimestamp":(now+100_000)/1000}]}});
+        assert!(coding_plan_observation(Volcengine, &afp, now).is_none());
         assert_eq!(
-            coding_plan_observation(Volcengine, &afp, now)
-                .unwrap()
-                .ends_at_ms,
             coding_plan_observation(Volcengine, &coding, now)
                 .unwrap()
-                .ends_at_ms
+                .ends_at_ms,
+            now + 100_000
         );
         assert!(coding_plan_observation(
             Volcengine,

@@ -21,6 +21,8 @@ pub(crate) const MODEL_MENU_REFRESH_COALESCE: Duration = Duration::from_secs(2);
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ModelMenuItem {
     #[serde(flatten)]
+    pub kimi: Option<Box<crate::proxy::kimi_runtime::KimiCapabilities>>,
+    #[serde(flatten)]
     pub kiro: Option<crate::domain::providers::kiro::ModelCapabilities>,
     pub id: String,
     pub upstream_model: String,
@@ -44,6 +46,7 @@ impl ModelMenuItem {
             apps: None,
             codex: None,
             kiro: None,
+            kimi: None,
         }
     }
 }
@@ -174,6 +177,10 @@ impl ModelMenuCache {
                 + 256,
             |bytes, item| {
                 bytes
+                    + item
+                        .kimi
+                        .as_deref()
+                        .map_or(0, |c| std::mem::size_of_val(c) + c.heap_bytes())
                     + item.kiro.as_ref().map_or(0, |c| c.heap_bytes())
                     + item.id.capacity()
                     + item.upstream_model.capacity()
@@ -332,4 +339,42 @@ impl ServerStateInner {
         QoderCachedSession::new(session, gateway_base_url, expires_at_ms, now_ms)
             .map_err(QoderRuntimeError::InvalidAccount)
     }
+}
+
+#[tokio::test]
+async fn trae_intl_proofs_expire_and_cannot_grant_other_bindings_or_absent_models() {
+    let cache = ModelMenuCache::default();
+    let key = [42; 32];
+    let mut item = ModelMenuItem::new("Exact".into(), None);
+    item.note = Some("directory_only");
+    let items = [item];
+    cache
+        .record_trae_test_proof(&key, AppKind::Codex, "Exact")
+        .await;
+    assert!(cache
+        .verified_trae_models(&key, AppKind::Claude, &items)
+        .await
+        .is_empty());
+    assert!(cache
+        .verified_trae_models(&[43; 32], AppKind::Codex, &items)
+        .await
+        .is_empty());
+    assert!(cache
+        .verified_trae_models(&key, AppKind::Codex, &[])
+        .await
+        .is_empty());
+    assert!(cache
+        .verified_trae_models(&key, AppKind::Codex, &items)
+        .await
+        .contains("Exact"));
+    let id = ModelMenuCache::trae_proof_key(&key, AppKind::Codex, "Exact");
+    cache
+        .trae_test_proofs
+        .lock()
+        .await
+        .insert(id, Instant::now() - Duration::from_secs(86400));
+    assert!(cache
+        .verified_trae_models(&key, AppKind::Codex, &items)
+        .await
+        .is_empty());
 }

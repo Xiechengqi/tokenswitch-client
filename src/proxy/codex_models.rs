@@ -1230,6 +1230,21 @@ mod tests {
             policy.effective_reasoning_effort.as_deref(),
             Some("disabled")
         );
+        for history in [
+            json!([]),
+            json!([{"role":"user","content":"full history"}]),
+            json!([{"type":"function_call","call_id":"a","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"a","output":"ok"}]),
+        ] {
+            let mut turn = json!({"model":model,"previous_response_id":"resp_previous","reasoning":{"effort":"persistent"},"input":history,
+                "max_output_tokens":2048,"metadata":{"budget_seconds":"73"}});
+            apply(&mut turn).unwrap();
+            let once = turn.clone();
+            apply(&mut turn).unwrap();
+            assert_eq!(turn, once);
+            assert_eq!(turn["input"], history);
+            assert_eq!(turn["max_output_tokens"], 2048);
+            assert_eq!(turn["metadata"]["budget_seconds"], "73");
+        }
         let mut baseline = json!({"input":"x","reasoning":{"effort":"disabled"}});
         assert_eq!(
             apply(&mut baseline)
