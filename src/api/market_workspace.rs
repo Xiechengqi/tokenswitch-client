@@ -4,6 +4,12 @@ use super::*;
 use crate::clients::router::ingress::IngressContext;
 use crate::market_lease::{Command, Operation, ACCESS_EVENT_BATCH};
 use axum::extract::OriginalUri;
+use tokio::time::Instant;
+
+mod ai_reach;
+
+const CHECK_PATH: &str = "/_ctl/market/check";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) async fn control(
     State(state): State<ServerState>,
@@ -12,6 +18,24 @@ pub(super) async fn control(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let path = uri.path();
+    let deadline = Instant::now() + CHECK_TIMEOUT;
+    let operation = handle_control(state, path, headers, body, deadline);
+    if path == CHECK_PATH {
+        // Leave room for the return trip before the Router's 10 s timeout.
+        return tokio::time::timeout_at(deadline, operation)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "market check timed out"))?;
+    }
+    operation.await
+}
+
+async fn handle_control(
+    state: ServerState,
+    path: &str,
+    headers: HeaderMap,
+    body: Bytes,
+    check_deadline: Instant,
+) -> Result<Json<Value>, ApiError> {
     control::verify_control_request(&state, path, &headers, &body).await?;
     let config = state.config_snapshot().await;
     let owner = config
@@ -230,7 +254,7 @@ pub(super) async fn control(
                 state.begin_shutdown();
             }
         }
-        "/_ctl/market/check" => {
+        CHECK_PATH => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Check {
@@ -259,11 +283,19 @@ pub(super) async fn control(
                 .await
                 .and_then(|r| r.error_for_status())
                 .map_err(ApiError::internal)?;
-            hardware = Some(
-                crate::workspace_hardware::workspace_hardware(state.config_dir.clone())
-                    .await
-                    .map_err(ApiError::internal)?,
-            );
+            // Collect the required reply independently of the optional probes.
+            let reply = async {
+                let hardware =
+                    crate::workspace_hardware::workspace_hardware(state.config_dir.clone())
+                        .await
+                        .map_err(ApiError::internal)?;
+                Ok::<_, ApiError>(workspace_status(&state, owner, clear, Some(hardware)).await)
+            };
+            let probe_deadline = check_deadline - Duration::from_millis(500);
+            let (reply, reach) = tokio::join!(reply, ai_reach::detect(probe_deadline));
+            let mut reply = reply?;
+            reply["aiReach"] = json!(reach);
+            return Ok(Json(reply));
         }
         "/_ctl/market/status" => {
             #[derive(Deserialize)]
@@ -300,15 +332,22 @@ pub(super) async fn control(
         }
         _ => return Err(ApiError::bad_request("unknown operation")),
     }
+    Ok(Json(workspace_status(&state, owner, clear, hardware).await))
+}
+
+async fn workspace_status(
+    state: &ServerState,
+    owner: &str,
+    clear: bool,
+    hardware: Option<Value>,
+) -> Value {
     let journal = state.market_workspace.view();
-    Ok(Json(
-        json!({"capability":"marketLeaseV1","exclusiveManagement":true,"upgradeBusy":state.client_update_in_progress().await,"awaitingReturn":journal.awaiting_return,"ownerRental":true,"ownerEmail":owner,"listedOwner":journal.owner,
+    json!({"capability":"marketLeaseV1","exclusiveManagement":true,"upgradeBusy":state.client_update_in_progress().await,"awaitingReturn":journal.awaiting_return,"ownerRental":true,"ownerEmail":owner,"listedOwner":journal.owner,
         "sequence":journal.last.as_ref().map_or(0,|c|c.sequence), "grant":journal.grant,
         "runningLease":state.market_workspace.boot_lease,"switching":state.market_workspace.switch_required(),
         "events":journal.events.iter().take(ACCESS_EVENT_BATCH).collect::<Vec<_>>(),"fenced":journal.fenced,"cleanupSafe":clear,"hardware":hardware,"version":env!("CARGO_PKG_VERSION"),
         // This Client accepts a grant naming its own tunnel subdomain.
-        "physicalHostLease":true}),
-    ))
+        "physicalHostLease":true})
 }
 
 fn in_family(path: &str, base: &str) -> bool {

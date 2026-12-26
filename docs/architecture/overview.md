@@ -277,3 +277,17 @@ DeepSeek session 与 Trae catalog 使用共享不可变 payload，索引、paylo
 | 静态 Web、版本、健康与登录引导 | 可以启动页面和认证流程。其余管理请求按默认拒绝处理。 |
 
 owner 的操作系统 root 权限仍能直接读盘。买家在结账时确认该边界。Router 确认交还后，owner 重新在 Router 登录即可进入控制台。控制消息、报价和退租线格式见 Router 的 docs/architecture/protocol.md。
+
+### 上架检查与每小时出口复查
+
+Router 仍向 `POST /_ctl/market/check` 发送仅含 `challenge` 的请求。Client 先向 Router 回调出口 challenge（限时 4 秒），成功后同时采集硬件信息、检测 OpenAI 和 Claude。每家从发起请求到读完响应体最多 3 秒。整个处理过程限时 8 秒，给 Router 的 10 秒超时留出余量。Client 不另设定时任务。
+
+成功回应在原有字段外增加 `aiReach`，例如 `{"openai":"unknown","claude":"blocked"}`。每家只返回下表中的三种状态。旧版 Client 缺少该字段时，两家均按 `unknown` 处理。
+
+| 状态 | OpenAI | Claude |
+| --- | --- | --- |
+| `ok` | HTTP 401 且 `error.type` 为 `invalid_request_error` | HTTP 401 且 `error.type` 为 `authentication_error` |
+| `blocked` | HTTP 403 且 `error.code` 为 `unsupported_country_region_territory` | HTTP 403 且 `error.type` 为 `forbidden`、`error.message` 为 `Request not allowed` |
+| `unknown` | 其余响应或检测失败 | 其余响应或检测失败 |
+
+Client 通过 `outbound_client_builder()` 沿用模型请求的出站代理，分别向 `https://api.openai.com/v1/models` 和 `https://api.anthropic.com/v1/models` 发送匿名 GET。请求不携带账号、Cookie 或 API Key，不跟随重定向，每个响应体最多读取 16 KiB，不记录响应体。连接失败、超时、验证页、超长响应、429 和 5xx 只影响对应服务的结果。检测结果不影响出口回调、硬件结果或上架，也不保证具体账号可用。
