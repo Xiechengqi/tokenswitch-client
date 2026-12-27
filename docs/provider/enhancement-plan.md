@@ -113,7 +113,7 @@
 
 #### Codex 中途切换推理档位
 
-**`openai_oauth` 与 Codex 入口 · P1 · 函数。** `Codex/CLIProxyAPI/internal/runtime/executor/codex_executor_request.go:684` 只在不支持更新项的 SIWC 路径折叠档位，保留显式模型覆盖。`Codex/codex2api/proxy/openai_astra.go:70` 解析在用模式。`cc-switch/src-tauri/src/proxy/providers/codex.rs:739,752` 在转换前把末次有效档同步到顶层。Server [原生请求策略](../../src/proxy/codex_request_policy.rs#L36)已识别时间线，[转换分派](../../src/proxy/adapters.rs#L1312)下的 [Chat](../../src/proxy/transforms.rs#L2084) 与 [Messages](../../src/proxy/transforms.rs#L1495) 另读顶层。
+**`openai_oauth` 与 Codex 入口 · P1 · 函数。** `Codex/CLIProxyAPI/internal/runtime/executor/codex_executor_request.go:684` 只在不支持更新项的 SIWC 路径折叠档位，保留显式模型覆盖。`Codex/codex2api/proxy/openai_astra.go:70` 解析在用模式。桌面上游 `src-tauri/src/proxy/providers/codex.rs:739,752` 在转换前把末次有效档同步到顶层。Server [原生请求策略](../../src/proxy/codex_request_policy.rs#L36)已识别时间线，[转换分派](../../src/proxy/adapters.rs#L1312)下的 [Chat](../../src/proxy/transforms.rs#L2084) 与 [Messages](../../src/proxy/transforms.rs#L1495) 另读顶层。
 
 复现时取 `model=claude-sonnet-4-6`、顶层 `reasoning.effort=low`，在 `input` 内依次放用户文本、带 `reasoning.effort` 的 `configuration_update`、仅带 `instructions` 的更新。第一条更新分别填 `high`、`none` 和 `low`。`extract_intent` 读到三个不同结果，Chat 的 `reasoning_effort`、Messages 和 Kiro 的 `output_config.effort` 三组均为 `low`。这是函数间的差异。[原生策略只对特定驱动启用](../../src/proxy/forwarder.rs#L3301)，尚未证明各驱动实发内容或请求日志都存在差异。
 
@@ -236,11 +236,11 @@
 
 | Family | Codex 与本地参考 | 本轮结论及计划 |
 | --- | --- | --- |
-| `minimax_cn`、`minimax_global` | Responses。`9router/open-sse/services/usage/minimax.js:162,217` 和 `cc-switch/src-tauri/src/services/coding_plan.rs:740` | **P1**。前者列模型桶，后者只取通用桶。Server 保留唯一 `general`，不累加模型桶。国内、国际分测倒计时与绝对时间冲突、周状态、缺桶、双桶和错误包 |
+| `minimax_cn`、`minimax_global` | Responses。`9router/open-sse/services/usage/minimax.js:162,217` 和 桌面上游 `src-tauri/src/services/coding_plan.rs:740` | **P1**。前者列模型桶，后者只取通用桶。Server 保留唯一 `general`，不累加模型桶。国内、国际分测倒计时与绝对时间冲突、周状态、缺桶、双桶和错误包 |
 | `zhipu_glm_cn`、`zhipu_glm_global` | Chat。`9router/open-sse/services/usage/glm.js:53` 将重置字段转数值 | **P1**。已分积分与 token。统一两条路径对数字字符串的校验。国内、国际分别验证 5 小时、7 天、重复周窗和多资源。多个周窗不授予共同周期，保留各自的显示项 |
 | `volcengine_coding_plan` | Responses。`magpie/internal/provider/volcengine_usage.go:414` 按套餐动作读额度 | **P2**。只用专用 AK/SK 和 `GetCodingPlanUsage`。秒值作正例，毫秒值作异常输入。核实合同后统一接受或拒绝。AFP 调用数为零 |
 | `kimi_coding_api_key` | Chat。`9router/open-sse/services/usage/kimi.js:33,57` 以 OAuth 为例区分认证与查询权限 | **P2**。[额度客户端](../../src/clients/coding_plan_quota.rs#L341)将 401、403 同归认证。用 Key 专属样例核实 `permission_denied`，区分无法查额度和推理失效。保留仅首次目录请求获 [404/405/501](../../src/api/providers/http_catalog.rs#L216) 时允许的回退。空表、403 或截断均不得扩大授权。与 OAuth 同名模型隔离 |
-| `xiaomi_mimo_token_plan` | Responses。`cc-switch/src-tauri/src/services/coding_plan.rs:1015` 的专属积分周期 | **P2**。[国内实现](../../src/domain/providers/coding_plan.rs#L778)已有 `tp-`、UTC、积分守恒和跨期保护，用作到期对照。补年付、补偿积分、前期回执晚到和无专属 Key 时零查询，不造周重置 |
+| `xiaomi_mimo_token_plan` | Responses。桌面上游 `src-tauri/src/services/coding_plan.rs:1015` 的专属积分周期 | **P2**。[国内实现](../../src/domain/providers/coding_plan.rs#L778)已有 `tp-`、UTC、积分守恒和跨期保护，用作到期对照。补年付、补偿积分、前期回执晚到和无专属 Key 时零查询，不造周重置 |
 | `xiaomi_mimo_token_plan_sgp` | Responses。国内接口仅供字段比对 | **P3**。新加坡无该站专属额度证据，保持不可查，不访问国区端点 |
 | `bailian_coding_plan_cn`、`bailian_coding_plan_global` | Chat。`9router/open-sse/providers/registry/{alicode,alicode-intl}.js` 分地区 | **P3**。分别核对 `coding.dashscope.aliyuncs.com` 和 `coding-intl.dashscope.aliyuncs.com`、模型差集及工具两轮。两站额外额度请求均为零。`Qwen/Qwen2API` 的网页会话不能证明百炼套餐权益 |
 
@@ -257,7 +257,7 @@
 | GLM 唯一 `CREDIT_LIMIT`，`unit=6, number=1`，`nextResetTime=t+60000` 分别用数字、数字字符串 | 都为 `t+60s` | 数字有，字符串无 |
 | 火山 `QuotaUsage` 的 `Level=weekly`，`ResetTimestamp` 分别用同一时刻的秒、毫秒 | 都为 `t+60s` | 秒有，毫秒无 |
 
-- **先区分耗尽和无周限额。** `cc-switch/src-tauri/src/services/coding_plan.rs:787,3384` 明确测试状态 2 仍展示已用完，状态 3 不展示。[Server](../../src/domain/providers/coding_plan.rs#L1006)只接受状态 1。先为两站补同形样例，状态 2 与剩余 0% 一致时保留周窗。若与正剩余量冲突，标为无法确认。仅凭耗尽不授予自动重置。
+- **先区分耗尽和无周限额。** 桌面上游 `src-tauri/src/services/coding_plan.rs:787,3384` 明确测试状态 2 仍展示已用完，状态 3 不展示。[Server](../../src/domain/providers/coding_plan.rs#L1006)只接受状态 1。先为两站补同形样例，状态 2 与剩余 0% 一致时保留周窗。若与正剩余量冲突，标为无法确认。仅凭耗尽不授予自动重置。
 - **再统一时间解析。** 每个产品只解析一次资源、状态、单位、起止时间与可信程度。展示和账号周期从同一结果派生。时间明显矛盾时保留可信用量、撤下不确定的重置时刻，不建立或续接周期。需容忍传输延迟时先用配对样例确定精度。单位以产品合同为准，火山当前只确认秒值。验收时比较 `t+59s`、`t+60s`、`t+61s`，覆盖重复周窗、过期缓存、晚回、重绑及已有历史周期。
 - **错误不得刷新成功时间。** 在模拟 HTTP 成功的响应体中给 GLM、MiniMax 的合法用量各混入 `error.code=403`，两个解析函数都返回窗口。`success=false` 时 GLM 拒绝，MiniMax 仍返回窗口。实际 HTTP 401/403 在[状态分类](../../src/clients/coding_plan_quota.rs#L341)已拦截。各产品分别验证错误对象、业务码、有效零用量及空响应。错误不得产生新鲜读数或周期，缓存按现有认证和过期规则处理。
 
@@ -287,7 +287,7 @@
 
 | 项目 | 本轮版本和用途 |
 | --- | --- |
-| `cc-switch` | `8bd49eb5993`。其中 `faaabf99e`、`866a655f7` 涉及 Codex 末次档位与转换。另查 MiniMax 周状态测试和 MiMo 积分 |
+| 桌面上游 | `8bd49eb5993`。其中 `faaabf99e`、`866a655f7` 涉及 Codex 末次档位与转换。另查 MiniMax 周状态测试和 MiMo 积分 |
 | `magpie` | `0ec85c5b46e`。核对 Copilot 席位、Interactions 与火山时间单位 |
 | `CodeBuddy/codebuddy-intl-cpa` | 补充 `3006120c3af` 的生成受限诊断 |
 | 其余参考 | 本地 HEAD 沿用上轮表中提交。Ollama 另只读比对 `9router 17427458f` 与 `sub2api b87e26728` 两个本地 Git 对象，未切换工作树 |
