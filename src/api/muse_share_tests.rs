@@ -164,8 +164,11 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
             let percent = if doc["stream"] == true {18} else {17};
             let terminal = json!({"type":"response.completed","response":completed});
             let stream = async_stream::stream! {
-                yield Ok::<_,std::io::Error>(bytes::Bytes::from(format!("data: {terminal}\n\nevent: response.sub")));
+                let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+                let (head,tail) = if percent == 17 { (ping,"") } else { ("",ping) };
+                yield Ok::<_,std::io::Error>(bytes::Bytes::from(format!("data: {terminal}\n\n{head}")));
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                yield Ok(bytes::Bytes::from(format!("{tail}event: response.sub")));
                 yield Ok(bytes::Bytes::from_static(b"scription_usage\ndata: {\"subscription\":{}}\n\n"));
                 for n in [percent,91] {
                     let receipt = json!({"type":"response.subscription_usage","subscription":{"tier":"private_late_plan","weekly":{"used_percent":n},"window":{"used_percent":45,"window_duration_mins":300}}});

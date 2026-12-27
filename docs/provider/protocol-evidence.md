@@ -1,5 +1,21 @@
 # Protocol evidence policy
 
+## 2026-12-26 · 第二轮订阅实现核对
+
+[本轮交付及原始反例](enhancement-plan.md#本轮交付)覆盖现有 29 个订阅 Family 的 58 个 App 绑定。参考版本以计划中的本地提交为准。下列证据来自本仓合成输入和本机回环，没有新增授权实号材料。
+
+- [Qoder](../../src/proxy/forwarder/qoder_http_tests.rs)复现对象、字符串和 SSE 信封中的排队、拒绝与用量限制，核对后续请求。[Claude](../../src/proxy/claude_quota_headers.rs)区分逐窗矛盾、重复头和可保留的独立窗口。Grok 零秒重试与未来重置仅用有界计数观察。
+- Codex 原生请求与跨协议更新分开验收。[Kimi Code](kimi-code.md)核对目录开关、档位和输出上限。[Copilot](../../src/proxy/forwarder/copilot_native_tests.rs)核对选中的端点、原生更新和发送次数。Devin 使用签名请求比对具体 UID 与日志。Amazon Q 与 Kiro 的目录身份和准入分离。
+- [Gemini List/Get](../../src/api/gemini_bound_catalog_tests.rs)用双向换序验证容量。Trae、CodeBuddy、WorkBuddy 以本机 HTTP 成功但业务失败或续页未完的响应验证抓取层。Zen 限定所选端点，旧版磁盘目录需重取。
+- Muse Code 用终态后的心跳、重复回执和逐字节切分验证先后顺序。[Muse Web 纯文本样例](../../tests/muse_media_diagnosis.py)与任务存储分别验证诊断和迟到附件。未启动浏览器。
+- [额度边界](api-key-coding-plans.md#额度归属与周期)用固定时间验证展示和账号周期的共同来源。MiniMax 与 GLM 分别核对周状态、冲突时间和重复资源。火山只按 Coding 秒级回执判断。MiMo 仅国内专属凭据。Ollama 设备和 Key 只展示尚在业务期内的额度分项。未将解析测试记作真实套餐可用性。
+
+### OpenCode Zen 目录与缓存版本 4
+
+模型须同时满足免费价格、文本输出和固定端点要求。识别字符串模态与对象的 `type`，明确的嵌入任务或仅图片输出均不可用。上下文和输出上限兼容文本模态的 `supported_inputs.max_context_length.value` 和 `max_length.value`。取模型行与所选端点间较小的有效上限。工具、采样、思考等开关以明确否定优先，所选协议与模型声明的枚举取交集。工具选择交集为空时拒绝显式选项。其他端点的声明不参与本次准入。
+
+[原始运行记录](opencode-zen.md)作为九条历史证据的来源保留原文。当前 [目录读取器](../../src/proxy/opencode_zen/catalog.rs) 只恢复时间、大小和结构均有效的版本 4 快照。旧版免费 ID 列表及版本 2、3 缺少文本资格或端点限制的依据，升级后需重新读取完整目录。缓存失效不会自动切换到付费通道。
+
 ## 2026-12-26 · 订阅反代增强的证据范围
 
 [增强计划实施表](enhancement-plan.md#实施结果)列出 29 个可新建订阅 Family、58 个 App 绑定和其他兼容入口。调研仓库只用于阅读。新增测试使用本仓构造的响应、签名请求、本机模拟上游、独立存储和纯文本。此轮没有新增真实订阅回执，未做 UI 自动化或部署测试。

@@ -491,6 +491,7 @@ fn parse_catalog(
             ));
         }
     }
+    crate::domain::codebuddy::validate_buddy_catalog(value)?;
     let entries = value
         .pointer("/data/models")
         .or_else(|| value.get("models"))
@@ -2416,6 +2417,34 @@ mod tests {
                 }});
                 let catalog = parse_buddy_model_catalog(&value, product, site).unwrap();
                 assert_eq!(catalog.enabled_models, vec![reviewed[0]]);
+                for failure in [
+                    json!({"error":{"code":400}}),
+                    json!({"success":false}),
+                    json!({"has_more":true}),
+                    json!({"errors":[{"code":400}]}),
+                    json!({"pagination":{"nextCursor":"p"}}),
+                ] {
+                    for nested in [false, true] {
+                        let mut invalid = value.clone();
+                        let envelope = if nested {
+                            &mut invalid["data"]
+                        } else {
+                            &mut invalid
+                        };
+                        envelope
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(failure.as_object().unwrap().clone());
+                        assert!(parse_buddy_model_catalog(&invalid, product, site).is_err());
+                        assert!(parse_buddy_preview(&invalid, product, site).is_err());
+                    }
+                }
+                assert!(
+                    parse_buddy_model_catalog(&json!({"data":{"models":[]}}), product, site)
+                        .unwrap()
+                        .enabled_models
+                        .is_empty()
+                );
                 value["data"]["agents"][0]["models"] = json!([]);
                 assert!(parse_buddy_model_catalog(&value, product, site)
                     .unwrap()

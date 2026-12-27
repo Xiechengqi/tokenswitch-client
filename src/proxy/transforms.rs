@@ -1419,6 +1419,79 @@ pub(crate) fn openai_responses_to_claude_oauth(input: &Value) -> Result<Value, T
     openai_to_claude_oauth(&mut input.clone(), &mut responses_tool_context(input))
 }
 
+// Native Responses keeps the original timeline. A bridge can represent a
+// single effort for this generation, but cannot execute other mid-turn edits.
+pub(super) fn configuration_effort(input: &Value) -> Result<Option<&'static str>, TransformError> {
+    let mut last = None;
+    let unsupported =
+        || TransformError::new("unsupported configuration_update for this upstream protocol");
+    for item in input["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "configuration_update")
+    {
+        if item.as_object().is_some_and(|o| {
+            o.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "type" | "id" | "reasoning" | "reasoning_effort"
+                )
+            })
+        }) || (!item["reasoning"].is_null()
+            && item["reasoning"]
+                .as_object()
+                .is_none_or(|r| r.keys().any(|k| k != "effort")))
+        {
+            return Err(unsupported());
+        }
+        let mut current = None;
+        for value in [&item["reasoning"]["effort"], &item["reasoning_effort"]] {
+            if value.is_null() {
+                continue;
+            }
+            let effort = value.as_str().ok_or_else(unsupported)?.trim();
+            if effort.is_empty() {
+                continue;
+            }
+            let effort = match effort.to_ascii_lowercase().as_str() {
+                "none" | "disabled" | "off" => "none",
+                "minimal" => "minimal",
+                "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "xhigh" => "xhigh",
+                "max" => "max",
+                _ => return Err(unsupported()),
+            };
+            if current.replace(effort).is_some_and(|old| old != effort) {
+                return Err(TransformError::new(
+                    "conflicting configuration_update efforts",
+                ));
+            }
+        }
+        last = current.or(last);
+    }
+    Ok(last)
+}
+
+pub(super) fn fold_configuration_updates(
+    input: &mut Value,
+) -> Result<Option<&'static str>, TransformError> {
+    let effort = configuration_effort(input)?;
+    if let Some(effort) = effort {
+        if !input["reasoning"].is_null() && !input["reasoning"].is_object() {
+            return Err(TransformError::new("reasoning must be an object"));
+        }
+        input["reasoning"]["effort"] = json!(effort);
+        input.as_object_mut().unwrap().remove("reasoning_effort");
+    }
+    if let Some(items) = input.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain(|item| item["type"] != "configuration_update");
+    }
+    Ok(effort)
+}
+
 fn openai_responses_to_anthropic_with_policy(
     input: &Value,
     target: AnthropicTarget,
@@ -2087,7 +2160,11 @@ pub(super) fn openai_responses_to_chat_with_context(
     ] {
         copy_value(input, &mut output, key);
     }
-    if let Some(effort) = input.pointer("/reasoning/effort") {
+    let update = configuration_effort(input)?.map(Value::from);
+    if let Some(effort) = update
+        .as_ref()
+        .or_else(|| input.pointer("/reasoning/effort"))
+    {
         if let Some(effort) = map_chat_reasoning_effort(effort, effort_mode) {
             output.insert("reasoning_effort".to_string(), effort);
         }
@@ -7897,9 +7974,13 @@ fn apply_openai_reasoning_to_anthropic(
     thinking_history_is_valid: bool,
     target: AnthropicTarget,
 ) -> Result<(), TransformError> {
-    let reasoning_effort = input
-        .pointer("/reasoning/effort")
-        .and_then(Value::as_str)
+    let update = if input.get("messages").is_none() {
+        configuration_effort(input)?
+    } else {
+        None
+    };
+    let reasoning_effort = update
+        .or_else(|| input.pointer("/reasoning/effort").and_then(Value::as_str))
         .or_else(|| input.get("reasoning_effort").and_then(Value::as_str));
     let model = output
         .get("model")
@@ -7929,6 +8010,11 @@ fn apply_openai_reasoning_to_anthropic(
     let adaptive_model = super::thinking::uses_adaptive_thinking(model);
     let adaptive_by_default = super::thinking::adaptive_thinking_is_default(model);
     let cannot_disable_thinking = super::thinking::thinking_cannot_be_disabled(model);
+    if cannot_disable_thinking && update == Some("none") {
+        return Err(TransformError::new(
+            "selected model cannot disable thinking via configuration_update",
+        ));
+    }
     let explicitly_disabled = reasoning_effort.is_some_and(reasoning_explicitly_disabled);
     let mapped_effort = if target == AnthropicTarget::ClaudeOAuth
         && reasoning_effort == Some("xhigh")
@@ -8884,6 +8970,47 @@ mod tests {
         assert_eq!(block["cache_control"]["type"], "ephemeral");
         assert_eq!(block["content"][0]["text"], "4");
         assert!(block["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn codex_configuration_update_is_scoped_to_the_final_bridge_effort() {
+        for effort in ["high", "none", "low"] {
+            let body = json!({"model":"claude-sonnet-4-6","reasoning":{"effort":"low"},
+                "input":[{"role":"user","content":"hi"},
+                    {"type":"configuration_update","reasoning_effort":"medium"},
+                    {"type":"configuration_update","reasoning":{"effort":effort}},
+                    {"type":"configuration_update","reasoning":{"effort":" "}}]});
+            let chat = openai_responses_to_chat(&body).unwrap();
+            assert_eq!(chat["reasoning_effort"], effort);
+            assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                openai_responses_to_kiro(&body).unwrap()["output_config"]["effort"],
+                effort
+            );
+            let messages = openai_responses_to_anthropic(&body).unwrap();
+            if effort == "none" {
+                assert_eq!(messages["thinking"]["type"], "disabled");
+                assert!(messages["output_config"]["effort"].is_null());
+            } else {
+                assert_eq!(messages["output_config"]["effort"], effort);
+            }
+        }
+        let inner = json!({"type":"configuration_update","reasoning_effort":"high"});
+        let mut opaque = json!({"input":[{"type":"function_call_output","output":inner}],
+            "tools":[{"parameters":{"default":inner}}]});
+        let copy = opaque.clone();
+        assert_eq!(fold_configuration_updates(&mut opaque).unwrap(), None);
+        assert_eq!(opaque, copy);
+        for invalid in [
+            json!({"type":"configuration_update","reasoning":{"effort":"unknown"}}),
+            json!({"type":"configuration_update","reasoning_effort":"none","reasoning":{"effort":"high"}}),
+            json!({"type":"configuration_update","instructions":"replace"}),
+            json!({"type":"configuration_update","tools":[]}),
+        ] {
+            let body = json!({"input":[{"role":"user","content":"hi"},inner,invalid]});
+            assert!(openai_responses_to_chat(&body).is_err());
+            assert!(openai_responses_to_anthropic(&body).is_err());
+        }
     }
 
     #[test]

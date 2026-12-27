@@ -58,7 +58,7 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 - Kimi Profile 默认使用配置的固定模型。透传请求先匹配原生 ID，大小写保持不变，接着才尝试已登记的别名。新 ID 可直接使用，别名不能复活目录外的目标。[模型策略](../../src/domain/providers/model_routing.rs)
 - 管理端 `POST /api/providers/:id/fetch-models` 主动读取绑定账号的 `/coding/v1/models`，返回已启用的上游 ID、显示名和原始模型描述。签名 Share 的 `GET /v1/models` 从同一份目录按实际模型展开公开别名。两端使用相同的取数时间。管理端的再次拉取可以在五分钟有效期内更新 Share 目录。
 - 回执显式还有下一页时，管理端返回 502。Share 的来源为 `kimi_models_incomplete`，已有完整目录时携带其原始时间和 `stale=true`。首次发现未完时返回空选项与未知时间。固定模型只公布能解析到该目标的别名。
-- Share 目录的 `upstreamDefaultReasoningEffort` 来自该模型行，`defaultReasoningEffort` 表示本地省略 effort 的策略。K3 的本地值为 `max`。单次实际发包值见请求记录的 `effective_reasoning_effort`。已知输入模态取模型声明与当前适配器支持范围的交集。
+- Share 目录的 `upstreamDefaultReasoningEffort` 来自该模型行，`defaultReasoningEffort` 表示本地省略 effort 的策略。K3 仅在目录允许时默认 `max`。若已公布的档位排除了 `max`，仅采用所有声明一致且在可用交集内的上游默认档。单次实际发包值见请求记录的 `effective_reasoning_effort`。已知输入模态取模型声明与当前适配器支持范围的交集。
 - 上游成功返回空数组时，两端的可选项都为空，账号留下目录可用、当前无模型的观测。能力面板按账号身份代次和取数时刻展示这项观测，有效期 24 小时。目录缓存另按当前凭据核对，每次成功拉取可以更新观测。仅含新 ID 的合法目录同样有效。缺少 ID 的记录、非数组或坏 JSON 视为协议异常，清除该绑定的旧目录。管理端返回 502，Share 返回空列表和 `kimi_models_unavailable`。网络、408、429、5xx 的暂时失败可以读取同一绑定 24 小时内的缓存，返回 `kimi_models_cache`、`stale=true` 和原取数时间。
 - 缓存和并发取数按 App、Provider 版本及运行配置、账号实例、身份与 token 代次、实际 Bearer 及设备身份摘要隔离。目录请求结束、同账号 401 恢复、缓存返回和能力观察写入都会核对绑定。容量不足时，管理端返回 503，Share 的来源为 `kimi_models_capacity_rejected`。[账号目录](../../src/state.rs) · [发现解析](../../src/proxy/kimi_runtime.rs)
 - 生成先应用 Provider 策略，再核对同一绑定的新鲜目录并解析目标。缓存未过期时复用快照。空目录、已撤销、缺失或仅有过期目录时不会发送生成请求。目录中的协议、effort、图片或工具是上游声明。[选模](../../src/proxy/kimi.rs) · [管理与签名 Share 回归](../../src/api/mod.rs)
@@ -67,7 +67,8 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 
 ## Thinking 与工具续接
 
-- K3 reasoning effort 只允许规范化后的 `low`、`high`、`max`，缺省为 `max`；启用 thinking 时固定 `thinking.keep=all`。
+- K3 只允许规范化后的 `low`、`high`、`max`。启用 thinking 时固定 `thinking.keep=all`。目录限制来自 `reasoning.type`、`supports_thinking_type` 和布尔声明。`none` 时省略即关闭，`only` 拒绝关闭，`both` 保留开关。矛盾声明不能扩大可用范围。
+- 档位取新旧枚举的交集。开启时若枚举已声明且缺少可用默认档，须显式选择合法档位。最终发送前按所选行的 `max_output_tokens` 核对用户输出上限。
 - `kimi_code` 在通用格式桥前校验源请求的 thinking、reasoning、output_config 和输出 token 同义项。坏容器/类型、未知或空 effort、启用与关闭冲突、不同输出上限返回 400，零生成/刷新。K3 的 minimal/low、medium/high、xhigh/max 可合并；其他模型的两个不同档位不按 K3 规则视为等价。
 - 正的精确 thinking token budget 返回 400，并引导选择 effort，不再近似成离散档位。零预算明确关闭。驼峰/下划线字段逐项校验，冲突不按优先级丢弃；省略仍使用既有模型默认。
 - `requested_reasoning_effort` 保留合法源档位，`effective_reasoning_effort` 只从最终准备的 Kimi body 读取，并在每次准备前清空；这些字段不证明上游已经执行。schema/default、工具正文和 signed history 中的同名业务字段不参与源控制解析。

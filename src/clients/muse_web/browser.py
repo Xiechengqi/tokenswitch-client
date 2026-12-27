@@ -219,20 +219,22 @@ def media_diagnosis(text, error_code=None):
     text = " ".join(unicodedata.normalize("NFKC", text).lower().split())
     if len(text) > 2000 or re.search(
         r"\?|[“”「」『』\"`]|(?:^|\s)>|\b(?:quoted?|said|says|example|if|whether|(?<!could )not|never|hasn['’]t|haven['’]t|isn['’]t)\b"
+        r"|\bno\s+(?:\w+\s+){0,3}(?:video|media|generation|quota|limit)\b"
+        r"|(?:未|没|沒)(?:有)?(?:失败|失敗)"
         r"|(?:并非|並非|尚可|例如|如果|引用|是否|吗|嗎|尚未|还没|還沒|暂未|暫未)"
         r"|(?:未|没|沒)(?:有)?(?:用完|达到|達到|耗尽|耗盡|用尽|用盡|超过|超過|触及|觸及)"
         r"|(?:额度|額度|配额|配額|限额|限額).{0,8}(?:未|没|沒)(?!能)", text
     ):
         return None
     if re.search(
-        r"\b(?:generating|rendering(?! failed)|pending|queued|in progress|has reset|restored|available again|resumed)\b"
+        r"\b(?:generating|rendering(?! failed)|pending|queued|in progress|has (?:been )?reset|was reset|restored|available again|resumed)\b"
         r"|正在(?:生成|渲染)|生成中|渲染中|排队|排隊|已恢复|已恢復|已重置|可继续|可繼續", text
     ):
         return None
     if error_code == "video_weekly_budget_exhausted" or re.search(
-        r"\b(?:video|media|daily|rolling 24\s*h).{0,25}(?:quota|limit)\s+(?:(?:has been|is|was)\s+)?(?:exhausted|reached|exceeded|used up)\b"
+        r"\b(?:video|media)(?: generation)?(?: weekly| daily| rolling 24\s*h)? (?:quota|limit)\s+(?:(?:has been|is|was)\s+)?(?:exhausted|reached|exceeded|used up)\b"
         r"|\byou(?:['’]ve| have)? (?:reached|exceeded|used up) your (?:weekly |daily )?(?:video|media)(?: generation)? (?:limit|quota)\b"
-        r"|(?:视频|視頻|影片|媒体|媒體|滚动\s*24|滾動\s*24).{0,32}(?:额度|額度|配额|配額|限额|限額)(?:已经|已經|已)?(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text
+        r"|(?:视频|視頻|影片|媒体|媒體)[^。！？.!?]{0,32}(?:额度|額度|配额|配額|限额|限額)(?:已经|已經|已)?(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text
     ):
         return (429, "muse_media_quota_exhausted")
     if re.search(r"service (?:is )?(?:busy|unavailable)|(?:服务|服務|系统|系統).{0,6}(?:繁忙|忙碌|暂不可用)", text):
@@ -305,8 +307,10 @@ def turn_text(page, baseline, media=False):
 def media_turn(parts, previous):
     fresh = [(text, code) for text, code in parts if (text or code) and fingerprint(text) not in previous]
     message = "\n\n".join(text for text, _ in fresh)
-    code = fresh[-1][1] if fresh else None
-    return (message, code), media_diagnosis(message, code)
+    # Keep the whole turn for the stability check. Only the newest bubble can
+    # settle the task, and its service code belongs to that bubble alone.
+    latest, code = fresh[-1] if fresh else ("", None)
+    return (message, code), media_diagnosis(latest, code)
 
 
 

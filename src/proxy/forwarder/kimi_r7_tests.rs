@@ -240,6 +240,54 @@ async fn kimi_r7_valid(recover: bool, diagnostics: bool) {
 }
 
 #[tokio::test]
+async fn kimi_configuration_updates_reach_the_wire_and_diagnostics() {
+    let (endpoint, seen, tokens, server) = kimi_r7_fixture(false).await;
+    let route = ProxyRoute::CodexResponses;
+    for (requested, effective) in [("medium", "high"), ("none", "none"), ("unknown", "")] {
+        let label = format!("kimi-config-update-{requested}");
+        let state = forwarder_test_state(&label);
+        let id = kimi_r7_profiles(&state, &label, &endpoint).await;
+        let (path, body) = kimi_r7_input(
+            route,
+            false,
+            &json!({"reasoning":{"effort":"low"},
+            "input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning_effort":requested}]}),
+        );
+        let result = Box::pin(forward_for_test_surface(
+            state.clone(),
+            route,
+            id,
+            path,
+            HeaderMap::new(),
+            body,
+        ))
+        .await;
+        if effective.is_empty() {
+            assert!(matches!(result,Err(e) if e.status==StatusCode::BAD_REQUEST));
+            assert!(seen.lock().unwrap().is_empty());
+            continue;
+        }
+        let response = result.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        collect_response_body(response).await;
+        let calls = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        let wire = &calls[0].1;
+        if effective == "none" {
+            assert_eq!(wire["thinking"]["type"], "disabled");
+        } else {
+            assert_eq!(wire["thinking"]["effort"], effective);
+        }
+        let usage = state.usage_snapshot().await;
+        let log = usage.logs.last().unwrap();
+        assert_eq!(log.requested_reasoning_effort.as_deref(), Some(requested));
+        assert_eq!(log.effective_reasoning_effort.as_deref(), Some(effective));
+    }
+    assert_eq!(tokens.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn r7_kimi_valid_controls_survive_all_source_bridges() {
     kimi_r7_valid(false, false).await;
 }

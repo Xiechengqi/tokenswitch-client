@@ -33,41 +33,25 @@ impl CatalogWire {
         self,
         mut raw: Value,
     ) -> Result<(Vec<FetchedProviderModel>, Option<String>), &'static str> {
-        if !raw["error"].is_null()
-            || raw["type"] == "error"
-            || raw["object"] == "error"
-            || raw["success"] == false
-        {
-            return Err("upstream returned an error object");
-        }
-        let continued = |key: &str| {
-            raw.get(key).is_some_and(|v| {
-                !v.is_null() && v.as_str() != Some("") && v.as_bool() != Some(false)
-            })
+        use crate::domain::providers::model_catalog::{
+            validate_catalog_envelope, UNVERIFIED_CONTINUATION,
         };
-        if [
-            "nextToken",
-            "next_page_token",
-            "next_cursor",
-            "nextCursor",
-            "next",
-            "next_page",
-            "hasMore",
-        ]
-        .iter()
-        .any(|key| continued(key))
-            || (self == Self::Gemini && continued("has_more"))
-            || (self != Self::Gemini && continued("nextPageToken"))
-        {
-            return Err("unsupported continuation in model catalog");
-        }
+        let cursors: &[&str] = match self {
+            Self::Gemini => &["nextPageToken"],
+            Self::Bedrock => &[],
+            _ => &["has_more"],
+        };
+        validate_catalog_envelope(&raw, cursors).map_err(|err| {
+            if err == UNVERIFIED_CONTINUATION {
+                "unsupported continuation in model catalog"
+            } else {
+                "upstream returned an error object"
+            }
+        })?;
         if self == Self::Gemini {
             return gemini_catalog::parse_page(raw);
         }
         if self == Self::Bedrock {
-            if continued("has_more") {
-                return Err("unexpected Bedrock continuation");
-            }
             let mut models = Vec::new();
             let mut seen = BTreeSet::new();
             for row in raw
@@ -316,6 +300,17 @@ pub(super) async fn read_pages(
                     // previously parsed page. Never let a later grant undo it.
                     if !crate::domain::providers::model_catalog::enabled(&row.raw) {
                         models[index] = row;
+                    } else if crate::domain::providers::model_catalog::enabled(old) {
+                        for key in ["inputTokenLimit", "outputTokenLimit"] {
+                            if let Some(limit) = row.raw[key].as_u64() {
+                                let target = &mut models[index].raw[key];
+                                *target = Value::from(
+                                    target
+                                        .as_u64()
+                                        .map_or(limit, |previous| previous.min(limit)),
+                                );
+                            }
+                        }
                     }
                 } else if old != &row.raw {
                     return Err(incomplete("duplicate model has conflicting descriptors"));
@@ -350,6 +345,37 @@ mod tests {
     use super::*;
     use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
     use serde_json::json;
+
+    #[test]
+    fn every_http_catalog_rejects_nested_and_unverified_continuations() {
+        for wire in [
+            CatalogWire::Gemini,
+            CatalogWire::Messages,
+            CatalogWire::ClaudeOAuth,
+            CatalogWire::OpenAi,
+            CatalogWire::Compatible,
+        ] {
+            let valid = if wire == CatalogWire::Gemini {
+                json!({"models":[{"name":"models/m"}]})
+            } else {
+                json!({"data":[{"id":"m"}],"has_more":false})
+            };
+            assert_eq!(wire.page(valid.clone()).unwrap().0.len(), 1);
+            for partial in [
+                json!({"pagination":{"nextCursor":"p"}}),
+                json!({"links":{"next":"p"}}),
+                json!({"errors":[{"code":"expired"}]}),
+                json!({"nextPage":2}),
+                json!({"pagination":{"has_more":true}}),
+            ] {
+                let mut raw = valid.clone();
+                raw.as_object_mut()
+                    .unwrap()
+                    .extend(partial.as_object().unwrap().clone());
+                assert!(wire.page(raw).is_err());
+            }
+        }
+    }
 
     #[test]
     fn bedrock_catalog_requires_active_text_models_and_complete_results() {

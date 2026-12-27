@@ -91,13 +91,15 @@ export function formatOllamaCloudSummary(
   const included = balance?.included;
   const windows =
     included?.kind === "windows"
-      ? (["session", "weekly"] as const).map((kind) =>
-          t("provider.ollama.window", {
+      ? (["session", "weekly"] as const).map((kind) => {
+          const window = included[kind];
+          if (!window) return undefined;
+          return t("provider.ollama.window", {
             name: t(`provider.ollama.${kind}`),
-            value: compactNumber(included[kind].remainingPercent),
-            reset: resetTime(included[kind].resetsAt),
-          }),
-        )
+            value: compactNumber(window.remainingPercent),
+            reset: resetTime(window.resetsAt),
+          });
+        })
       : !balance
         ? (snapshot.usage.data?.limits.map((window) =>
             usageWindowLabel(window, t),

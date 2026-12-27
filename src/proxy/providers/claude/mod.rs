@@ -11,8 +11,7 @@ use crate::state::ServerState;
 
 use super::super::bounded_upstream_rate_limit_until;
 use super::super::claude_quota_headers::{
-    claude_shared_window_explicitly_healthy, header_lower, parse_anthropic_reset_header,
-    parse_claude_quota_headers, parse_claude_utilization_header,
+    header_lower, parse_anthropic_reset_header, parse_claude_quota_headers, WindowEvidence,
 };
 use super::super::provider_ops::ProviderExecution;
 use super::super::router::ProxyRoute;
@@ -305,9 +304,9 @@ pub(crate) fn classify_rate_limit(
         };
     }
     let unified = header_lower(headers, "anthropic-ratelimit-unified-status");
-    let status_5h = header_lower(headers, "anthropic-ratelimit-unified-5h-status");
-    let status_7d = header_lower(headers, "anthropic-ratelimit-unified-7d-status");
-    let status_7d_oi = header_lower(headers, "anthropic-ratelimit-unified-7d_oi-status");
+    let five_hour = WindowEvidence::read(headers, "5h");
+    let weekly = WindowEvidence::read(headers, "7d");
+    let fable = WindowEvidence::read(headers, "7d_oi");
     let overage_status = header_lower(headers, "anthropic-ratelimit-unified-overage-status");
     let overage_disabled_reason = header_lower(
         headers,
@@ -323,22 +322,18 @@ pub(crate) fn classify_rate_limit(
             until: None,
         };
     }
-    let utilization_5h =
-        parse_claude_utilization_header(headers, "anthropic-ratelimit-unified-5h-utilization");
-    let utilization_7d =
-        parse_claude_utilization_header(headers, "anthropic-ratelimit-unified-7d-utilization");
-    let rejected_5h = status_5h.as_deref() == Some("rejected");
-    let rejected_7d = status_7d.as_deref() == Some("rejected");
-    let overage_rejected = status_7d_oi.as_deref() == Some("rejected")
+    let rejected_5h = five_hour.status.as_deref() == Some("rejected");
+    let rejected_7d = weekly.status.as_deref() == Some("rejected");
+    let overage_rejected = fable.status.as_deref() == Some("rejected")
         || overage_status.as_deref() == Some("rejected")
         || representative_claim
             .as_deref()
             .is_some_and(|claim| claim.contains("overage"));
-    let conflict_5h = window_evidence_conflicts(status_5h.as_deref(), utilization_5h);
-    let conflict_7d = window_evidence_conflicts(status_7d.as_deref(), utilization_7d);
+    let conflicting =
+        five_hour.conflicting || weekly.conflicting || (fable_request && fable.conflicting);
     let retry_after = super::super::grok::retry_after_until_ms(headers, now);
     let overage_or_fable_only_rejection =
-        overage_rejected && !rejected_5h && !rejected_7d && !conflict_5h && !conflict_7d;
+        overage_rejected && !rejected_5h && !rejected_7d && !conflicting;
     let exact_until = || {
         bounded_upstream_rate_limit_until(
             now,
@@ -349,7 +344,7 @@ pub(crate) fn classify_rate_limit(
         )
     };
 
-    if conflict_5h || conflict_7d {
+    if conflicting {
         return RateLimitDecision {
             scope: RateLimitScope::ExactModel,
             reason: "anthropic_conflicting_window_evidence",
@@ -408,12 +403,8 @@ pub(crate) fn classify_rate_limit(
         };
     }
 
-    let shared_5h_healthy =
-        claude_shared_window_explicitly_healthy(status_5h.as_deref(), utilization_5h);
-    let shared_7d_healthy =
-        claude_shared_window_explicitly_healthy(status_7d.as_deref(), utilization_7d);
-    if shared_5h_healthy && shared_7d_healthy {
-        if fable_request && status_7d_oi.as_deref() == Some("rejected") {
+    if five_hour.healthy() && weekly.healthy() {
+        if fable_request && fable.status.as_deref() == Some("rejected") {
             let until = parse_anthropic_reset_header(
                 headers,
                 "anthropic-ratelimit-unified-7d_oi-reset",
@@ -443,11 +434,11 @@ pub(crate) fn classify_rate_limit(
     }
 
     let has_partial_evidence = unified.is_some()
-        || status_5h.is_some()
-        || status_7d.is_some()
-        || status_7d_oi.is_some()
-        || utilization_5h.is_some()
-        || utilization_7d.is_some()
+        || five_hour.status.is_some()
+        || weekly.status.is_some()
+        || fable.status.is_some()
+        || five_hour.utilization.is_some()
+        || weekly.utilization.is_some()
         || overage_status.is_some()
         || representative_claim.is_some();
     RateLimitDecision {
@@ -466,12 +457,6 @@ pub(crate) fn classify_rate_limit(
         },
         until: Some(exact_until()),
     }
-}
-
-fn window_evidence_conflicts(status: Option<&str>, utilization: Option<f64>) -> bool {
-    matches!(status, Some("rejected")) && utilization.is_some_and(|value| value < 1.0)
-        || matches!(status, Some("allowed" | "allowed_warning"))
-            && utilization.is_some_and(|value| value >= 1.0)
 }
 
 fn organization_entitlement_refusal(body: &[u8]) -> bool {
@@ -540,6 +525,74 @@ mod tests {
             headers.insert(*name, HeaderValue::from_static(value));
         }
         headers
+    }
+
+    #[test]
+    fn claude_conflicting_windows_cannot_refresh_observations_or_cool_other_models() {
+        use crate::domain::accounts::store::CLAUDE_FIVE_HOUR_QUOTA_TIER;
+        let now = 1_800_000_000_000;
+        for (status, utilized) in [
+            ("rejected", "0.30"),
+            ("allowed", "1"),
+            ("allowed_warning", "1.02"),
+            ("rejected", "invalid"),
+        ] {
+            let mut h = headers(&[
+                ("anthropic-ratelimit-unified-5h-utilization", "0.5"),
+                ("anthropic-ratelimit-unified-5h-reset", "600"),
+                ("anthropic-ratelimit-unified-7d-status", status),
+                ("anthropic-ratelimit-unified-7d-utilization", utilized),
+                ("anthropic-ratelimit-unified-7d-reset", "1200"),
+            ]);
+            for http_status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+                let observed = parse_claude_quota_headers(&h, http_status, false, now);
+                assert_eq!(observed.len(), 1);
+                assert_eq!(observed[0].tier_name, CLAUDE_FIVE_HOUR_QUOTA_TIER);
+                assert_eq!(observed[0].resets_at_ms, Some(now + 600_000));
+            }
+            let decision = classify_rate_limit(&h, b"{}", false, now);
+            assert_eq!(decision.scope, RateLimitScope::ExactModel);
+            assert_eq!(decision.evidence, RateLimitEvidence::Conflicting);
+            assert_eq!(decision.until, Some(now + 60_000));
+            h.append(
+                "anthropic-ratelimit-unified-7d-reset",
+                HeaderValue::from_static("900"),
+            );
+            assert_eq!(
+                parse_claude_quota_headers(&h, StatusCode::OK, false, now).len(),
+                1
+            );
+        }
+        let fable = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "0.2"),
+        ]);
+        assert_eq!(
+            classify_rate_limit(&fable, b"{}", true, now).scope,
+            RateLimitScope::ExactModel
+        );
+        assert!(
+            parse_claude_quota_headers(&fable, StatusCode::TOO_MANY_REQUESTS, true, now).is_empty()
+        );
+        let mut valid = headers(&[
+            ("anthropic-ratelimit-unified-7d-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d-utilization", "1"),
+            ("anthropic-ratelimit-unified-7d-reset", "1200"),
+        ]);
+        assert_eq!(
+            classify_rate_limit(&valid, b"{}", false, now).scope,
+            RateLimitScope::AccountSharedWindow
+        );
+        valid.insert(
+            "anthropic-ratelimit-unified-overage-disabled-reason",
+            HeaderValue::from_static("blocked"),
+        );
+        assert_eq!(
+            classify_rate_limit(&valid, b"{}", false, now).scope,
+            RateLimitScope::RequestEntitlement
+        );
     }
 
     #[test]

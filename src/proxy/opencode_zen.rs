@@ -1012,6 +1012,10 @@ fn prepare_for_route_inner(
     // Controls are handled by this driver. In particular, a generic bridge
     // must not turn structured output into an extra prompt instruction.
     let mut bridge_request = requested.clone();
+    if source == F::OpenAiResponses && target != F::OpenAiResponses {
+        t::fold_configuration_updates(&mut bridge_request)
+            .map_err(|error| super::ProxyError::bad_request(error.to_string()))?;
+    }
     let (codex_exec, omitted_plain_reasoning, omitted_search) = match (route, admitted) {
         (super::ProxyRoute::ClaudeMessages, Some(admitted)) => {
             claude::prepare_bridge(&mut bridge_request, admitted)?;

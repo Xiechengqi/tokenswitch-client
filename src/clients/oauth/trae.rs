@@ -977,6 +977,7 @@ pub(crate) async fn fetch_model_detail(
         let value = serde_json::from_slice(&body)
             .map_err(|error| TraeClientError::protocol(error.to_string()))?;
         ensure_success_envelope(&value, "raw model list")?;
+        crate::domain::trae::validate_catalog(&value).map_err(TraeClientError::protocol)?;
         return Ok(value);
     }
     let request = solo_request(
@@ -1009,6 +1010,7 @@ pub(crate) async fn fetch_model_detail(
         ))
     })?;
     ensure_success_envelope(&value, "model detail")?;
+    crate::domain::trae::validate_catalog(&value).map_err(TraeClientError::protocol)?;
     Ok(value)
 }
 
@@ -2029,6 +2031,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trae_raw_and_solo_discovery_reject_failed_and_partial_http_successes() {
+        for provider_type in [ProviderType::TraeRaw, ProviderType::TraeSolo] {
+            for failure in [
+                json!({}),
+                json!({"success":false}),
+                json!({"has_more":true}),
+                json!({"error":{"code":4011}}),
+                json!({"Result":{"links":{"next":"p"}}}),
+            ] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let mut body = if provider_type == ProviderType::TraeRaw {
+                    json!({"model_configs":[{"model_name":"glm-5.2"}]})
+                } else {
+                    json!({"config_info_list":[{"config_name":"Work"}]})
+                };
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(failure.as_object().unwrap().clone());
+                let app = axum::Router::new()
+                    .fallback(axum::routing::post(move || async move { axum::Json(body) }));
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut account = refresh_account(&origin);
+                account.provider_type = provider_type;
+                account.expires_at = Some(i64::MAX / 2);
+                account.raw = Some(json!({"testTraeAgentOrigin":origin}));
+                let result =
+                    fetch_model_detail(&reqwest::Client::new(), &account, Duration::from_secs(2))
+                        .await;
+                assert_eq!(
+                    result.is_ok(),
+                    failure == json!({}),
+                    "{provider_type:?} {failure}"
+                );
+                if failure["error"].is_object() {
+                    assert_eq!(result.unwrap_err().business_code.as_deref(), Some("4011"));
+                }
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn runtime_transports_use_fixed_planes_and_complete_cloud_ide_identity() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2243,5 +2288,6 @@ pub(crate) async fn fetch_solo_groups(
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| TraeClientError::protocol("invalid SOLO model groups response"))?;
     ensure_success_envelope(&value, "SOLO model groups")?;
+    crate::domain::trae::validate_catalog(&value).map_err(TraeClientError::protocol)?;
     Ok(value)
 }

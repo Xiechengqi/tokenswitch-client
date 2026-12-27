@@ -172,8 +172,40 @@ pub fn snapshot_status(states: &[OllamaCloudSectionState]) -> OllamaCloudSnapsho
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OllamaCloudBalance {
-    pub included: OllamaIncludedBalance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub included: Option<OllamaIncludedBalance>,
     pub purchased_usd: f64,
+}
+
+impl OllamaCloudBalance {
+    // A fresh receipt can straddle a business boundary. Filter a copy, so
+    // account identity, purchased credit and the observation time survive.
+    pub(crate) fn retain_current(&mut self, observed_at_ms: i64, now_ms: i64) {
+        let millis = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s.trim())
+                .ok()
+                .map(|t| t.timestamp_millis())
+        };
+        let future = |s: &str| millis(s).is_some_and(|t| t > now_ms && t > observed_at_ms);
+        match &mut self.included {
+            Some(OllamaIncludedBalance::Credits { from, until, .. }) => {
+                if !future(until) || millis(from).is_none_or(|t| t > observed_at_ms || t > now_ms) {
+                    self.included = None;
+                }
+            }
+            Some(OllamaIncludedBalance::Windows { session, weekly }) => {
+                for window in [&mut *session, &mut *weekly] {
+                    if window.as_ref().is_some_and(|v| !future(&v.resets_at)) {
+                        *window = None;
+                    }
+                }
+                if session.is_none() && weekly.is_none() {
+                    self.included = None;
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -190,8 +222,10 @@ pub enum OllamaIncludedBalance {
         until: String,
     },
     Windows {
-        session: OllamaBalanceWindow,
-        weekly: OllamaBalanceWindow,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<OllamaBalanceWindow>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        weekly: Option<OllamaBalanceWindow>,
     },
 }
 

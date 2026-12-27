@@ -50,6 +50,7 @@ impl CodingPlanQuotaCredentials {
 pub enum CodingPlanQuotaFetchErrorKind {
     Transient,
     Authentication,
+    PermissionDenied,
     PlanProbeMiss,
     InvalidResponse,
     Contract,
@@ -342,6 +343,26 @@ async fn classify_status(
     adapter: CodingPlanQuotaAdapter,
 ) -> Result<Value, CodingPlanQuotaFetchError> {
     let status = response.status();
+    if adapter == CodingPlanQuotaAdapter::Kimi && status == StatusCode::FORBIDDEN {
+        let declared = read_bounded_body(response)
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|value| {
+                ["/error/code", "/error/type", "/code"]
+                    .iter()
+                    .any(|p| value.pointer(p).and_then(Value::as_str) == Some("permission_denied"))
+            });
+        if declared {
+            return Err(CodingPlanQuotaFetchError::new(
+                CodingPlanQuotaFetchErrorKind::PermissionDenied,
+                "Kimi Coding Key permission_denied for quota queries (HTTP 403)",
+            ));
+        }
+        return Err(CodingPlanQuotaFetchError::authentication(
+            "coding-plan quota authorization was rejected (HTTP 403)",
+        ));
+    }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(CodingPlanQuotaFetchError::authentication(format!(
             "coding-plan quota authorization was rejected (HTTP {})",
@@ -880,6 +901,33 @@ mod tests {
         execute_json_request(&test_client(), request, &url, adapter)
             .await
             .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn kimi_coding_key_quota_permission_is_distinct_from_invalid_auth() {
+        use CodingPlanQuotaFetchErrorKind::{Authentication, PermissionDenied};
+        for (status, body, kind) in [
+            (
+                403,
+                r#"{"error":{"type":"permission_denied","message":"private"}}"#,
+                PermissionDenied,
+            ),
+            (
+                403,
+                r#"{"message":"permission_denied private"}"#,
+                Authentication,
+            ),
+            (
+                401,
+                r#"{"error":{"code":"permission_denied"}}"#,
+                Authentication,
+            ),
+        ] {
+            let error = execute_test_response(status, body, CodingPlanQuotaAdapter::Kimi).await;
+            assert_eq!(error.kind, kind);
+            assert!(!error.public_message().contains("private"));
+            assert!(!error.is_transient());
+        }
     }
 
     #[tokio::test]

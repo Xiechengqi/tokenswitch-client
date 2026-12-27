@@ -751,12 +751,11 @@ pub(super) fn translate(
             "function" | "tool" | "custom" => "tool",
             _ => return Err(tool_validation::unsupported_type("tool_choice", kind)),
         };
-        if !caps.tool_choices.is_empty()
-            && !caps
-                .tool_choices
+        if caps.tool_choices.as_ref().is_some_and(|choices| {
+            !choices
                 .iter()
                 .any(|v| v == canonical || (canonical == "required" && v == "any"))
-        {
+        }) {
             return Err(unsupported("tool_choice is not in the model menu"));
         }
         if let Some(map) = choice.as_object() {
@@ -880,7 +879,7 @@ mod tests {
             capabilities: ZenModelCapabilities {
                 tools: Some(true),
                 strict_tools: Some(true),
-                tool_choices: vec!["auto".into(), "required".into(), "tool".into()],
+                tool_choices: Some(vec!["auto".into(), "required".into(), "tool".into()]),
                 reasoning: Some(true),
                 reasoning_toggle: Some(true),
                 reasoning_efforts: vec!["low".into(), "high".into()],

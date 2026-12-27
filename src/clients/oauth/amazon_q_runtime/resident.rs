@@ -268,10 +268,11 @@ pub(super) fn payload_bytes(
             .saturating_add(d.description.as_ref().map_or(0, String::capacity))
             .saturating_add(
                 d.supported_input_types
-                    .capacity()
+                    .as_ref()
+                    .map_or(0, Vec::capacity)
                     .saturating_mul(std::mem::size_of::<String>()),
             );
-        for input in &d.supported_input_types {
+        for input in d.supported_input_types.iter().flatten() {
             bytes = bytes.saturating_add(input.capacity());
         }
     }

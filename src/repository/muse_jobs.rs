@@ -608,6 +608,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn muse_terminal_video_diagnoses_and_cancellation_survive_late_attachments() {
+        let path = std::env::temp_dir().join(format!("muse-closed-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let jobs = Jobs(path.clone());
+        for reason in [
+            "cancelled",
+            "muse_media_refused",
+            "muse_media_quota_exhausted",
+        ] {
+            let (job, new) = jobs
+                .reserve(
+                    "owner".into(),
+                    reason.into(),
+                    "digest".into(),
+                    None,
+                    "video".into(),
+                    "account".into(),
+                )
+                .await
+                .unwrap();
+            assert!(new);
+            let id = job.id;
+            let mut log = UsageLog::new(
+                crate::domain::providers::model::AppKind::Codex,
+                "p".into(),
+                "provider".into(),
+                crate::domain::providers::model::ProviderType::MuseWeb,
+                200,
+                0,
+                Default::default(),
+                Default::default(),
+            );
+            log.media_task_id = Some(id.clone());
+            jobs.bind(id.clone(), log).await.unwrap();
+            let baseline = serde_json::json!({"prompt":"digest"});
+            assert!(jobs.begin(id.clone(), baseline.clone()).await.unwrap());
+            assert!(jobs.checkpoint(id.clone(), "thread".into()).await.unwrap());
+            let expected = if reason == "cancelled" {
+                assert!(jobs.cancel("owner".into(), id.clone()).await.unwrap());
+                "cancelled"
+            } else {
+                assert_eq!(
+                    jobs.finish(id.clone(), None, None, Some(reason))
+                        .await
+                        .unwrap(),
+                    "failed"
+                );
+                "failed"
+            };
+            let reopened = Jobs(path.clone());
+            assert!(!reopened.begin(id.clone(), baseline).await.unwrap());
+            assert_eq!(
+                reopened
+                    .finish(
+                        id.clone(),
+                        Some(("video/mp4".into(), vec![1])),
+                        Some(100),
+                        None
+                    )
+                    .await
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(
+                reopened.video_waiting(id.clone()).await.unwrap(),
+                reason == "muse_media_quota_exhausted"
+            );
+            assert!(
+                !reopened
+                    .get("owner".into(), id, true)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .1
+            );
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn muse_submission_barrier_is_one_way_and_owner_scoped() {
         let path = std::env::temp_dir().join(format!("muse-outbox-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();

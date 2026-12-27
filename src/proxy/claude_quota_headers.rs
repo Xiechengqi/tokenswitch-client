@@ -33,15 +33,50 @@ const WINDOW_HEADERS: &[WindowHeaderSpec] = &[
     },
 ];
 
+pub(crate) struct WindowEvidence {
+    pub status: Option<String>,
+    pub utilization: Option<f64>,
+    pub conflicting: bool,
+}
+
+impl WindowEvidence {
+    pub(crate) fn read(headers: &HeaderMap, window: &str) -> Self {
+        let prefix = format!("anthropic-ratelimit-unified-{window}-");
+        let status = header_lower(headers, &format!("{prefix}status"));
+        let utilization_key = format!("{prefix}utilization");
+        let utilization = parse_claude_utilization_header(headers, &utilization_key);
+        // An invalid explicit value is not an omitted one. Only omission
+        // permits inferring 100% from a rejection.
+        let conflicting = (headers.contains_key(&utilization_key) && utilization.is_none())
+            || match status.as_deref() {
+                Some("rejected") => utilization.is_some_and(|u| u < 1.0),
+                Some("allowed" | "allowed_warning") => utilization.is_some_and(|u| u >= 1.0),
+                _ => false,
+            };
+        Self {
+            status,
+            utilization,
+            conflicting,
+        }
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        !self.conflicting
+            && match self.status.as_deref() {
+                Some("allowed" | "allowed_warning") => true,
+                None => self.utilization.is_some_and(|u| u < 1.0),
+                _ => false,
+            }
+    }
+}
+
 pub(crate) fn parse_claude_quota_headers(
     headers: &HeaderMap,
     status: StatusCode,
     fable_request: bool,
     now_ms: i64,
 ) -> Vec<AccountQuotaWindowObservationDraft> {
-    if conflicting_quota_headers(headers) {
-        return Vec::new();
-    }
+    let duplicates = conflicting_quota_headers(headers);
     let fable_entitlement_evidence = if status.is_success() && fable_request {
         Some(ClaudeFableEntitlementEvidence::SuccessfulFableRequest)
     } else if status == StatusCode::TOO_MANY_REQUESTS
@@ -55,18 +90,26 @@ pub(crate) fn parse_claude_quota_headers(
     WINDOW_HEADERS
         .iter()
         .filter_map(|spec| {
-            let utilization_header = format!(
-                "anthropic-ratelimit-unified-{}-utilization",
-                spec.header_window
-            );
+            // A shared window can survive a duplicate in the other
+            // shared window. Pool evidence needs an unambiguous response.
+            if duplicates {
+                let other = match spec.header_window {
+                    "5h" => "anthropic-ratelimit-unified-7d-",
+                    "7d" => "anthropic-ratelimit-unified-5h-",
+                    _ => return None,
+                };
+                if conflicting_headers_except(headers, Some(other)) {
+                    return None;
+                }
+            }
+            let window = WindowEvidence::read(headers, spec.header_window);
+            if window.conflicting {
+                return None;
+            }
             let reset_header = format!("anthropic-ratelimit-unified-{}-reset", spec.header_window);
-            let status_header =
-                format!("anthropic-ratelimit-unified-{}-status", spec.header_window);
-            let utilization = parse_claude_utilization_header(headers, &utilization_header)
-                .or_else(|| {
-                    (header_lower(headers, &status_header).as_deref() == Some("rejected"))
-                        .then_some(1.0)
-                });
+            let utilization = window
+                .utilization
+                .or_else(|| (window.status.as_deref() == Some("rejected")).then_some(1.0));
             let resets_at_ms =
                 parse_anthropic_reset_header(headers, &reset_header, now_ms, spec.max_future_ms);
             if utilization.is_none() && resets_at_ms.is_none() {
@@ -86,9 +129,14 @@ pub(crate) fn parse_claude_quota_headers(
 }
 
 pub(crate) fn conflicting_quota_headers(headers: &HeaderMap) -> bool {
+    conflicting_headers_except(headers, None)
+}
+
+fn conflicting_headers_except(headers: &HeaderMap, excluded: Option<&str>) -> bool {
     headers
         .keys()
         .filter(|name| name.as_str().starts_with("anthropic-ratelimit-unified-"))
+        .filter(|name| !excluded.is_some_and(|prefix| name.as_str().starts_with(prefix)))
         .any(|name| {
             let mut values = headers.get_all(name).iter();
             let first = values.next().and_then(|v| v.to_str().ok()).map(str::trim);
@@ -101,18 +149,14 @@ pub(crate) fn conflicting_quota_headers(headers: &HeaderMap) -> bool {
 }
 
 pub(crate) fn claude_fable_only_rejected(headers: &HeaderMap, fable_request: bool) -> bool {
-    fable_request
-        && !conflicting_quota_headers(headers)
-        && header_lower(headers, "anthropic-ratelimit-unified-7d_oi-status").as_deref()
-            == Some("rejected")
-        && claude_shared_window_explicitly_healthy(
-            header_lower(headers, "anthropic-ratelimit-unified-5h-status").as_deref(),
-            parse_claude_utilization_header(headers, "anthropic-ratelimit-unified-5h-utilization"),
-        )
-        && claude_shared_window_explicitly_healthy(
-            header_lower(headers, "anthropic-ratelimit-unified-7d-status").as_deref(),
-            parse_claude_utilization_header(headers, "anthropic-ratelimit-unified-7d-utilization"),
-        )
+    if !fable_request || conflicting_quota_headers(headers) {
+        return false;
+    }
+    let fable = WindowEvidence::read(headers, "7d_oi");
+    !fable.conflicting
+        && fable.status.as_deref() == Some("rejected")
+        && WindowEvidence::read(headers, "5h").healthy()
+        && WindowEvidence::read(headers, "7d").healthy()
 }
 
 pub(crate) fn header_lower(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -175,17 +219,6 @@ fn parse_anthropic_reset_value(value: &str, now_ms: i64, max_future_ms: i64) -> 
             })
     }?;
     (parsed > now_ms && parsed <= now_ms.saturating_add(max_future_ms)).then_some(parsed)
-}
-
-pub(crate) fn claude_shared_window_explicitly_healthy(
-    status: Option<&str>,
-    utilization: Option<f64>,
-) -> bool {
-    match status {
-        Some("allowed" | "allowed_warning") => utilization.is_none_or(|value| value < 1.0),
-        None => utilization.is_some_and(|value| value < 1.0),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -252,6 +285,31 @@ mod tests {
                 HeaderValue::from_str(invalid).unwrap(),
             );
             assert!(parse_claude_quota_headers(&headers, StatusCode::OK, false, now).is_empty());
+        }
+    }
+
+    #[test]
+    fn valid_weekly_reset_survives_an_unrelated_five_hour_conflict() {
+        let now = 1_800_000_000_000;
+        let mut h = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-utilization", "0.3"),
+            ("anthropic-ratelimit-unified-5h-reset", "300"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0"),
+            ("anthropic-ratelimit-unified-7d-reset", "900"),
+        ]);
+        for duplicate in [false, true] {
+            if duplicate {
+                h.append(
+                    "anthropic-ratelimit-unified-5h-utilization",
+                    HeaderValue::from_static("1"),
+                );
+            }
+            let parsed = parse_claude_quota_headers(&h, StatusCode::OK, false, now);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].tier_name, CLAUDE_SEVEN_DAY_QUOTA_TIER);
+            assert_eq!(parsed[0].utilization, Some(0.0));
+            assert_eq!(parsed[0].resets_at_ms, Some(now + 900_000));
         }
     }
 

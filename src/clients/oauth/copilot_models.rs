@@ -355,6 +355,20 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
     {
         return None;
     }
+    if [
+        "/policy",
+        "/billing",
+        "/capabilities",
+        "/capabilities/limits",
+        "/capabilities/supports",
+    ]
+    .iter()
+    .any(|p| {
+        item.pointer(p)
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+    }) {
+        return None;
+    }
     let capabilities = item.get("capabilities").filter(|value| value.is_object());
     let model_picker_enabled = item.get("model_picker_enabled").and_then(Value::as_bool);
     if model_picker_enabled == Some(false) {
@@ -400,27 +414,39 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
         }
         _ => return None,
     };
-    let endpoint_metadata = item
-        .get("supported_endpoints")
-        .or_else(|| capabilities.and_then(|value| value.get("supported_endpoints")));
-    let supported_endpoints = string_array(endpoint_metadata);
-    if let Some(metadata) = endpoint_metadata {
-        // Only an omitted field is the reviewed legacy Chat contract. An
-        // explicit empty/invalid declaration cannot grant a protocol instead.
-        if !metadata.as_array().is_some_and(|rows| {
-            rows.iter()
-                .all(|row| row.as_str().is_some_and(|s| !s.trim().is_empty()))
-        }) || supported_endpoints.is_empty()
-            || (supported_endpoints.as_slice() != ["/interactions"]
-                && crate::domain::accounts::copilot::CopilotEndpoint::select(
-                    &supported_endpoints,
-                    crate::domain::accounts::copilot::CopilotEndpoint::Chat,
-                )
-                .is_err())
+    let mut endpoints: Option<Vec<String>> = None;
+    for declaration in [
+        item.get("supported_endpoints"),
+        item.pointer("/capabilities/supported_endpoints"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if declaration
+            .as_array()?
+            .iter()
+            .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return None;
+        }
+        let listed = string_array(Some(declaration));
+        if let Some(current) = endpoints.as_mut() {
+            current.retain(|path| listed.binary_search(path).is_ok());
+        } else {
+            endpoints = Some(listed);
+        }
+    }
+    // Only omission permits legacy Chat. A disjoint intersection grants no endpoint.
+    if let Some(paths) = &endpoints {
+        use crate::domain::accounts::copilot::CopilotEndpoint;
+        if paths.is_empty()
+            || (paths.as_slice() != ["/interactions"]
+                && CopilotEndpoint::select(paths, CopilotEndpoint::Chat).is_err())
         {
             return None;
         }
     }
+    let supported_endpoints = endpoints.unwrap_or_default();
     if model_type.is_none() && supported_endpoints.is_empty() {
         let normalized = model_id.to_ascii_lowercase();
         if normalized.contains("embedding") || normalized == "gpt-41-copilot" {
@@ -461,14 +487,14 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
         model_type,
         supported_endpoints,
         restricted_to,
-        max_context_window_tokens: first_u64(
+        max_context_window_tokens: smallest_limit(
             item,
             &[
                 "/capabilities/limits/max_context_window_tokens",
                 "/capabilities/limits/max_context_tokens",
             ],
         ),
-        max_output_tokens: first_u64(
+        max_output_tokens: smallest_limit(
             item,
             &[
                 "/capabilities/limits/max_output_tokens",
@@ -479,7 +505,7 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
             .pointer("/capabilities/limits/max_non_streaming_output_tokens")
             .and_then(Value::as_u64)
             .filter(|limit| *limit > 0),
-        supports_tools: first_bool(
+        supports_tools: common_support(
             item,
             &[
                 "/capabilities/supports/tool_calls",
@@ -487,7 +513,7 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
                 "/capabilities/supports_tools",
             ],
         ),
-        supports_vision: first_bool(
+        supports_vision: common_support(
             item,
             &[
                 "/capabilities/supports/vision",
@@ -495,7 +521,7 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
                 "/capabilities/supports_vision",
             ],
         ),
-        supports_reasoning: first_bool(
+        supports_reasoning: common_support(
             item,
             &[
                 "/capabilities/supports/reasoning_effort",
@@ -504,7 +530,9 @@ fn parse_copilot_model_descriptor(item: &Value) -> Option<CopilotModelDescriptor
                 "/capabilities/supports_reasoning",
             ],
         )
-        .or_else(|| reasoning_efforts.as_ref().map(|levels| !levels.is_empty())),
+        .into_iter()
+        .chain(reasoning_efforts.as_ref().map(|levels| !levels.is_empty()))
+        .min(),
         reasoning_efforts,
         model_id,
     })
@@ -549,20 +577,19 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
     values
 }
 
-fn first_u64(value: &Value, pointers: &[&str]) -> Option<u64> {
-    pointers.iter().find_map(|pointer| {
-        value.pointer(pointer).and_then(|value| {
-            value
-                .as_u64()
-                .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
-        })
-    })
-}
-
-fn first_bool(value: &Value, pointers: &[&str]) -> Option<bool> {
+fn smallest_limit(value: &Value, pointers: &[&str]) -> Option<u64> {
     pointers
         .iter()
-        .find_map(|pointer| value.pointer(pointer).and_then(Value::as_bool))
+        .filter_map(|path| value.pointer(path)?.as_u64())
+        .filter(|n| *n > 0)
+        .min()
+}
+
+fn common_support(value: &Value, pointers: &[&str]) -> Option<bool> {
+    pointers
+        .iter()
+        .filter_map(|path| value.pointer(path)?.as_bool())
+        .min()
 }
 
 pub fn public_static_catalog() -> CopilotModelCatalog {
@@ -704,6 +731,36 @@ mod tests {
         assert_eq!(model.supports_vision, Some(false));
         assert_eq!(model.max_non_streaming_output_tokens, Some(2048));
         assert_eq!(model.supports_reasoning, Some(true));
+    }
+
+    #[test]
+    fn copilot_same_row_aliases_cannot_widen_permissions() {
+        for reverse in [false, true] {
+            let (a, b) = if reverse {
+                ("/responses", "/interactions")
+            } else {
+                ("/interactions", "/responses")
+            };
+            let mut row = json!({"id":"m","supported_endpoints":[a],
+                "capabilities":{"supported_endpoints":[b],"supports":{"vision":true,"image_input":false,
+                "tools":false,"tool_calls":true,"reasoning":true,"thinking":false},
+                "limits":{"max_completion_tokens":2048,"max_output_tokens":8000,"max_non_streaming_output_tokens":1024}}});
+            assert!(parse_copilot_models(&json!({"data":[row]})).is_empty());
+            row["supported_endpoints"] = json!([a, "/v1/messages"]);
+            row["capabilities"]["supported_endpoints"] = json!([b, "/v1/messages"]);
+            let parsed = parse_copilot_models(&json!({"data":[row]}));
+            assert_eq!(parsed[0].supported_endpoints, ["/v1/messages"]);
+            assert_eq!(parsed[0].supports_tools, Some(false));
+            assert_eq!(parsed[0].supports_vision, Some(false));
+            assert_eq!(parsed[0].supports_reasoning, Some(false));
+            assert_eq!(parsed[0].max_output_tokens, Some(2048));
+            assert_eq!(parsed[0].max_non_streaming_output_tokens, Some(1024));
+            for key in ["policy", "billing"] {
+                let mut invalid = row.clone();
+                invalid[key] = json!("invalid");
+                assert!(parse_copilot_models(&json!({"data":[row,invalid]})).is_empty());
+            }
+        }
     }
 
     #[test]

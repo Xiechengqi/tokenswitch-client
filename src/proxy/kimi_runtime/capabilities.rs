@@ -9,6 +9,8 @@ pub(crate) struct KimiCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_reasoning: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_disable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -42,8 +44,30 @@ impl KimiCapabilities {
         ]
         .iter()
         .all(|path| known(path).is_none_or(Value::is_boolean))
+            && ["/reasoning", "/reasoning/effort", "/think_efforts"]
+                .iter()
+                .all(|path| known(path).is_none_or(Value::is_object))
+            && ["/reasoning/type", "/supports_thinking_type"]
+                .iter()
+                .all(|path| {
+                    known(path).is_none_or(|v| matches!(v.as_str(), Some("none" | "only" | "both")))
+                })
+            && [
+                "/default_effort",
+                "/think_efforts/default_effort",
+                "/reasoning/effort/default",
+            ]
+            .iter()
+            .all(|path| {
+                known(path).is_none_or(|v| {
+                    v.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && s.len() <= 64 && !s.chars().any(char::is_control)
+                    })
+                })
+            })
             && [
                 "/modalities/input",
+                "/support_efforts",
                 "/think_efforts/valid_efforts",
                 "/reasoning/effort/valid",
             ]
@@ -78,7 +102,14 @@ impl KimiCapabilities {
                 .min()
         };
         let supports_tools = flag(&["/supports_tools", "/supports_tool_use"]);
-        let supports_reasoning = flag(&["/supports_reasoning", "/think_efforts/support"]);
+        let modes = ["/reasoning/type", "/supports_thinking_type"]
+            .into_iter()
+            .filter_map(|p| raw.pointer(p)?.as_str());
+        let supports_reasoning = flag(&["/supports_reasoning", "/think_efforts/support"])
+            .into_iter()
+            .chain(modes.clone().map(|mode| mode != "none"))
+            .min();
+        let can_disable_thinking = modes.map(|mode| mode != "only").min();
         let image = raw["supports_image_in"].as_bool();
         let input = raw.pointer("/modalities/input").and_then(Value::as_array);
         let input_modalities = (input.is_some() || image.is_some()).then(|| {
@@ -93,10 +124,14 @@ impl KimiCapabilities {
                 .map(str::to_owned)
                 .collect()
         });
-        let declared = ["/think_efforts/valid_efforts", "/reasoning/effort/valid"]
-            .into_iter()
-            .filter_map(|p| raw.pointer(p).and_then(Value::as_array))
-            .collect::<Vec<_>>();
+        let declared = [
+            "/think_efforts/valid_efforts",
+            "/reasoning/effort/valid",
+            "/support_efforts",
+        ]
+        .into_iter()
+        .filter_map(|p| raw.pointer(p).and_then(Value::as_array))
+        .collect::<Vec<_>>();
         let reasoning_efforts =
             (!declared.is_empty() || supports_reasoning == Some(false)).then(|| {
                 ["minimal", "low", "medium", "high", "xhigh", "max"]
@@ -109,24 +144,43 @@ impl KimiCapabilities {
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             });
-        let default_reasoning_effort = (k3
-            && reasoning_efforts
+        let mut defaults = [
+            "/think_efforts/default_effort",
+            "/reasoning/effort/default",
+            "/default_effort",
+        ]
+        .into_iter()
+        .filter_map(|path| raw.pointer(path)?.as_str());
+        let upstream_default_reasoning_effort = defaults
+            .next()
+            .filter(|first| defaults.all(|other| other == *first))
+            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+            .map(str::to_owned);
+        let allowed = |effort: &str| {
+            reasoning_efforts
                 .as_ref()
-                .is_none_or(|items| items.iter().any(|e| e == K3_DEFAULT_EFFORT)))
-        .then_some(K3_DEFAULT_EFFORT);
+                .is_none_or(|items| items.iter().any(|e| e == effort))
+        };
+        let default_reasoning_effort = if k3 && allowed(K3_DEFAULT_EFFORT) {
+            Some(K3_DEFAULT_EFFORT)
+        } else {
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .find(|effort| {
+                    upstream_default_reasoning_effort.as_deref() == Some(*effort)
+                        && allowed(effort)
+                        && (!k3 || matches!(*effort, "low" | "high" | "max"))
+                })
+        };
         Self {
             supports_tools,
             supports_reasoning,
+            can_disable_thinking,
             input_modalities,
             context_window: limit(&["/context_length", "/limit/context"]),
             max_output_tokens: limit(&["/max_output_tokens", "/limit/output"]),
             default_reasoning_effort,
-            upstream_default_reasoning_effort: raw
-                .pointer("/think_efforts/default_effort")
-                .or_else(|| raw.pointer("/reasoning/effort/default"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
-                .map(str::to_owned),
+            upstream_default_reasoning_effort,
             reasoning_efforts,
         }
     }

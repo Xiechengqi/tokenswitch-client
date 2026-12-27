@@ -10,12 +10,12 @@ async fn gemini_native_signed_catalog_paginates_and_projects_model_actions() {
         match params.get("pageToken").map(String::as_str) {
             None => Json(json!({"models":[
                 {"name":"models/embed-only","supportedGenerationMethods":["embedContent","bidiGenerateContent"]},
-                {"name":"models/text","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/text","supportedGenerationMethods":["generateContent"],"inputTokenLimit":8192,"outputTokenLimit":2048},
                 {"name":"models/deny-first","disabled":true},{"name":"models/deny-last"},
                 {"name":"models/same-page"},{"name":"same-page","enabled":false}
             ],"nextPageToken":"next +/"})),
             Some("next +/") => Json(json!({"models":[
-                {"name":"models/text","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/text","supportedGenerationMethods":["generateContent"],"inputTokenLimit":2048,"outputTokenLimit":8192},
                 {"name":"models/count","supportedGenerationMethods":["countTokens"]},{"name":"models/unknown"},
                 {"name":"models/embed-only","supportedGenerationMethods":["bidiGenerateContent","embedContent"]},
                 {"name":"deny-first"},{"name":"models/deny-last","disabled":true}
@@ -77,6 +77,10 @@ async fn gemini_native_signed_catalog_paginates_and_projects_model_actions() {
             let name = format!("models/{id}");
             let row = rows.iter().find(|v| v["name"] == name).unwrap();
             assert_eq!(row["supportedGenerationMethods"], methods);
+            if id == "text" {
+                assert_eq!(row["inputTokenLimit"], 2048);
+                assert_eq!(row["outputTokenLimit"], 2048);
+            }
             assert_eq!(
                 *row,
                 signed_catalog_get(

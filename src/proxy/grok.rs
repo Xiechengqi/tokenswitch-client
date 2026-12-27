@@ -4299,6 +4299,35 @@ mod tests {
     }
 
     #[test]
+    fn grok_zero_retry_observation_requires_a_valid_future_reset_and_never_overrides_zero() {
+        let now = 1_700_000_000_000;
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "0".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1699999999".parse().unwrap());
+        assert_eq!(zero_retry_reset_dimension(&headers, now), None);
+        for (header, dimension) in [
+            ("x-rate-limit-reset", "generic"),
+            ("x-ratelimit-reset-model", "model"),
+            ("x-rate-limit-reset-tokens", "tokens"),
+            ("x-ratelimit-reset-requests", "both"),
+        ] {
+            headers.insert(header, "5m".parse().unwrap());
+            assert_eq!(zero_retry_reset_dimension(&headers, now), Some(dimension));
+            assert_eq!(grok_limit_deadline(&headers, now), (now, "retry_after"));
+        }
+        headers.remove("x-rate-limit-reset-tokens");
+        assert_eq!(zero_retry_reset_dimension(&headers, now), Some("requests"));
+        for delay in ["-1", "invalid", "1"] {
+            headers.insert("retry-after", delay.parse().unwrap());
+            assert_eq!(zero_retry_reset_dimension(&headers, now), None);
+        }
+        assert_eq!(
+            limit_evidence(br#"{"error":{"code":"model_overloaded"}}"#, None),
+            ("unknown", "capacity")
+        );
+    }
+
+    #[test]
     fn cooldown_parses_retry_after_http_date() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -4979,11 +5008,38 @@ pub(super) fn limit_evidence(body: &[u8], sent: Option<&str>) -> (&'static str, 
         .and_then(Value::as_str)
     {
         Some("model_quota_exceeded" | "model_rate_limit_exceeded") => "model",
+        Some("model_capacity" | "model_overloaded" | "capacity_exceeded") => "capacity",
         Some("insufficient_quota" | "quota_exceeded") => "quota",
         Some("rate_limit_exceeded") => "rate",
         _ => "unknown",
     };
     (model_match, category)
+}
+
+fn reset_hint(headers: &HeaderMap, now_ms: i64, names: [&str; 2]) -> Option<i64> {
+    names
+        .into_iter()
+        .find_map(|name| grok_reset_deadline(headers.get(name)?.to_str().ok()?.trim(), now_ms))
+}
+
+const RESET: [&str; 2] = ["x-ratelimit-reset", "x-rate-limit-reset"];
+const RESET_REQUESTS: [&str; 2] = ["x-ratelimit-reset-requests", "x-rate-limit-reset-requests"];
+const RESET_TOKENS: [&str; 2] = ["x-ratelimit-reset-tokens", "x-rate-limit-reset-tokens"];
+
+// Report a single bounded observation per 429, independent of cooldown policy.
+pub(super) fn zero_retry_reset_dimension(headers: &HeaderMap, now_ms: i64) -> Option<&'static str> {
+    if grok_retry_after_until_ms(headers, now_ms) != Some(now_ms) {
+        return None;
+    }
+    let present = |names| reset_hint(headers, now_ms, names).is_some();
+    match (present(RESET_REQUESTS), present(RESET_TOKENS)) {
+        (true, true) => Some("both"),
+        (true, _) => Some("requests"),
+        (_, true) => Some("tokens"),
+        _ if present(["x-ratelimit-reset-model", "x-rate-limit-reset-model"]) => Some("model"),
+        _ if present(RESET) => Some("generic"),
+        _ => None,
+    }
 }
 
 pub(super) fn grok_limit_deadline(headers: &HeaderMap, now_ms: i64) -> (i64, &'static str) {
@@ -4992,33 +5048,27 @@ pub(super) fn grok_limit_deadline(headers: &HeaderMap, now_ms: i64) -> (i64, &'s
     }
 
     let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
-    let reset = |name: &str, alias: &str| {
-        [name, alias]
-            .into_iter()
-            .filter_map(header)
-            .find_map(|value| grok_reset_deadline(value, now_ms))
-    };
     let remaining = |name: &str, alias: &str| {
         [name, alias]
             .into_iter()
             .filter_map(header)
             .find_map(|value| value.parse::<u64>().ok())
     };
-    let generic = reset("x-ratelimit-reset", "x-rate-limit-reset");
+    let generic = reset_hint(headers, now_ms, RESET);
     let windows = [
         (
             remaining(
                 "x-ratelimit-remaining-requests",
                 "x-rate-limit-remaining-requests",
             ),
-            reset("x-ratelimit-reset-requests", "x-rate-limit-reset-requests"),
+            reset_hint(headers, now_ms, RESET_REQUESTS),
         ),
         (
             remaining(
                 "x-ratelimit-remaining-tokens",
                 "x-rate-limit-remaining-tokens",
             ),
-            reset("x-ratelimit-reset-tokens", "x-rate-limit-reset-tokens"),
+            reset_hint(headers, now_ms, RESET_TOKENS),
         ),
     ];
     let fallback = generic

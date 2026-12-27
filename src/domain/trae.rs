@@ -4,6 +4,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub(crate) fn validate_catalog(value: &Value) -> Result<(), &'static str> {
+    if value.is_array() {
+        return Ok(());
+    }
+    for envelope in [
+        Some(value),
+        value.get("Result"),
+        value.get("result"),
+        value.get("data"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| v.is_object())
+    {
+        crate::domain::providers::model_catalog::validate_catalog_envelope(envelope, &[])?;
+        if failure::business_code(envelope).is_some() {
+            return Err("Trae model catalog returned a failure");
+        }
+    }
+    Ok(())
+}
+
 pub const TRAE_OAUTH_ORIGIN: &str = "https://api.trae.com.cn";
 pub const TRAE_AGENT_ORIGIN: &str = "https://trae-api-cn.mchost.guru";
 pub const TRAE_BILLING_ORIGIN: &str = "https://api.trae.cn";

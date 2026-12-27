@@ -215,9 +215,10 @@ impl PreparedCodeBuddyRuntime {
                     .store(true, std::sync::atomic::Ordering::Release);
                 ("model_unavailable", Some(60), false)
             }
-            Some(e) if e.code == Some(11_133) || e.code == Some(11_140) => {
-                ("permission_denied", None, false)
-            }
+            Some(e) if e.code == Some(11_133) => ("permission_denied", None, false),
+            // A generation warning is independent of billing availability.
+            // Do not infer permanent account revocation from one response.
+            Some(e) if e.code == Some(11_140) => ("generation_restricted", None, false),
             Some(e) if e.is_rate_limited() => {
                 let delay = e
                     .retry_delay()

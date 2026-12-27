@@ -578,12 +578,29 @@ pub struct CodingPlanQuotaSnapshot {
 }
 
 impl CodingPlanQuotaView {
-    pub(crate) fn period_ended(&self, now_ms: i64) -> bool {
-        self.windows.iter().any(|w| {
-            w.scope.as_deref() == Some(MIMO_PERIOD)
-                && w.unit.as_deref() == Some("credits")
-                && w.resets_at_ms.is_some_and(|end| now_ms >= end)
-        })
+    fn publish_weekly_boundary(&mut self) {
+        let mut rows = self
+            .windows
+            .iter()
+            .filter(|w| w.kind == CodingPlanQuotaWindowKind::Weekly);
+        if let (Some(row), None, Some(at)) = (rows.next(), rows.next(), self.observed_at_ms) {
+            self.account_reset_window = row.resets_at_ms.and_then(|end| {
+                crate::domain::sharing::quota_cycle_source::coding_weekly_boundary(end, at)
+            });
+        }
+    }
+
+    /// A refresh or a waiter can cross just one of several independent resets.
+    pub(crate) fn retain_current_windows(&mut self, now_ms: i64) {
+        self.windows
+            .retain(|w| w.resets_at_ms.is_none_or(|end| now_ms < end));
+        if self
+            .account_reset_window
+            .as_ref()
+            .is_some_and(|w| w.ends_at_ms <= now_ms)
+        {
+            self.account_reset_window = None;
+        }
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Self {
@@ -660,12 +677,24 @@ impl CodingPlanQuotaCache {
         cache_ttl_ms: u64,
     ) -> Option<CodingPlanQuotaView> {
         let entry = self.entries.get(key)?;
-        if entry.view.period_ended(now_ms) {
+        if cache_age_ms(entry.view.observed_at_ms?, now_ms)? > duration_as_i64(cache_ttl_ms) {
             return None;
         }
-        let observed_at_ms = entry.view.observed_at_ms?;
-        let age_ms = cache_age_ms(observed_at_ms, now_ms)?;
-        (age_ms <= duration_as_i64(cache_ttl_ms)).then(|| entry.view.clone())
+        let mut view = entry.view.clone();
+        view.retain_current_windows(now_ms);
+        (!view.windows.is_empty()).then_some(view)
+    }
+
+    // Management may refresh an incomplete snapshot. A read-only Share must
+    // still see every independent window that is within both time bounds.
+    pub(crate) fn fresh_complete(
+        &self,
+        key: &CodingPlanQuotaCacheKey,
+        now_ms: i64,
+        cache_ttl_ms: u64,
+    ) -> Option<CodingPlanQuotaView> {
+        let view = self.fresh(key, now_ms, cache_ttl_ms)?;
+        (view.windows.len() == self.entries.get(key)?.view.windows.len()).then_some(view)
     }
 
     pub fn stale(
@@ -676,18 +705,12 @@ impl CodingPlanQuotaCache {
         stale_ttl_ms: u64,
         reason: impl Into<String>,
     ) -> Option<CodingPlanQuotaView> {
-        let entry = self.entries.get(key)?;
-        if entry.view.period_ended(now_ms) {
-            return None;
-        }
-        let observed_at_ms = entry.view.observed_at_ms?;
-        let age_ms = cache_age_ms(observed_at_ms, now_ms)?;
-        if age_ms > duration_as_i64(stale_ttl_ms) {
-            return None;
-        }
-        let mut view = entry.view.clone();
+        let mut view = self.fresh(key, now_ms, stale_ttl_ms)?;
+        let observed_at_ms = view.observed_at_ms?;
+        view.account_reset_window = None;
         view.state = CodingPlanQuotaState::Stale;
-        view.stale_since_ms = Some(observed_at_ms.saturating_add(duration_as_i64(cache_ttl_ms)));
+        view.stale_since_ms =
+            Some(now_ms.min(observed_at_ms.saturating_add(duration_as_i64(cache_ttl_ms))));
         view.reason = Some(reason.into());
         Some(view)
     }
@@ -699,6 +722,9 @@ impl CodingPlanQuotaCache {
     ) -> anyhow::Result<()> {
         if view.state != CodingPlanQuotaState::Supported || view.observed_at_ms.is_none() {
             bail!("only observed supported coding-plan quota can be cached");
+        }
+        if self.observed_at_ms(&key) > view.observed_at_ms {
+            bail!("older coding-plan quota observation cannot replace a newer receipt");
         }
         self.retain_current(&key);
         self.entries.insert(key, CodingPlanQuotaCacheEntry { view });
@@ -732,6 +758,7 @@ fn duration_as_i64(value: u64) -> i64 {
 pub(crate) mod kimi;
 
 pub fn parse_kimi_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<CodingPlanQuotaView> {
+    reject_quota_failure(body)?;
     let parsed = kimi::KimiUsage::parse(body, observed_at_ms);
     let boundary = parsed.weekly_observation();
     let reason = parsed.warning();
@@ -805,12 +832,12 @@ pub fn parse_mimo_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<Cod
 }
 
 pub fn parse_zhipu_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<CodingPlanQuotaView> {
-    if body.get("success").and_then(Value::as_bool) == Some(false) {
-        bail!("Zhipu quota response reports failure");
-    }
+    reject_quota_failure(body)?;
     let data = body
         .get("data")
         .context("Zhipu quota response is missing data")?;
+    reject_quota_failure(data)?;
+    let mut weekly_rows = 0;
     let limits = data
         .get("limits")
         .and_then(Value::as_array)
@@ -848,6 +875,9 @@ pub fn parse_zhipu_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<Co
             (None, _) | (Some(3), None) => (Other, resource.to_owned()),
             _ => bail!("Zhipu quota has an unsupported unit or duration"),
         };
+        if kind == Weekly {
+            weekly_rows += 1;
+        }
         let utilization = strict_percentage(
             item.get("percentage")
                 .context("Zhipu quota is missing percentage")?,
@@ -885,26 +915,40 @@ pub fn parse_zhipu_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<Co
             }
         }
     }
-    finish_quota_view(body, classified.into_values().collect(), observed_at_ms).map(|mut view| {
-        view.account_reset_window =
-            crate::domain::sharing::quota_cycle_source::coding_plan_observation(
-                CodingPlanQuotaAdapter::Zhipu,
-                body,
-                observed_at_ms,
-            );
-        view
-    })
+    let mut view = finish_quota_view(body, classified.into_values().collect(), observed_at_ms)?;
+    // Duplicate observations may coalesce for display, never for entitlement.
+    if weekly_rows == 1 {
+        view.publish_weekly_boundary();
+    }
+    Ok(view)
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("MiniMax reported model-specific balances only; a general balance is unavailable")]
 pub(crate) struct MinimaxModelBalancesOnly;
 
+fn reject_quota_failure(body: &Value) -> anyhow::Result<()> {
+    if !body["error"].is_null()
+        || (!body["errors"].is_null() && !body["errors"].as_array().is_some_and(Vec::is_empty))
+        || body.get("success").is_some_and(|v| v != true)
+        || body
+            .get("code")
+            .is_some_and(|v| !matches!(strict_i64(v), Ok(0 | 200)))
+    {
+        bail!("coding-plan quota service reported a failure");
+    }
+    Ok(())
+}
+
 pub fn parse_minimax_quota(
     body: &Value,
     observed_at_ms: i64,
 ) -> anyhow::Result<CodingPlanQuotaView> {
-    if let Some(base) = body.get("base_resp").or_else(|| body.get("baseResp")) {
+    reject_quota_failure(body)?;
+    for base in [body.get("base_resp"), body.get("baseResp")]
+        .into_iter()
+        .flatten()
+    {
         let status = base
             .get("status_code")
             .or_else(|| base.get("statusCode"))
@@ -964,8 +1008,8 @@ pub fn parse_minimax_quota(
         .or_else(|| item.get("currentWeeklyStatus"))
         .map(strict_i64)
         .transpose()?;
-    if weekly_status == Some(1) {
-        windows.push(parse_minimax_window(
+    if matches!(weekly_status, Some(1 | 2)) {
+        let weekly = parse_minimax_window(
             item,
             CodingPlanQuotaWindowKind::Weekly,
             observed_at_ms,
@@ -979,20 +1023,32 @@ pub fn parse_minimax_quota(
             "weeklyRemainsTime",
             "weekly_end_time",
             "weeklyEndTime",
-        )?);
+        );
+        if weekly_status == Some(1) {
+            windows.push(weekly?);
+        } else if let Ok(exhausted) = weekly {
+            // A positive remainder contradicts status 2. Preserve the
+            // independent interval without granting a weekly reset.
+            if exhausted.utilization == 100.0
+                && ["current_weekly_usage_count", "currentWeeklyUsageCount"]
+                    .iter()
+                    .all(|k| {
+                        item.get(*k)
+                            .is_none_or(|v| strict_non_negative(v).ok() == Some(0.0))
+                    })
+            {
+                windows.push(exhausted);
+            }
+        }
     }
     for window in &mut windows {
         window.scope = Some("general".into());
     }
-    finish_quota_view(body, windows, observed_at_ms).map(|mut view| {
-        view.account_reset_window =
-            crate::domain::sharing::quota_cycle_source::coding_plan_observation(
-                CodingPlanQuotaAdapter::Minimax,
-                body,
-                observed_at_ms,
-            );
-        view
-    })
+    let mut view = finish_quota_view(body, windows, observed_at_ms)?;
+    if weekly_status == Some(1) {
+        view.publish_weekly_boundary();
+    }
+    Ok(view)
 }
 
 // Historical AFP fixtures are never a source for an active Coding Plan.
@@ -1039,11 +1095,6 @@ fn parse_volcengine_afp_quota(
         });
     }
     let mut view = finish_quota_view(body, windows, observed_at_ms)?;
-    view.account_reset_window = crate::domain::sharing::quota_cycle_source::coding_plan_observation(
-        CodingPlanQuotaAdapter::Volcengine,
-        body,
-        observed_at_ms,
-    );
     view.plan = result
         .get("PlanType")
         .and_then(Value::as_str)
@@ -1102,7 +1153,14 @@ pub fn parse_volcengine_coding_quota(
         let reset = item.get("ResetTimestamp");
         let resets_at_ms = match reset.map(strict_i64).transpose()? {
             Some(value) if value <= 0 => None,
-            Some(value) => Some(validate_reset_ms(timestamp_to_ms(value)?, observed_at_ms)?),
+            // GetCodingPlanUsage declares Unix seconds. Reject a foreign unit
+            // instead of deriving a second, different date for Share.
+            Some(value) => Some(validate_reset_ms(
+                value
+                    .checked_mul(1000)
+                    .context("Volcengine ResetTimestamp overflow")?,
+                observed_at_ms,
+            )?),
             None => None,
         };
         if windows
@@ -1124,11 +1182,7 @@ pub fn parse_volcengine_coding_quota(
         }
     }
     let mut view = finish_quota_view(body, windows.into_values().collect(), observed_at_ms)?;
-    view.account_reset_window = crate::domain::sharing::quota_cycle_source::coding_plan_observation(
-        CodingPlanQuotaAdapter::Volcengine,
-        body,
-        observed_at_ms,
-    );
+    view.publish_weekly_boundary();
     view.plan = Some("Coding Plan".to_string());
     Ok(view)
 }
@@ -1190,12 +1244,18 @@ fn parse_minimax_window(
                 .filter(|end| *end > observed_at_ms)
                 .context("MiniMax zero reset duration requires a future absolute end time")?,
         ),
-        Some(duration @ 1..=MAX_RESET_FUTURE_MS) => Some(validate_reset_ms(
-            observed_at_ms
-                .checked_add(duration)
-                .context("MiniMax quota reset duration overflow")?,
-            observed_at_ms,
-        )?),
+        Some(duration @ 1..=MAX_RESET_FUTURE_MS) => {
+            let derived = validate_reset_ms(
+                observed_at_ms
+                    .checked_add(duration)
+                    .context("MiniMax quota reset duration overflow")?,
+                observed_at_ms,
+            )?;
+            match optional_reset_ms(end, observed_at_ms)? {
+                Some(absolute) if absolute != derived => None,
+                _ => Some(derived),
+            }
+        }
         Some(_) => bail!("MiniMax quota reset duration is invalid"),
         None => optional_reset_ms(end, observed_at_ms)?,
     };
@@ -1655,6 +1715,79 @@ mod tests {
     }
 
     #[test]
+    fn coding_plan_partial_rollover_drops_only_elapsed_windows_and_never_renews_on_stale() {
+        let mut view = parse_zhipu_quota(&json!({"data":{"limits":[
+            {"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":90,"nextResetTime":NOW+60_000},
+            {"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":10,"nextResetTime":NOW+30_000}
+        ]}}), NOW).unwrap();
+        let mut cache = CodingPlanQuotaCache::default();
+        let key = cache_key(1, 1, "glm");
+        cache.insert_supported(key.clone(), view.clone()).unwrap();
+        assert!(cache.fresh_complete(&key, NOW + 30_000, 120_000).is_none());
+        let projection = cache.fresh(&key, NOW + 30_000, 120_000).unwrap();
+        let stale = cache
+            .stale(&key, NOW + 30_000, 120_000, 180_000, "timeout")
+            .unwrap();
+        assert!(stale.account_reset_window.is_none());
+        assert_eq!(stale.stale_since_ms, Some(NOW + 30_000));
+        view.retain_current_windows(NOW + 30_000);
+        assert_eq!(projection, view);
+        assert_eq!(view.windows.len(), 1);
+        assert_eq!(view.windows, stale.windows);
+        assert_eq!(
+            view.account_reset_window.as_ref().unwrap().ends_at_ms,
+            NOW + 60_000
+        );
+        view.retain_current_windows(NOW + 60_000);
+        assert!(view.windows.is_empty());
+        assert!(view.account_reset_window.is_none());
+    }
+
+    #[test]
+    fn zhipu_numeric_strings_and_duplicates_share_one_boundary_decision() {
+        for reset in [json!(NOW + 60000), json!((NOW + 60000).to_string())] {
+            let row = json!({"type":"CREDIT_LIMIT","unit":"6","number":"1","percentage":"0","nextResetTime":reset});
+            let body = json!({"code":200,"data":{"limits":[row]}});
+            let view = parse_zhipu_quota(&body, NOW).unwrap();
+            assert_eq!(view.windows[0].resets_at_ms, Some(NOW + 60000));
+            assert_eq!(
+                view.account_reset_window.as_ref().unwrap().ends_at_ms,
+                NOW + 60000
+            );
+            let mut cache = CodingPlanQuotaCache::default();
+            let key = cache_key(1, 1, "glm");
+            cache.insert_supported(key.clone(), view).unwrap();
+            for age in [59_000, 60_000, 61_000] {
+                assert_eq!(
+                    cache.fresh(&key, NOW + age, 120_000).is_some(),
+                    age < 60_000
+                );
+                assert_eq!(
+                    cache
+                        .stale(&key, NOW + age, 30_000, 120_000, "failed")
+                        .is_some(),
+                    age < 60_000
+                );
+            }
+            let duplicate = parse_zhipu_quota(&json!({"data":{"limits":[row,row]}}), NOW).unwrap();
+            assert_eq!(duplicate.windows.len(), 1);
+            assert!(duplicate.account_reset_window.is_none());
+            for failure in [
+                json!({"success":false}),
+                json!({"error":{"code":403}}),
+                json!({"code":"403"}),
+            ] {
+                let mut failed = body.clone();
+                failed
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(failure.as_object().unwrap().clone());
+                assert!(parse_zhipu_quota(&failed, NOW).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn zhipu_resources_do_not_collide_or_create_unverified_weekly_resets() {
         use CodingPlanQuotaWindowKind::{FiveHour, Other};
         for hours in [1, 5, 24] {
@@ -1760,6 +1893,47 @@ mod tests {
     }
 
     #[test]
+    fn minimax_display_and_cycle_share_the_same_validated_reset() {
+        for status in [json!(1), json!("1"), json!(2), json!(3)] {
+            let mut body = json!({"model_remains":[{"model_name":"general","current_interval_remaining_percent":100,
+                "current_weekly_status":status,"current_weekly_remaining_percent":0,
+                "weekly_remains_time":"60000","weekly_end_time":NOW+60000}]});
+            let active = status == 1 || status == "1";
+            let view = parse_minimax_quota(&body, NOW).unwrap();
+            assert_eq!(view.windows.len(), if status == 3 { 1 } else { 2 });
+            if status != 3 {
+                assert_eq!(view.windows[1].utilization, 100.);
+            }
+            assert_eq!(
+                view.account_reset_window.map(|w| w.ends_at_ms),
+                active.then_some(NOW + 60000)
+            );
+            body["model_remains"][0]["weekly_end_time"] = json!(NOW + 900000);
+            let view = parse_minimax_quota(&body, NOW).unwrap();
+            assert!(view.account_reset_window.is_none());
+            assert!(view.windows.iter().all(|w| w.resets_at_ms.is_none()));
+            body["model_remains"][0]["current_weekly_remaining_percent"] = json!(10);
+            assert_eq!(
+                parse_minimax_quota(&body, NOW).unwrap().windows.len(),
+                if active { 2 } else { 1 }
+            );
+            for failure in [
+                json!({"success":false}),
+                json!({"error":{"code":403}}),
+                json!({"code":403}),
+                json!({"base_resp":{"status_code":1}}),
+            ] {
+                let mut failed = body.clone();
+                failed
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(failure.as_object().unwrap().clone());
+                assert!(parse_minimax_quota(&failed, NOW).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn minimax_parser_inverts_percent_and_accepts_count_variant() {
         let percent = parse_minimax_quota(
             &json!({
@@ -1841,10 +2015,7 @@ mod tests {
         bucket["remainsTime"] = json!(-1);
         assert!(parse(&bucket, NOW).is_err());
         bucket["remainsTime"] = json!(1);
-        assert_eq!(
-            parse(&bucket, NOW).unwrap().windows[0].resets_at_ms,
-            Some(NOW + 1)
-        );
+        assert_eq!(parse(&bucket, NOW).unwrap().windows[0].resets_at_ms, None);
         bucket.as_object_mut().unwrap().remove("remainsTime");
         bucket.as_object_mut().unwrap().remove("endTime");
         assert!(parse(&bucket, NOW).unwrap().windows[0]
@@ -1987,6 +2158,15 @@ mod tests {
         assert!(cache.fresh(&key, end - 1, 60_000).is_some());
         assert!(cache.fresh(&key, end, 60_000).is_none());
         assert!(cache.stale(&key, end, 60_000, 900_000, "timeout").is_none());
+        let mut current = raw.clone();
+        current["period"] =
+            json!({"start_at":"2027-01-01 00:00:00","end_at":"2028-01-01 00:00:00"});
+        let next = parse_mimo_quota(&current, end).unwrap();
+        cache.insert_supported(key.clone(), next.clone()).unwrap();
+        assert!(cache
+            .insert_supported(key.clone(), parse_mimo_quota(&raw, end - 1).unwrap())
+            .is_err());
+        assert_eq!(cache.fresh(&key, end + 1, 60_000), Some(next));
 
         raw["period"]["end_at"] = json!("2027-01-01T08:00:00+08:00");
         raw["quota"].as_object_mut().unwrap().remove("used_credits");

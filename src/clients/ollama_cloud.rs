@@ -682,8 +682,8 @@ fn parse_balance(body: &serde_json::Value) -> Result<OllamaCloudBalance, OllamaC
             return Err(invalid());
         }
         OllamaIncludedBalance::Windows {
-            session: window("session")?,
-            weekly: window("weekly")?,
+            session: Some(window("session")?),
+            weekly: Some(window("weekly")?),
         }
     } else {
         let from = timestamp("/included/period/from")?;
@@ -699,7 +699,7 @@ fn parse_balance(body: &serde_json::Value) -> Result<OllamaCloudBalance, OllamaC
         }
     };
     Ok(OllamaCloudBalance {
-        included,
+        included: Some(included),
         purchased_usd: money("/purchased/balance_usd")?,
     })
 }
@@ -907,6 +907,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ollama_device_and_cloud_key_filter_each_balance_window_at_its_boundary() {
+        let boundary = 1_798_761_600_000_i64;
+        let end = DateTime::from_timestamp_millis(boundary)
+            .unwrap()
+            .to_rfc3339();
+        let from = DateTime::from_timestamp_millis(boundary - 31 * 86_400_000)
+            .unwrap()
+            .to_rfc3339();
+        let later = DateTime::from_timestamp_millis(boundary + 60_000)
+            .unwrap()
+            .to_rfc3339();
+        let mut key = DeviceKey::generate();
+        key.bind(&uuid::Uuid::new_v4().to_string()).unwrap();
+        for device in [true, false] {
+            for included in [
+                json!({"balance_usd":25,"allowance_usd":100,"period":{"from":from,"until":end}}),
+                json!({"session":{"remaining_percent":50,"resets_at":end},"weekly":{"remaining_percent":25,"resets_at":later}}),
+            ] {
+                let legacy = included["weekly"].is_object();
+                let router = Router::new().route(
+                    OLLAMA_BALANCE_PATH,
+                    get(move |headers: AxumHeaderMap| async move {
+                        assert_eq!(headers[AUTHORIZATION] == "Bearer test-key", !device);
+                        Json(json!({"included":included,"purchased":{"balance_usd":10}}))
+                    }),
+                );
+                let (origin, server) = test_server(router).await;
+                let client = OllamaCloudClient::for_test_origin(&origin).unwrap();
+                let auth = if device {
+                    OllamaAuth::Device(&key)
+                } else {
+                    OllamaAuth::ApiKey("test-key")
+                };
+                let raw = client
+                    .read_section(
+                        Method::GET,
+                        &client.balance_endpoint,
+                        &auth,
+                        None,
+                        parse_balance,
+                    )
+                    .await
+                    .unwrap();
+                for delta in [-500, 0, 1000, 60_000] {
+                    let mut data = raw.clone();
+                    data.retain_current(boundary - 1000, boundary + delta);
+                    let public = serde_json::to_value(data).unwrap();
+                    assert_eq!(public["purchasedUsd"], 10.);
+                    assert_eq!(
+                        public["included"].is_object(),
+                        delta < 0 || legacy && delta < 60_000
+                    );
+                    if legacy {
+                        assert_eq!(public["included"]["session"].is_object(), delta < 0);
+                        assert_eq!(public["included"]["weekly"].is_object(), delta < 60_000);
+                    } else {
+                        let mut future = raw.clone();
+                        future.retain_current(boundary - 32 * 86_400_000, boundary - 1);
+                        assert!(future.included.is_none());
+                    }
+                }
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_uses_exact_methods_paths_and_bearer_header() {
         let log = RequestLog::default();
         let router = Router::new()
@@ -948,7 +1015,7 @@ mod tests {
         let new=parse_balance(&json!({"included":{"balance_usd":72.5,"allowance_usd":100,"period":{"from":from,"until":until}},"purchased":{"balance_usd":25}})).unwrap();
         assert_eq!(new.purchased_usd, 25.0);
         assert!(matches!(
-            new.included,
+            new.included.unwrap(),
             OllamaIncludedBalance::Credits {
                 balance_usd: 72.5,
                 allowance_usd: 100.0,
@@ -958,7 +1025,7 @@ mod tests {
         let mut legacy = json!({"included":{"session":{"remaining_percent":75,"resets_at":until},"weekly":{"remaining_percent":0,"resets_at":until}},"purchased":{"balance_usd":0}});
         let old = parse_balance(&legacy).unwrap();
         assert!(
-            matches!(old.included,OllamaIncludedBalance::Windows{session,weekly} if session.remaining_percent==75.0 && weekly.remaining_percent==0.0)
+            matches!(old.included,Some(OllamaIncludedBalance::Windows{session:Some(session),weekly:Some(weekly)}) if session.remaining_percent==75.0 && weekly.remaining_percent==0.0)
         );
         assert_eq!(old.purchased_usd, 0.0);
         legacy["included"]["weekly"]["remaining_percent"] = json!(101);

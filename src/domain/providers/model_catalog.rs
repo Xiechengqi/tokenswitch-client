@@ -5,17 +5,12 @@ use serde_json::Value;
 pub(crate) const UNVERIFIED_CONTINUATION: &str =
     "incomplete model catalog: upstream continuation is unverified";
 
-/// For protocols with no reviewed next-page request. Check the envelope
-/// before interpreting an empty array as a withdrawal of all permissions.
-pub(crate) fn single_page_rows(
+/// A recognized cursor only belongs to the top-level wire protocol.
+/// Never follow a URL or silently accept a nested partial response.
+pub(crate) fn validate_catalog_envelope(
     raw: &Value,
-    allow_bare_array: bool,
-) -> Result<&[Value], &'static str> {
-    if allow_bare_array {
-        if let Some(rows) = raw.as_array() {
-            return Ok(rows);
-        }
-    }
+    allowed_cursors: &[&str],
+) -> Result<(), &'static str> {
     if !raw["error"].is_null()
         || raw["type"] == "error"
         || raw["object"] == "error"
@@ -26,17 +21,20 @@ pub(crate) fn single_page_rows(
     {
         return Err("upstream reported a catalog error");
     }
-    for page in [Some(raw), raw.get("pagination"), raw.get("links")]
-        .into_iter()
-        .flatten()
-    {
+    for (nested, page) in [
+        (false, Some(raw)),
+        (true, raw.get("pagination")),
+        (true, raw.get("links")),
+    ] {
+        let Some(page) = page else { continue };
         if page.is_null() {
             continue;
         }
+        let unsupported = |field: &str| nested || !allowed_cursors.contains(&field);
         if !page.is_object()
             || ["has_more", "hasMore"]
                 .iter()
-                .any(|key| page.get(*key).is_some_and(|v| v != false))
+                .any(|key| unsupported(key) && page.get(*key).is_some_and(|v| v != false))
             || [
                 "next",
                 "next_page",
@@ -50,13 +48,30 @@ pub(crate) fn single_page_rows(
             ]
             .iter()
             .any(|key| {
-                page.get(*key)
-                    .is_some_and(|v| !v.is_null() && v != "" && v != false)
+                unsupported(key)
+                    && page
+                        .get(*key)
+                        .is_some_and(|v| !v.is_null() && v != "" && v != false)
             })
         {
             return Err(UNVERIFIED_CONTINUATION);
         }
     }
+    Ok(())
+}
+
+/// For protocols with no reviewed next-page request. Check the envelope
+/// before interpreting an empty array as a withdrawal of all permissions.
+pub(crate) fn single_page_rows(
+    raw: &Value,
+    allow_bare_array: bool,
+) -> Result<&[Value], &'static str> {
+    if allow_bare_array {
+        if let Some(rows) = raw.as_array() {
+            return Ok(rows);
+        }
+    }
+    validate_catalog_envelope(raw, &[])?;
     match (raw.get("data"), raw.get("models")) {
         (Some(Value::Array(rows)), None) | (None, Some(Value::Array(rows))) => Ok(rows),
         _ => Err("expected a single data/models array"),
@@ -95,6 +110,13 @@ pub(crate) fn enabled(row: &Value) -> bool {
 /// Prefer explicit output and endpoint declarations to naming conventions.
 /// Input alone is insufficient (e.g. embeddings and image generators).
 pub(crate) fn text_output(row: &Value) -> Option<bool> {
+    text_output_with(row, |v| {
+        v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("text"))
+    })
+}
+
+/// Object-valued modalities are specific to the upstream catalog dialect.
+pub(crate) fn text_output_with(row: &Value, is_text: impl Fn(&Value) -> bool) -> Option<bool> {
     let mut known = false;
     for path in [
         "/modalities/output",
@@ -104,10 +126,7 @@ pub(crate) fn text_output(row: &Value) -> Option<bool> {
         "/capabilities/outputModalities",
     ] {
         if let Some(value) = row.pointer(path).filter(|v| !v.is_null()) {
-            if !value.as_array().is_some_and(|m| {
-                m.iter()
-                    .any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case("text")))
-            }) {
+            if !value.as_array().is_some_and(|m| m.iter().any(&is_text)) {
                 return Some(false);
             }
             known = true;

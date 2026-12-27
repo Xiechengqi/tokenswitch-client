@@ -3644,6 +3644,12 @@ async fn forward_with_attempt_inner(
                         request_context.requested_reasoning_effort =
                             super::codex_request_policy::extract_intent(input)
                                 .requested_reasoning_effort;
+                    } else if route == ProxyRoute::CodexResponses
+                        && !execution.driver_is("oauth.openai_codex")
+                    {
+                        if let Ok(Some(effort)) = super::transforms::configuration_effort(input) {
+                            request_context.requested_reasoning_effort = Some(effort.to_owned());
+                        }
                     }
                 },
             )?
@@ -23560,6 +23566,9 @@ async fn maybe_mark_upstream_rate_limited(
         // Only the credential that sent the request may update the account.
         if let Some(wire) = execution.grok_wire {
             let (model_match, category) = super::grok::limit_evidence(body, model);
+            if let Some(dimension) = super::grok::zero_retry_reset_dimension(headers, now) {
+                crate::metrics::record_grok_zero_retry_reset(dimension, category);
+            }
             let (_, reset_source) = super::grok::grok_limit_deadline(headers, now);
             let applied = state
                 .mark_grok_cooldown(account_id, wire, until, message)
@@ -44061,6 +44070,8 @@ mod tests {
                             .status(StatusCode::OK)
                             .header(CONTENT_TYPE, "application/json")
                             .header("anthropic-ratelimit-unified-7d_oi-utilization", "0.21")
+                            .header("anthropic-ratelimit-unified-7d-utilization", "0.42")
+                            .header("anthropic-ratelimit-unified-7d-reset", "7200")
                             .header("anthropic-ratelimit-unified-7d_oi-reset", "3600")
                             .body(Body::from(
                                 json!({
@@ -44079,6 +44090,10 @@ mod tests {
                             .status(StatusCode::OK)
                             .header(CONTENT_TYPE, "text/event-stream")
                             .header("anthropic-ratelimit-unified-7d_oi-utilization", "0.31")
+                            .header("anthropic-ratelimit-unified-5h-utilization", "0.17")
+                            .header("anthropic-ratelimit-unified-7d-status", "allowed")
+                            .header("anthropic-ratelimit-unified-7d-utilization", "1")
+                            .header("anthropic-ratelimit-unified-7d-reset", "1200")
                             .header("anthropic-ratelimit-unified-7d_oi-reset", "3600")
                             .body(Body::from(claude_success_sse()))
                             .unwrap(),
@@ -44159,6 +44174,12 @@ mod tests {
         .unwrap();
         assert_eq!(json_response.status(), StatusCode::OK);
         let account_id = "claude-quota-header-account";
+        use crate::domain::accounts::store::{
+            CLAUDE_FIVE_HOUR_QUOTA_TIER, CLAUDE_SEVEN_DAY_QUOTA_TIER,
+        };
+        let original = state.find_account_by_id(account_id).await.unwrap();
+        let weekly = &original.quota_window_observations[CLAUDE_SEVEN_DAY_QUOTA_TIER];
+        assert_eq!(weekly.utilization, Some(0.42));
         assert_eq!(
             state
                 .find_account_by_id(account_id)
@@ -44183,6 +44204,15 @@ mod tests {
         let _ = axum::body::to_bytes(sse_response.into_body(), 1024 * 1024)
             .await
             .unwrap();
+        let updated = state.find_account_by_id(account_id).await.unwrap();
+        let preserved = &updated.quota_window_observations[CLAUDE_SEVEN_DAY_QUOTA_TIER];
+        assert_eq!(preserved.observed_at_ms, weekly.observed_at_ms);
+        assert_eq!(preserved.resets_at_ms, weekly.resets_at_ms);
+        assert_eq!(preserved.utilization, weekly.utilization);
+        assert_eq!(
+            updated.quota_window_observations[CLAUDE_FIVE_HOUR_QUOTA_TIER].utilization,
+            Some(0.17)
+        );
         assert_eq!(
             state
                 .find_account_by_id(account_id)
@@ -46516,7 +46546,8 @@ mod tests {
                             let page_two = body.get("nextToken").is_some();
                             let response = if page_two {
                                 json!({
-                                    "models": [{"modelId": "amazon-q-secondary"}]
+                                    "models": [{"modelId": "amazon-q-secondary","supportedInputTypes":["TEXT"]},
+                                        {"modelId":"empty-inputs","supportedInputTypes":[]}]
                                 })
                             } else {
                                 json!({
@@ -46525,7 +46556,7 @@ mod tests {
                                         "modelName": "Amazon Q Test Model",
                                         "tokenLimits": {
                                             "maxInputTokens": 200000,
-                                            "maxOutputTokens": 8192
+                                            "maxOutputTokens": 32
                                         },
                                         "supportedInputTypes": ["text", "image"]
                                     }],
@@ -46580,6 +46611,71 @@ mod tests {
             .await
             .unwrap()
             .token_refresh_generation;
+
+        // Use actual paginated catalog discovery. No rejected request may
+        // hit the EventStream handler, including through auth recovery.
+        for (provider, route) in [
+            (&claude_provider, ProxyRoute::ClaudeMessages),
+            (&codex_provider, ProxyRoute::CodexResponses),
+        ] {
+            for case in [
+                "auto",
+                "amazon-q-test-model",
+                "empty-inputs",
+                "amazon-q-secondary",
+                "aliases",
+            ] {
+                let mut input = if route == ProxyRoute::ClaudeMessages {
+                    json!({"messages":[{"role":"user","content":"ping"}],"max_tokens":32})
+                } else {
+                    json!({"input":"ping","max_output_tokens":32})
+                };
+                input["model"] = json!(case);
+                match case {
+                    "aliases" => {
+                        input["model"] = json!("auto");
+                        input["max_completion_tokens"] = json!(16);
+                    }
+                    "empty-inputs" => {}
+                    "amazon-q-secondary" => {
+                        if route == ProxyRoute::ClaudeMessages {
+                            input["messages"][0]["content"] = json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}}]);
+                        } else {
+                            input["input"] = json!([{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]}]);
+                        }
+                    }
+                    _ => {
+                        input[if route == ProxyRoute::ClaudeMessages {
+                            "max_tokens"
+                        } else {
+                            "max_output_tokens"
+                        }] = json!(33);
+                    }
+                }
+                let error = Box::pin(forward_for_test_surface(
+                    state.clone(),
+                    route,
+                    provider.clone(),
+                    None,
+                    HeaderMap::new(),
+                    Bytes::from(input.to_string()),
+                ))
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    error.status,
+                    StatusCode::BAD_REQUEST,
+                    "{route:?} {case}: {error:?}"
+                );
+                assert!(error.message.contains("Amazon Q"), "{case}: {error:?}");
+            }
+        }
+        assert!(observations
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["target"]
+                == crate::domain::providers::amazon_q::AMAZON_Q_LIST_MODELS_TARGET));
 
         let claude = forward_for_test_surface(
             state.clone(),
@@ -60647,12 +60743,13 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_websocket_handshake_transport_failure_falls_back_to_http() {
         let upstream = spawn_test_codex_upstream(TestCodexWebSocketBehavior::Complete).await;
-        let unavailable_listener =
-            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .await
-                .unwrap();
-        let unavailable_address = unavailable_listener.local_addr().unwrap();
-        drop(unavailable_listener);
+        // Reserve the refused port for the entire test. Dropping a listener
+        // before creating the bridge lets a concurrent fixture claim it.
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let unavailable_address = refused.local_addr().unwrap();
         let endpoint = format!("http://{}", upstream.address);
         let (state, execution) = codex_bridge_test_context("ws-connect", endpoint).await;
         let (bridge_address, bridge_server) = spawn_test_responses_bridge(

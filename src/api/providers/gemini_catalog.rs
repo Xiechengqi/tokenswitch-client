@@ -42,6 +42,12 @@ fn parse_row(raw: Value) -> Result<FetchedProviderModel, &'static str> {
         .ok_or("missing model name")?;
     let id = crate::domain::providers::gemini_ingress::native_model_id(upstream)
         .ok_or("invalid model name")?;
+    if ["inputTokenLimit", "outputTokenLimit"].iter().any(|key| {
+        raw.get(*key)
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+    }) {
+        return Err("invalid Gemini token limit");
+    }
     if let Some(methods) = raw.get("supportedGenerationMethods") {
         if !methods.as_array().is_some_and(|items| {
             items
@@ -96,6 +102,7 @@ mod tests {
             "error" => json!({"models":[],"error":{"message":"bad"}}),
             "foreign-cursor" => json!({"models":[],"has_more":true,"last_id":"next"}),
             "missing" => json!({}),
+            "bad-limit" => json!({"models":[{"name":"first","inputTokenLimit":"2048"}]}),
             "bad-row" => json!({"models":[{}]}),
             "methods" => json!({"models":[{"name":"m","supportedGenerationMethods":"oops"}]}),
             "conflict" => {
@@ -123,6 +130,7 @@ mod tests {
             ("foreign-cursor", Some("unsupported continuation")),
             ("missing", Some("invalid models page")),
             ("bad-row", Some("missing model name")),
+            ("bad-limit", Some("invalid Gemini token limit")),
             ("methods", Some("invalid supportedGenerationMethods")),
             ("conflict", Some("conflicting methods")),
             ("repeated", Some("repeated")),

@@ -1323,6 +1323,47 @@ fn transform_body_for_upstream_with_context(
             "request body must be valid json for transform: {error}"
         ))
     })?;
+    if stored.app == AppKind::Codex
+        && upstream_format != UpstreamFormat::OpenAiResponses
+        && input.get("messages").is_none()
+        && input["input"].is_array()
+    {
+        let update = transforms::fold_configuration_updates(&mut input)
+            .map_err(|error| ProxyError::bad_request(error.to_string()))?;
+        if update == Some("none")
+            && upstream_format == UpstreamFormat::AnthropicMessages
+            && stored.provider_type != ProviderType::KiroOAuth
+            && input["model"]
+                .as_str()
+                .is_some_and(super::thinking::thinking_cannot_be_disabled)
+        {
+            return Err(ProxyError::bad_request(
+                "selected model cannot disable thinking via configuration_update",
+            ));
+        }
+    }
+    // Amazon Q has no wire field for the Messages bridge's synthetic 8192.
+    // Carry only explicit source limits through to catalog admission.
+    let mut amazon_q_limit = None;
+    if stored.provider_type == ProviderType::AmazonQOAuth {
+        for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+            if input[key].is_null() {
+                continue;
+            }
+            let limit = input[key]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| ProxyError::bad_request("invalid Amazon Q output token limit"))?;
+            if amazon_q_limit
+                .replace(limit)
+                .is_some_and(|previous| previous != limit)
+            {
+                return Err(ProxyError::bad_request(
+                    "conflicting Amazon Q output token limits",
+                ));
+            }
+        }
+    }
     let kimi_controls = if stored.provider_type == ProviderType::KimiCode {
         Some(super::kimi::SourceControls::from_request(
             stored.app, &input,
@@ -1502,6 +1543,16 @@ fn transform_body_for_upstream_with_context(
     }
     .map_err(|error| ProxyError::bad_request(format!("request transform failed: {error}")))?;
 
+    if stored.provider_type == ProviderType::AmazonQOAuth {
+        if let Some(object) = output.as_object_mut() {
+            for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+                object.remove(key);
+            }
+            if let Some(limit) = amazon_q_limit {
+                object.insert("max_tokens".into(), Value::from(limit));
+            }
+        }
+    }
     if let Some(controls) = kimi_controls {
         controls.apply(&mut output, stored.app);
     }
@@ -7912,6 +7963,36 @@ mod tests {
             expected_model: Some("gpt-oss:20b"),
             expected_stream: false,
         });
+    }
+
+    #[test]
+    fn codex_configuration_update_precedes_provider_controls_and_preserves_native_input() {
+        for effort in ["high", "none"] {
+            let body = json!({"model":"gpt-5.5","prompt_cache_key":"explicit","reasoning_effort":"low",
+                "input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":effort}}]});
+            for provider in [
+                ProviderType::CodexOAuth,
+                ProviderType::OllamaCloud,
+                ProviderType::KimiCode,
+            ] {
+                let stored = stored_provider(AppKind::Codex, provider, json!({}));
+                let bytes = transform_body_for_upstream(
+                    Bytes::from(body.to_string()),
+                    &stored,
+                    Some(ProxyRoute::CodexResponses),
+                )
+                .unwrap();
+                let wire: Value = serde_json::from_slice(&bytes).unwrap();
+                match provider {
+                    ProviderType::CodexOAuth => assert_eq!(wire, body),
+                    ProviderType::KimiCode if effort == "none" => {
+                        assert_eq!(wire["thinking"]["type"], "disabled")
+                    }
+                    ProviderType::KimiCode => assert_eq!(wire["thinking"]["effort"], effort),
+                    _ => assert_eq!(wire["reasoning_effort"], effort),
+                }
+            }
+        }
     }
 
     #[test]

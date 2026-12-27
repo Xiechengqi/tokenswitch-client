@@ -92,6 +92,19 @@ pub fn buddy_account_display_name(account: &Account) -> Option<String> {
     })
 }
 
+pub(crate) fn validate_buddy_catalog(value: &Value) -> Result<(), &'static str> {
+    for envelope in [Some(value), value.get("data")].into_iter().flatten() {
+        crate::domain::providers::model_catalog::validate_catalog_envelope(envelope, &[])?;
+        if envelope
+            .get("code")
+            .is_some_and(|code| code != 0 && code != "0")
+        {
+            return Err("Buddy catalog reported a business error");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn buddy_business_status(code: i64) -> http::StatusCode {
     match code {
         12_005 | 11_212 | 11_216 | 12_153 => http::StatusCode::UNAUTHORIZED,

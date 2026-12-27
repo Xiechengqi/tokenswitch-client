@@ -409,6 +409,15 @@ pub fn record_grok_model_catalog(source: &'static str) {
     .increment(1);
 }
 
+pub fn record_grok_zero_retry_reset(dimension: &'static str, category: &'static str) {
+    metrics::counter!(
+        "tokenswitch_grok_zero_retry_reset_total",
+        "dimension" => dimension,
+        "category" => category
+    )
+    .increment(1);
+}
+
 pub fn record_grok_quality_observation(
     transport: &'static str,
     outcome: &'static str,
@@ -945,6 +954,10 @@ fn describe() {
     metrics::describe_counter!(
         "tokenswitch_grok_model_catalog_total",
         "Grok model catalog responses by bounded source classification"
+    );
+    metrics::describe_counter!(
+        "tokenswitch_grok_zero_retry_reset_total",
+        "Grok 429s with zero Retry-After and a future reset, by reset dimension and error category"
     );
     metrics::describe_counter!(
         "tokenswitch_grok_quality_observations_total",

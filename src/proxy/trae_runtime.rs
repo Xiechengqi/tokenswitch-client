@@ -484,6 +484,21 @@ fn catalog_bytes(scope: &TraeRuntimeScope, fetched: &FetchedTraeModelCatalog) ->
     )
 }
 
+fn declared_image_support(row: &Value) -> Option<bool> {
+    if row["disabledMultimodal"] == true || row["disabled_multimodal"] == true {
+        return Some(false);
+    }
+    [
+        "/multimodal",
+        "/is_vl",
+        "/supportsImages",
+        "/features/multimodal/enable",
+    ]
+    .iter()
+    .filter_map(|p| row.pointer(p)?.as_bool())
+    .min()
+}
+
 pub fn parse_trae_model_catalog(value: &Value) -> Result<FetchedTraeModelCatalog, String> {
     if let Some(code) = value
         .get("Code")
@@ -494,6 +509,7 @@ pub fn parse_trae_model_catalog(value: &Value) -> Result<FetchedTraeModelCatalog
             return Err(format!("Trae model detail returned business code {code}"));
         }
     }
+    crate::domain::trae::validate_catalog(value)?;
     let entries = [
         "/config_info_list",
         "/Result/config_info_list",
@@ -1006,6 +1022,7 @@ pub(crate) fn raw_passthrough_capability(model: &str) -> Result<TraeModelCapabil
 }
 
 pub(crate) fn parse_trae_raw_catalog(value: &Value) -> Result<FetchedTraeModelCatalog, String> {
+    crate::domain::trae::validate_catalog(value)?;
     let entries = value
         .as_array()
         .or_else(|| {
@@ -1046,21 +1063,7 @@ pub(crate) fn parse_trae_raw_catalog(value: &Value) -> Result<FetchedTraeModelCa
             .and_then(Value::as_str)
             .unwrap_or(id)
             .into();
-        capability.supports_images =
-            if entry["disabledMultimodal"] == true || entry["disabled_multimodal"] == true {
-                Some(false)
-            } else {
-                let declarations = [
-                    "/multimodal",
-                    "/is_vl",
-                    "/supportsImages",
-                    "/features/multimodal/enable",
-                ];
-                declarations
-                    .iter()
-                    .filter_map(|path| entry.pointer(path).and_then(Value::as_bool))
-                    .reduce(|a, b| a || b)
-            };
+        capability.supports_images = declared_image_support(entry);
         let levels = parse_efforts(entry.as_object().ok_or("invalid Trae raw model")?)?;
         if levels.disabled || levels.declared {
             capability.supports_reasoning = !levels.disabled && !levels.options.is_empty();
@@ -1078,6 +1081,25 @@ pub(crate) fn parse_trae_raw_catalog(value: &Value) -> Result<FetchedTraeModelCa
 }
 
 #[cfg(test)]
+#[test]
+fn trae_raw_negative_image_aliases_override_positive_hints_before_generation() {
+    use serde_json::json;
+    for mut model in [
+        json!({"multimodal":true,"supportsImages":false}),
+        json!({"is_vl":false,"supportsImages":true}),
+        json!({"multimodal":true,"features":{"multimodal":{"enable":false}}}),
+        json!({"disabled_multimodal":true}),
+    ] {
+        model["model_name"] = json!("glm-5.2");
+        let catalog = parse_trae_raw_catalog(&json!({"models":[model]})).unwrap();
+        let cap = &catalog.capabilities["glm-5.2"];
+        assert_eq!(cap.supports_images, Some(false));
+        let body = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}}]}]});
+        assert!(super::trae::build_raw_payload(&body, "glm-5.2", cap, false).is_err());
+    }
+    assert_eq!(declared_image_support(&json!({})), None);
+}
+
 #[test]
 fn trae_raw_catalog_requires_exact_names_without_solo_aliases() {
     let fetched = parse_trae_raw_catalog(&serde_json::json!({"model_configs":[

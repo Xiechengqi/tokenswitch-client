@@ -417,6 +417,7 @@ async fn grok_direct_429_cools_the_bound_account_until_its_exhausted_windows_rec
         ("tokens-empty", 300),
         ("requests-empty", 5),
         ("retry-after", 77),
+        ("zero-no-retry", 1),
         ("no-headers", 60),
     ] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -462,11 +463,19 @@ async fn grok_direct_429_cools_the_bound_account_until_its_exhausted_windows_rec
                 if name == "retry-after" {
                     headers.insert("retry-after", HeaderValue::from_static("77"));
                 }
+                if name == "zero-no-retry" {
+                    headers.insert("retry-after", HeaderValue::from_static("0"));
+                    headers.insert("x-should-retry", HeaderValue::from_static("false"));
+                }
                 tx.send(now).unwrap();
                 (
                     StatusCode::TOO_MANY_REQUESTS,
                     headers,
-                    axum::Json(json!({"error":{"code":"rate_limit_exceeded"}})),
+                    axum::Json(if name == "zero-no-retry" {
+                        json!({"error":{"code":"model_capacity","retryable":false}})
+                    } else {
+                        json!({"error":{"code":"rate_limit_exceeded"}})
+                    }),
                 )
             }
         }));
@@ -509,6 +518,9 @@ async fn grok_direct_429_cools_the_bound_account_until_its_exhausted_windows_rec
             .await
             .unwrap();
         let until = account.rate_limited_until.unwrap();
+        if name == "zero-no-retry" {
+            assert!(until >= start + 1000);
+        }
         assert!(
             (start + expected_seconds * 1000 - 1000
                 ..=chrono::Utc::now().timestamp_millis() + expected_seconds * 1000)

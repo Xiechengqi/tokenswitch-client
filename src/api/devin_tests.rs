@@ -659,6 +659,107 @@ async fn devin_failed_first_batch_preserves_observed_usage_without_replay() {
 }
 
 #[tokio::test]
+async fn devin_signed_effort_selects_only_an_advertised_uid_in_the_requested_lane() {
+    let state = catalog_test_state("devin-effort-selection");
+    // The regular lane lacks a disabled UID. Only the fast lane offers one.
+    let (origin, upstream, server) = serve_devin_fixture_with_catalog(
+        b"\x0a\x0c\xb2\x01\x09gpt-5-low\x0a\x0d\xb2\x01\x0agpt-5-high\x0a\x12\xb2\x01\x0fgpt-5-none-fast",
+        &["gpt-5-low", "gpt-5-high", "gpt-5-none-fast"],
+    ).await;
+    install_devin_fixture(&state, &origin).await;
+    for (model, top, update, requested, effective, uid) in [
+        ("gpt-5", None, None, None, "high", "gpt-5-high"),
+        ("gpt-5", Some("off"), None, Some("none"), "low", "gpt-5-low"),
+        (
+            "gpt-5",
+            Some("medium"),
+            None,
+            Some("medium"),
+            "low",
+            "gpt-5-low",
+        ),
+        (
+            "gpt-5",
+            Some("low"),
+            Some("high"),
+            Some("high"),
+            "high",
+            "gpt-5-high",
+        ),
+        (
+            "gpt-5",
+            Some("high"),
+            Some("none"),
+            Some("none"),
+            "low",
+            "gpt-5-low",
+        ),
+        (
+            "gpt-5-low",
+            None,
+            Some("high"),
+            Some("low"),
+            "low",
+            "gpt-5-low",
+        ),
+        (
+            "gpt-5-fast",
+            Some("minimal"),
+            None,
+            Some("minimal"),
+            "none",
+            "gpt-5-none-fast",
+        ),
+    ] {
+        let mut body = json!({"model":model,"input":[{"role":"user","content":"start"}]});
+        if let Some(top) = top {
+            body["reasoning_effort"] = json!(top);
+        }
+        if let Some(update) = update {
+            body["input"].as_array_mut().unwrap().push(json!({
+                "type":"configuration_update","reasoning":{"effort":update}
+            }));
+        }
+        call_devin(
+            &state,
+            AppKind::Codex,
+            "/v1/responses",
+            body,
+            StatusCode::OK,
+        )
+        .await;
+        let calls = std::mem::take(&mut *upstream.requests.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model_uid, uid);
+        let usage = state.usage_snapshot().await;
+        let log = usage.logs.last().unwrap();
+        assert_eq!(
+            log.requested_reasoning_effort.as_deref(),
+            requested,
+            "{uid}"
+        );
+        assert_eq!(
+            log.effective_reasoning_effort.as_deref(),
+            Some(effective),
+            "{uid}"
+        );
+    }
+    call_devin(
+        &state,
+        AppKind::Codex,
+        "/v1/responses",
+        json!({
+            "model":"gpt-5","input":[{"role":"user","content":"start"},
+                {"type":"configuration_update","reasoning":{"effort":"unknown"}}]
+        }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(upstream.requests.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn devin_per_turn_effort_and_late_directives_preserve_order() {
     let state = catalog_test_state("devin-turn-controls");
     let (origin, upstream, server) =

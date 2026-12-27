@@ -333,7 +333,7 @@ pub(crate) async fn prepare_bound_request(
     let catalog_model = if cfg!(test) && models_endpoint_override.is_none() {
         Some((actual_model.to_string(), None))
     } else if product.provider_type == ProviderType::AmazonQOAuth {
-        state
+        let authorized = state
             .amazon_q_catalog_model(
                 stored.app,
                 &stored.provider.id,
@@ -345,7 +345,34 @@ pub(crate) async fn prepare_bound_request(
                 models_endpoint_override,
                 execution.request_timeout(),
             )
-            .await?
+            .await?;
+        if let Some(row) = &authorized {
+            if let Some(limit) = row.max_output_tokens {
+                if request_body["max_tokens"]
+                    .as_u64()
+                    .is_some_and(|n| n > limit)
+                {
+                    return Err(ProxyError::bad_request(format!(
+                        "Amazon Q model output limit is {limit} tokens"
+                    )));
+                }
+            }
+            if let Some(types) = &row.supported_input_types {
+                if !types.iter().any(|kind| kind == "text") {
+                    return Err(ProxyError::bad_request(
+                        "Amazon Q model does not accept text input",
+                    ));
+                }
+                if !types.iter().any(|kind| kind == "image")
+                    && driver::has_image_input(request_body)
+                {
+                    return Err(ProxyError::bad_request(
+                        "Amazon Q model does not accept image input",
+                    ));
+                }
+            }
+        }
+        authorized.map(|row| (row.model_id, row.max_input_tokens))
     } else {
         let incarnation = accounts
             .account_incarnation(account_id)

@@ -1015,6 +1015,8 @@ async fn fetch_catalog(
             ));
         }
     }
+    crate::domain::codebuddy::validate_buddy_catalog(&value)
+        .map_err(CodeBuddyClientError::protocol)?;
     Ok((value, endpoints.base_url()))
 }
 
@@ -3502,6 +3504,55 @@ mod tests {
         assert!(error.immediate_relogin);
         assert!(!error.retryable);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn buddy_catalog_transport_preserves_failures_on_both_sites() {
+        for product in [ProviderType::CodeBuddyOAuth, ProviderType::WorkBuddyOAuth] {
+            for site in [CodeBuddySite::Cn, CodeBuddySite::Intl] {
+                let model = if site == CodeBuddySite::Cn {
+                    "default"
+                } else {
+                    "default-model"
+                };
+                for failure in [
+                    json!({}),
+                    json!({"success":false}),
+                    json!({"has_more":true}),
+                    json!({"error":{"code":400}}),
+                ] {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let base = format!("http://{}", listener.local_addr().unwrap());
+                    let mut body = json!({"code":0,"data":{"models":[{"id":model}]}});
+                    body.as_object_mut()
+                        .unwrap()
+                        .extend(failure.as_object().unwrap().clone());
+                    let app = axum::Router::new()
+                        .fallback(axum::routing::any(move || async move { axum::Json(body) }));
+                    let server =
+                        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                    let mut account = refresh_account(&base, "uid-1");
+                    account.provider_type = product;
+                    let profile = account.profile.as_mut().unwrap();
+                    profile["site"] = json!(site.as_str());
+                    profile["domain"] = json!(site.profile().domain);
+                    profile["productPlatform"] =
+                        json!(buddy_product_policy(product, site).unwrap().auth_platform);
+                    let result = fetch_model_config(
+                        &reqwest::Client::new(),
+                        &account,
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                    assert_eq!(
+                        result.is_ok(),
+                        failure == json!({}),
+                        "{product:?} {site:?} {failure}"
+                    );
+                    server.abort();
+                }
+            }
+        }
     }
 
     #[tokio::test]

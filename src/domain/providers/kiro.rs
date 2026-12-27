@@ -8,7 +8,7 @@ use crate::domain::accounts::store::Account;
 pub struct ModelCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub effort_field: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_multiplier: Option<serde_json::Number>,

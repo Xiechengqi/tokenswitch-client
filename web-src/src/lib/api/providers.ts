@@ -459,9 +459,9 @@ interface OllamaBalanceWindow {
 }
 
 export interface OllamaCloudBalance {
-  included:
+  included?:
     | { kind: "credits"; balanceUsd: number; allowanceUsd: number; from: string; until: string }
-    | { kind: "windows"; session: OllamaBalanceWindow; weekly: OllamaBalanceWindow };
+    | { kind: "windows"; session?: OllamaBalanceWindow; weekly?: OllamaBalanceWindow };
   purchasedUsd: number;
 }
 

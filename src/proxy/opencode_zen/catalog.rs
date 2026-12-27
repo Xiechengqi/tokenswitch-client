@@ -84,7 +84,7 @@ enum PricingSource {
 pub struct ZenModelCapabilities {
     pub tools: Option<bool>,
     pub strict_tools: Option<bool>,
-    pub tool_choices: Vec<String>,
+    pub tool_choices: Option<Vec<String>>,
     pub reasoning: Option<bool>,
     pub reasoning_toggle: Option<bool>,
     pub reasoning_efforts: Vec<String>,
@@ -116,7 +116,7 @@ impl ZenModelCapabilities {
     }
     fn valid(&self) -> bool {
         [
-            &self.tool_choices,
+            self.tool_choices.as_deref().unwrap_or_default(),
             &self.reasoning_efforts,
             &self.input_modalities,
         ]
@@ -137,15 +137,79 @@ impl ZenModelCapabilities {
     }
 }
 
+fn selected_api(row: &Value, endpoint: Option<CatalogEndpoint>) -> &Value {
+    let key = match endpoint.map(CatalogEndpoint::wire) {
+        Some(ZenWire::Chat) => "chat-completions",
+        Some(ZenWire::Responses) => "responses",
+        Some(ZenWire::Messages) => "messages",
+        None => return &Value::Null,
+    };
+    &row["api"][key]
+}
+
+fn modality(entry: &Value) -> Option<&str> {
+    entry
+        .as_str()
+        .or_else(|| entry["type"].as_str())
+        .map(str::trim)
+}
+
+fn text_modality(item: &Value) -> bool {
+    modality(item).is_some_and(|s| {
+        s.split('/')
+            .next()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("text"))
+    })
+}
+
+fn text_eligible(row: &Value) -> bool {
+    crate::domain::providers::model_catalog::text_output_with(row, text_modality) != Some(false)
+}
+
+fn token_limit(row: &Value, api: &Value, output: bool) -> Option<u64> {
+    let (flat, nested, modalities, path) = if output {
+        (
+            "max_output_tokens",
+            "/limit/output",
+            "output_modalities",
+            "/max_length/value",
+        )
+    } else {
+        (
+            "context_window",
+            "/limit/context",
+            "input_modalities",
+            "/supported_inputs/max_context_length/value",
+        )
+    };
+    [row, api]
+        .into_iter()
+        .filter_map(|entry| {
+            let modal = entry[modalities]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| text_modality(item))
+                .filter_map(|item| limit(item.pointer(path)))
+                .min();
+            [limit(entry.get(flat)), limit(entry.pointer(nested)), modal]
+                .into_iter()
+                .flatten()
+                .min()
+        })
+        .min()
+}
+
 fn declared_capabilities(row: &Value, endpoint: Option<CatalogEndpoint>) -> ZenModelCapabilities {
     let c = row.get("capabilities").unwrap_or(&Value::Null);
-    let protocol = endpoint.map(|e| match e.wire() {
-        ZenWire::Chat => "chat-completions",
-        ZenWire::Responses => "responses",
-        ZenWire::Messages => "messages",
-    });
-    let api = protocol.and_then(|p| row.get("api")?.get(p));
-    let tools = api.and_then(|a| a.pointer("/capabilities/tools"));
+    let selected = selected_api(row, endpoint);
+    let local = &selected["capabilities"];
+    let flag = |path: &str| {
+        [c, local]
+            .into_iter()
+            .filter_map(|source| source.pointer(path)?.as_bool())
+            .min()
+    };
     fn words(value: Option<&Value>, allowed: &[&str]) -> Vec<String> {
         let mut out = Vec::new();
         for word in value
@@ -161,62 +225,88 @@ fn declared_capabilities(row: &Value, endpoint: Option<CatalogEndpoint>) -> ZenM
         }
         out
     }
-    let mut input_modalities = Vec::new();
-    for word in row
-        .pointer("/modalities/input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(64)
-        .filter_map(Value::as_str)
-    {
-        let normalized = match word.split('/').next().unwrap_or(word) {
-            "text" => "text",
-            "image" => "image",
-            "audio" => "audio",
-            "video" => "video",
-            "file" | "document" | "application" => "file",
-            _ => continue,
-        };
-        if !input_modalities.iter().any(|s| s == normalized) {
-            input_modalities.push(normalized.to_string());
+    let common_words = |path: &str, allowed: &[&str]| {
+        let mut declarations = [c, local]
+            .into_iter()
+            .filter_map(|source| source.pointer(path))
+            .map(|v| words(Some(v), allowed));
+        let mut values = declarations.next()?;
+        for more in declarations {
+            values.retain(|v| more.contains(v));
         }
+        Some(values)
+    };
+    let mut input_modalities: Option<Vec<String>> = None;
+    let mut png_input = None;
+    for list in [row, selected]
+        .into_iter()
+        .flat_map(|source| {
+            [
+                source.pointer("/modalities/input"),
+                source.get("input_modalities"),
+            ]
+        })
+        .flatten()
+    {
+        let mut names = Vec::new();
+        let mut png = false;
+        for word in list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(modality)
+        {
+            png |= word == "image/png";
+            let normalized = match word.split('/').next().unwrap_or(word) {
+                "text" => "text",
+                "image" => "image",
+                "audio" => "audio",
+                "video" => "video",
+                "file" | "document" | "application" => "file",
+                _ => continue,
+            };
+            if !names.iter().any(|s| s == normalized) {
+                names.push(normalized.to_owned());
+            }
+        }
+        if let Some(previous) = &mut input_modalities {
+            previous.retain(|item| names.contains(item));
+        } else {
+            input_modalities = Some(names);
+        }
+        png_input = Some(png_input.unwrap_or(true) && png);
     }
     ZenModelCapabilities {
-        tools: c.pointer("/tools/supported").and_then(Value::as_bool),
-        strict_tools: tools.and_then(|t| t.get("strict")).and_then(Value::as_bool),
-        tool_choices: words(
-            tools.and_then(|t| t.get("choice")),
+        tools: flag("/tools/supported"),
+        strict_tools: flag("/tools/strict"),
+        tool_choices: common_words(
+            "/tools/choice",
             &["auto", "none", "required", "tool", "any"],
         ),
-        reasoning: c.pointer("/reasoning/supported").and_then(Value::as_bool),
-        reasoning_toggle: c.pointer("/reasoning/toggle").and_then(Value::as_bool),
-        reasoning_efforts: words(
-            c.pointer("/reasoning/effort"),
-            super::controls::EFFORT_RUNGS,
-        ),
+        reasoning: flag("/reasoning/supported"),
+        reasoning_toggle: flag("/reasoning/toggle"),
+        reasoning_efforts: common_words("/reasoning/effort", super::controls::EFFORT_RUNGS)
+            .unwrap_or_default(),
         chat_reasoning_content: endpoint.is_some_and(|e| e.wire() == ZenWire::Chat)
-            && api
-                .and_then(|a| a.pointer("/compatibility/reasoning_field"))
+            && selected
+                .pointer("/compatibility/reasoning_field")
                 .and_then(Value::as_str)
                 == Some("reasoning_content"),
-        plain_reasoning_field: match api
-            .and_then(|a| a.pointer("/compatibility/reasoning_field"))
+        plain_reasoning_field: match selected
+            .pointer("/compatibility/reasoning_field")
             .and_then(Value::as_str)
         {
             Some("thinking") => Some(PlainReasoningField::Thinking),
             Some("reasoning_details") => Some(PlainReasoningField::ReasoningDetails),
             _ => None,
         },
-        structured_output: c.get("structured_output").and_then(Value::as_bool),
-        temperature: c.get("temperature").and_then(Value::as_bool),
-        top_p: c.get("top_p").and_then(Value::as_bool),
-        top_k: c.get("top_k").and_then(Value::as_bool),
-        input_modalities,
-        png_input: row
-            .pointer("/modalities/input")
-            .and_then(Value::as_array)
-            .is_some_and(|v| v.iter().any(|s| s == "image/png")),
+        structured_output: flag("/structured_output"),
+        temperature: flag("/temperature"),
+        top_p: flag("/top_p"),
+        top_k: flag("/top_k"),
+        input_modalities: input_modalities.unwrap_or_default(),
+        png_input: png_input.unwrap_or(false),
     }
 }
 
@@ -776,6 +866,12 @@ fn parse_model(row: &Value) -> Option<CatalogModel> {
     let (pricing, pricing_source) = pricing(row, id);
     let allowed = crate::domain::providers::model_catalog::enabled(row);
     let reviewed_endpoint = if allowed { endpoint(row, id) } else { None };
+    let api = selected_api(row, reviewed_endpoint);
+    let kind = if kind == "chat" && (!text_eligible(row) || !text_eligible(api)) {
+        "non_text"
+    } else {
+        kind
+    };
     Some(CatalogModel {
         id: id.into(),
         name: name.into(),
@@ -783,10 +879,8 @@ fn parse_model(row: &Value) -> Option<CatalogModel> {
         pricing,
         pricing_source,
         endpoint: reviewed_endpoint,
-        context_window: limit(row.get("context_window"))
-            .or_else(|| limit(row.pointer("/limit/context"))),
-        max_output_tokens: limit(row.get("max_output_tokens"))
-            .or_else(|| limit(row.pointer("/limit/output"))),
+        context_window: token_limit(row, api, false),
+        max_output_tokens: token_limit(row, api, true),
         capabilities: declared_capabilities(row, reviewed_endpoint),
     })
 }
@@ -809,7 +903,7 @@ fn parse_catalog(payload: &Value, fetched_at_ms: i64) -> Result<CatalogSnapshot,
     }
     // A successful empty roster is authoritative, unlike a failed refresh.
     Ok(CatalogSnapshot {
-        schema_version: 3,
+        schema_version: 4,
         fetched_at_ms,
         models: models.into_values().collect(),
     })
@@ -826,48 +920,29 @@ fn load_catalog_cache(path: &std::path::Path) -> Option<CatalogSnapshot> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    let raw: Value = serde_json::from_slice(&bytes).ok()?;
-    let snapshot =
-        if raw.get("schema_version").is_some() {
-            let snapshot: CatalogSnapshot = serde_json::from_value(raw).ok()?;
-            if !matches!(snapshot.schema_version, 2 | 3) || snapshot.models.len() > MAX_MODELS {
-                return None;
-            }
-            let mut ids = std::collections::BTreeSet::new();
-            for m in &snapshot.models {
-                if !valid_id(&m.id)
-                    || !ids.insert(&m.id)
-                    || m.name.len() > 256
-                    || m.name.chars().any(char::is_control)
-                    || m.model_type.len() > 32
-                    || !m.capabilities.valid()
-                    || m.context_window.is_some_and(|n| n == 0 || n > 100_000_000)
-                    || m.max_output_tokens
-                        .is_some_and(|n| n == 0 || n > 100_000_000)
-                    || (m.pricing_source == PricingSource::LegacyId
-                        && (!legacy_free_id(&m.id) || m.pricing != Pricing::Free))
-                {
-                    return None;
-                }
-            }
-            snapshot
-        } else {
-            let ids = raw.get("ids")?.as_array()?;
-            if ids.len() > MAX_MODELS {
-                return None;
-            }
-            let rows: Vec<Value> = ids.iter().filter_map(|id| {
-            let id = id.as_str()?;
-            if !valid_id(id) || !legacy_free_id(id) { return None; }
-            let metadata = raw.get("metadata").and_then(|v| v.get(id));
-            Some(json!({"id":id, "context_window":metadata.and_then(|v| v.get("context_window")),
-                "max_output_tokens":metadata.and_then(|v| v.get("max_output_tokens"))}))
-        }).collect();
-            if rows.is_empty() {
-                return None;
-            }
-            parse_catalog(&json!(rows), raw.get("fetched_at_ms")?.as_i64()?).ok()?
-        };
+    // Older snapshots lack the output modalities and selected endpoint
+    // constraints needed to revalidate admission.
+    let snapshot: CatalogSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if snapshot.schema_version != 4 || snapshot.models.len() > MAX_MODELS {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for m in &snapshot.models {
+        if !valid_id(&m.id)
+            || !ids.insert(&m.id)
+            || m.name.len() > 256
+            || m.name.chars().any(char::is_control)
+            || m.model_type.len() > 32
+            || !m.capabilities.valid()
+            || m.context_window.is_some_and(|n| n == 0 || n > 100_000_000)
+            || m.max_output_tokens
+                .is_some_and(|n| n == 0 || n > 100_000_000)
+            || (m.pricing_source == PricingSource::LegacyId
+                && (!legacy_free_id(&m.id) || m.pricing != Pricing::Free))
+        {
+            return None;
+        }
+    }
     snapshot.usable(now_ms()).then_some(snapshot)
 }
 
@@ -1125,6 +1200,47 @@ mod tests {
     }
 
     #[test]
+    fn opencode_zen_requires_text_output_and_combines_only_the_selected_endpoint() {
+        for exclusion in [
+            json!({"task":"embedding"}),
+            json!({"task":"text_to_image"}),
+            json!({"modalities":{"output":["image"]}}),
+            json!({"output_modalities":[{"type":"image"}]}),
+        ] {
+            let mut row = zero_model("m-free");
+            row.as_object_mut().unwrap().remove("type");
+            row.as_object_mut()
+                .unwrap()
+                .extend(exclusion.as_object().unwrap().clone());
+            assert_eq!(
+                parse_model(&row).unwrap().unavailable_reason(),
+                Some("unsupported_model_type")
+            );
+        }
+        let mut row = zero_model("m-free");
+        row["input_modalities"] = json!([{"type":"image"},{"type":"text","supported_inputs":{"max_context_length":{"value":8192}}}]);
+        row["output_modalities"] = json!([{"type":"text","max_length":{"value":2048}}]);
+        row["capabilities"] =
+            json!({"tools":{"supported":true},"reasoning":{"effort":["high","low"]}});
+        row["api"]["responses"] = json!({"capabilities":{"tools":{"supported":false}}});
+        assert_eq!(parse_model(&row).unwrap().capabilities.tools, Some(true));
+        row["api"]["chat-completions"]["capabilities"] =
+            json!({"tools":{"supported":false},"reasoning":{"effort":["low"]}});
+        let model = parse_model(&row).unwrap();
+        assert_eq!(model.unavailable_reason(), None);
+        assert_eq!(model.capabilities.tools, Some(false));
+        assert_eq!(model.capabilities.reasoning_efforts, ["low"]);
+        assert_eq!(model.context_window, Some(8192));
+        assert_eq!(model.max_output_tokens, Some(2048));
+        assert!(!model.capabilities.png_input);
+        assert_eq!(model.capabilities.tool_choices, None);
+        row["capabilities"]["tools"]["choice"] = json!(["required"]);
+        row["api"]["chat-completions"]["capabilities"]["tools"]["choice"] = json!(["none"]);
+        let model = parse_model(&row).unwrap();
+        assert_eq!(model.capabilities.tool_choices, Some(Vec::new()));
+    }
+
+    #[test]
     fn opencode_zen_catalog_classifies_prices_without_suffix_or_missing_price_guesses() {
         let mut paid = zero_model("looks-free");
         paid["cost"]["text"]["output"]["price"] = json!(1);
@@ -1281,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_zen_v2_cache_recovers_without_inventing_capabilities() {
+    fn opencode_zen_old_cache_cannot_restore_unverified_text_or_tools() {
         let path = std::env::temp_dir().join(format!("zen-v2-{}.json", now_ms()));
         let mut snapshot = serde_json::to_value(
             parse_catalog(&json!([zero_model("test-free")]), now_ms()).unwrap(),
@@ -1293,12 +1409,10 @@ mod tests {
             .unwrap()
             .remove("capabilities");
         crate::infra::storage::write_json_pretty(&path, &snapshot).unwrap();
-        let loaded = load_catalog_cache(&path).unwrap();
-        assert_eq!(
-            loaded.models[0].capabilities,
-            ZenModelCapabilities::default()
-        );
-        assert!(loaded.view().admit("test-free").is_ok());
+        assert!(load_catalog_cache(&path).is_none());
+        snapshot["schema_version"] = json!(3);
+        crate::infra::storage::write_json_pretty(&path, &snapshot).unwrap();
+        assert!(load_catalog_cache(&path).is_none());
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1308,17 +1422,16 @@ mod tests {
             "zen-catalog-{}.json",
             session_for_conversation("catalog-disk-test")
         ));
-        let mut old = json!({"ids":["chat-free","paid","jev-free"],"fetched_at_ms":now_ms(),"metadata":{"chat-free":{"context_window":32768}}});
+        let old = json!({"ids":["chat-free","paid","jev-free"],"fetched_at_ms":now_ms(),"metadata":{"chat-free":{"context_window":32768}}});
         crate::infra::storage::write_json_pretty(&path, &old).unwrap();
-        let loaded = load_catalog_cache(&path).unwrap();
-        assert_eq!(loaded.ids(), ["chat-free"]);
-        assert_eq!(loaded.models[0].context_window, Some(32768));
+        assert!(load_catalog_cache(&path).is_none());
         let modern = parse_catalog(&json!([zero_model("big-pickle")]), now_ms()).unwrap();
         crate::infra::storage::write_json_pretty(&path, &modern).unwrap();
         assert_eq!(load_catalog_cache(&path).unwrap().ids(), ["big-pickle"]);
         for time in [now_ms() - MAX_STALE_MS - 1, now_ms() + 10000] {
-            old["fetched_at_ms"] = json!(time);
-            crate::infra::storage::write_json_pretty(&path, &old).unwrap();
+            let mut expired = modern.clone();
+            expired.fetched_at_ms = time;
+            crate::infra::storage::write_json_pretty(&path, &expired).unwrap();
             assert!(load_catalog_cache(&path).is_none());
         }
         std::fs::remove_file(path).unwrap();

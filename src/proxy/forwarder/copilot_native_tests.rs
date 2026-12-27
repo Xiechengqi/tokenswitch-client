@@ -942,6 +942,40 @@ async fn copilot_send_with_catalog(
 }
 
 #[tokio::test]
+async fn copilot_native_responses_checks_each_control_without_rewriting_the_timeline() {
+    use crate::domain::accounts::copilot::CopilotEndpoint;
+    for (case, update, allowed) in [
+        ("allowed", json!({"reasoning":{"effort":"low"}}), true),
+        ("nested", json!({"reasoning":{"effort":"high"}}), false),
+        ("flat", json!({"reasoning_effort":"high"}), false),
+        (
+            "tools",
+            json!({"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}),
+            false,
+        ),
+    ] {
+        let mut control = update;
+        control["type"] = json!("configuration_update");
+        let input = json!([{"role":"user","content":"hello"}, control,
+            {"type":"configuration_update","reasoning":{"effort":"low"}}]);
+        let (result, sent) = copilot_send_with_catalog(
+            &format!("copilot-native-controls-{case}"),
+            CopilotEndpoint::Responses,
+            ProxyRoute::CodexResponses,
+            json!({"type":"chat","supports":{"reasoning_effort":["low"],"tools":false}}),
+            json!({"model":"opaque-model","input":input}),
+            false,
+        )
+        .await;
+        assert_eq!(result.is_ok(), allowed, "{case} {result:?}");
+        assert_eq!(sent.len(), usize::from(allowed));
+        if allowed {
+            assert_eq!(sent[0]["input"], input);
+        }
+    }
+}
+
+#[tokio::test]
 async fn copilot_vision_checks_input_parts_and_tool_receipts_on_the_selected_endpoint() {
     use crate::domain::accounts::copilot::CopilotEndpoint::*;
     let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9U1Ne+AAAAAASUVORK5CYII=";
@@ -972,7 +1006,7 @@ async fn copilot_vision_checks_input_parts_and_tool_receipts_on_the_selected_end
             let label = format!("copilot-vision-{endpoint:?}-{case}");
             let mut capabilities = json!({"type":"chat"});
             if let Some(vision) = vision {
-                capabilities["supports"] = json!({"vision":vision});
+                capabilities["supports"] = json!({"vision":true, "image_input":vision});
             }
             let text = json!({"type":if endpoint==Responses {"input_text"} else {"text"},"text":"image and image_url are field names"});
             let part = if has_image { &image } else { &text };
@@ -1113,15 +1147,15 @@ async fn copilot_catalog_output_limits_cover_every_native_endpoint_and_budget_al
         (Responses, ProxyRoute::CodexResponses, "max_output_tokens"),
     ] {
         for stream in [false, true] {
-            for requested in [7, 8, 9] {
-                let caps = json!({"type":"chat","limits":{"max_output_tokens":8}});
+            for requested in [2047, 2048, 2049] {
+                let caps = json!({"type":"chat","limits":{"max_output_tokens":8000,"max_completion_tokens":2048}});
                 let (_, raw) = r5_timing_input(route, "opaque-model", stream);
                 let mut input: Value = serde_json::from_slice(&raw).unwrap();
                 input[field] = json!(requested);
                 let name = format!("copilot-cap-{endpoint:?}-{field}-{stream}-{requested}");
                 let (out, wire) =
                     copilot_send_with_catalog(&name, endpoint, route, caps, input, stream).await;
-                if requested > 8 {
+                if requested > 2048 {
                     assert_eq!(out.unwrap_err().status, StatusCode::BAD_REQUEST, "{name}");
                     assert!(wire.is_empty(), "{name}");
                 } else {

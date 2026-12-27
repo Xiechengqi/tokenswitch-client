@@ -25,17 +25,7 @@ pub(crate) fn parse_sources(
         let Some(mut admission) = proof.for_row(row) else {
             continue;
         };
-        if row["disabledMultimodal"] == true
-            || row["disabled_multimodal"] == true
-            || [
-                "/multimodal",
-                "/is_vl",
-                "/supportsImages",
-                "/features/multimodal/enable",
-            ]
-            .iter()
-            .any(|p| row.pointer(p) == Some(&Value::Bool(false)))
-        {
+        if declared_image_support(row) == Some(false) {
             admission.images = false;
         }
         if proof.function == Function::SoloAgentRemote {
@@ -113,6 +103,15 @@ mod tests {
             stable_session_pair_sha256: None,
             stream_sha256: "b".repeat(64),
         };
+        let mut restricted = row.clone();
+        restricted["multimodal"] = json!(true);
+        restricted["supportsImages"] = json!(false);
+        let mut proof = receipt.clone();
+        proof.row_sha256 = row_digest(&restricted);
+        assert_eq!(
+            catalog(&restricted, vec![proof]).capabilities["Agent"].supports_images,
+            Some(false)
+        );
         let input = serde_json::to_string(&[&receipt]).unwrap();
         assert!(admitted(&input, "other", 1).is_empty());
         assert!(admitted(&input, &receipt.binding, 0).is_empty());

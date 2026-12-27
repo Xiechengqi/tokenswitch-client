@@ -307,6 +307,13 @@ pub(in crate::proxy) fn normalize(
             }
         }
     }
+    if matches!(
+        route,
+        ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+    ) {
+        transforms::fold_configuration_updates(&mut result)
+            .map_err(|error| ProxyError::bad_request(error.to_string()))?;
+    }
     if let Some(effort) = claude_effort {
         // The generic bridge supplies a synthetic default and discards per-turn
         // directives. Devin must use the actual control, or the catalog default.

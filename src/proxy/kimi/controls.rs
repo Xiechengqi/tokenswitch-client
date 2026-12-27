@@ -5,7 +5,7 @@ use crate::domain::providers::model::AppKind;
 
 pub(in crate::proxy) struct SourceControls {
     pub(super) thinking: RequestedThinking,
-    output_limit: Option<u64>,
+    pub(super) output_limit: Option<u64>,
     k3_aliases: bool,
 }
 

@@ -24,6 +24,22 @@ class MediaDiagnosis(unittest.TestCase):
                      "She said: Video limit reached", "“视频额度已耗尽”", "视频额度已耗尽？"):
             self.assertIsNone(diagnose(text), text)
 
+    def test_negation_recovery_and_unrelated_resources(self):
+        for text in ("No video quota was exhausted.", "The video limit was reached. It has been reset.",
+                     "Your daily API quota is exhausted.", "视频生成没有失败。", "视频生成并未失败。",
+                     "影片生成並沒有失敗。", "Your video API quota was reached."):
+            self.assertIsNone(diagnose(text), text)
+
+    def test_only_the_latest_bubble_can_end_a_turn(self):
+        code = "video_weekly_budget_exhausted"
+        progress = ("Still generating", None)
+        error = ("Failed", code)
+        self.assertEqual(turn([progress, error], [])[1], (429, "muse_media_quota_exhausted"))
+        self.assertIsNone(turn([error, progress], [])[1])
+        self.assertIsNone(turn([progress, ("Failed " + code, None)], [])[1])
+        self.assertIsNone(turn([progress, error], [worker["fingerprint"]("Failed")])[1])
+        self.assertIsNone(turn([("Video quota exhausted", None), ("It has been reset.", None)], [])[1])
+
     def test_multiple_bubbles_and_old_results(self):
         prior = "Video limit reached"
         self.assertIsNone(turn([(prior, None), ("Still generating", None)], [])[1])

@@ -30,6 +30,7 @@ pub struct QoderUpstreamError {
     pub message: String,
     pub agent_limit_reset_at_ms: Option<i64>,
     queued: bool,
+    conflicting: bool,
     retry_until_ms: Option<i64>,
 }
 
@@ -40,33 +41,31 @@ impl QoderUpstreamError {
 
     fn parse(status: u16, body: &[u8], header_ms: Option<i64>) -> Self {
         let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-        let encoded_message = qoder_error_field(&value, "message", 0)
-            .and_then(Value::as_str)
-            .filter(|message| message.len() <= 64 * 1024)
-            .and_then(|message| serde_json::from_str::<Value>(message).ok());
-        let field = |key: &str| {
-            qoder_error_field(&value, key, 0).or_else(|| {
-                encoded_message
-                    .as_ref()
-                    .and_then(|message| qoder_error_field(message, key, 0))
-            })
-        };
-        let code = recognized_qoder_error_code(field("code"));
-        let queued = !matches!(code.as_deref(), Some("112" | "115"))
-            && (code.as_deref() == Some("10605")
-                || field("isQueued").and_then(Value::as_bool) == Some(true));
-        let message = qoder_error_field(&value, "message", 0)
-            .and_then(Value::as_str)
-            .map(sanitize_error_message)
+        Self::from_envelope(status, &value, header_ms, ErrorSignal::read(&value))
+    }
+
+    fn from_envelope(
+        status: u16,
+        value: &Value,
+        header_ms: Option<i64>,
+        signal: Result<Option<ErrorSignal>, ()>,
+    ) -> Self {
+        let conflicting = signal.is_err();
+        let signal = signal.ok().flatten().unwrap_or_else(|| ErrorSignal {
+            retry_seconds: value.get("retryAfterSeconds").and_then(integer_value),
+            ..Default::default()
+        });
+        let code = signal.code;
+        let queued = signal.queued;
+        let message = qoder_error_message(value, 0, &mut (64 * 1024))
             .filter(|message| !message.is_empty())
             .unwrap_or_else(|| format!("Qoder upstream returned HTTP {status}"));
-        let agent_limit_reset_at_ms = field("agentLimitResetTime")
-            .and_then(integer_value)
-            .filter(|v| *v > 0 && !queued && code.as_deref() != Some("112"));
+        let agent_limit_reset_at_ms = signal.reset;
         let now = qoder_now_ms();
         // Use the addressed Agent reset first, then the HTTP transport hint,
         // then a structured body delay. Never charge a queue to a subscription.
-        let retry_until_ms = (code.as_deref() != Some("112")
+        let retry_until_ms = (!conflicting
+            && code.as_deref() != Some("112")
             && (queued
                 || status == 429
                 || code.as_deref() == Some("115")
@@ -77,8 +76,8 @@ impl QoderUpstreamError {
                 .map(|v| v - now)
                 .or(header_ms.filter(|v| *v > 0))
                 .or_else(|| {
-                    field("retryAfterSeconds")
-                        .and_then(integer_value)
+                    signal
+                        .retry_seconds
                         .filter(|v| *v > 0)
                         .map(|v| v.saturating_mul(1000))
                 })
@@ -91,6 +90,7 @@ impl QoderUpstreamError {
             message,
             agent_limit_reset_at_ms,
             queued,
+            conflicting,
             retry_until_ms,
         };
         crate::metrics::record_qoder_error(if queued {
@@ -139,6 +139,7 @@ impl QoderUpstreamError {
 
     pub fn is_authentication_failure(&self) -> bool {
         self.status == 401
+            && !self.conflicting
             && !self.queued
             && !self.is_agent_limited()
             && !self.is_entitlement_denied()
@@ -189,24 +190,129 @@ impl QoderUpstreamError {
     }
 }
 
+// Only a single error object can supply a decision and its deadline. In
+// particular, a sibling data field must not change a queue into a paid limit.
+#[derive(Default, PartialEq)]
+struct ErrorSignal {
+    code: Option<String>,
+    queued: bool,
+    reset: Option<i64>,
+    retry_seconds: Option<i64>,
+}
+
+impl ErrorSignal {
+    fn read(value: &Value) -> Result<Option<Self>, ()> {
+        Self::visit(value, 0, &mut (64 * 1024))
+    }
+
+    fn visit(value: &Value, depth: usize, remaining: &mut usize) -> Result<Option<Self>, ()> {
+        if depth >= 8 {
+            return Err(());
+        }
+        let Some(fields) = value.as_object() else {
+            return Ok(None);
+        };
+        let code = recognized_qoder_error_code(fields.get("code"));
+        if code.is_none()
+            && fields
+                .get("code")
+                .is_some_and(|v| !v.is_null() && v != "Error" && v != 0 && v != "0")
+        {
+            return Ok(None);
+        }
+        // A definitive permission refusal never authorizes a replay or cooldown.
+        if code.as_deref() == Some("112") {
+            return Ok(Some(Self {
+                code,
+                ..Default::default()
+            }));
+        }
+        let queued = code.as_deref() == Some("10605") || value["isQueued"] == true;
+        let reset = fields
+            .get("agentLimitResetTime")
+            .and_then(integer_value)
+            .filter(|v| *v > 0);
+        if queued
+            && (code.as_deref() == Some("115") || reset.is_some() || value["isQueued"] == false)
+        {
+            return Err(());
+        }
+        let mut selected = (queued || code.is_some() || reset.is_some()).then(|| Self {
+            code,
+            queued,
+            reset,
+            retry_seconds: fields.get("retryAfterSeconds").and_then(integer_value),
+        });
+        for field in ["error", "data", "body", "message"] {
+            let Some(child) = fields.get(field) else {
+                continue;
+            };
+            let decoded;
+            let object = match child {
+                Value::Object(_) => child,
+                Value::String(text) if text.trim_start().starts_with('{') => {
+                    *remaining = remaining.checked_sub(text.len()).ok_or(())?;
+                    decoded = serde_json::from_str::<Value>(text).map_err(|_| ())?;
+                    &decoded
+                }
+                _ => continue,
+            };
+            let Some(candidate) = Self::visit(object, depth + 1, remaining)? else {
+                continue;
+            };
+            if let Some(old) = &selected {
+                if old == &candidate {
+                    continue;
+                }
+                // A reset alone is less specific than a coded Agent response.
+                // Discard the auxiliary object, including its timestamp.
+                if !old.queued
+                    && !candidate.queued
+                    && (old.code.as_deref() == Some("115") && candidate.code.is_none()
+                        || candidate.code.as_deref() == Some("115") && old.code.is_none())
+                {
+                    if candidate.code.is_some() {
+                        selected = Some(candidate);
+                    }
+                    continue;
+                }
+                return Err(());
+            }
+            selected = Some(candidate);
+        }
+        Ok(selected)
+    }
+}
+
 fn qoder_now_ms() -> i64 {
     crate::infra::time::now_ms().min(i64::MAX as u128) as i64
 }
 
-fn qoder_error_field<'a>(value: &'a Value, field: &str, depth: usize) -> Option<&'a Value> {
+fn qoder_error_message(value: &Value, depth: usize, remaining: &mut usize) -> Option<String> {
     if depth >= 8 {
         return None;
     }
     let object = value.as_object()?;
-    if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
-        return Some(value);
-    }
-    for key in ["error", "data"] {
-        if let Some(value) = object
-            .get(key)
-            .and_then(|value| qoder_error_field(value, field, depth + 1))
-        {
-            return Some(value);
+    for key in ["message", "error", "data", "body"] {
+        let Some(child) = object.get(key) else {
+            continue;
+        };
+        let parsed;
+        let child = if let Some(text) = child.as_str() {
+            *remaining = remaining.checked_sub(text.len())?;
+            if !text.trim_start().starts_with('{') {
+                if key == "message" {
+                    return Some(sanitize_error_message(text));
+                }
+                continue;
+            }
+            parsed = serde_json::from_str::<Value>(text).ok()?;
+            &parsed
+        } else {
+            child
+        };
+        if let Some(message) = qoder_error_message(child, depth + 1, remaining) {
+            return Some(message);
         }
     }
     None
@@ -562,18 +668,23 @@ impl QoderSseDecoder {
         }
         let value = serde_json::from_str::<Value>(inner)
             .map_err(|error| ProxyError::bad_gateway(format!("invalid Qoder SSE body: {error}")))?;
-        if value.get("error").is_some_and(|error| !error.is_null())
+        let explicitly_failed = value.get("error").is_some_and(|error| !error.is_null())
+            || value["type"] == "error"
+            || value["event"] == "error";
+        // Never interpret a successful delta, tool argument or choice as a nested error.
+        let envelope = explicitly_failed
+            || (value.get("choices").is_none()
+                && value.get("event").is_none()
+                && value.get("type").is_none())
             || value["isQueued"] == true
-            || matches!(
-                recognized_qoder_error_code(value.get("code")).as_deref(),
-                Some("10605" | "112" | "115")
-            )
-        {
-            return Err(QoderSseDecodeError::Upstream(QoderUpstreamError::parse(
-                502,
-                inner.as_bytes(),
-                self.retry_header_ms,
-            )));
+            || recognized_qoder_error_code(value.get("code")).is_some();
+        if envelope {
+            let signal = ErrorSignal::read(&value);
+            if explicitly_failed || !matches!(signal, Ok(None)) {
+                return Err(QoderSseDecodeError::Upstream(
+                    QoderUpstreamError::from_envelope(502, &value, self.retry_header_ms, signal),
+                ));
+            }
         }
         let mut projected = canonicalize_qoder_inner(&value)?;
         let is_message_stop = matches!(
@@ -2298,7 +2409,8 @@ mod tests {
         );
         assert_eq!(error.code.as_deref(), Some("115"));
         assert_eq!(error.message, "limited");
-        assert_eq!(error.agent_limit_reset_at_ms, Some(1_900_000_000_000));
+        // The separate data branch cannot supply a deadline for error.code.
+        assert_eq!(error.agent_limit_reset_at_ms, None);
         assert!(error.is_agent_limited());
         assert_eq!(
             error.downstream_status(),
@@ -2351,6 +2463,63 @@ mod tests {
         );
         assert_eq!(outer.code.as_deref(), Some("112"));
         assert!(outer.is_entitlement_denied());
+    }
+
+    #[test]
+    fn qoder_wrapped_signals_keep_one_envelope_and_never_mix_branches() {
+        let queue = json!({"code":10605,"isQueued":true,"retryAfterSeconds":30});
+        for envelope in [
+            json!({"body":queue}),
+            json!({"error":{"body":queue.to_string()}}),
+            json!({"message":json!({"body":queue}).to_string()}),
+            json!({"code":"Error","data":queue,"retryAfterSeconds":80}),
+            json!({"error":queue,"data":{"retryAfterSeconds":10}}),
+        ] {
+            for status in [403, 429] {
+                let error =
+                    QoderUpstreamError::from_status_body(status, envelope.to_string().as_bytes());
+                assert!(error.queued, "{envelope}");
+                assert_eq!(error.account_limit_until_ms(), None);
+                assert_eq!(error.into_proxy_error().retry_after_seconds(), Some(30));
+            }
+            let err = QoderSseDecoder::default()
+                .push_classified(wrapped_qoder_event(200, &envelope.to_string()))
+                .unwrap_err();
+            assert!(err.upstream().is_some_and(|e| e.queued));
+        }
+        let limit = QoderUpstreamError::from_status_body(
+            403,
+            br#"{"code":"Error","data":{"code":115,"retryAfterSeconds":30}}"#,
+        );
+        assert!(limit.is_agent_limited());
+        assert_eq!(limit.into_proxy_error().retry_after_seconds(), Some(30));
+        let mut deep = queue.clone();
+        for _ in 0..8 {
+            deep = json!({"body":deep});
+        }
+        for envelope in [
+            deep,
+            json!({"body":format!("{}{}",queue," ".repeat(65536))}),
+            json!({"body":format!("{}{}",queue," ".repeat(35000)), "error":format!("{}{}",queue," ".repeat(35000))}),
+            json!({"body":"{\"code\":10605..."}),
+            json!({"error":queue,"data":{"code":115}}),
+            json!({"code":115,"isQueued":true}),
+            json!({"code":112,"body":queue}),
+            json!({"code":10605,"isQueued":false}),
+            json!({"message":"queued 10605","parameters":queue}),
+        ] {
+            let err = QoderUpstreamError::from_status_body(403, envelope.to_string().as_bytes());
+            assert!(!err.queued && !err.is_agent_limited(), "{envelope}");
+            assert_eq!(err.account_limit_until_ms(), None);
+        }
+        for status in [401, 429] {
+            let err = QoderUpstreamError::from_status_body(
+                status,
+                br#"{"data":{"code":115},"error":{"code":10605}}"#,
+            );
+            assert!(!err.is_authentication_failure());
+            assert!(err.account_limit_until_ms().is_none());
+        }
     }
 
     #[test]

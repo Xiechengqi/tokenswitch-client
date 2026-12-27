@@ -209,10 +209,44 @@ fn normalize_bound_request(
         .as_object_mut()
         .ok_or_else(|| ProxyError::bad_request("Kimi request body must be an object"))?;
     object.insert("model".to_string(), Value::String(model.to_string()));
+    let controls = SourceControls::from_object(app, object)?;
+    let mut requested = controls.thinking;
+    if let Some(caps) = caps {
+        if controls
+            .output_limit
+            .zip(caps.max_output_tokens)
+            .is_some_and(|(request, cap)| request > cap)
+        {
+            return Err(ProxyError::bad_request(
+                "output token limit exceeds the bound Kimi model maximum",
+            ));
+        }
+        if requested == RequestedThinking::Unspecified {
+            if caps.supports_reasoning == Some(false) {
+                requested = RequestedThinking::Disabled;
+            } else if model == "k3" || caps.can_disable_thinking == Some(false) {
+                requested = RequestedThinking::Enabled(None);
+            }
+        }
+        if requested == RequestedThinking::Disabled && caps.can_disable_thinking == Some(false) {
+            return Err(ProxyError::bad_request(
+                "bound Kimi model requires thinking",
+            ));
+        }
+        if requested == RequestedThinking::Enabled(None) {
+            if let Some(effort) = caps.default_reasoning_effort {
+                requested = RequestedThinking::Enabled(Some(effort.to_owned()));
+            } else if caps.reasoning_efforts.is_some() {
+                return Err(ProxyError::bad_request(
+                    "select an available Kimi reasoning effort explicitly",
+                ));
+            }
+        }
+    }
     match app {
-        AppKind::Claude => normalize_anthropic_request(object, model)?,
+        AppKind::Claude => normalize_anthropic_request(object, model, requested)?,
         AppKind::Codex | AppKind::Gemini => {
-            normalize_chat_request(object, model)?;
+            normalize_chat_request(object, model, requested)?;
             tool_schema::normalize_chat_tools(object)?;
         }
     }
@@ -294,10 +328,6 @@ enum RequestedThinking {
     Enabled(Option<String>),
 }
 
-fn requested_thinking(body: &Map<String, Value>) -> Result<RequestedThinking, ProxyError> {
-    Ok(SourceControls::from_object(AppKind::Codex, body)?.thinking)
-}
-
 pub(super) fn requested_effort_for_diagnostics(
     plan: &ProviderRuntimePlan,
     body: &[u8],
@@ -359,7 +389,11 @@ fn canonical_effort(model: &str, effort: Option<&str>) -> Result<Option<String>,
     Ok(Some(canonical.to_string()))
 }
 
-fn normalize_chat_request(body: &mut Map<String, Value>, model: &str) -> Result<(), ProxyError> {
+fn normalize_chat_request(
+    body: &mut Map<String, Value>,
+    model: &str,
+    requested: RequestedThinking,
+) -> Result<(), ProxyError> {
     if !body.contains_key("max_completion_tokens") {
         if let Some(max_tokens) = body.get("max_tokens").cloned() {
             body.insert("max_completion_tokens".to_string(), max_tokens);
@@ -367,7 +401,6 @@ fn normalize_chat_request(body: &mut Map<String, Value>, model: &str) -> Result<
     }
     body.remove("max_tokens");
 
-    let requested = requested_thinking(body)?;
     body.remove("reasoning_effort");
     body.remove("reasoning");
     body.remove("output_config");
@@ -415,8 +448,8 @@ fn normalize_chat_request(body: &mut Map<String, Value>, model: &str) -> Result<
 fn normalize_anthropic_request(
     body: &mut Map<String, Value>,
     model: &str,
+    requested: RequestedThinking,
 ) -> Result<(), ProxyError> {
-    let requested = requested_thinking(body)?;
     body.remove("reasoning_effort");
     body.remove("reasoning");
     match requested {
@@ -619,6 +652,54 @@ mod tests {
     }
 
     #[test]
+    fn kimi_k3_catalog_modes_limits_and_efforts_constrain_both_protocols() {
+        for app in [AppKind::Codex, AppKind::Claude] {
+            let run = |raw: Value, request: Value| {
+                let caps = CatalogRow {
+                    id: "k3".into(),
+                    raw,
+                }
+                .capabilities();
+                normalize_bound_request(&Bytes::from(request.to_string()), "k3", app, Some(&caps))
+                    .map(|bytes| wire_effort_for_diagnostics(app, &bytes))
+            };
+            let none = json!({"reasoning":{"type":"none"},"supports_reasoning":true});
+            assert_eq!(
+                run(none.clone(), json!({})).unwrap().as_deref(),
+                Some("none")
+            );
+            assert!(run(none, json!({"reasoning_effort":"high"})).is_err());
+            let only = json!({"reasoning":{"type":"only","effort":{"valid":["high","low"]}},
+                "supports_thinking_type":"both","support_efforts":["low"],"default_effort":"low",
+                "max_output_tokens":128,"limit":{"output":8192}});
+            assert!(run(only.clone(), json!({"thinking":{"type":"disabled"}})).is_err());
+            assert!(run(only.clone(), json!({"reasoning_effort":"high"})).is_err());
+            assert_eq!(
+                run(only.clone(), json!({"max_tokens":128}))
+                    .unwrap()
+                    .as_deref(),
+                Some("low")
+            );
+            for invalid in [
+                json!({"max_tokens":129}),
+                json!({"max_output_tokens":2048}),
+                json!({"max_tokens":128,"max_completion_tokens":127}),
+            ] {
+                assert!(run(only.clone(), invalid).is_err());
+            }
+            let no_default =
+                json!({"supports_thinking_type":"both","support_efforts":["low","high"]});
+            assert!(run(no_default.clone(), json!({})).is_err());
+            assert_eq!(
+                run(no_default, json!({"reasoning_effort":"low"}))
+                    .unwrap()
+                    .as_deref(),
+                Some("low")
+            );
+        }
+    }
+
+    #[test]
     fn kimi_bound_requests_use_the_selected_rows_declarations() {
         let row = CatalogRow {
             id: "k3".into(),
@@ -627,7 +708,7 @@ mod tests {
             "think_efforts":{"valid_efforts":["high"],"default_effort":"high"}}),
         };
         let caps = row.capabilities();
-        assert_eq!(caps.default_reasoning_effort, None);
+        assert_eq!(caps.default_reasoning_effort, Some("high"));
         assert_eq!(
             caps.upstream_default_reasoning_effort.as_deref(),
             Some("high")
@@ -636,10 +717,11 @@ mod tests {
             let normalize = |v: Value| {
                 normalize_bound_request(&Bytes::from(v.to_string()), "k3", app, Some(&caps))
             };
-            assert!(normalize(json!({"messages":[]}))
-                .unwrap_err()
-                .message
-                .contains("effort"));
+            assert_eq!(
+                wire_effort_for_diagnostics(app, &normalize(json!({"messages":[]})).unwrap())
+                    .as_deref(),
+                Some("high")
+            );
             normalize(json!({"messages":[],"reasoning_effort":"high"})).unwrap();
             normalize(json!({"messages":[],"thinking":{"type":"disabled"}})).unwrap();
             let image = json!({"type":"image","source":{}});

@@ -38,8 +38,8 @@ pub struct AmazonQModelDescriptor {
     pub max_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub supported_input_types: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_input_types: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_prompt_cache: Option<bool>,
 }
@@ -84,7 +84,7 @@ impl AmazonQModelCatalog {
     pub fn model(&self, model_id: &str) -> Option<&AmazonQModelDescriptor> {
         self.descriptors
             .iter()
-            .find(|model| model.model_id.eq_ignore_ascii_case(model_id))
+            .find(|model| model.model_id == model_id)
     }
 }
 
@@ -756,7 +756,6 @@ fn parse_model(value: &Value) -> Result<AmazonQModelDescriptor, DiscoveryFailure
     let model_id = value
         .get("modelId")
         .and_then(Value::as_str)
-        .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| DiscoveryFailure::unavailable("Amazon Q model lacks modelId"))?;
     if model_id.len() > 512
@@ -785,21 +784,16 @@ fn parse_model(value: &Value) -> Result<AmazonQModelDescriptor, DiscoveryFailure
             "Amazon Q catalog has malformed model capabilities",
         ));
     }
-    let mut supported_input_types = value
-        .get("supportedInputTypes")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    supported_input_types.sort_unstable();
-    supported_input_types.dedup();
+    let supported_input_types = value["supportedInputTypes"].as_array().map(|values| {
+        let mut types = values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        types.sort_unstable();
+        types.dedup();
+        types
+    });
     Ok(AmazonQModelDescriptor {
         model_id: model_id.to_string(),
         display_name: optional_bounded_string(value.get("modelName"), 512)?,
@@ -1132,6 +1126,26 @@ mod tests {
             .iter()
             .all(|request| request.contains("AmazonQ-For-CLI")));
         assert!(requests.iter().all(|request| !request.contains("KIRO_CLI")));
+    }
+
+    #[test]
+    fn amazon_q_input_types_and_model_ids_are_unambiguous() {
+        for (raw, expected) in [
+            (json!({"modelId":"m"}), None),
+            (
+                json!({"modelId":"m","supportedInputTypes":[]}),
+                Some(vec![]),
+            ),
+            (
+                json!({"modelId":"m","supportedInputTypes":["TEXT","IMAGE","image"]}),
+                Some(vec!["image".to_owned(), "text".to_owned()]),
+            ),
+        ] {
+            assert_eq!(parse_model(&raw).unwrap().supported_input_types, expected);
+        }
+        assert!(parse_model(&json!({"modelId":" m "})).is_err());
+        // Unverified disabled hints alone do not change the CLI contract.
+        assert!(parse_model(&json!({"modelId":"m","disabled":true})).is_ok());
     }
 
     #[tokio::test]

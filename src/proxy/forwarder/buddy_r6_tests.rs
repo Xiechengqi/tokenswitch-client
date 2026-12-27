@@ -285,7 +285,10 @@ fn buddy_cooldown_is_per_principal_and_model_and_fences_prepared_sends() {
                 .model_id,
             "hy3"
         );
-        for body in [br#"{"code":11133}"#.as_slice(), br#"{"code":11140}"#] {
+        for (body, expected) in [
+            (br#"{"code":11133}"#.as_slice(), "permission_denied"),
+            (br#"{"code":11140}"#, "generation_restricted"),
+        ] {
             runtime.observe_generation(
                 "hy3",
                 std::time::Instant::now(),
@@ -293,6 +296,10 @@ fn buddy_cooldown_is_per_principal_and_model_and_fences_prepared_sends() {
                 Some(&Error::from_status_body(403, body)),
             );
             assert!(runtime.catalog.cooldown("hy3").is_none());
+            assert_eq!(
+                runtime.catalog.observation("hy3").unwrap().outcome,
+                expected
+            );
         }
         runtime.observe_generation(
             "hy3",

@@ -901,7 +901,7 @@ async fn read_models_pages(
         if payload
             .models
             .iter()
-            .any(|row| !valid_model_id(row.model_id.trim()))
+            .any(|row| !valid_model_id(&row.model_id))
         {
             return Err(ModelDiscoveryFailure::unavailable(
                 "incomplete Kiro catalog: invalid model ID",
@@ -910,6 +910,11 @@ async fn read_models_pages(
         for descriptor in model_descriptors(payload.models) {
             let key = descriptor.model_id.to_ascii_lowercase();
             if let Some(existing) = models.get_mut(&key) {
+                if existing.model_id != descriptor.model_id {
+                    return Err(ModelDiscoveryFailure::unavailable(
+                        "incomplete Kiro catalog: conflicting model IDs",
+                    ));
+                }
                 merge_descriptor(existing, &descriptor);
             } else {
                 models.insert(key, descriptor);
@@ -970,16 +975,13 @@ fn model_capabilities(model: &AvailableModel) -> crate::domain::providers::kiro:
             .filter(|&&s| values.iter().any(|v| v.as_str() == Some(s)))
             .map(|s| s.to_string())
             .collect();
-        if !supported.is_empty() || caps.reasoning_efforts.is_none() {
+        // They are distinct wire shapes. Keep output_config when both are
+        // present and allow the second declaration only to narrow that choice.
+        if let Some(current) = &mut caps.reasoning_efforts {
+            current.retain(|effort| supported.contains(effort));
+        } else {
             caps.effort_field = Some(field);
             caps.reasoning_efforts = Some(supported);
-            if caps
-                .reasoning_efforts
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
-            {
-                break;
-            }
         }
     }
     caps
@@ -987,7 +989,7 @@ fn model_capabilities(model: &AvailableModel) -> crate::domain::providers::kiro:
 
 fn model_descriptors(models: Vec<AvailableModel>) -> impl Iterator<Item = KiroModelDescriptor> {
     models.into_iter().filter_map(|model| {
-        let model_id = model.model_id.trim().to_string();
+        let model_id = model.model_id.clone();
         valid_model_id(&model_id).then(|| KiroModelDescriptor {
             capabilities: model_capabilities(&model),
             model_id,
@@ -1189,6 +1191,34 @@ mod tests {
         include_str!("../../../assets/contract/kiro-wire-protocol.json");
 
     #[test]
+    fn kiro_dual_effort_fields_cannot_override_each_other_or_expand_a_catalog() {
+        for (a, b, expected) in [
+            (json!(["high"]), json!(["low"]), json!([])),
+            (
+                json!(["medium", "low"]),
+                json!(["high", "medium"]),
+                json!(["medium"]),
+            ),
+            (json!([]), json!(["low"]), json!([])),
+        ] {
+            for (left, right) in [(&a, &b), (&b, &a)] {
+                let row: AvailableModel =
+                    serde_json::from_value(json!({"modelId":"m","disabled":true,
+                    "additionalModelRequestFieldsSchema":{"properties":{
+                    "output_config":{"properties":{"effort":{"enum":left}}},
+                    "reasoning":{"properties":{"effort":{"enum":right}}}}}}))
+                    .unwrap();
+                let visible =
+                    serde_json::to_value(model_descriptors(vec![row]).next().unwrap()).unwrap();
+                assert_eq!(visible["effortField"], "output_config");
+                assert_eq!(visible["reasoningEfforts"], expected);
+            }
+        }
+        let malformed: AvailableModel = serde_json::from_value(json!({"modelId":" m "})).unwrap();
+        assert_eq!(model_descriptors(vec![malformed]).count(), 0);
+    }
+
+    #[test]
     fn kiro_catalog_limits_dynamic_efforts_and_rates() {
         let page:AvailableModelsResponse=serde_json::from_value(serde_json::json!({"models":[
             {"modelId":"future","rateMultiplier":0.25,"rateUnit":"credit","additionalModelRequestFieldsSchema":{
@@ -1262,6 +1292,7 @@ mod tests {
                                 Json(json!({"models":[{"modelId":"model-one"}],"nextToken":"p+/="}))
                                     .into_response()
                             }
+                            (Some("p+/="), "case-conflict") => Json(json!({"models":[{"modelId":"MODEL-ONE"}]})).into_response(),
                             (Some("p+/="), "repeat") => {
                                 Json(json!({"models":[{"modelId":"model-two"}],"nextToken":"p+/="}))
                                     .into_response()
@@ -1314,6 +1345,7 @@ mod tests {
         );
         assert!(same[0].capabilities.rate_multiplier.is_none());
         assert!(fetch("default").await.is_err());
+        assert!(fetch("case-conflict").await.is_err());
         let models = fetch("complete").await.unwrap();
         assert_eq!(
             models

@@ -297,19 +297,34 @@ fn grok_core03_controls_empty_delta_terminal_output_and_attempts_remain_distinct
 
 #[tokio::test]
 async fn grok_core03_committed_error_is_failed_once_and_body_cancel_waits_for_last_owner() {
-    for fail in [false, true] {
+    for code in [
+        None,
+        Some("server_error"),
+        Some("model_rate_limit_exceeded"),
+    ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let app = axum::Router::new().fallback(axum::routing::post(move || {
             observed.fetch_add(1, Ordering::SeqCst);
             async move {
-                let content = stream::once(async { Ok::<_, std::convert::Infallible>(Bytes::from_static(GROK_CORE03_CONTENT.as_bytes())) });
+                let content = stream::once(async {
+                    Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                        GROK_CORE03_CONTENT.as_bytes(),
+                    ))
+                });
                 let tail = stream::once(async move {
                     tokio::time::sleep(Duration::from_millis(30)).await;
-                    if !fail { std::future::pending::<()>().await; }
-                    Ok::<_, std::convert::Infallible>(Bytes::from_static(b"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"fixture failure\"}}}\n\n"))
+                    if code.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                    let failure = json!({"type":"response.failed","response":{"status":"failed",
+                        "error":{"code":code,"retryable":false,"message":"fixture failure"}}});
+                    Ok::<_, std::convert::Infallible>(Bytes::from(format!("data: {failure}\n\n")))
                 });
-                Response::builder().header(CONTENT_TYPE, "text/event-stream").body(Body::from_stream(content.chain(tail))).unwrap()
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(content.chain(tail)))
+                    .unwrap()
             }
         }));
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -317,7 +332,7 @@ async fn grok_core03_committed_error_is_failed_once_and_body_cancel_waits_for_la
             .unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let name = format!("grok-core03-committed-{fail}");
+        let name = format!("grok-core03-committed-{}", code.unwrap_or("cancelled"));
         let state = forwarder_test_state(&name);
         let execution = install_grok_test_execution(
             &state,
@@ -355,14 +370,14 @@ async fn grok_core03_committed_error_is_failed_once_and_body_cancel_waits_for_la
             }
         };
         assert!(request.snapshot()["milestonesMs"]["first_semantic"].is_number());
-        if fail {
+        if code.is_some() {
             while let Some(frame) = body.next().await {
                 drop(frame);
             }
             assert_eq!(request.snapshot()["result"], "failed");
         }
         drop(body);
-        if !fail {
+        if code.is_none() {
             assert_eq!(request.snapshot()["result"], "cancelled");
         }
         assert!(request.snapshot()["milestonesMs"]["owner_released"].is_null());

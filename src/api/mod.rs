@@ -2133,11 +2133,7 @@ async fn unfiltered_models_in_store(
                     object: "model",
                     owned_by: owned_by.clone(),
                     reasoning_efforts: None,
-                    input_modalities: Some(if descriptor.supported_input_types.is_empty() {
-                        vec!["text".to_string()]
-                    } else {
-                        descriptor.supported_input_types.clone()
-                    }),
+                    input_modalities: descriptor.supported_input_types.clone(),
                     context_window: descriptor.max_input_tokens,
                     supports_tools: None,
                     max_output_tokens: descriptor.max_output_tokens,

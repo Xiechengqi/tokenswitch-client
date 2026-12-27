@@ -455,9 +455,86 @@ fn valid_subscription_receipt(value: &Value) -> bool {
     .is_some()
 }
 
+// Stop decoding exactly at the terminal. A new event, invalid UTF-8 or an
+// overlong receipt in the same HTTP chunk cannot invalidate a completed reply.
+fn muse_frame_batch(
+    decoder: &mut SseEventDecoder,
+    input: &mut &[u8],
+) -> Result<Vec<super::sse_transport::SseEvent>, super::sse_transport::SseDecodeError> {
+    while !input.is_empty() {
+        let end = super::sse_transport::next_line_boundary(input, true)
+            .map_or(input.len(), |(i, n)| i + n);
+        let (line, rest) = input.split_at(end);
+        *input = rest;
+        let events = decoder.push(line)?;
+        if !events.is_empty() {
+            return Ok(events);
+        }
+    }
+    Ok(Vec::new())
+}
+
+// A structurally empty subscription can precede a filled receipt. Never scan
+// past a different generation, a failed event, or ambiguous heartbeat data.
+fn tail_receipt(decoder: &mut SseEventDecoder, chunk: Option<&[u8]>) -> Result<Option<Value>, ()> {
+    let mut rest = chunk.unwrap_or_default();
+    loop {
+        let events = if chunk.is_some() {
+            muse_frame_batch(decoder, &mut rest)
+        } else {
+            decoder.finish()
+        }
+        .map_err(|_| ())?;
+        for event in events {
+            if event.unknown_fields != 0 {
+                return Err(());
+            }
+            if !event.has_data {
+                if event.comment_lines > 0
+                    && event.event.is_none()
+                    && event.id.is_none()
+                    && event.retry.is_none()
+                {
+                    continue;
+                }
+                return Err(());
+            }
+            let value: Value = serde_json::from_slice(&event.data).map_err(|_| ())?;
+            if matches!(event.event.as_deref(), None | Some("ping"))
+                && value["type"] == "ping"
+                && value.as_object().is_some_and(|v| v.len() == 1)
+            {
+                continue;
+            }
+            if !matches!(
+                event.event.as_deref(),
+                None | Some("response.subscription_usage")
+            ) || !matches!(value.get("type"), None | Some(Value::String(_)))
+                || value
+                    .get("type")
+                    .is_some_and(|t| t != "response.subscription_usage")
+                || failed(&value)
+                || !value["subscription"].is_object()
+            {
+                return Err(());
+            }
+            if valid_subscription_receipt(&value) {
+                return Ok(Some(value));
+            }
+            if value["subscription"] != json!({}) {
+                return Err(());
+            }
+        }
+        if rest.is_empty() {
+            return Ok(None);
+        }
+    }
+}
+
 fn read_late_subscription(
     mut source: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + Unpin + 'static,
     decoder: SseEventDecoder,
+    buffered: &[u8],
     observation: ModelObservation,
 ) {
     // The response has already succeeded. Do not delay delivery, replay, or
@@ -471,36 +548,29 @@ fn read_late_subscription(
         return;
     };
     let mut remaining = LIMIT - decoder.retained_bytes();
+    let buffered = Bytes::copy_from_slice(&buffered[..buffered.len().min(remaining)]);
+    remaining -= buffered.len();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
     let state = std::sync::Arc::downgrade(&observation.state);
     let account = observation.account;
     tokio::spawn(async move {
         let _permit = permit;
         let receipt = tokio::time::timeout_at(deadline, async {
+            if let Some(receipt) = tail_receipt(&mut decoder, Some(&buffered)).ok()? {
+                return Some(receipt);
+            }
             for _ in 0..64 {
-                let chunk = source.next().await.transpose().ok()?;
-                let events = match chunk.as_ref() {
-                    Some(bytes) => {
-                        remaining = remaining.checked_sub(bytes.len())?;
-                        decoder.push(bytes).ok()?
-                    }
-                    None => decoder.finish().ok()?,
-                };
-                for event in events {
-                    if !event.has_data {
-                        continue;
-                    }
-                    let value: Value = serde_json::from_slice(&event.data).ok()?;
-                    if !subscription_event(&event, Some(&value)) {
-                        return None;
-                    }
-                    if valid_subscription_receipt(&value) {
-                        return Some(value);
-                    }
-                }
-                if chunk.is_none() || remaining == 0 {
+                if remaining == 0 {
                     break;
                 }
+                let chunk = source.next().await.transpose().ok()?;
+                let bytes = chunk
+                    .as_deref()
+                    .map(|bytes| &bytes[..bytes.len().min(remaining)]);
+                if let Some(receipt) = tail_receipt(&mut decoder, bytes).ok()? {
+                    return Some(receipt);
+                }
+                remaining -= bytes?.len();
             }
             None
         })
@@ -590,88 +660,138 @@ async fn decode(
     let body = async_stream::try_stream! {
         let mut items = super::forwarder::CodexCompletedOutputPatcher::default();
         let mut retained_item_bytes = 0usize;
-        let mut prefixes=TextPrefixes::default();
+        let mut prefixes = TextPrefixes::default();
         let mut saw_receipt = false;
         'frames: loop {
-            let chunk = source.next().await.transpose().map_err(|_| io::Error::other("Muse stream interrupted"))?;
-            let events = match chunk.as_ref() {
-                Some(data) => decoder.push(data),
-                None => decoder.finish(),
-            }.map_err(io::Error::other)?;
-            // Examine all subscription receipts already in this batch without waiting past a terminal.
-            let mut frames=Vec::new();
-            for event in events {
-                if !event.has_data || event.data == b"[DONE]"{continue;}
-                let value=serde_json::from_slice::<Value>(&event.data);
-                if subscription_event(&event,value.as_ref().ok()) {
-                    if let Ok(v) = value {
-                        if !saw_receipt && valid_subscription_receipt(&v) {
-                            observation.state.observe_muse_subscription(&observation.account,&v["subscription"],None).await;
-                            saw_receipt = true;
+            let chunk = source
+                .next()
+                .await
+                .transpose()
+                .map_err(|_| io::Error::other("Muse stream interrupted"))?;
+            let mut rest = chunk.as_deref().unwrap_or_default();
+            loop {
+                let events = if chunk.is_some() {
+                    muse_frame_batch(&mut decoder, &mut rest)
+                } else {
+                    decoder.finish()
+                }
+                .map_err(io::Error::other)?;
+                for event in events {
+                    if !event.has_data || event.data == b"[DONE]" {
+                        continue;
+                    }
+                    let value = serde_json::from_slice::<Value>(&event.data);
+                    if subscription_event(&event, value.as_ref().ok()) {
+                        if let Ok(v) = value {
+                            if !saw_receipt && !failed(&v) && valid_subscription_receipt(&v) {
+                                observation
+                                    .state
+                                    .observe_muse_subscription(
+                                        &observation.account,
+                                        &v["subscription"],
+                                        None,
+                                    )
+                                    .await;
+                                saw_receipt = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut value = value.map_err(io::Error::other)?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.remove("subscription");
+                        fields.remove("subscription_usage");
+                    }
+                    let mut kind = value["type"]
+                        .as_str()
+                        .or(event.event.as_deref())
+                        .unwrap_or("")
+                        .to_owned();
+                    if matches!(kind.as_str(), "error" | "response.failed") || failed(&value) {
+                        let failure = observation.error(&value, None, None).await;
+                        let usage = safe_usage(&value);
+                        let doc = json!({"type":"response.failed","response":{"status":"failed","error":failure.public(),"usage":usage}});
+                        if streaming {
+                            yield Bytes::from(format!("event: response.failed\ndata: {doc}\n\n"));
+                        } else {
+                            yield Bytes::from(doc.to_string());
+                        }
+                        break 'frames;
+                    }
+                    if kind == "response.done" {
+                        kind = match value["response"]["status"].as_str() {
+                            Some("completed") => "response.completed",
+                            Some("incomplete") => "response.incomplete",
+                            _ => Err(io::Error::other("Invalid Muse response.done status"))?,
+                        }
+                        .to_owned();
+                    }
+                    if kind.is_empty()
+                        || !kind
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    {
+                        Err(io::Error::other("Invalid Muse event name"))?;
+                    }
+                    if !value.is_object() {
+                        Err(io::Error::other("Invalid Muse response event"))?;
+                    }
+                    value["type"] = Value::String(kind.clone());
+                    let terminal =
+                        matches!(kind.as_str(), "response.completed" | "response.incomplete");
+                    if kind == "response.output_item.done" {
+                        retained_item_bytes = retained_item_bytes.saturating_add(event.data.len());
+                        if retained_item_bytes > DOCUMENT_LIMIT {
+                            Err(io::Error::other(
+                                "Muse output items exceeded the document limit",
+                            ))?;
+                        }
+                        items.collect_output_item_done(&value);
+                    } else if terminal {
+                        items.patch_completed_output(&mut value);
+                    }
+                    let doc = scope
+                        .map_event(value)
+                        .map_err(|_| io::Error::other("Invalid Muse response event"))?;
+                    if terminal {
+                        if !doc["response"]["output"].is_array()
+                            || doc["response"]["status"].as_str() != kind.strip_prefix("response.")
+                        {
+                            Err(io::Error::other("Invalid Muse terminal response"))?;
+                        }
+                        observation.success(&doc["response"]).await;
+                    }
+                    if streaming {
+                        for frame in prefixes.observe(&doc)? {
+                            yield frame;
                         }
                     }
-                    continue;
-                }
-                frames.push((event,value));
-            }
-            for (event,value) in frames{
-                let mut value=value.map_err(io::Error::other)?;
-                if let Some(fields)=value.as_object_mut(){fields.remove("subscription");fields.remove("subscription_usage");}
-                let mut kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("").to_owned();
-                if matches!(kind.as_str(),"error"|"response.failed") || failed(&value) {
-                    let failure=observation.error(&value,None,None).await;
-                    let usage=safe_usage(&value);
-                    let doc=json!({"type":"response.failed","response":{"status":"failed","error":failure.public(),"usage":usage}});
-                    if streaming{yield Bytes::from(format!("event: response.failed\ndata: {doc}\n\n"));}
-                    else {yield Bytes::from(doc.to_string());}
-                    break 'frames;
-                }
-                if kind == "response.done" {
-                    kind = match value["response"]["status"].as_str() {
-                        Some("completed") => "response.completed",
-                        Some("incomplete") => "response.incomplete",
-                        _ => Err(io::Error::other("Invalid Muse response.done status"))?,
-                    }.to_owned();
-                }
-                if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
-                    Err(io::Error::other("Invalid Muse event name"))?;
-                }
-                if !value.is_object() { Err(io::Error::other("Invalid Muse response event"))?; }
-                value["type"] = Value::String(kind.clone());
-                let terminal = matches!(kind.as_str(), "response.completed" | "response.incomplete");
-                if kind == "response.output_item.done" {
-                    retained_item_bytes = retained_item_bytes.saturating_add(event.data.len());
-                    if retained_item_bytes > DOCUMENT_LIMIT { Err(io::Error::other("Muse output items exceeded the document limit"))?; }
-                    items.collect_output_item_done(&value);
-                } else if terminal {
-                    items.patch_completed_output(&mut value);
-                }
-                let doc = scope.map_event(value).map_err(|_| io::Error::other("Invalid Muse response event"))?;
-                if terminal {
-                    if !doc["response"]["output"].is_array() || doc["response"]["status"].as_str()!=kind.strip_prefix("response.") {
-                        Err(io::Error::other("Invalid Muse terminal response"))?;
+                    if terminal {
+                        let frame = if streaming {
+                            Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"))
+                        } else {
+                            Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?)
+                        };
+                        // The consumer may drop the stream immediately on receiving this frame.
+                        if !saw_receipt && chunk.is_some() {
+                            read_late_subscription(source, decoder, rest, observation);
+                        }
+                        yield frame;
+                        break 'frames;
                     }
-                    observation.success(&doc["response"]).await;
-                }
-                if streaming {
-                    for frame in prefixes.observe(&doc)?{yield frame;}
-                }
-                if terminal {
-                    let frame = if streaming {
-                        Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"))
-                    } else {
-                        Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?)
-                    };
-                    // The consumer may drop the stream immediately on receiving this frame.
-                    if !saw_receipt && chunk.is_some() {
-                        read_late_subscription(source,decoder,observation);
+                    if streaming {
+                        yield Bytes::from(format!("event: {kind}\ndata: {doc}\n\n"));
                     }
-                    yield frame;
-                    break 'frames;
                 }
-                if streaming { yield Bytes::from(format!("event: {kind}\ndata: {doc}\n\n")); }
+                if rest.is_empty() {
+                    break;
+                }
             }
-            if chunk.is_none() { Err(io::Error::other("Muse stream ended before its terminal event"))?; }
+            if chunk.is_none() {
+                Err(io::Error::other(
+                    "Muse stream ended before its terminal event",
+                ))?;
+            }
         }
     };
     let body = body.map(|frame: Result<Bytes, io::Error>| frame);
@@ -701,6 +821,45 @@ async fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn muse_tail_uses_the_first_receipt_at_every_byte_boundary() {
+        let receipt = |n| {
+            format!(
+                "data: {}\r\n\r\n",
+                json!({"type":"response.subscription_usage","subscription":{"weekly":{"used_percent":n}}})
+            )
+        };
+        let bytes = format!(
+            ": 心跳\r\n\r\nevent: ping\ndata: {{\"type\":\"ping\"}}\n\n{}{}",
+            receipt(17),
+            receipt(91)
+        );
+        for i in 0..=bytes.len() {
+            let mut decoder = SseEventDecoder::new(32 * 1024);
+            let (left, right) = bytes.as_bytes().split_at(i);
+            let result = tail_receipt(&mut decoder, Some(left))
+                .unwrap()
+                .or_else(|| tail_receipt(&mut decoder, Some(right)).unwrap())
+                .unwrap();
+            assert_eq!(
+                result["subscription"]["weekly"]["used_percent"], 17,
+                "split {i}"
+            );
+        }
+        for invalid in [
+            "data: {",
+            "data: [DONE]",
+            "event: error\ndata: {\"type\":\"ping\"}",
+            "data: {\"type\":\"response.created\"}",
+            "data: {\"type\":\"ping\",\"error\":{}}",
+            "event: response.failed",
+        ] {
+            let mut decoder = SseEventDecoder::new(32 * 1024);
+            let bytes = format!("{invalid}\n\n{}", receipt(23));
+            assert!(tail_receipt(&mut decoder, Some(bytes.as_bytes())).is_err());
+        }
+    }
+
     #[test]
     fn muse_consumption_evidence_prevents_authentication_replay() {
         let e = MuseError {

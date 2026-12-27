@@ -479,93 +479,12 @@ pub fn coding_plan_capability(
     })
 }
 
-pub fn coding_plan_observation(
-    adapter: crate::domain::providers::coding_plan::CodingPlanQuotaAdapter,
-    raw: &Value,
+/// Use the reset already validated alongside the resource and usage. A
+/// display-only weekly window must not establish a Share reset.
+pub(crate) fn coding_weekly_boundary(
+    end: i64,
     observed_at_ms: i64,
 ) -> Option<QuotaWindowObservation> {
-    use crate::domain::providers::coding_plan::CodingPlanQuotaAdapter::*;
-    let end = match adapter {
-        Kimi => return kimi_observation(raw, observed_at_ms),
-        Zhipu => {
-            let mut weekly = raw
-                .pointer("/data/limits")?
-                .as_array()?
-                .iter()
-                .filter(|window| {
-                    matches!(
-                        window.get("type").and_then(Value::as_str),
-                        Some("TOKENS_LIMIT" | "CREDIT_LIMIT")
-                    ) && ((window.get("unit").and_then(declared_integer) == Some(6)
-                        && window
-                            .get("number")
-                            .is_none_or(|n| n.is_null() || declared_integer(n) == Some(1)))
-                        || (window.get("unit").and_then(declared_integer) == Some(4)
-                            && window.get("number").and_then(declared_integer) == Some(7)))
-                });
-            let window = weekly.next()?;
-            if weekly.next().is_some() {
-                return None;
-            }
-            timestamp_ms(window.get("nextResetTime")?)?
-        }
-        Minimax => {
-            let mut general = raw
-                .get("model_remains")
-                .or_else(|| raw.get("modelRemains"))?
-                .as_array()?
-                .iter()
-                .filter(|window| {
-                    window
-                        .get("model_name")
-                        .or_else(|| window.get("modelName"))
-                        .and_then(Value::as_str)
-                        == Some("general")
-                });
-            let window = general.next()?;
-            if general.next().is_some()
-                || window
-                    .get("current_weekly_status")
-                    .or_else(|| window.get("currentWeeklyStatus"))
-                    .and_then(Value::as_i64)
-                    != Some(1)
-            {
-                return None;
-            }
-            window
-                .get("weekly_end_time")
-                .or_else(|| window.get("weeklyEndTime"))
-                .and_then(timestamp_ms)
-                .filter(|end| *end > observed_at_ms)
-                .or_else(|| {
-                    window
-                        .get("weekly_remains_time")
-                        .or_else(|| window.get("weeklyRemainsTime"))
-                        .and_then(Value::as_i64)
-                        .filter(|remaining| *remaining > 0)
-                        .and_then(|remaining| observed_at_ms.checked_add(remaining))
-                })?
-        }
-        Volcengine => {
-            let result = raw.get("Result").unwrap_or(raw);
-            let mut weekly = result
-                .get("QuotaUsage")?
-                .as_array()?
-                .iter()
-                .filter(|window| {
-                    window
-                        .get("Level")
-                        .and_then(Value::as_str)
-                        .is_some_and(|level| level.eq_ignore_ascii_case("weekly"))
-                });
-            let window = weekly.next()?;
-            if weekly.next().is_some() {
-                return None;
-            }
-            explicit_timestamp(window.get("ResetTimestamp")?, true)?
-        }
-        Mimo | Unavailable => return None,
-    };
     checked_observation(
         "shared_weekly",
         None,
@@ -727,39 +646,18 @@ mod tests {
 
     #[test]
     fn quota_coding_main_buckets_reject_guesses_and_keep_explicit_units() {
-        use crate::domain::providers::coding_plan::CodingPlanQuotaAdapter::*;
+        use crate::domain::providers::coding_plan::parse_volcengine_coding_quota;
         let now = 1_800_000_000_000i64;
-        let glm = json!({"data":{"limits":[{"type":"CREDIT_LIMIT","unit":"6","nextResetTime":now + 100_000}]}});
-        assert!(coding_plan_observation(Zhipu, &glm, now).is_some());
-        assert!(coding_plan_observation(
-            Zhipu,
-            &json!({"data":{"limits":[{"type":"TOKENS_LIMIT","nextResetTime":now+100_000}]}}),
-            now
-        )
-        .is_none());
-        assert!(coding_plan_observation(Minimax, &json!({"model_remains":[{"model_name":"general","current_weekly_status":0,"weekly_remains_time":10_000}]}), now).is_none());
-        assert_eq!(coding_plan_observation(Minimax, &json!({"model_remains":[{"model_name":"general","current_weekly_status":1,"weekly_remains_time":10_000}]}), now).unwrap().ends_at_ms, now+10_000);
-        let afp = json!({"Result":{"AFPWeekly":{"Quota":100,"ResetTime":now+100_000}}});
-        let coding = json!({"Result":{"QuotaUsage":[{"Level":"weekly","ResetTimestamp":(now+100_000)/1000}]}});
-        assert!(coding_plan_observation(Volcengine, &afp, now).is_none());
-        assert_eq!(
-            coding_plan_observation(Volcengine, &coding, now)
-                .unwrap()
-                .ends_at_ms,
-            now + 100_000
-        );
-        assert!(coding_plan_observation(
-            Volcengine,
-            &json!({"Result":{"AFPWeekly":{"Quota":100,"ResetTime":(now+100_000)/1000}}}),
-            now
-        )
-        .is_none());
-        assert!(coding_plan_observation(
-            Volcengine,
-            &json!({"Result":{"QuotaUsage":[{"Level":"weekly","ResetTimestamp":now+100_000}]}}),
-            now
-        )
-        .is_none());
+        let end = now + 100_000;
+        let receipt = |value: i64| json!({"Result":{"QuotaUsage":[{"Level":"weekly","Percent":0,"ResetTimestamp":value}]}});
+        let view = parse_volcengine_coding_quota(&receipt(end / 1_000), now).unwrap();
+        assert_eq!(view.windows[0].resets_at_ms, Some(end));
+        assert_eq!(view.account_reset_window.unwrap().ends_at_ms, end);
+        assert!(parse_volcengine_coding_quota(&receipt(end), now).is_err());
+        for reset in [end, end / 1_000] {
+            let afp = json!({"Result":{"AFPWeekly":{"Quota":100,"ResetTime":reset}}});
+            assert!(parse_volcengine_coding_quota(&afp, now).is_err());
+        }
     }
 
     fn account(provider: ProviderType, raw: Value) -> Account {

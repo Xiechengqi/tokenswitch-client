@@ -1088,6 +1088,13 @@ fn kiro_catalog_refresh_error(
     catalog
 }
 
+pub(crate) struct AmazonQAuthorizedModel {
+    pub model_id: String,
+    pub supported_input_types: Option<Vec<String>>,
+    pub max_output_tokens: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+}
+
 pub(crate) struct KiroAuthorizedModel {
     pub capabilities: crate::domain::providers::kiro::ModelCapabilities,
     pub supported_input_types: Option<Vec<String>>,
@@ -2645,6 +2652,26 @@ impl CopilotInferencePlan {
                 return Some(field);
             }
         }
+        if self.endpoint == CopilotEndpoint::Responses {
+            // Native Responses keeps the full timeline. Check every control
+            // record, without treating tool arguments or results as instructions.
+            for item in body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "configuration_update")
+            {
+                if let Some(field) = self.unsupported_controls(item) {
+                    return Some(format!("configuration_update {field}"));
+                }
+            }
+        }
+        self.unsupported_controls(body)
+    }
+
+    fn unsupported_controls(&self, body: &serde_json::Value) -> Option<String> {
+        use crate::domain::accounts::copilot::CopilotEndpoint;
+        let descriptor = self.descriptor();
         if descriptor.supports_tools == Some(false) {
             for field in ["tools", "functions"] {
                 if body[field]
@@ -2672,14 +2699,17 @@ impl CopilotInferencePlan {
             CopilotEndpoint::Messages => "/output_config/effort",
             CopilotEndpoint::Chat => "/reasoning_effort",
         };
-        if let Some(requested) = body.pointer(effort).and_then(serde_json::Value::as_str) {
-            if descriptor.supports_reasoning == Some(false)
-                || descriptor
-                    .reasoning_efforts
-                    .as_ref()
-                    .is_some_and(|levels| !levels.iter().any(|level| level == requested))
-            {
-                return Some(effort.into());
+        let flat = (self.endpoint == CopilotEndpoint::Responses).then_some("/reasoning_effort");
+        for field in std::iter::once(effort).chain(flat) {
+            if let Some(requested) = body.pointer(field).and_then(serde_json::Value::as_str) {
+                if descriptor.supports_reasoning == Some(false)
+                    || descriptor
+                        .reasoning_efforts
+                        .as_ref()
+                        .is_some_and(|levels| !levels.iter().any(|level| level == requested))
+                {
+                    return Some(field.into());
+                }
             }
         }
         if descriptor.supports_reasoning == Some(false)
@@ -2812,7 +2842,7 @@ fn ollama_cloud_share_projection(
         .or_else(|| account.map(|v| v.observed_at_ms));
     // Purchased credit has no denominator or reset time. Only the included
     // allowance and the older usage windows can be represented by Router tiers.
-    let tiers = match balance.map(|b| &b.data.included) {
+    let tiers = match balance.and_then(|b| b.data.included.as_ref()) {
         Some(OllamaIncludedBalance::Credits {
             balance_usd,
             allowance_usd,
@@ -2837,6 +2867,7 @@ fn ollama_cloud_share_projection(
         Some(OllamaIncludedBalance::Windows { session, weekly }) => {
             [("session", session), ("weekly", weekly)]
                 .into_iter()
+                .filter_map(|(name, window)| window.as_ref().map(|window| (name, window)))
                 .map(|(name, window)| ShareUpstreamQuotaTier {
                     label: name.into(),
                     utilization: 100.0 - window.remaining_percent,
@@ -2845,6 +2876,8 @@ fn ollama_cloud_share_projection(
                 })
                 .collect()
         }
+        // Do not resurrect expired balance windows from a legacy usage snapshot.
+        None if balance.is_some() => Vec::new(),
         None => usage
             .into_iter()
             .flat_map(|item| &item.data.limits)
@@ -3204,8 +3237,11 @@ fn ollama_cloud_snapshot(
         source,
         account,
         usage,
-        balance,
+        mut balance,
     } = result;
+    if let (Some(data), Some(observed)) = (&mut balance.data, balance.observed_at_ms) {
+        data.retain_current(observed, crate::infra::time::now_ms() as i64);
+    }
     OllamaCloudSnapshot {
         provider_key: target.provider_key.clone(),
         provider_revision: target.provider_revision,
@@ -10310,7 +10346,7 @@ impl ServerStateInner {
         model_id: &str,
         endpoint_override: Option<&str>,
         timeout: std::time::Duration,
-    ) -> Result<Option<(String, Option<u64>)>, crate::proxy::ProxyError> {
+    ) -> Result<Option<AmazonQAuthorizedModel>, crate::proxy::ProxyError> {
         let catalog = self
             .amazon_q_model_catalog(
                 app,
@@ -10326,6 +10362,11 @@ impl ServerStateInner {
         if catalog.is_capacity_rejected() {
             return Err(crate::proxy::ProxyError::request_memory_exhausted());
         }
+        if catalog.stale {
+            return Err(crate::proxy::ProxyError::conflict(
+                "Amazon Q requires a current model catalog",
+            ));
+        }
         let selected = if model_id.eq_ignore_ascii_case("auto") {
             catalog
                 .default_model_id
@@ -10334,7 +10375,12 @@ impl ServerStateInner {
         } else {
             catalog.model(model_id)
         };
-        Ok(selected.map(|selected| (selected.model_id.clone(), selected.max_input_tokens)))
+        Ok(selected.map(|row| AmazonQAuthorizedModel {
+            model_id: row.model_id.clone(),
+            max_input_tokens: row.max_input_tokens,
+            max_output_tokens: row.max_output_tokens,
+            supported_input_types: row.supported_input_types.clone(),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10480,7 +10526,7 @@ impl ServerStateInner {
 
             let now_ms = now_ms_i64();
             if !force_refresh {
-                if let Some(view) = self.fresh_coding_plan_quota_cache(&target, now_ms) {
+                if let Some(view) = self.complete_coding_plan_quota_cache(&target, now_ms) {
                     return Ok(Ok(coding_plan_quota_snapshot(
                         &target,
                         CodingPlanQuotaSource::FreshCache,
@@ -10506,10 +10552,11 @@ impl ServerStateInner {
                     drop(refresh_guard);
                     continue;
                 }
-                if let Some(result) = refresh_flight
-                    .completed_result()
-                    .filter(|r| !r.quota.period_ended(now_ms_i64()))
-                {
+                if let Some(result) = refresh_flight.completed_result().and_then(|mut r| {
+                    let had_windows = !r.quota.windows.is_empty();
+                    r.quota.retain_current_windows(now_ms_i64());
+                    (!had_windows || !r.quota.windows.is_empty()).then_some(r)
+                }) {
                     return Ok(Ok(coding_plan_quota_snapshot(
                         &target,
                         result.source,
@@ -10547,7 +10594,7 @@ impl ServerStateInner {
             };
 
             if !force_refresh || waited {
-                if let Some(view) = self.fresh_coding_plan_quota_cache(&target, now_ms_i64()) {
+                if let Some(view) = self.complete_coding_plan_quota_cache(&target, now_ms_i64()) {
                     return Ok(Ok(coding_plan_quota_snapshot(
                         &target,
                         CodingPlanQuotaSource::FreshCache,
@@ -10576,8 +10623,11 @@ impl ServerStateInner {
                 continue;
             }
 
-            let (source, view) = match result {
-                Ok(view) if view.period_ended(now_ms_i64()) => {
+            let (source, view) = match result.map(|mut view| {
+                view.retain_current_windows(now_ms_i64());
+                view
+            }) {
+                Ok(view) if view.windows.is_empty() => {
                     self.invalidate_coding_plan_quota_cache(&target.cache_key);
                     (
                         CodingPlanQuotaSource::Contract,
@@ -10651,6 +10701,17 @@ impl ServerStateInner {
             .retain_current(key);
     }
 
+    fn complete_coding_plan_quota_cache(
+        &self,
+        target: &CodingPlanQuotaTarget,
+        now_ms: i64,
+    ) -> Option<CodingPlanQuotaView> {
+        self.coding_plan_quota_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .fresh_complete(&target.cache_key, now_ms, target.quota.cache_ttl_ms)
+    }
+
     fn fresh_coding_plan_quota_cache(
         &self,
         target: &CodingPlanQuotaTarget,
@@ -10714,7 +10775,10 @@ impl ServerStateInner {
         let entry = cache.get(&target.cache_key)?;
         let account = entry.account.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
         let usage = entry.usage.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
-        let balance = entry.balance.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
+        let mut balance = entry.balance.observed(now_ms, OLLAMA_CLOUD_STALE_TTL_MS);
+        if let Some(balance) = &mut balance {
+            balance.data.retain_current(balance.observed_at_ms, now_ms);
+        }
         let stale = (balance.is_some() && entry.balance.fresh(now_ms).is_none())
             || (usage.is_some() && entry.usage.fresh(now_ms).is_none())
             || (account.is_some() && entry.account.fresh(now_ms).is_none());
@@ -10748,9 +10812,6 @@ impl ServerStateInner {
                     CodingPlanQuotaWindowKind::Other => "other",
                     _ => return None,
                 };
-                if window.resets_at_ms.is_some_and(|reset| reset <= now_ms) {
-                    return None;
-                }
                 Some(ShareUpstreamQuotaTier {
                     label: format!("{label} ({})", scope.replace('_', " ")),
                     utilization: window.utilization,
@@ -32741,12 +32802,16 @@ mod tests {
             let entry = cache.entry(&cache_key);
             entry.balance.accept(
                 OllamaCloudBalance {
-                    included: OllamaIncludedBalance::Credits {
+                    included: Some(OllamaIncludedBalance::Credits {
                         balance_usd: 5.,
                         allowance_usd: 20.,
-                        from: "start".into(),
-                        until: "end".into(),
-                    },
+                        from: chrono::DateTime::from_timestamp_millis(old)
+                            .unwrap()
+                            .to_rfc3339(),
+                        until: chrono::DateTime::from_timestamp_millis(observed_at_ms + 60_000)
+                            .unwrap()
+                            .to_rfc3339(),
+                    }),
                     purchased_usd: 99.,
                 },
                 old,
@@ -32771,6 +32836,18 @@ mod tests {
             assert_eq!(view.quota.queried_at, Some(old));
             assert_eq!(view.quota.tiers.len(), 1);
             assert_eq!(view.quota.tiers[0].utilization, 75.);
+            for delta in [59_999, 60_000, 60_001] {
+                let view = state
+                    .ollama_cloud_share_projection_for_provider(
+                        &providers,
+                        AppKind::Codex,
+                        provider_id,
+                        observed_at_ms + delta,
+                    )
+                    .unwrap();
+                assert_eq!(view.quota.tiers.len(), usize::from(delta < 60_000));
+                assert_eq!(view.quota.queried_at, Some(old));
+            }
             let mut cache = state.ollama_cloud_cache.lock().unwrap();
             *cache.entry(&cache_key) = previous;
         }
@@ -32801,18 +32878,22 @@ mod tests {
         );
         assert!(state.accounts.read().await.accounts.is_empty());
 
-        let start = "2026-12-01T00:00:00Z";
-        let end = "2027-01-01T00:00:00Z";
+        let start = chrono::DateTime::from_timestamp_millis(observed_at_ms - 1000)
+            .unwrap()
+            .to_rfc3339();
+        let end = chrono::DateTime::from_timestamp_millis(observed_at_ms + 86_400_000)
+            .unwrap()
+            .to_rfc3339();
         let credits = |remaining, allowance| OllamaIncludedBalance::Credits {
             balance_usd: remaining,
             allowance_usd: allowance,
-            from: start.into(),
-            until: end.into(),
+            from: start.clone(),
+            until: end.clone(),
         };
         let window =
             |remaining_percent| crate::domain::providers::ollama_cloud::OllamaBalanceWindow {
                 remaining_percent,
-                resets_at: end.into(),
+                resets_at: end.clone(),
             };
         for (included, tiers) in [
             (
@@ -32823,8 +32904,8 @@ mod tests {
             (credits(0.0, 0.0), json!([])),
             (
                 OllamaIncludedBalance::Windows {
-                    session: window(0.0),
-                    weekly: window(100.0),
+                    session: Some(window(0.0)),
+                    weekly: Some(window(100.0)),
                 },
                 json!([{"label":"session","utilization":100.0,"resetsAt":end},
                        {"label":"weekly","utilization":0.0,"resetsAt":end}]),
@@ -32838,7 +32919,7 @@ mod tests {
                 .balance
                 .accept(
                     OllamaCloudBalance {
-                        included,
+                        included: Some(included),
                         purchased_usd: 12.5,
                     },
                     observed_at_ms,
