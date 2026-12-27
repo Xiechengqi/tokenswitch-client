@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, FutureExt, StreamExt};
+use tokio::time::Instant;
 
 use crate::domain::accounts::store::{AccountStore, AccountUsageBlock};
 use crate::domain::health::{
@@ -11,9 +12,10 @@ use crate::domain::health::{
 use crate::domain::providers::bundle::{bundle_id, surface_enabled};
 use crate::domain::providers::model::AppKind;
 use crate::domain::providers::probe::{bundle_probe_app, provider_has_probe};
+use crate::domain::providers::registry::ProviderKey;
 use crate::domain::providers::runtime::{
-    build_provider_model_probe, ProviderHealthCheckConfig, ProviderModelProbe, RuntimeModelPolicy,
-    PROVIDER_MODEL_PROBE_PROMPT,
+    authoritative_managed_account, build_provider_model_probe, ProviderHealthCheckConfig,
+    ProviderModelProbe, RuntimeModelPolicy, PROVIDER_MODEL_PROBE_PROMPT,
 };
 use crate::domain::providers::store::{ProviderStore, StoredProvider};
 use crate::domain::sharing::model_health::{
@@ -22,7 +24,8 @@ use crate::domain::sharing::model_health::{
 use crate::domain::sharing::shares::{share_app_api_enabled, Share};
 use crate::domain::stream_check::{HealthStatus, StreamCheckResult};
 use crate::domain::usage::store::{
-    UsageLog, UsageLogContext, UsageModelMetadata, UsageProviderHealthResult, UsageStore,
+    UsageLog, UsageLogContext, UsageModelMetadata, UsageOutcome, UsageProviderHealthResult,
+    UsageState, UsageStore,
 };
 use crate::infra::time::now_ms;
 use crate::state::ServerState;
@@ -35,6 +38,8 @@ use super::{
 
 const FIRST_HEALTH_CHECK_DELAY: Duration = Duration::from_secs(120);
 const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const CREDENTIAL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const CREDENTIAL_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const TRANSIENT_CONFIRMATION_DELAY: Duration =
     Duration::from_millis(PROVIDER_HEALTH_TRANSIENT_CONFIRM_AFTER_MS as u64);
 const QUOTA_BLOCK_REPEAT_INTERVAL_MS: u128 = 6 * 60 * 60 * 1000;
@@ -88,6 +93,7 @@ struct HealthTarget {
 }
 
 pub(in crate::api) fn spawn_share_model_health_scheduler(state: ServerState) {
+    tokio::spawn(watch_credentials(state.clone()));
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_HEALTH_CHECK_DELAY).await;
         loop {
@@ -95,6 +101,240 @@ pub(in crate::api) fn spawn_share_model_health_scheduler(state: ServerState) {
             tokio::time::sleep(HEALTH_CHECK_INTERVAL).await;
         }
     });
+}
+
+#[derive(PartialEq)]
+struct CredentialVersion {
+    key: u64,
+    account: Option<(String, Option<u64>, u64)>,
+}
+
+impl CredentialVersion {
+    fn read(provider: &StoredProvider, accounts: &AccountStore) -> Self {
+        Self {
+            key: provider.resource.credential_generation,
+            account: authoritative_managed_account(provider, accounts).map(|account| {
+                (
+                    account.id.clone(),
+                    accounts.account_incarnation(&account.id),
+                    account.token_refresh_generation,
+                )
+            }),
+        }
+    }
+}
+
+struct CredentialWatch {
+    version: CredentialVersion,
+    // None while a probe is queued or running. Keep the previous version
+    // until the next probe can consume all intervening updates together.
+    next: Option<Instant>,
+}
+
+fn probe_auth_failed(code: Option<u16>, category: Option<&str>) -> bool {
+    !matches!(
+        category,
+        Some("quotaBlocked" | "quotaExceeded" | "rateLimit")
+    ) && (matches!(code, Some(401 | 403))
+        || matches!(
+            category,
+            Some("auth" | "missingCredential" | "account_requires_relogin")
+        ))
+}
+
+// None leaves the last upstream verdict intact.
+fn share_auth_verdict(log: &UsageLog) -> Option<bool> {
+    let kind = log.failure_kind.as_deref();
+    if log.is_health_check {
+        return Some(probe_auth_failed(Some(log.status_code), kind));
+    }
+    if !log.is_user_inference() || log.share_id.is_none() {
+        return None;
+    }
+    if log.served_by_upstream() {
+        return Some(false);
+    }
+    if log.delivery_failure.is_some()
+        || matches!(
+            log.outcome,
+            UsageOutcome::Pending | UsageOutcome::Interrupted
+        )
+        || matches!(
+            log.usage_state,
+            UsageState::Pending | UsageState::Interrupted | UsageState::NotApplicable
+        )
+        || matches!(
+            log.stream_status.as_deref(),
+            Some(
+                "client_cancelled"
+                    | "interrupted"
+                    | "cancelled"
+                    | "canceled"
+                    | "rejected"
+                    | "client_error"
+            )
+        )
+    {
+        return None;
+    }
+    // Forwarded 401s also have outcome ClientError. A plain upstream 403
+    // can have no failure kind, whereas local rejections carry their own code.
+    match (log.status_code, kind) {
+        (401 | 403, Some("upstream_auth_rejected") | None) => Some(true),
+        (402 | 429 | 500..=599, None | Some("upstream_error"))
+        | (_, Some("upstream_rate_limited" | "quotaBlocked" | "quotaExceeded" | "rateLimit")) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+async fn credential_rechecks_due(
+    state: &ServerState,
+    watches: &mut BTreeMap<ProviderKey, CredentialWatch>,
+    now: Instant,
+) -> Vec<ProviderKey> {
+    let providers = state.providers.read().await;
+    let accounts = state.accounts.read().await;
+    let mut previous = std::mem::take(watches);
+    let mut due = Vec::new();
+    for provider in &providers.providers {
+        let key = ProviderKey {
+            app: provider.app,
+            provider_id: provider.provider.id.clone(),
+        };
+        let version = CredentialVersion::read(provider, &accounts);
+        let mut next = Some(now);
+        if let Some(watch) = previous.remove(&key) {
+            next = watch.next;
+            if version != watch.version {
+                if next.is_none_or(|at| at > now) {
+                    watches.insert(key, watch);
+                    continue;
+                }
+                due.push(key.clone());
+                next = None;
+            }
+        }
+        watches.insert(key, CredentialWatch { version, next });
+    }
+    due
+}
+
+async fn watch_credentials(state: ServerState) {
+    let mut watches = BTreeMap::<ProviderKey, CredentialWatch>::new();
+    let mut probes = tokio::task::JoinSet::new();
+    while !state.is_shutting_down() {
+        while let Some(result) = probes.try_join_next() {
+            match result {
+                Ok((key, Some(completed))) => {
+                    watches.insert(key, completed);
+                }
+                Ok((key, None)) => {
+                    if let Some(watch) = watches.get_mut(&key) {
+                        watch.next = Some(Instant::now());
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "credential recheck task failed"),
+            }
+        }
+        for key in credential_rechecks_due(&state, &mut watches, Instant::now()).await {
+            let state = state.clone();
+            probes.spawn(async move {
+                // Return the key even on panic so the watch can be armed again.
+                let completed = std::panic::AssertUnwindSafe(recheck_credentials(&state, &key))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_default();
+                (key, completed)
+            });
+        }
+        tokio::time::sleep(CREDENTIAL_POLL_INTERVAL).await;
+    }
+}
+
+async fn recheck_credentials(state: &ServerState, key: &ProviderKey) -> Option<CredentialWatch> {
+    let _background = crate::infra::resources::background().await;
+    let _probe = state
+        .lock_provider_health_probe(key.app, &key.provider_id)
+        .await;
+    let provider = state
+        .providers
+        .read()
+        .await
+        .providers
+        .iter()
+        .find(|p| p.app == key.app && p.provider.id == key.provider_id)
+        .cloned()?;
+    if current_active_shares_for_provider(state, &provider)
+        .await
+        .is_empty()
+    {
+        return None;
+    }
+    let key = key.clone();
+    let still_failed = state
+        .query_usage(move |usage| {
+            // A key rotation changes the fingerprint. Start with the raw snapshot,
+            // then consider Share requests and quota blocks that did not update it.
+            let last = usage.provider_health.get(key.app, &key.provider_id);
+            let mut at = last.map_or(0, |s| s.checked_at_ms);
+            let mut failed = last.is_some_and(|s| {
+                s.status == ProviderHealthStatus::Unhealthy
+                    && probe_auth_failed(s.status_code, s.error_category.as_deref())
+            });
+            usage.visit_logs(
+                &crate::domain::usage::history::UsageSelection {
+                    app: Some(key.app),
+                    provider_id: Some(key.provider_id),
+                    from_ms: Some(at),
+                    ..Default::default()
+                },
+                |log| {
+                    if log.completed_at_ms > at {
+                        if let Some(verdict) = share_auth_verdict(log) {
+                            at = log.completed_at_ms;
+                            failed = verdict;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(failed)
+        })
+        .await;
+    if !still_failed.unwrap_or(false) {
+        return None;
+    }
+    // A scheduled recovery probe must reach upstream even if the Router
+    // already owns this slot. Do not schedule retries or a confirmation.
+    let mut config = web_provider_health_check_config(state).await;
+    config.max_retries = 0;
+    // Also consume rotations that arrived while waiting for the probe lock.
+    let version = {
+        let accounts = state.accounts.read().await;
+        if quota_block_for_provider(&provider, Some(&accounts)).is_some() {
+            return None;
+        }
+        CredentialVersion::read(&provider, &accounts)
+    };
+    let next = Some(Instant::now() + CREDENTIAL_RECHECK_INTERVAL);
+    let result = async {
+        let probe = probe_provider_and_record_locked(
+            state,
+            &provider,
+            &config,
+            SCHEDULED_SOURCE,
+            ProviderProbeTarget::ShareRoute,
+        )
+        .await?;
+        project_recorded_probe_to_active_shares(state, &provider, &probe, SCHEDULED_SOURCE).await
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "Provider health recheck after credential update failed");
+    }
+    Some(CredentialWatch { version, next })
 }
 
 pub(crate) async fn run_share_model_health_cycle(state: &ServerState) {
@@ -1948,12 +2188,21 @@ mod tests {
         let upstream_calls = calls.clone();
         let app = Router::new().route(
             "/v1/responses",
-            post(move || {
+            post(move |headers: axum::http::HeaderMap| {
                 let calls = upstream_calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(20)).await;
-                    "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"
+                    if headers
+                        .get("authorization")
+                        .is_some_and(|v| v == "Bearer rejected" || v == "Bearer intermediate")
+                    {
+                        return (axum::http::StatusCode::UNAUTHORIZED, "invalid key");
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                    )
                 }
             }),
         );
@@ -1986,6 +2235,307 @@ mod tests {
             .await
             .unwrap();
         (state, calls, server)
+    }
+
+    async fn rotate_key(state: &ServerState, value: &'static str) {
+        state
+            .mutate_providers_immediate(move |store| {
+                let p = &mut store.providers[0];
+                p.provider.settings_config["env"]["OPENAI_API_KEY"] = json!(value);
+                p.resource.credential_generation += 1;
+                p.resource.revision += 1;
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn record_router_check(
+        state: &ServerState,
+        code: Option<u16>,
+        category: &str,
+    ) -> ProviderHealthSnapshot {
+        let p = state.providers_snapshot().await.providers.remove(0);
+        let plan = state
+            .provider_runtime_plan(p.app, &p.provider.id)
+            .await
+            .unwrap();
+        let mut result = failed_probe_result(
+            &p,
+            plan.health_probe_model().unwrap().into(),
+            "test".into(),
+            category,
+            code,
+            0,
+        );
+        result.tested_at -= 2;
+        if code == Some(200) {
+            result.success = true;
+            result.status = HealthStatus::Operational;
+            result.error_category = None;
+        }
+        record_probe_observation(
+            state,
+            &p,
+            &plan.health_fingerprint(),
+            &result,
+            &router_cycle_source(now_ms()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn changed_key_rechecks_auth_once_and_projects_scheduled_router_health() {
+        let (state, calls, server) = network_fixture().await;
+        let mut watches = BTreeMap::new();
+        let now = Instant::now();
+        record_router_check(&state, Some(403), "upstream").await;
+        assert!(credential_rechecks_due(&state, &mut watches, now)
+            .await
+            .is_empty());
+        rotate_key(&state, "new-key").await;
+        let due = credential_rechecks_due(&state, &mut watches, now).await;
+        assert_eq!(due.len(), 1);
+        let key = &due[0];
+        // A Router failure can also be present for the current fingerprint
+        // (managed token rotations do not change the Provider fingerprint).
+        let last = record_router_check(&state, Some(401), "auth").await;
+        let providers = state.providers_snapshot().await;
+        let p = &providers.providers[0];
+        assert!(recent_router_cycle_covers_provider(&state, p).await);
+        assert!(
+            existing_cycle_result(&state, p, &last.source, &last.runtime_fingerprint)
+                .await
+                .is_some()
+        );
+        let completed = recheck_credentials(&state, key).await.unwrap();
+        watches.insert(key.clone(), completed);
+        assert!(
+            credential_rechecks_due(&state, &mut watches, now + CREDENTIAL_RECHECK_INTERVAL)
+                .await
+                .is_empty()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let usage = state.usage_snapshot().await;
+        let share = &state.shares.read().await.shares[0];
+        let summary = crate::domain::sharing::model_health::summary_for_share(
+            share,
+            &providers,
+            None,
+            Some(&usage),
+        );
+        assert_eq!(summary.codex[0].status, "success");
+        assert_eq!(summary.codex[0].source, SCHEDULED_SOURCE);
+        assert_eq!(
+            usage
+                .logs
+                .iter()
+                .filter(|log| log.share_id.as_deref() == Some(&share.id)
+                    && log.is_health_check
+                    && log.data_source.as_deref() == Some(SCHEDULED_SOURCE))
+                .count(),
+            1
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn share_401_overrides_a_healthy_probe_until_a_request_succeeds() {
+        for recovered in [false, true] {
+            let (state, calls, server) = network_fixture().await;
+            let mut watches = BTreeMap::new();
+            let now = Instant::now();
+            credential_rechecks_due(&state, &mut watches, now).await;
+            let p = state.providers_snapshot().await.providers.remove(0);
+            let at = record_router_check(&state, Some(200), "ok")
+                .await
+                .checked_at_ms;
+            let mut denied = real_request_log(&p, 401, "upstream_error", at + 100);
+            denied.failure_kind = Some("upstream_auth_rejected".into());
+            state.push_usage_log(denied).await.unwrap();
+            if recovered {
+                state
+                    .push_usage_log(real_request_log(&p, 200, "completed", at + 200))
+                    .await
+                    .unwrap();
+            }
+            // Local failures and cancellations cannot replace either upstream verdict.
+            for (status, kind) in [
+                (401, "missingCredential"),
+                (499, "client_cancelled"),
+                (400, "tokenswitch_invalid_request"),
+            ] {
+                let mut local = real_request_log(&p, status, "failed", at + 300);
+                local.failure_kind = Some(kind.into());
+                state.push_usage_log(local).await.unwrap();
+            }
+            rotate_key(&state, "renewed").await;
+            let due = credential_rechecks_due(&state, &mut watches, now).await;
+            assert_eq!(due.len(), 1);
+            let completed = recheck_credentials(&state, &due[0]).await;
+            assert_eq!(completed.is_some(), !recovered);
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(!recovered));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_recheck_waits_for_a_new_credential_and_coalesces_to_the_last_key() {
+        let (state, calls, server) = network_fixture().await;
+        let mut watches = BTreeMap::new();
+        let now = Instant::now();
+        record_router_check(&state, None, "auth").await;
+        credential_rechecks_due(&state, &mut watches, now).await;
+        rotate_key(&state, "queued").await;
+        let key = credential_rechecks_due(&state, &mut watches, now)
+            .await
+            .remove(0);
+        rotate_key(&state, "rejected").await;
+        let completed = recheck_credentials(&state, &key).await.unwrap();
+        let next = completed.next.unwrap();
+        assert!(next >= now + Duration::from_secs(60));
+        watches.insert(key.clone(), completed);
+        assert_eq!(
+            state
+                .usage
+                .read()
+                .await
+                .provider_health
+                .get(key.app, &key.provider_id)
+                .unwrap()
+                .status_code,
+            Some(401)
+        );
+        assert!(credential_rechecks_due(&state, &mut watches, next)
+            .await
+            .is_empty());
+        for value in ["intermediate", "accepted"] {
+            rotate_key(&state, value).await;
+            assert!(
+                credential_rechecks_due(&state, &mut watches, next - Duration::from_secs(1))
+                    .await
+                    .is_empty()
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            credential_rechecks_due(&state, &mut watches, next).await,
+            std::slice::from_ref(&key)
+        );
+        recheck_credentials(&state, &key).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(state
+            .usage
+            .read()
+            .await
+            .provider_health
+            .get(key.app, &key.provider_id)
+            .unwrap()
+            .status
+            .is_success());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn healthy_quota_network_and_disabled_shares_do_not_recheck() {
+        let (state, calls, server) = network_fixture().await;
+        let mut watches = BTreeMap::new();
+        let now = Instant::now();
+        credential_rechecks_due(&state, &mut watches, now).await;
+        for (code, category) in [
+            (Some(200), "ok"),
+            (Some(429), "quotaBlocked"),
+            (Some(403), "quotaExceeded"),
+            (None, "network"),
+            (Some(401), "quota-after-auth"),
+            (Some(401), "auth"),
+        ] {
+            record_router_check(&state, code, category).await;
+            if category == "quota-after-auth" {
+                let provider = state.providers_snapshot().await.providers.remove(0);
+                let share = state.shares.read().await.shares[0].clone();
+                let blocked = failed_probe_result(
+                    &provider,
+                    "gpt-test".into(),
+                    "quota".into(),
+                    "quotaBlocked",
+                    Some(429),
+                    0,
+                );
+                state
+                    .push_usage_log(health_usage_log(
+                        &share,
+                        &provider,
+                        &blocked,
+                        QUOTA_SOURCE,
+                        false,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+            } else if code == Some(401) {
+                state
+                    .mutate_shares_immediate(|store| store.shares[0].enabled = false)
+                    .await
+                    .unwrap();
+            }
+            rotate_key(&state, category).await;
+            for key in credential_rechecks_due(&state, &mut watches, now).await {
+                assert!(recheck_credentials(&state, &key).await.is_none());
+                watches.get_mut(&key).unwrap().next = Some(now);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "{category}");
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn managed_token_refresh_changes_version_but_quota_and_rename_do_not() {
+        use crate::domain::accounts::store::AccountRefreshUpdate;
+        use crate::domain::providers::model::{AuthBinding, ProviderMeta};
+
+        let mut accounts = AccountStore::default();
+        let account = accounts.upsert(
+            serde_json::from_value(json!({
+                "id":"a", "providerType":"codex_oauth", "accessToken":"old"
+            }))
+            .unwrap(),
+        );
+        let mut p = provider();
+        p.provider_type = account.provider_type;
+        p.provider.meta = Some(ProviderMeta {
+            auth_binding: Some(AuthBinding {
+                source: Some("account".into()),
+                auth_provider: Some(account.provider_type.as_str().into()),
+                account_id: Some(account.id.clone()),
+                auth_identity_generation: Some(account.auth_identity_generation),
+            }),
+            ..Default::default()
+        });
+        let initial = CredentialVersion::read(&p, &accounts);
+        p.provider.name = "renamed".into();
+        p.resource.revision += 1;
+        accounts
+            .mark_refresh_success(
+                "a",
+                AccountRefreshUpdate {
+                    quota_percent: Some(42.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(initial == CredentialVersion::read(&p, &accounts));
+        accounts
+            .mark_native_refresh_success(
+                "a",
+                AccountRefreshUpdate {
+                    access_token: Some("fresh".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(initial != CredentialVersion::read(&p, &accounts));
     }
 
     #[tokio::test]
