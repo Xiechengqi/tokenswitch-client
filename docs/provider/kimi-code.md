@@ -72,7 +72,7 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 - `kimi_code` 在通用格式桥前校验源请求的 thinking、reasoning、output_config 和输出 token 同义项。坏容器/类型、未知或空 effort、启用与关闭冲突、不同输出上限返回 400，零生成/刷新。K3 的 minimal/low、medium/high、xhigh/max 可合并；其他模型的两个不同档位不按 K3 规则视为等价。
 - 正的精确 thinking token budget 返回 400，并引导选择 effort，不再近似成离散档位。零预算明确关闭。驼峰/下划线字段逐项校验，冲突不按优先级丢弃；省略仍使用既有模型默认。
 - `requested_reasoning_effort` 保留合法源档位，`effective_reasoning_effort` 只从最终准备的 Kimi body 读取，并在每次准备前清空；这些字段不证明上游已经执行。schema/default、工具正文和 signed history 中的同名业务字段不参与源控制解析。
-- Claude Messages 使用 Kimi 所有的 `clear_thinking_20251015` edit；Chat bridge 只在 Kimi thinking 合同下回填 reasoning history。
+- Claude Messages 使用 Kimi 的 `clear_thinking_20251015`。K3 Chat 仅在启用 thinking 且有工具调用时补齐缺失推理。先保留本条推理，再按同一组连续 assistant 消息中的调用 ID 匹配。全部 ID 都是新值时可沿用相邻推理。匹配结果冲突或新旧 ID 混用时只采用本条可见文字或兼容占位。每遇非 assistant 消息即清空本组记录。
 - signed thinking replay 使用组装本次出站凭据的账号快照，匹配 App、Provider 版本、运行配置、账号实例、凭据及设备身份摘要、Share、签名用户哈希、session 和 model family。缓存只接受带签名 thinking 与 tool-use 的完整 assistant turn，单条/总容量、block 数量和 TTL 都有上限。
 - 非流与流式写入都在提交前重新验证 Provider、Share 和同一份账号凭据范围；流式只在 `message_stop` 提交，因此即使上游连接暂不 EOF，也能保存完整合法 turn。错误、未知 delta、截断或代际漂移不写入。
 - 仅当本次确实应用 replay 且上游返回 400/422 时 CAS 删除对应旧值，避免一个失败请求清理另一会话或更新后的内容。
@@ -80,7 +80,7 @@ Kimi refresh 使用固定 token endpoint、client ID、Kimi CLI User-Agent 和�
 
 ## 额度与 Share 周期
 
-OAuth 使用绑定账号读取 `/coding/v1/usages`，静态 Kimi Coding Plan 使用其 Provider 的 Key 读取。两者共用按窗口归一的领域解析器，支持次数、剩余次数、嵌套使用比例和旧格式百分数。月总和月代码各自展示。OAuth 供应商卡显示当前绑定和凭据代次的额度。账号级七天窗口只有一个合法未来结束时间时，Share 才采纳这次观测，重复观测保留本周期已用量。[窗口解析](../../src/domain/providers/coding_plan/kimi.rs) · [Share 周期](../../src/domain/sharing/quota_cycle_source.rs)
+OAuth 使用绑定账号读取 `/coding/v1/usages`，静态 Kimi Coding Plan 使用其 Provider 的 Key 读取。两者共用按窗口归一的领域解析器，支持次数、剩余次数、嵌套使用比例和旧格式百分数。月总和月代码各自展示。OAuth 供应商卡显示当前绑定和凭据代次的额度。现代七日窗须在同一行提供有效消费比例，缺失、越界或同义字段冲突时不采纳该行的结束时间。旧版 `usage` 和 `seven_day` 仍可只含时刻。账号级七天窗口只有一个合法未来结束时间时，Share 才采纳这次观测，重复观测保留本周期已用量。[窗口解析](../../src/domain/providers/coding_plan/kimi.rs) · [Share 周期](../../src/domain/sharing/quota_cycle_source.rs)
 
 ## 资源与 Chat schema
 

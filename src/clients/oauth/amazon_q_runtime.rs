@@ -616,11 +616,8 @@ async fn fetch_catalog(
             .ok_or_else(|| {
                 DiscoveryFailure::unavailable("Amazon Q ListAvailableModels response lacks models")
             })?;
-        if !value["error"].is_null() || value["success"] == false {
-            return Err(DiscoveryFailure::unavailable(
-                "Amazon Q catalog returned a failure",
-            ));
-        }
+        crate::domain::providers::model_catalog::validate_catalog_envelope(&value, &["nextToken"])
+            .map_err(DiscoveryFailure::unavailable)?;
         if let Some(default) = value.get("defaultModel").filter(|v| !v.is_null()) {
             let id = default["modelId"]
                 .as_str()
@@ -698,6 +695,11 @@ async fn fetch_catalog(
                 _memory: Some(retained),
             }));
         };
+        if value["hasMore"] == false || value["has_more"] == false {
+            return Err(DiscoveryFailure::unavailable(
+                "Amazon Q catalog has contradictory continuation fields",
+            ));
+        }
         if !seen_tokens.insert(token.clone()) {
             return Err(DiscoveryFailure::unavailable(
                 "Amazon Q model pagination repeated nextToken",
@@ -1164,6 +1166,23 @@ mod tests {
             ],
             vec![json!({"models":[a],"defaultModel":{"modelId":"A"}})],
         ];
+        for signal in [
+            json!({"errors":[{"code":403}]}),
+            json!({"success":false}),
+            json!({"nextPageToken":"tail"}),
+            json!({"hasMore":true}),
+            json!({"pagination":{"nextToken":"tail"}}),
+            json!({"has_more":false,"nextToken":"tail"}),
+            json!({"nextToken":"p2","next_cursor":"conflict"}),
+        ] {
+            let mut failed = page(json!([a]));
+            failed
+                .as_object_mut()
+                .unwrap()
+                .extend(signal.as_object().unwrap().clone());
+            cases.push(vec![failed.clone()]);
+            cases.push(vec![first.clone(), failed]);
+        }
         for (left, right) in [(&a, &b), (&b, &a)] {
             let mut head = page(json!([left]));
             head["nextToken"] = json!("p");

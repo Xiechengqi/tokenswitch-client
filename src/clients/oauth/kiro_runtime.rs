@@ -138,10 +138,10 @@ struct AvailableModelsResponse {
     next_token: Option<String>,
     #[serde(default)]
     default_model: Option<AvailableDefault>,
-    #[serde(default)]
-    error: Value,
-    #[serde(default)]
-    success: Option<bool>,
+    // Keep the typed nextToken above. Other continuation dialects are not
+    // valid here, even alongside a usable first page.
+    #[serde(flatten)]
+    envelope: Value,
 }
 
 #[derive(Deserialize)]
@@ -166,8 +166,25 @@ struct AvailableModel {
     description: Option<String>,
     #[serde(default)]
     token_limits: Option<AvailableModelTokenLimits>,
-    #[serde(default, alias = "inputModalities")]
+    #[serde(
+        default,
+        alias = "inputModalities",
+        deserialize_with = "declared_input_types"
+    )]
     supported_input_types: Option<Vec<String>>,
+}
+
+fn declared_input_types<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let types = Vec::<String>::deserialize(deserializer)?;
+    if types
+        .iter()
+        .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+    {
+        return Err(serde::de::Error::custom("invalid Kiro input type"));
+    }
+    Ok(Some(types))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -881,10 +898,22 @@ async fn read_models_pages(
         let payload: AvailableModelsResponse = serde_json::from_slice(&bytes).map_err(|_| {
             ModelDiscoveryFailure::unavailable("incomplete Kiro catalog: invalid models page")
         })?;
-        if !payload.error.is_null() || payload.success == Some(false) {
-            return Err(ModelDiscoveryFailure::unavailable(
-                "incomplete Kiro catalog: upstream failure",
-            ));
+        if crate::domain::providers::model_catalog::validate_catalog_envelope(
+            &payload.envelope,
+            &[],
+        )
+        .is_err()
+            || (payload.next_token.as_ref().is_some_and(|v| !v.is_empty())
+                && ["has_more", "hasMore"]
+                    .iter()
+                    .any(|key| payload.envelope[*key] == false))
+        {
+            return Err(ModelDiscoveryFailure {
+                later_page_failure: page > 0,
+                ..ModelDiscoveryFailure::unavailable(
+                    "incomplete Kiro catalog: invalid page envelope",
+                )
+            });
         }
         if let Some(default) = payload.default_model {
             if !valid_model_id(&default.model_id)
@@ -1293,6 +1322,11 @@ mod tests {
                                     .into_response()
                             }
                             (Some("p+/="), "case-conflict") => Json(json!({"models":[{"modelId":"MODEL-ONE"}]})).into_response(),
+                            (Some("p+/="), "errors") => Json(json!({"models":[],"errors":[{"code":403}]})).into_response(),
+                            (Some("p+/="), "more") => Json(json!({"models":[],"hasMore":true})).into_response(),
+                            (Some("p+/="), "alias") => Json(json!({"models":[],"nextPageToken":"p2"})).into_response(),
+                            (Some("p+/="), "nested") => Json(json!({"models":[],"links":{"next":"https://example.invalid"}})).into_response(),
+                            (Some("p+/="), "contradiction") => Json(json!({"models":[],"nextToken":"tail","has_more":false})).into_response(),
                             (Some("p+/="), "repeat") => {
                                 Json(json!({"models":[{"modelId":"model-two"}],"nextToken":"p+/="}))
                                     .into_response()
@@ -1346,6 +1380,9 @@ mod tests {
         assert!(same[0].capabilities.rate_multiplier.is_none());
         assert!(fetch("default").await.is_err());
         assert!(fetch("case-conflict").await.is_err());
+        for case in ["errors", "more", "alias", "nested", "contradiction"] {
+            assert!(fetch(case).await.unwrap_err().later_page_failure, "{case}");
+        }
         let models = fetch("complete").await.unwrap();
         assert_eq!(
             models

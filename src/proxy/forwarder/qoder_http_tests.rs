@@ -534,7 +534,16 @@ fn semantic_finish_response(reason: &str, thinking_field: Option<&str>, split: b
             .collect()
     };
     let mut first = encode(prefix);
-    let last = encode(tail);
+    let last = if thinking_field.is_none() && split {
+        // A separate usage receipt and transport marker follow the Chat finish.
+        let mut finish = tail.into_iter().next().unwrap();
+        let usage = finish.as_object_mut().unwrap().remove("usage").unwrap();
+        let mut last = encode(vec![finish, json!({"choices":[],"usage":usage})]);
+        last.extend_from_slice(b"data: [DONE]\n\n");
+        last
+    } else {
+        encode(tail)
+    };
     let body = if split {
         Body::from_stream(async_stream::stream! {
             yield Ok::<_, std::io::Error>(Bytes::from(first));
@@ -1972,6 +1981,17 @@ fn qoder_cancelled_responses_stream_does_not_publish_continuation() {
             assert_eq!(fixture.count(&fixture.generation_requests), 1, "{name}");
             server.abort();
         }
+    });
+}
+
+#[test]
+fn qoder_expired_tail_fails_even_with_an_already_buffered_eof() {
+    run_qoder_async_test(async {
+        let mut inner = futures_util::stream::empty().boxed();
+        assert!(matches!(
+            qoder_next_wire_chunk(&mut inner, Some(Duration::ZERO), None).await,
+            Err(QoderForwardAttemptError::Proxy(error)) if error.status == StatusCode::GATEWAY_TIMEOUT
+        ));
     });
 }
 

@@ -18,6 +18,7 @@ pub(crate) use tool_state::QoderOutputContract;
 mod enhancement_tests;
 
 const MAX_QODER_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_QODER_TAIL_BYTES: usize = 64 * 1024;
 const MAX_QODER_ERROR_MESSAGE_BYTES: usize = 2048;
 const MAX_QODER_CHAT_TOOL_CALLS: usize = 128;
 const MAX_QODER_CHAT_TEXT_BYTES: usize = 32 * 1024 * 1024;
@@ -350,7 +351,10 @@ impl From<ProxyError> for QoderSseDecodeError {
 pub struct QoderSseDecoder {
     retry_header_ms: Option<i64>,
     buffer: Vec<u8>,
-    saw_terminal: bool,
+    terminal: Option<QoderTerminal>,
+    tail_started: Option<tokio::time::Instant>,
+    tail_bytes: usize,
+    tail_events: usize,
     saw_meaningful: bool,
     saw_finish_reason: bool,
     usage_counts: QoderUsageCounts,
@@ -363,6 +367,28 @@ pub struct QoderSseDecoder {
     _canonical_chat_id_memory: Option<RequestMemoryReservation>,
     tool_state: tool_state::QoderToolState,
     text_tools: text_tools::TextTools,
+}
+
+#[derive(Debug)]
+enum QoderTerminal {
+    Chat {
+        receipt_allowed: bool,
+        id: Option<String>,
+        model: Option<String>,
+    },
+    Closed,
+}
+
+impl QoderTerminal {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Chat { id, model, .. } => id
+                .as_ref()
+                .map_or(0, String::capacity)
+                .saturating_add(model.as_ref().map_or(0, String::capacity)),
+            Self::Closed => 0,
+        }
+    }
 }
 
 impl QoderSseDecoder {
@@ -416,6 +442,11 @@ impl QoderSseDecoder {
     pub(crate) fn retained_bytes(&self) -> usize {
         self.buffer
             .capacity()
+            .saturating_add(
+                self.terminal
+                    .as_ref()
+                    .map_or(0, QoderTerminal::retained_bytes),
+            )
             .saturating_add(self.tool_state.retained_bytes())
             .saturating_add(self.text_tools.retained_bytes())
     }
@@ -429,7 +460,21 @@ impl QoderSseDecoder {
     }
 
     pub fn has_terminal_candidate(&self) -> bool {
-        self.saw_terminal && !self.complete && !self.failed
+        self.terminal.is_some() && !self.complete && !self.failed
+    }
+
+    /// After the first candidate, comments, partial frames and [DONE] all
+    /// share one idle interval to reach EOF. None still permits unbounded
+    /// idle time during generation, but the tail uses the request timeout.
+    pub(crate) fn read_timeout(
+        &self,
+        idle: Option<std::time::Duration>,
+        fallback: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        match self.tail_started {
+            Some(start) => Some(idle.unwrap_or(fallback).saturating_sub(start.elapsed())),
+            None => idle,
+        }
     }
 
     pub fn push(&mut self, chunk: Bytes) -> Result<Bytes, ProxyError> {
@@ -444,6 +489,9 @@ impl QoderSseDecoder {
             )));
         }
         let result = self.push_classified_inner(chunk);
+        if self.terminal.is_some() && self.tail_started.is_none() {
+            self.tail_started = Some(tokio::time::Instant::now());
+        }
         self.failed |= result.is_err();
         if result.is_err() {
             if let Some(timing) = self
@@ -457,6 +505,21 @@ impl QoderSseDecoder {
         result
     }
 
+    fn check_tail_size(&self, additional: usize) -> Result<(), QoderSseDecodeError> {
+        if self.terminal.is_some()
+            && self
+                .tail_bytes
+                .saturating_add(self.buffer.len())
+                .saturating_add(additional)
+                > MAX_QODER_TAIL_BYTES
+        {
+            return Err(
+                ProxyError::bad_gateway("Qoder SSE terminal tail exceeds the limit").into(),
+            );
+        }
+        Ok(())
+    }
+
     fn push_classified_inner(&mut self, chunk: Bytes) -> Result<Bytes, QoderSseDecodeError> {
         if self.complete && !chunk.is_empty() {
             return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
@@ -466,6 +529,7 @@ impl QoderSseDecoder {
         if chunk.is_empty() {
             return Ok(Bytes::new());
         }
+        self.check_tail_size(chunk.len())?;
         let _transport_memory = self
             .request_memory
             .as_ref()
@@ -511,7 +575,7 @@ impl QoderSseDecoder {
             )));
         }
         let canonical = self.drain(true)?;
-        if !self.saw_terminal {
+        if self.terminal.is_none() {
             crate::metrics::record_qoder_error("terminal_missing");
             return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
                 "Qoder SSE ended without an authoritative terminal event",
@@ -563,6 +627,12 @@ impl QoderSseDecoder {
             .transpose()
             .map_err(|error| QoderSseDecodeError::Protocol(error.into_proxy_error()))?;
         while let Some((end, delimiter)) = next_event_boundary(&self.buffer) {
+            // Charge the delimiters too, including when a CRLF is split over
+            // transport chunks. Reject an oversized tail before copying it.
+            if self.terminal.is_some() {
+                self.check_tail_size(0)?;
+                self.tail_bytes += delimiter;
+            }
             if end > MAX_QODER_SSE_EVENT_BYTES {
                 return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
                     "Qoder SSE event exceeds the limit",
@@ -574,6 +644,7 @@ impl QoderSseDecoder {
             self.decode_event(&event, &mut output, output_memory.as_ref())?;
             drop(working_memory);
         }
+        self.check_tail_size(0)?;
         if self.buffer.len() > MAX_QODER_SSE_EVENT_BYTES {
             return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
                 "Qoder SSE event exceeds the limit",
@@ -605,6 +676,15 @@ impl QoderSseDecoder {
         output: &mut Vec<u8>,
         output_memory: Option<&RequestMemoryReservation>,
     ) -> Result<(), QoderSseDecodeError> {
+        if self.terminal.is_some() {
+            self.tail_bytes = self.tail_bytes.saturating_add(event.len());
+            self.tail_events += 1;
+            if self.tail_events > 16 || self.tail_bytes > MAX_QODER_TAIL_BYTES {
+                return Err(
+                    ProxyError::bad_gateway("Qoder SSE terminal tail exceeds the limit").into(),
+                );
+            }
+        }
         let text = std::str::from_utf8(event)
             .map_err(|_| ProxyError::bad_gateway("Qoder SSE event is not UTF-8"))?;
         let mut data_lines = Vec::new();
@@ -627,9 +707,9 @@ impl QoderSseDecoder {
         }
         let data = data_lines[0];
         if data == "[DONE]" {
-            return self.mark_terminal();
+            return self.mark_transport_done();
         }
-        if self.saw_terminal {
+        if matches!(self.terminal, Some(QoderTerminal::Closed)) {
             crate::metrics::record_qoder_error("data_after_terminal");
             return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
                 "Qoder SSE emitted data after its terminal event",
@@ -653,6 +733,18 @@ impl QoderSseDecoder {
                 )))
             }
         };
+        if self.terminal.is_some()
+            && (status != 200
+                || inner.is_empty()
+                || wrapper.as_object().unwrap().keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "statusCode" | "statusCodeValue" | "body" | "headers"
+                    )
+                }))
+        {
+            return Err(ProxyError::bad_gateway("Qoder SSE invalid envelope after finish").into());
+        }
         if status >= 400 {
             return Err(QoderSseDecodeError::Upstream(QoderUpstreamError::parse(
                 status,
@@ -664,10 +756,25 @@ impl QoderSseDecoder {
             return Ok(());
         }
         if inner == "[DONE]" {
-            return self.mark_terminal();
+            return self.mark_transport_done();
         }
-        let value = serde_json::from_str::<Value>(inner)
+        let mut value = serde_json::from_str::<Value>(inner)
             .map_err(|error| ProxyError::bad_gateway(format!("invalid Qoder SSE body: {error}")))?;
+        if let Some(QoderTerminal::Chat {
+            receipt_allowed,
+            id,
+            model,
+        }) = &mut self.terminal
+        {
+            if !*receipt_allowed {
+                return Err(ProxyError::bad_gateway(
+                    "Qoder SSE duplicate or late data after finish",
+                )
+                .into());
+            }
+            value = qoder_usage_tail(&value, id.as_deref(), model.as_deref(), &self.usage_counts)?;
+            *receipt_allowed = false;
+        }
         let explicitly_failed = value.get("error").is_some_and(|error| !error.is_null())
             || value["type"] == "error"
             || value["event"] == "error";
@@ -780,7 +887,15 @@ impl QoderSseDecoder {
             output.extend_from_slice(b"\n\n");
         }
         if qoder_inner_is_terminal(&value) {
-            self.mark_terminal()?;
+            self.terminal = Some(if is_message_stop {
+                QoderTerminal::Closed
+            } else {
+                QoderTerminal::Chat {
+                    receipt_allowed: value.get("usage").is_none(),
+                    id: value["id"].as_str().map(str::to_owned),
+                    model: value["model"].as_str().map(str::to_owned),
+                }
+            });
         }
         Ok(())
     }
@@ -790,6 +905,11 @@ impl QoderSseDecoder {
             memory
                 .resize(
                     projected_vec_capacity(self.buffer.capacity(), self.buffer.len(), additional)
+                        .saturating_add(
+                            self.terminal
+                                .as_ref()
+                                .map_or(0, QoderTerminal::retained_bytes),
+                        )
                         .saturating_add(self.tool_state.retained_bytes())
                         .saturating_add(self.text_tools.retained_bytes()),
                 )
@@ -823,14 +943,14 @@ impl QoderSseDecoder {
             .map_err(|error| QoderSseDecodeError::Protocol(error.into_proxy_error()))
     }
 
-    fn mark_terminal(&mut self) -> Result<(), QoderSseDecodeError> {
-        if self.saw_terminal {
+    fn mark_transport_done(&mut self) -> Result<(), QoderSseDecodeError> {
+        if matches!(self.terminal, Some(QoderTerminal::Closed)) {
             crate::metrics::record_qoder_error("terminal_duplicate");
             return Err(QoderSseDecodeError::Protocol(ProxyError::bad_gateway(
                 "Qoder SSE emitted a second terminal event",
             )));
         }
-        self.saw_terminal = true;
+        self.terminal = Some(QoderTerminal::Closed);
         Ok(())
     }
 }
@@ -1320,6 +1440,111 @@ fn qoder_consistent_tool_alias<'a>(
         selected = Some(candidate);
     }
     Ok(selected)
+}
+
+fn qoder_usage_tail(
+    value: &Value,
+    id: Option<&str>,
+    model: Option<&str>,
+    previous: &QoderUsageCounts,
+) -> Result<Value, ProxyError> {
+    let invalid = || ProxyError::bad_gateway("Qoder expected one usage-only receipt after finish");
+    let row = value.as_object().ok_or_else(invalid)?;
+    if row.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "id" | "object" | "model" | "created" | "choices" | "usage" | "system_fingerprint"
+        )
+    }) || row
+        .get("choices")
+        .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || row
+            .get("object")
+            .is_some_and(|v| v != "chat.completion.chunk")
+        || row.get("created").is_some_and(|v| !v.is_u64())
+        || [("id", id), ("model", model)]
+            .into_iter()
+            .any(|(key, expected)| {
+                row.get(key).is_some_and(|v| {
+                    v.as_str()
+                        .is_none_or(|s| s.is_empty() || expected.is_some_and(|e| e != s))
+                })
+            })
+    {
+        return Err(invalid());
+    }
+    let usage = canonical_qoder_usage(row.get("usage"))?.ok_or_else(invalid)?;
+    let fields = row["usage"].as_object().ok_or_else(invalid)?;
+    for (name, value) in fields {
+        match name.as_str() {
+            "prompt_tokens"
+            | "input_tokens"
+            | "completion_tokens"
+            | "output_tokens"
+            | "total_tokens"
+            | "cached_tokens"
+            | "prompt_cache_hit_tokens" => (),
+            "prompt_tokens_details" | "completion_tokens_details" => {
+                let details = value.as_object().ok_or_else(invalid)?;
+                for key in details.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "cached_tokens"
+                            | "reasoning_tokens"
+                            | "audio_tokens"
+                            | "accepted_prediction_tokens"
+                            | "rejected_prediction_tokens"
+                    ) {
+                        return Err(invalid());
+                    }
+                    qoder_token_value(details, &[key])?;
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    for (key, alias) in [
+        ("prompt_tokens", "input_tokens"),
+        ("completion_tokens", "output_tokens"),
+    ] {
+        if qoder_token_value(fields, &[key])?
+            .zip(qoder_token_value(fields, &[alias])?)
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(invalid());
+        }
+    }
+    let prompt = usage["prompt_tokens"]
+        .as_u64()
+        .or(previous.prompt)
+        .unwrap_or(0);
+    let completion = usage["completion_tokens"]
+        .as_u64()
+        .or(previous.completion)
+        .unwrap_or(0);
+    let minimum = qoder_usage_sum(prompt, completion)?;
+    if usage["total_tokens"]
+        .as_u64()
+        .is_some_and(|total| total < minimum)
+    {
+        return Err(invalid());
+    }
+    let counters = [
+        ("prompt_tokens", previous.prompt),
+        ("completion_tokens", previous.completion),
+        ("total_tokens", previous.reported_total),
+    ];
+    if !counters.iter().any(|(key, _)| usage[*key].is_u64())
+        || counters.iter().any(|(key, old)| {
+            usage[*key]
+                .as_u64()
+                .zip(*old)
+                .is_some_and(|(v, prev)| v < prev)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(qoder_chat_chunk(value, json!([]), Some(usage)))
 }
 
 fn canonical_qoder_usage(value: Option<&Value>) -> Result<Option<Value>, ProxyError> {
@@ -2329,7 +2554,10 @@ mod tests {
                         ))
                         .unwrap();
                     assert!(decoder
-                        .push(Bytes::from_static(b"data: [DONE]\n\n"))
+                        .push(wrapped_qoder_event(
+                            200,
+                            &qoder_business_chunk("", Some("stop"))
+                        ))
                         .is_err());
                 }
                 "business_data_after_terminal" => {
@@ -2618,6 +2846,127 @@ mod tests {
                 "115"
             };
             assert_eq!(error.code.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn qoder_usage_receipt_is_independent_of_transport_splits_and_done() {
+        let body = wrapped_qoder_event(200, &qoder_business_chunk("A", None));
+        let finish = wrapped_qoder_event(200, &qoder_business_chunk("", Some("stop")));
+        let usage = json!({"prompt_tokens":5,"completion_tokens":1,"total_tokens":6});
+        let receipt = wrapped_qoder_event(200, &json!({"choices":[],"usage":usage}).to_string());
+        let mut combined: Value =
+            serde_json::from_str(&qoder_business_chunk("", Some("stop"))).unwrap();
+        combined["usage"] = usage.clone();
+        let combined = wrapped_qoder_event(200, &combined.to_string());
+        let done = Bytes::from_static(b"data: [DONE]\n\n");
+        let wrapped_done = wrapped_qoder_event(200, "[DONE]");
+        let comment = Bytes::from_static(b": ping\r\n\r\n");
+        for (events, expect_usage) in [
+            (vec![&body, &receipt, &finish], true),
+            (vec![&body, &combined], true),
+            (vec![&body, &finish, &receipt], true),
+            (vec![&body, &finish, &comment, &receipt, &done], true),
+            (vec![&body, &finish, &receipt, &wrapped_done], true),
+            (vec![&body, &finish, &done], false),
+            (vec![&body, &finish], false),
+        ] {
+            let wire = Bytes::from(
+                events
+                    .into_iter()
+                    .flat_map(|v| v.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
+            for i in 0..=wire.len() {
+                let mut decoder = QoderSseDecoder::default();
+                let mut agg = QoderChatSseAggregator::default();
+                for chunk in [wire.slice(..i), wire.slice(i..)] {
+                    agg.push(decoder.push(chunk).unwrap()).unwrap();
+                }
+                assert!(!decoder.is_terminal());
+                agg.push(decoder.finish().unwrap()).unwrap();
+                let response = agg.finish("test", 1).unwrap();
+                assert_eq!(response["choices"][0]["message"]["content"], "A");
+                assert_eq!(response.get("usage"), expect_usage.then_some(&usage));
+            }
+        }
+    }
+
+    #[test]
+    fn qoder_tail_deadline_survives_partial_events_comments_and_done() {
+        use std::time::Duration;
+        let mut decoder = QoderSseDecoder::default();
+        let idle = Duration::from_secs(5);
+        assert_eq!(decoder.read_timeout(None, idle), None);
+        decoder
+            .push(wrapped_qoder_event(
+                200,
+                &qoder_business_chunk("hello", Some("stop")),
+            ))
+            .unwrap();
+        assert!(decoder.tail_started.is_some());
+        // Move the candidate into the past without relying on scheduler timing.
+        decoder.tail_started = Some(tokio::time::Instant::now() - idle);
+        for chunk in [": pin", "g\n\n", "data: [DONE]\n\n"] {
+            decoder.push(Bytes::from_static(chunk.as_bytes())).unwrap();
+            assert_eq!(
+                decoder.read_timeout(Some(idle), idle * 2),
+                Some(Duration::ZERO)
+            );
+            assert_eq!(decoder.read_timeout(None, idle), Some(Duration::ZERO));
+            assert!(!decoder.is_terminal());
+        }
+    }
+
+    #[test]
+    fn qoder_finish_accepts_no_late_business_duplicate_or_conflicting_receipts() {
+        let finish = wrapped_qoder_event(
+            200,
+            r#"{"id":"a","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+        );
+        let receipt =
+            wrapped_qoder_event(200, r#"{"id":"a","choices":[],"usage":{"total_tokens":6}}"#);
+        let done = Bytes::from_static(b"data: [DONE]\n\n");
+        let event = |v: Value| wrapped_qoder_event(200, &v.to_string());
+        let bad = [
+            vec![finish.clone()],
+            vec![receipt.clone(), receipt.clone()],
+            vec![done.clone(), done.clone()],
+            vec![done, receipt],
+            vec![wrapped_qoder_event(
+                200,
+                &qoder_business_chunk("late", None),
+            )],
+            vec![event(
+                json!({"choices":[{"delta":{"tool_calls":[{"id":"late"}]}}],"usage":{"total_tokens":6}}),
+            )],
+            vec![event(
+                json!({"choices":[],"content":"late","usage":{"total_tokens":6}}),
+            )],
+            vec![event(json!({"choices":[],"usage":{}}))],
+            vec![event(
+                json!({"choices":[],"usage":{"total_tokens":6,"error":{"code":401}}}),
+            )],
+            vec![event(
+                json!({"choices":[],"usage":{"prompt_tokens":5,"input_tokens":2}}),
+            )],
+            vec![event(
+                json!({"choices":[],"usage":{"total_tokens":6,"prompt_tokens_details":{"content":"late"}}}),
+            )],
+            vec![event(
+                json!({"id":"b","choices":[],"usage":{"total_tokens":6}}),
+            )],
+            vec![event(
+                json!({"choices":[],"usage":{"total_tokens":1,"prompt_tokens":2}}),
+            )],
+            vec![Bytes::from_static(b": ping\n\n"); 17],
+            vec![Bytes::from(vec![b'x'; MAX_QODER_TAIL_BYTES + 1])],
+        ];
+        for tail in bad {
+            let mut d = QoderSseDecoder::default();
+            d.push(finish.clone()).unwrap();
+            assert!(tail.into_iter().any(|chunk| d.push(chunk).is_err()));
+            assert!(d.finish().is_err());
         }
     }
 

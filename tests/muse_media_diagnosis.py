@@ -9,6 +9,24 @@ turn = worker["media_turn"]
 
 
 class MediaDiagnosis(unittest.TestCase):
+    def test_video_exhaustion_with_alternative_offer_is_scoped_to_current_task(self):
+        code = "video_weekly_budget_exhausted"
+        for text in ("Video limit reached. Would you like to try an image?",
+                     "本周视频生成额度已耗尽，是否改为图片？", "Weekly video allowance depleted"):
+            for attr in (None, code):
+                self.assertEqual(turn([(text, attr)], [])[1], (429, "muse_media_quota_exhausted"))
+                self.assertIsNone(turn([(text, attr)], [], video=False)[1])
+                self.assertIsNone(turn([(text, attr), ("Still generating", None)], [])[1])
+                self.assertIsNone(turn([(text, attr)], [worker["fingerprint"](text)])[1])
+        for text in ("Video limit not reached. Would you like to try an image?",
+                     "Video limit has been reset. Would you like to try an image?",
+                     "Video limit reached? Would you like to try an image?",
+                     "She said: Video limit reached. Would you like to try an image?",
+                     "Image quota exhausted", "API video allowance depleted",
+                     "本周视频额度已恢复，是否改为图片？", "视频生成中，是否改为图片？",
+                     "已生成视频，服务繁忙", "Your video is ready. Service is busy."):
+            self.assertIsNone(diagnose(text, code), text)
+
     def test_confirmed_only(self):
         exhausted = (429, "muse_media_quota_exhausted")
         for text in ("Video limit reached", "本周视频生成额度已耗尽",

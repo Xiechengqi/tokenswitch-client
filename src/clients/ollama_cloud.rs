@@ -579,20 +579,91 @@ struct RawPeriod {
     ending_at: Option<String>,
 }
 
+fn validate_week_history(history: &OllamaUsageHistory) -> Result<(), OllamaCloudFetchError> {
+    let invalid = OllamaCloudFetchError::invalid_response;
+    let utc = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .filter(|d| d.offset().local_minus_utc() == 0)
+            .ok_or_else(invalid)
+    };
+    let from = utc(&history.from)?;
+    let until = utc(&history.until)?;
+    if history.scope != "self"
+        || history.range != "7d"
+        || history.granularity != "day"
+        || history.buckets.len() != 8
+        || from.time() != chrono::NaiveTime::MIN
+        || until
+            .date_naive()
+            .signed_duration_since(from.date_naive())
+            .num_days()
+            != 7
+    {
+        return Err(invalid());
+    }
+    for (i, bucket) in history.buckets.iter().enumerate() {
+        let start = from
+            .checked_add_days(chrono::Days::new(i as u64))
+            .ok_or_else(invalid)?;
+        let partial = i == 7;
+        let end = if partial {
+            until
+        } else {
+            start
+                .checked_add_days(chrono::Days::new(1))
+                .ok_or_else(invalid)?
+        };
+        if bucket.partial != partial
+            || utc(&bucket.from)? != start
+            || utc(&bucket.until)? != end
+            || (start == end && bucket.totals.counts.request_count != 0)
+        {
+            return Err(invalid());
+        }
+    }
+    // Legacy buckets may only have request counts. Missing optional counts
+    // are unknown, and rounded dollar amounts are not integer counters.
+    let counts = |c: &crate::domain::providers::ollama_cloud::OllamaUsageCounts| {
+        [
+            Some(c.request_count),
+            c.input_tokens,
+            c.cached_input_tokens,
+            c.output_tokens,
+        ]
+    };
+    for (i, total) in counts(&history.totals.counts).into_iter().enumerate() {
+        let Some(total) = total else { continue };
+        let sum = history
+            .buckets
+            .iter()
+            .map(|b| counts(&b.totals.counts)[i].map(u128::from))
+            .sum::<Option<u128>>();
+        if sum.is_some_and(|sum| sum != u128::from(total)) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn parse_usage(body: &serde_json::Value) -> Result<OllamaCloudUsageView, OllamaCloudFetchError> {
+    if body
+        .get("error")
+        .is_some_and(|e| !e.is_null() && e != "" && e != false)
+        || body
+            .get("errors")
+            .is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
+        || body["success"] == false
+    {
+        return Err(OllamaCloudFetchError::invalid_response());
+    }
     if body.get("totals").is_some() || body.get("buckets").is_some() {
         let history: OllamaUsageHistory = serde_json::from_value(body.clone())
             .map_err(|_| OllamaCloudFetchError::invalid_response())?;
-        if history.scope != "self"
-            || !matches!(
-                (history.range.as_str(), history.granularity.as_str()),
-                ("7d" | "30d", "day") | ("24h", "hour")
-            )
-            || history.buckets.len() > 31
-            || parse_timestamp(&history.from)? > parse_timestamp(&history.until)?
-        {
+        if body.get("group_by").is_some_and(|v| v != "model") {
             return Err(OllamaCloudFetchError::invalid_response());
         }
+        validate_week_history(&history)?;
         for totals in
             std::iter::once(&history.totals).chain(history.buckets.iter().map(|b| &b.totals))
         {
@@ -603,11 +674,6 @@ fn parse_usage(body: &serde_json::Value) -> Result<OllamaCloudUsageView, OllamaC
                         || g.model.chars().any(char::is_control)
                 })
             {
-                return Err(OllamaCloudFetchError::invalid_response());
-            }
-        }
-        for bucket in &history.buckets {
-            if parse_timestamp(&bucket.from)? > parse_timestamp(&bucket.until)? {
                 return Err(OllamaCloudFetchError::invalid_response());
             }
         }
@@ -1002,13 +1068,63 @@ mod tests {
         server.abort();
     }
 
+    fn seven_day_fixture() -> serde_json::Value {
+        let first = chrono::DateTime::parse_from_rfc3339("2024-02-25T00:00:00Z").unwrap();
+        let stamp = |day| (first + chrono::Days::new(day)).to_rfc3339();
+        let until = "2024-03-03T09:30:00Z";
+        let buckets = (0..8)
+            .map(|i| {
+                json!({"from":stamp(i),"until":if i==7 {until.to_owned()} else {stamp(i+1)},
+            "partial":i==7,"request_count":if i==3 {15} else {0}})
+            })
+            .collect::<Vec<_>>();
+        json!({"range":"7d","scope":"self","granularity":"day","from":stamp(0),"until":until,
+            "totals":{"request_count":15,"usage_usd":0.01718,"input_tokens":106000,"groups":[{"model":"m","request_count":2}],"remainder":{"request_count":13}},
+            "buckets":buckets})
+    }
+
+    #[test]
+    fn ollama_history_requires_seven_complete_utc_days_and_the_current_partial_day() {
+        for case in [
+            "swapped", "overlap", "missing", "range", "partial", "last", "empty", "sum", "outside",
+            "failure", "until", "group", "tokens",
+        ] {
+            let mut v = seven_day_fixture();
+            match case {
+                "swapped" => v["buckets"].as_array_mut().unwrap().swap(0, 1),
+                "overlap" => v["buckets"][1]["from"] = v["buckets"][0]["from"].clone(),
+                "missing" => {
+                    v["buckets"].as_array_mut().unwrap().remove(3);
+                }
+                "range" => v["range"] = json!("30d"),
+                "partial" => v["buckets"][0]["partial"] = json!(true),
+                "last" => v["buckets"][7]["partial"] = json!(false),
+                "empty" => v["buckets"] = json!([]),
+                "sum" => v["totals"]["request_count"] = json!(2),
+                "outside" => v["buckets"][0]["from"] = json!("2024-02-23T00:00:00Z"),
+                "failure" => v["error"] = json!("denied"),
+                "until" => v["until"] = json!("2024-03-03T10:00:00Z"),
+                "group" => v["group_by"] = json!("team"),
+                "tokens" => {
+                    for b in v["buckets"].as_array_mut().unwrap() {
+                        b["input_tokens"] = json!(0);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(parse_usage(&v).is_err(), "{case}");
+        }
+        let mut v = seven_day_fixture();
+        v["until"] = json!("2024-03-03T00:00:00Z");
+        v["buckets"][7]["until"] = v["until"].clone();
+        assert!(parse_usage(&v).is_ok());
+    }
+
     #[test]
     fn official_usage_and_both_balance_shapes_preserve_units_and_missing_values() {
         let from = "2026-09-15T09:30:00Z";
         let until = "2026-10-15T09:30:00Z";
-        let view=parse_usage(&json!({"range":"7d","scope":"self","granularity":"day","from":from,"until":until,
-            "totals":{"request_count":15,"usage_usd":0.01718,"input_tokens":106000,"groups":[{"model":"m","request_count":2}],"remainder":{"request_count":13}},
-            "buckets":[{"from":from,"until":until,"partial":true,"request_count":0}]})).unwrap().history.unwrap();
+        let view = parse_usage(&seven_day_fixture()).unwrap().history.unwrap();
         assert_eq!(view.totals.counts.usage_usd, Some(0.01718));
         assert_eq!(view.totals.groups[0].counts.usage_usd, None);
         assert_eq!(view.buckets[0].totals.counts.request_count, 0);
@@ -1031,6 +1147,62 @@ mod tests {
         legacy["included"]["weekly"]["remaining_percent"] = json!(101);
         assert!(parse_balance(&legacy).is_err());
         assert!(parse_balance(&json!({"purchased":{}})).is_err());
+    }
+
+    #[tokio::test]
+    async fn ollama_bad_history_does_not_poison_a_valid_balance_on_either_credential() {
+        for device in [true, false] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut key = DeviceKey::generate();
+            key.bind(&id).unwrap();
+            let account =
+                parse_account(&json!({"ID":id,"Email":"example@example.invalid"})).unwrap();
+            let router = Router::new()
+                .route(
+                    OLLAMA_USAGE_PATH,
+                    get(
+                        move |headers: AxumHeaderMap, uri: axum::http::Uri| async move {
+                            assert_eq!(headers[AUTHORIZATION] == "Bearer test-key", !device);
+                            let query = uri.query().unwrap();
+                            if device {
+                                let timestamp =
+                                    query.strip_prefix("group_by=model&range=7d&ts=").unwrap();
+                                assert!(timestamp.parse::<u64>().is_ok());
+                            } else {
+                                assert_eq!(query, "range=7d&group_by=model");
+                            }
+                            let mut bad = seven_day_fixture();
+                            bad["buckets"].as_array_mut().unwrap().swap(0, 1);
+                            Json(bad)
+                        },
+                    ),
+                )
+                .route(
+                    OLLAMA_BALANCE_PATH,
+                    get(move |headers: AxumHeaderMap| async move {
+                        assert_eq!(headers[AUTHORIZATION] == "Bearer test-key", !device);
+                        Json(json!({"included":{"balance_usd":6,"allowance_usd":10,
+                        "period":{"from":"2024-02-01T00:00:00Z","until":"2024-03-01T00:00:00Z"}},
+                        "purchased":{"balance_usd":12}}))
+                    }),
+                );
+            let (origin, server) = test_server(router).await;
+            let client = OllamaCloudClient::for_test_origin(&origin).unwrap();
+            let auth = if device {
+                OllamaAuth::Device(&key)
+            } else {
+                OllamaAuth::ApiKey("test-key")
+            };
+            let result = client
+                .fetch_sections(auth, Default::default(), None, Ok(account))
+                .await;
+            assert_eq!(
+                result.usage.unwrap_err().kind,
+                OllamaCloudErrorKind::InvalidResponse
+            );
+            assert_eq!(result.balance.unwrap().purchased_usd, 12.);
+            server.abort();
+        }
     }
 
     #[test]

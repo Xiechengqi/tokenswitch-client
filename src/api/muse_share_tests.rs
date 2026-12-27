@@ -160,12 +160,28 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         assert!(!doc.to_string().contains("dca:fixture"));
         if !doc["previous_response_id"].is_null(){assert_eq!(doc["previous_response_id"],"upstream-id");}
         let completed=json!({"id":"upstream-id","object":"response","status":"completed","model":"muse-spark-1.3","output":[{"type":"message","id":"msg-fixture","role":"assistant","status":"completed","content":[{"type":"output_text","text":"fixture reply"}]}],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}});
-        if matches!(doc["input"].as_str(),Some("late-receipt" | "late-stream")) {
-            let percent = if doc["stream"] == true {18} else {17};
+        // Match the fixture text in both native and adapted Responses items.
+        // Each App uses the same account and advances its weekly consumption.
+        let wire_input = doc["input"].to_string();
+        let offset = if wire_input.contains("muse-gemini-") {6}
+            else if wire_input.contains("muse-claude-") {3} else {0};
+        let receipt_case = ["early-matching","early-other","late-other","late-denied","late-receipt","late-stream"]
+            .into_iter().find(|case|wire_input.contains(case));
+        if let Some(input @ ("early-matching" | "early-other" | "late-other" | "late-denied")) = receipt_case {
+            let id = if input.ends_with("other") {"other-id"} else {"upstream-id"};
+            let percent = if input == "early-matching" {19 + offset} else {83};
+            let receipt = json!({"type":"response.subscription_usage","response_id":id,"success":input!="late-denied","subscription":{"tier":"private_late_plan","weekly":{"used_percent":percent}}});
+            let terminal = json!({"type":"response.completed","response":completed});
+            let (first,second) = if input.starts_with("early") {(receipt,terminal)} else {(terminal,receipt)};
+            return ([(axum::http::header::CONTENT_TYPE,"text/event-stream")],format!("data: {first}\n\n: ping\n\ndata: {second}\n\n")).into_response();
+        }
+        if matches!(receipt_case,Some("late-receipt" | "late-stream")) {
+            let streamed = receipt_case == Some("late-stream");
+            let percent = if streamed {18 + offset} else {17 + offset};
             let terminal = json!({"type":"response.completed","response":completed});
             let stream = async_stream::stream! {
                 let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
-                let (head,tail) = if percent == 17 { (ping,"") } else { ("",ping) };
+                let (head,tail) = if streamed { ("",ping) } else { (ping,"") };
                 yield Ok::<_,std::io::Error>(bytes::Bytes::from(format!("data: {terminal}\n\n{head}")));
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 yield Ok(bytes::Bytes::from(format!("{tail}event: response.sub")));
@@ -576,44 +592,87 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         s.contains("response.completed") && !s.contains("privatePlan"),
         "{s}"
     );
-    for (input, stream, percent) in [("late-receipt", false, 17.0), ("late-stream", true, 18.0)] {
-        let before = sends.load(Ordering::SeqCst);
-        let req = Request::builder()
-            .method("POST")
-            .uri("/v1/responses")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({"model":"muse-spark-1.3","input":input,"stream":stream}).to_string(),
-            ))
-            .unwrap();
-        let res = app_router(state.clone())
-            .oneshot(router_ingress_request(req, input, Some("muse-codex")).await)
+    for (share, offset) in [
+        ("muse-codex", 0.0),
+        ("muse-claude", 3.0),
+        ("muse-gemini", 6.0),
+    ] {
+        for (case, stream, percent) in [
+            ("late-receipt", false, 17.0),
+            ("late-stream", true, 18.0),
+            ("early-matching", false, 19.0),
+            ("early-other", true, 19.0),
+            ("late-other", false, 19.0),
+            ("late-denied", true, 19.0),
+        ] {
+            let input = format!("{share}-{case}");
+            let percent = percent + offset;
+            let before = sends.load(Ordering::SeqCst);
+            let (path, body) = match share {
+                "muse-claude" => (
+                    "/v1/messages",
+                    json!({"model":"muse-spark-1.3","stream":stream,"max_tokens":100,
+                "messages":[{"role":"user","content":input}]}),
+                ),
+                "muse-gemini" => (
+                    if stream {
+                        "/v1beta/models/muse-spark-1.3:streamGenerateContent?alt=sse"
+                    } else {
+                        "/v1beta/models/muse-spark-1.3:generateContent"
+                    },
+                    json!({"contents":[{"role":"user","parts":[{"text":input}]}]}),
+                ),
+                _ => (
+                    "/v1/responses",
+                    json!({"model":"muse-spark-1.3","input":input,"stream":stream}),
+                ),
+            };
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let res = app_router(state.clone())
+                .oneshot(router_ingress_request(req, &input, Some(share)).await)
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let data = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let public = std::str::from_utf8(&data).unwrap();
+            assert!(
+                public.contains("fixture reply")
+                    && !public.contains("private_late_plan")
+                    && !public.contains("subscription_usage"),
+                "{share} {input} did not return the expected public reply {public}"
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while state
+                    .find_account_by_id("muse-bound")
+                    .await
+                    .unwrap()
+                    .quota_percent
+                    != Some(percent)
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
             .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let data = axum::body::to_bytes(res.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let public = std::str::from_utf8(&data).unwrap();
-        assert!(
-            public.contains("fixture reply")
-                && !public.contains("private_late_plan")
-                && !public.contains("subscription_usage")
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while state
+            .unwrap_or_else(|_| panic!("missing expected quota {percent} for {share} {input}"));
+            assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+        }
+        // Wait through the bounded reader's deadline before checking rejected receipts.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            state
                 .find_account_by_id("muse-bound")
                 .await
                 .unwrap()
-                .quota_percent
-                != Some(percent)
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), before + 1);
+                .quota_percent,
+            Some(19.0 + offset)
+        );
     }
     let rows = signed_catalog_get(&state, "muse-codex", "/muse-code/models", StatusCode::OK).await;
     assert!(rows["data"]

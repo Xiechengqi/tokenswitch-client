@@ -585,6 +585,80 @@ async fn kiro_invalid_bearer_is_recovered_once_and_old_rejections_are_coalesced(
 }
 
 #[tokio::test]
+async fn kiro_inference_requires_text_on_the_complete_selected_model() {
+    let id = "claude-sonnet-5.5";
+    let conflict = json!({"models":[
+        {"modelId":id,"supportedInputTypes":["IMAGE"]},
+        {"modelId":id,"inputModalities":["TEXT"]}
+    ]});
+    let cases = [
+        (None, json!({}), true),
+        (Some(json!(["TEXT"])), json!({}), true),
+        (Some(json!([])), json!({}), false),
+        (Some(json!(["IMAGE"])), json!({}), false),
+        (Some(Value::Null), json!({}), false),
+        (Some(json!(["TEXT", ""])), json!({}), false),
+        (
+            Some(json!(["TEXT"])),
+            json!({"errors":[{"code":403}]}),
+            false,
+        ),
+        (None, json!({"hasMore":true}), false),
+        (None, json!({"nextPageToken":"tail"}), false),
+        (None, conflict, false),
+    ];
+    for (i, (types, extra, expected)) in cases.into_iter().enumerate() {
+        let mut page = json!({"models":[{"modelId":id}],"defaultModel":{"modelId":id}});
+        if let Some(types) = types {
+            page["models"][0]["supportedInputTypes"] = types;
+        }
+        page.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let outbound = sent.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let outbound = outbound.clone();
+            let page = page.clone();
+            async move {
+                if uri.path() == "/models" {
+                    return axum::Json(page).into_response();
+                }
+                outbound.fetch_add(1, Ordering::SeqCst);
+                Response::new(Body::from(kiro_text_eventstream("done")))
+            }
+        });
+        let (url, server) = kiro_loopback(app).await;
+        let name = format!("kiro-inputs-{i}");
+        let state = forwarder_test_state(&name);
+        let provider =
+            install_kiro_test_provider(&state, &name, url.clone(), format!("{url}/token")).await;
+        let mut providers = state.providers_snapshot().await;
+        let settings = &mut providers.providers[0].provider.settings_config;
+        settings["testKiroModelsUrl"] = json!(format!("{url}/models"));
+        settings["modelMapping"] = json!({"mode":"single","upstreamModel":id});
+        providers
+            .rebuild_runtime_index(&state.accounts_snapshot().await)
+            .unwrap();
+        state.replace_provider_store_for_test(providers).await;
+        let body =
+            json!({"model":id,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]});
+        let result = forward_for_test_surface(
+            state,
+            ProxyRoute::ClaudeMessages,
+            provider,
+            None,
+            HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        )
+        .await;
+        assert_eq!(result.is_ok(), expected, "{name}");
+        assert_eq!(sent.load(Ordering::SeqCst), usize::from(expected), "{name}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn kiro_live_catalog_rejects_unsupported_input_and_limits_before_generation() {
     let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let outbound = sent.clone();

@@ -431,11 +431,90 @@ pub(super) async fn normalize_response(
 }
 
 fn failed(doc: &Value) -> bool {
-    matches!(doc["type"].as_str(), Some("response.failed" | "error"))
-        || doc["status"] == "failed"
-        || doc["response"]["status"] == "failed"
-        || doc["error"].is_object()
-        || doc["response"]["error"].is_object()
+    matches!(
+        doc["type"].as_str(),
+        Some("response.failed" | "response.cancelled" | "response.canceled" | "error")
+    ) || [doc, &doc["response"]].into_iter().any(|part| {
+        matches!(
+            part["status"].as_str(),
+            Some("failed" | "cancelled" | "canceled" | "error")
+        ) || part["success"] == false
+            || part
+                .get("error")
+                .is_some_and(|e| !e.is_null() && e != false && e != "")
+            || part
+                .get("errors")
+                .is_some_and(|e| !e.is_null() && !e.as_array().is_some_and(Vec::is_empty))
+    })
+}
+
+const RECEIPT_LIMIT: usize = 32 * 1024;
+
+// Bind receipts to the upstream identity before the public response ID is
+// scoped for the Share. Event IDs and item IDs have different meanings.
+#[derive(Default)]
+struct ReceiptScope {
+    response_id: Option<String>,
+    invalid: bool,
+    started: bool,
+}
+
+impl ReceiptScope {
+    fn observe(&mut self, doc: &Value) {
+        if doc["type"] == "response.created" {
+            self.invalid |= self.started;
+            self.started = true;
+        }
+        for value in [
+            doc.get("response_id"),
+            doc.pointer("/response/id"),
+            doc.pointer("/subscription/response_id"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Some(id) = value.as_str().filter(|id| {
+                !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
+            }) else {
+                self.invalid = true;
+                return;
+            };
+            let previous = self.response_id.get_or_insert_with(|| id.to_owned());
+            self.invalid |= previous != id;
+        }
+    }
+
+    fn receipt(
+        &mut self,
+        event: &super::sse_transport::SseEvent,
+        value: &Value,
+    ) -> Result<bool, ()> {
+        self.observe(value);
+        let subscription = &value["subscription"];
+        if self.invalid
+            || event.unknown_fields != 0
+            || event.data.len() > RECEIPT_LIMIT
+            || !matches!(
+                event.event.as_deref(),
+                None | Some("response.subscription_usage")
+            )
+            || value
+                .get("type")
+                .is_some_and(|v| v != "response.subscription_usage")
+            || failed(value)
+            || failed(subscription)
+            || !subscription.is_object()
+        {
+            return Err(());
+        }
+        if subscription
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            return Ok(false);
+        }
+        valid_subscription_receipt(value).then_some(true).ok_or(())
+    }
 }
 
 fn subscription_event(event: &super::sse_transport::SseEvent, value: Option<&Value>) -> bool {
@@ -476,7 +555,11 @@ fn muse_frame_batch(
 
 // A structurally empty subscription can precede a filled receipt. Never scan
 // past a different generation, a failed event, or ambiguous heartbeat data.
-fn tail_receipt(decoder: &mut SseEventDecoder, chunk: Option<&[u8]>) -> Result<Option<Value>, ()> {
+fn tail_receipt(
+    decoder: &mut SseEventDecoder,
+    chunk: Option<&[u8]>,
+    scope: &mut ReceiptScope,
+) -> Result<Option<Value>, ()> {
     let mut rest = chunk.unwrap_or_default();
     loop {
         let events = if chunk.is_some() {
@@ -506,23 +589,8 @@ fn tail_receipt(decoder: &mut SseEventDecoder, chunk: Option<&[u8]>) -> Result<O
             {
                 continue;
             }
-            if !matches!(
-                event.event.as_deref(),
-                None | Some("response.subscription_usage")
-            ) || !matches!(value.get("type"), None | Some(Value::String(_)))
-                || value
-                    .get("type")
-                    .is_some_and(|t| t != "response.subscription_usage")
-                || failed(&value)
-                || !value["subscription"].is_object()
-            {
-                return Err(());
-            }
-            if valid_subscription_receipt(&value) {
+            if scope.receipt(&event, &value)? {
                 return Ok(Some(value));
-            }
-            if value["subscription"] != json!({}) {
-                return Err(());
             }
         }
         if rest.is_empty() {
@@ -536,11 +604,12 @@ fn read_late_subscription(
     decoder: SseEventDecoder,
     buffered: &[u8],
     observation: ModelObservation,
+    mut scope: ReceiptScope,
 ) {
     // The response has already succeeded. Do not delay delivery, replay, or
     // retain the rest of the request while looking for a separate receipt.
     static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    const LIMIT: usize = 32 * 1024;
+    const LIMIT: usize = RECEIPT_LIMIT;
     let Ok(permit) = READERS.try_acquire() else {
         return;
     };
@@ -556,7 +625,7 @@ fn read_late_subscription(
     tokio::spawn(async move {
         let _permit = permit;
         let receipt = tokio::time::timeout_at(deadline, async {
-            if let Some(receipt) = tail_receipt(&mut decoder, Some(&buffered)).ok()? {
+            if let Some(receipt) = tail_receipt(&mut decoder, Some(&buffered), &mut scope).ok()? {
                 return Some(receipt);
             }
             for _ in 0..64 {
@@ -567,7 +636,7 @@ fn read_late_subscription(
                 let bytes = chunk
                     .as_deref()
                     .map(|bytes| &bytes[..bytes.len().min(remaining)]);
-                if let Some(receipt) = tail_receipt(&mut decoder, bytes).ok()? {
+                if let Some(receipt) = tail_receipt(&mut decoder, bytes, &mut scope).ok()? {
                     return Some(receipt);
                 }
                 remaining -= bytes?.len();
@@ -661,7 +730,8 @@ async fn decode(
         let mut items = super::forwarder::CodexCompletedOutputPatcher::default();
         let mut retained_item_bytes = 0usize;
         let mut prefixes = TextPrefixes::default();
-        let mut saw_receipt = false;
+        let mut pending_receipt = None;
+        let mut receipts = ReceiptScope::default();
         'frames: loop {
             let chunk = source
                 .next()
@@ -682,17 +752,14 @@ async fn decode(
                     }
                     let value = serde_json::from_slice::<Value>(&event.data);
                     if subscription_event(&event, value.as_ref().ok()) {
-                        if let Ok(v) = value {
-                            if !saw_receipt && !failed(&v) && valid_subscription_receipt(&v) {
-                                observation
-                                    .state
-                                    .observe_muse_subscription(
-                                        &observation.account,
-                                        &v["subscription"],
-                                        None,
-                                    )
-                                    .await;
-                                saw_receipt = true;
+                        if pending_receipt.is_none() && !receipts.invalid {
+                            match value {
+                                Ok(mut v) => match receipts.receipt(&event,&v) {
+                                    Ok(true) => pending_receipt = Some(v["subscription"].take()),
+                                    Ok(false) => (),
+                                    Err(()) => receipts.invalid = true,
+                                },
+                                Err(_) => receipts.invalid = true,
                             }
                         }
                         continue;
@@ -737,6 +804,7 @@ async fn decode(
                         Err(io::Error::other("Invalid Muse response event"))?;
                     }
                     value["type"] = Value::String(kind.clone());
+                    receipts.observe(&value);
                     let terminal =
                         matches!(kind.as_str(), "response.completed" | "response.incomplete");
                     if kind == "response.output_item.done" {
@@ -773,8 +841,12 @@ async fn decode(
                             Bytes::from(serde_json::to_vec(&doc["response"]).map_err(io::Error::other)?)
                         };
                         // The consumer may drop the stream immediately on receiving this frame.
-                        if !saw_receipt && chunk.is_some() {
-                            read_late_subscription(source, decoder, rest, observation);
+                        if !receipts.invalid {
+                            if let Some(subscription) = pending_receipt.take() {
+                                observation.state.observe_late_muse_subscription(&observation.account,&subscription).await;
+                            } else if chunk.is_some() {
+                                read_late_subscription(source, decoder, rest, observation, receipts);
+                            }
                         }
                         yield frame;
                         break 'frames;
@@ -837,9 +909,10 @@ mod tests {
         for i in 0..=bytes.len() {
             let mut decoder = SseEventDecoder::new(32 * 1024);
             let (left, right) = bytes.as_bytes().split_at(i);
-            let result = tail_receipt(&mut decoder, Some(left))
+            let mut scope = ReceiptScope::default();
+            let result = tail_receipt(&mut decoder, Some(left), &mut scope)
                 .unwrap()
-                .or_else(|| tail_receipt(&mut decoder, Some(right)).unwrap())
+                .or_else(|| tail_receipt(&mut decoder, Some(right), &mut scope).unwrap())
                 .unwrap();
             assert_eq!(
                 result["subscription"]["weekly"]["used_percent"], 17,
@@ -856,8 +929,45 @@ mod tests {
         ] {
             let mut decoder = SseEventDecoder::new(32 * 1024);
             let bytes = format!("{invalid}\n\n{}", receipt(23));
-            assert!(tail_receipt(&mut decoder, Some(bytes.as_bytes())).is_err());
+            assert!(tail_receipt(
+                &mut decoder,
+                Some(bytes.as_bytes()),
+                &mut ReceiptScope::default()
+            )
+            .is_err());
         }
+    }
+
+    #[test]
+    fn muse_receipts_require_the_same_generation_and_no_failure_signal() {
+        for signal in [
+            json!({"error":"problem"}),
+            json!({"success":false}),
+            json!({"status":"cancelled"}),
+            json!({"response_id":"other"}),
+            json!({"response":{"id":"other"}}),
+            json!({"response":{"status":"failed"}}),
+            json!({"response_id":null}),
+            json!({"errors":[{"code":401}]}),
+        ] {
+            let mut scope = ReceiptScope::default();
+            scope.observe(&json!({"type":"response.created","response":{"id":"expected"}}));
+            let mut doc = json!({"type":"response.subscription_usage","subscription":{"weekly":{"used_percent":79}}});
+            doc.as_object_mut()
+                .unwrap()
+                .extend(signal.as_object().unwrap().clone());
+            let bytes = format!("data: {doc}\n\n");
+            let mut decoder = SseEventDecoder::new(RECEIPT_LIMIT);
+            assert!(
+                tail_receipt(&mut decoder, Some(bytes.as_bytes()), &mut scope).is_err(),
+                "{signal}"
+            );
+        }
+        let mut scope = ReceiptScope::default();
+        let start = json!({"type":"response.created","response":{"id":"same"}});
+        scope.observe(&start);
+        scope.observe(&start);
+        assert!(scope.invalid);
     }
 
     #[test]

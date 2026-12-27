@@ -879,6 +879,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_call_filter_preserves_visible_order_and_optional_wire_cursors() {
+        use crate::proxy::responses_transport::encode_canonical_json_sse;
+        let tool = json!({"id":"fc_1","call_id":"c","type":"function_call","name":NAME,"arguments":r#"{"prompt":"a"}"#,"status":"completed"});
+        for numbered in [true, false] {
+            for status in ["completed", "failed"] {
+                let mut call = Call::default();
+                let mut visible = Vec::new();
+                for (i,mut frame) in [
+                    json!({"type":"response.created","response":{"id":"r"}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":tool}),
+                    json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"a"}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":tool}),
+                    json!({"type":"response.completed","response":{"id":"r","status":"completed","output":[tool],"usage":{"total_tokens":5}}}),
+                ].into_iter().enumerate() {
+                    if numbered {frame["sequence_number"]=json!(i);}
+                    match call.filter(&mut frame) {
+                        Action::Forward=>visible.push(frame),
+                        Action::Hide=>(),
+                        Action::Reject=>panic!("valid private call rejected"),
+                        Action::Dispatch(_)=>visible.extend(complete_event(frame,call.index,
+                            Some(json!({"id":"ig","type":"image_generation_call","status":status})),"status",false))
+                    }
+                }
+                assert_eq!(visible.len(), 10);
+                assert_eq!(visible[1]["output_index"], 0);
+                assert_eq!(visible[3]["output_index"], 1);
+                assert_eq!(
+                    visible.last().unwrap()["response"]["output"][0]["status"],
+                    status
+                );
+                assert_eq!(
+                    visible
+                        .iter()
+                        .filter(|e| e.pointer("/response/usage").is_some())
+                        .count(),
+                    1
+                );
+                for sse in [true, false] {
+                    let mut decoder = ResponsesTransportDecoder::default();
+                    let mut received = Vec::new();
+                    for event in &visible {
+                        let wire = if sse {
+                            encode_canonical_json_sse(None, event)
+                        } else {
+                            Bytes::from(format!("{event}\n"))
+                        };
+                        assert!(!String::from_utf8_lossy(&wire).contains(NAME));
+                        received.extend(decoder.push(&wire).unwrap());
+                    }
+                    received.extend(decoder.finish().unwrap());
+                    let parsed = received
+                        .into_iter()
+                        .map(|item| match item {
+                            ResponsesTransportItem::Json { value, .. } => value,
+                            _ => panic!("unexpected response item"),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(parsed, visible);
+                    if numbered {
+                        let numbers = parsed
+                            .iter()
+                            .map(|v| v["sequence_number"].as_u64().unwrap())
+                            .collect::<Vec<_>>();
+                        assert_eq!(numbers, [0, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+                    } else {
+                        assert!(parsed.iter().all(|v| v.get("sequence_number").is_none()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn controls_collisions_and_non_user_continuations_do_not_offer() {
         let base = json!({"input":[{"role":"user","content":"draw a circle"}]});
         assert!(eligible(&base).is_ok());

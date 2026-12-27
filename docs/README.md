@@ -122,7 +122,7 @@
 | [deepseek-web.md](provider/deepseek-web.md) | 权威 | DeepSeek Official 归档决定与存量绑定边界 |
 | [api-key-coding-plans.md](provider/api-key-coding-plans.md) | 权威 | typed API Key Plan、外部证据漂移门禁与 Ollama Cloud |
 | [web-session.md](provider/web-session.md) | 权威 | Grok/Perplexity Web Session 隐藏 typed Provider 与 live-pending 门禁 |
-| [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道。现行[目录与缓存版本 4](provider/protocol-evidence.md#opencode-zen-目录与缓存版本-4) |
+| [opencode-zen.md](provider/opencode-zen.md) | 权威 | OpenCode Zen 免 Key 免费车道。现行[目录与缓存版本 5](provider/protocol-evidence.md#opencode-zen-目录与缓存版本-5) |
 | [kiro-prompt-cache.md](provider/kiro-prompt-cache.md) | 权威 | Kiro Prompt Caching 语义、usage 来源与 SQLite 持久化边界 |
 | [kiro-images.md](provider/kiro-images.md) | 权威 | Kiro/Amazon Q 图片字段预算、动画保真与取消资源归属 |
 | [gemini-cli.md](provider/gemini-cli.md) | 权威 | Gemini CLI 退役、历史只读兼容与账号迁移边界 |

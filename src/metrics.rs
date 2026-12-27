@@ -409,6 +409,11 @@ pub fn record_grok_model_catalog(source: &'static str) {
     .increment(1);
 }
 
+pub fn record_grok_limit_conflict(dimension: &'static str) {
+    metrics::counter!("tokenswitch_grok_limit_conflict_total","dimension" => dimension)
+        .increment(1);
+}
+
 pub fn record_grok_zero_retry_reset(dimension: &'static str, category: &'static str) {
     metrics::counter!(
         "tokenswitch_grok_zero_retry_reset_total",
@@ -954,6 +959,10 @@ fn describe() {
     metrics::describe_counter!(
         "tokenswitch_grok_model_catalog_total",
         "Grok model catalog responses by bounded source classification"
+    );
+    metrics::describe_counter!(
+        "tokenswitch_grok_limit_conflict_total",
+        "Grok 429s with conflicting remaining or reset hints, counted once per affected dimension"
     );
     metrics::describe_counter!(
         "tokenswitch_grok_zero_retry_reset_total",

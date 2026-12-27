@@ -19,6 +19,7 @@ const MAX_STALE_MS: i64 = 24 * 60 * 60 * 1000;
 const REFRESH_INTERVAL_MS: i64 = 30_000;
 const MAX_MODELS: usize = 512;
 const MAX_BYTES: usize = 1024 * 1024;
+const CACHE_SCHEMA: u32 = 5;
 
 // These are reviewed fixed routes. A listing never becomes an arbitrary URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +320,7 @@ struct CatalogModel {
     pricing: Pricing,
     pricing_source: PricingSource,
     endpoint: Option<CatalogEndpoint>,
+    declares_chat: bool,
     context_window: Option<u64>,
     max_output_tokens: Option<u64>,
     #[serde(default)]
@@ -473,6 +475,54 @@ pub(in crate::proxy) struct ZenAdmission {
     pub stale: bool,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u64>,
+}
+
+impl ZenAdmission {
+    // The catalog may have changed while the request waited for its lane.
+    // Never switch protocols on a request already encoded for one endpoint.
+    pub(in crate::proxy) fn ensure_current(
+        &self,
+        id: &str,
+    ) -> Result<(), crate::proxy::ProxyError> {
+        self.check_catalog(id, false)
+    }
+
+    pub(in crate::proxy) fn ensure_free_continuation(
+        &self,
+        id: &str,
+    ) -> Result<(), crate::proxy::ProxyError> {
+        self.check_catalog(id, true)
+    }
+
+    fn check_catalog(&self, id: &str, continuation: bool) -> Result<(), crate::proxy::ProxyError> {
+        let guard = CATALOG.lock().unwrap_or_else(|p| p.into_inner());
+        let now = now_ms();
+        let id = base_model_id(id);
+        let valid = guard.as_ref().is_some_and(|catalog| {
+            catalog.usable(now)
+                && (self.stale
+                    || (now.saturating_sub(catalog.fetched_at_ms) < FRESH_MS
+                        && !LAST_FAILED.load(Ordering::Relaxed)))
+                && catalog.models.iter().any(|row| {
+                    if row.id != id || row.unavailable_reason().is_some() {
+                        return false;
+                    }
+                    // A continuation belongs to the already admitted Chat turn.
+                    // A new default protocol cannot change its wire or supply
+                    // its controls. Revocation and pricing still apply above.
+                    if row.endpoint != Some(self.endpoint) {
+                        return continuation
+                            && self.endpoint.wire() == ZenWire::Chat
+                            && !row.declares_chat
+                            && row.endpoint.is_some_and(|e| e.wire() != ZenWire::Chat);
+                    }
+                    row.capabilities == self.capabilities
+                        && row.context_window == self.context_window
+                        && row.max_output_tokens == self.max_output_tokens
+                })
+        });
+        valid.then_some(()).ok_or_else(super::catalog_unavailable)
+    }
 }
 
 pub(crate) fn cli_effort(menu: &[String], claude: bool) -> Option<&'static str> {
@@ -721,18 +771,7 @@ fn limit(value: Option<&Value>) -> Option<u64> {
 // Preserve unknown/invalid pricing as unknown; never turn a missing price into zero.
 // Every declared text tier/cache/mode price must be zero, with an
 // explicit zero base input AND output. A positive price always wins over the ID.
-fn pricing(row: &Value, id: &str) -> (Pricing, PricingSource) {
-    let Some(cost) = row.get("cost") else {
-        let legacy_format = row.is_string()
-            || (row.get("api").is_none()
-                && row.get("type").is_none()
-                && row.get("limit").is_none());
-        return if legacy_format && legacy_free_id(id) {
-            (Pricing::Free, PricingSource::LegacyId)
-        } else {
-            (Pricing::Unknown, PricingSource::Unspecified)
-        };
-    };
+fn pricing(row: &Value, api: &Value, id: &str) -> (Pricing, PricingSource) {
     fn price_state(value: &Value, paid: &mut bool, invalid: &mut bool) {
         match value {
             Value::Number(n) => {
@@ -768,39 +807,50 @@ fn pricing(row: &Value, id: &str) -> (Pricing, PricingSource) {
             }
         }
     }
-    let text = cost.get("text").unwrap_or(cost);
-    let input = text
-        .get("input")
-        .and_then(|v| v.get("price").or(Some(v)))
-        .and_then(Value::as_f64);
-    let output = text
-        .get("output")
-        .and_then(|v| v.get("price").or(Some(v)))
-        .and_then(Value::as_f64);
     let mut paid = false;
     let mut invalid = false;
-    price_state(text, &mut paid, &mut invalid);
-    if let Some(modes) = row
-        .get("experimental")
-        .and_then(|v| v.get("modes"))
-        .and_then(Value::as_object)
-    {
-        for mode in modes.values() {
-            if let Some(cost) = mode.get("cost") {
-                price_state(cost.get("text").unwrap_or(cost), &mut paid, &mut invalid);
+    for scope in [row, api] {
+        if let Some(cost) = scope.get("cost") {
+            let text = cost.get("text").unwrap_or(cost);
+            price_state(text, &mut paid, &mut invalid);
+            for field in ["input", "output"] {
+                let price = &text[field];
+                if price.get("price").unwrap_or(price).as_f64() != Some(0.0) {
+                    invalid = true;
+                }
+            }
+        }
+        if let Some(modes) = scope
+            .pointer("/experimental/modes")
+            .and_then(Value::as_object)
+        {
+            for mode in modes.values() {
+                if let Some(cost) = mode.get("cost") {
+                    price_state(cost.get("text").unwrap_or(cost), &mut paid, &mut invalid);
+                }
             }
         }
     }
-    (
-        if paid {
-            Pricing::Paid
-        } else if !invalid && input == Some(0.0) && output == Some(0.0) {
-            Pricing::Free
-        } else {
-            Pricing::Unknown
-        },
-        PricingSource::UpstreamDeclared,
-    )
+    if paid {
+        return (Pricing::Paid, PricingSource::UpstreamDeclared);
+    }
+    if invalid {
+        return (Pricing::Unknown, PricingSource::UpstreamDeclared);
+    }
+    // The selected endpoint can narrow eligibility, never grant a missing
+    // model-level price. Only the original flat list permits legacy IDs.
+    if row.get("cost").is_some() {
+        (Pricing::Free, PricingSource::UpstreamDeclared)
+    } else if legacy_free_id(id)
+        && (row.is_string()
+            || (row.get("api").is_none()
+                && row.get("type").is_none()
+                && row.get("limit").is_none()))
+    {
+        (Pricing::Free, PricingSource::LegacyId)
+    } else {
+        (Pricing::Unknown, PricingSource::Unspecified)
+    }
 }
 
 fn endpoint(row: &Value, id: &str) -> Option<CatalogEndpoint> {
@@ -863,10 +913,16 @@ fn parse_model(row: &Value) -> Option<CatalogModel> {
         None => "chat",
         Some(value) => value.as_str().unwrap_or("unknown"),
     };
-    let (pricing, pricing_source) = pricing(row, id);
     let allowed = crate::domain::providers::model_catalog::enabled(row);
     let reviewed_endpoint = if allowed { endpoint(row, id) } else { None };
     let api = selected_api(row, reviewed_endpoint);
+    let reviewed_endpoint = reviewed_endpoint.filter(|_| {
+        api.is_null()
+            || (crate::domain::providers::model_catalog::enabled(api)
+                && crate::domain::providers::model_catalog::validate_catalog_envelope(api, &[])
+                    .is_ok())
+    });
+    let (pricing, pricing_source) = pricing(row, api, id);
     let kind = if kind == "chat" && (!text_eligible(row) || !text_eligible(api)) {
         "non_text"
     } else {
@@ -879,6 +935,7 @@ fn parse_model(row: &Value) -> Option<CatalogModel> {
         pricing,
         pricing_source,
         endpoint: reviewed_endpoint,
+        declares_chat: row.pointer("/api/chat-completions").is_some(),
         context_window: token_limit(row, api, false),
         max_output_tokens: token_limit(row, api, true),
         capabilities: declared_capabilities(row, reviewed_endpoint),
@@ -903,7 +960,7 @@ fn parse_catalog(payload: &Value, fetched_at_ms: i64) -> Result<CatalogSnapshot,
     }
     // A successful empty roster is authoritative, unlike a failed refresh.
     Ok(CatalogSnapshot {
-        schema_version: 4,
+        schema_version: CACHE_SCHEMA,
         fetched_at_ms,
         models: models.into_values().collect(),
     })
@@ -920,10 +977,10 @@ fn load_catalog_cache(path: &std::path::Path) -> Option<CatalogSnapshot> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    // Older snapshots lack the output modalities and selected endpoint
-    // constraints needed to revalidate admission.
+    // v4 could admit an explicitly disabled or paid endpoint and did not
+    // retain the original declarations needed to re-evaluate it.
     let snapshot: CatalogSnapshot = serde_json::from_slice(&bytes).ok()?;
-    if snapshot.schema_version != 4 || snapshot.models.len() > MAX_MODELS {
+    if snapshot.schema_version != CACHE_SCHEMA || snapshot.models.len() > MAX_MODELS {
         return None;
     }
     let mut ids = std::collections::BTreeSet::new();
@@ -1241,6 +1298,71 @@ mod tests {
     }
 
     #[test]
+    fn opencode_zen_selected_endpoint_vetoes_prices_and_revocation_cannot_be_bypassed() {
+        let _lock = CATALOG_TEST_LOCK.blocking_lock();
+        clear_catalog();
+        let mut row = zero_model("test-free");
+        row["api"]["responses"] = json!({
+            "base_url":"https://opencode.ai/inference/openai/v1",
+            "enabled":false, "cost":{"input":1,"output":1}
+        });
+        store_catalog_payload(&json!([row]));
+        let admitted = snapshot().unwrap().view().admit("test-free").unwrap();
+        assert!(admitted.ensure_current("test-free").is_ok());
+        let patches = [
+            json!({"enabled":false}),
+            json!({"disabled":true}),
+            json!({"status":"denied"}),
+            json!({"error":{"code":403}}),
+            json!({"errors":[{"code":403}]}),
+            json!({"success":false}),
+            json!({"cost":{"text":{"input":{"price":1},"output":{"price":0}}}}),
+            json!({"cost":{"input":0}}),
+            json!({"cost":null}),
+            json!({"experimental":{"modes":{"fast":{"cost":{"input":1}}}}}),
+        ];
+        row["api"]["responses"] = json!({"base_url":"https://opencode.ai/inference/openai/v1"});
+        for patch in patches {
+            let mut denied = row.clone();
+            denied["api"]["chat-completions"]
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            store_catalog_payload(&json!([denied]));
+            assert!(current_catalog().unwrap().is_empty(), "{patch}");
+            assert!(
+                snapshot().unwrap().view().admit("test-free").is_err(),
+                "{patch}"
+            );
+            assert!(admitted.ensure_current("test-free").is_err(), "{patch}");
+            assert!(
+                admitted.ensure_free_continuation("test-free").is_err(),
+                "{patch}"
+            );
+        }
+        // If the new default changes, a veto without a usable base URL still
+        // applies to the old endpoint of the in-flight generation.
+        let mut changed = row.clone();
+        changed["api"]["chat-completions"] = json!({"enabled":false});
+        store_catalog_payload(&json!([changed]));
+        assert!(admitted.ensure_free_continuation("test-free").is_err());
+        changed["api"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chat-completions");
+        store_catalog_payload(&json!([changed]));
+        assert!(admitted.ensure_free_continuation("test-free").is_ok());
+        assert!(admitted.ensure_current("test-free").is_err());
+        row["api"]["chat-completions"]["cost"] = json!({"input":0,"output":0});
+        store_catalog_payload(&json!([row]));
+        assert!(admitted.ensure_current("test-free").is_ok());
+        row.as_object_mut().unwrap().remove("cost");
+        store_catalog_payload(&json!([row]));
+        assert!(current_catalog().unwrap().is_empty());
+        clear_catalog();
+    }
+
+    #[test]
     fn opencode_zen_catalog_classifies_prices_without_suffix_or_missing_price_guesses() {
         let mut paid = zero_model("looks-free");
         paid["cost"]["text"]["output"]["price"] = json!(1);
@@ -1403,6 +1525,9 @@ mod tests {
             parse_catalog(&json!([zero_model("test-free")]), now_ms()).unwrap(),
         )
         .unwrap();
+        snapshot["schema_version"] = json!(4);
+        crate::infra::storage::write_json_pretty(&path, &snapshot).unwrap();
+        assert!(load_catalog_cache(&path).is_none());
         snapshot["schema_version"] = json!(2);
         snapshot["models"][0]
             .as_object_mut()

@@ -35,6 +35,7 @@ enum CodeBuddyGenerationReply {
         numeric: bool,
     },
     SparseUsage,
+    Interrupted(&'static str),
     EchoCustomTool,
     ParallelTools(BuddyToolEnding),
     ToolFragments(BuddyToolFragments),
@@ -569,6 +570,14 @@ async fn codebuddy_generation(
         }
         CodeBuddyGenerationReply::MissingChoiceFinish => sse_response(vec![
             chat_chunk("buddy-prefix", None), Bytes::from_static(b"data: [DONE]\n\n")
+        ]),
+        CodeBuddyGenerationReply::Interrupted(reason) => sse_response(vec![
+            chat_chunk("buddy-prefix", None),
+            chat_chunk("", Some(reason)),
+            Bytes::from(format!("data: {}\n\n",json!({"choices":[],"usage":{
+                "prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}
+            }}))),
+            Bytes::from_static(b"data: [DONE]\n\n")
         ]),
         CodeBuddyGenerationReply::SparseUsage => {
             let snapshot = |usage: Value| Bytes::from(format!("data: {}\n\n", json!({"choices":[],"usage":usage})));
@@ -3720,6 +3729,8 @@ fn buddy_share_preserves_sparse_usage_and_rejects_unfinished_choices_on_all_surf
     run_codebuddy_async_test(async {
         for reply in [
             CodeBuddyGenerationReply::SparseUsage,
+            CodeBuddyGenerationReply::Interrupted("abort"),
+            CodeBuddyGenerationReply::Interrupted("aborted"),
             CodeBuddyGenerationReply::MissingChoiceFinish,
             CodeBuddyGenerationReply::ErrorAfterStop { numeric: false },
             CodeBuddyGenerationReply::ErrorAfterStop { numeric: true },

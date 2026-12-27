@@ -2661,6 +2661,13 @@ impl CopilotInferencePlan {
                 .flatten()
                 .filter(|item| item["type"] == "configuration_update")
             {
+                // A model output limit describes a request budget. It does not
+                // grant the ability to change that budget during a turn.
+                for field in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
+                    if item.get(field).is_some() {
+                        return Some(format!("configuration_update {field}"));
+                    }
+                }
                 if let Some(field) = self.unsupported_controls(item) {
                     return Some(format!("configuration_update {field}"));
                 }
@@ -40638,6 +40645,64 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(candidate_ids, vec!["warm-codex-b"]);
+    }
+
+    #[tokio::test]
+    async fn claude_short_token_refresh_is_shared_by_demand_background_and_restart() {
+        for seconds in [120_i64, 3600] {
+            let state = test_state();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+            let sends = Arc::new(AtomicUsize::new(0));
+            let observed = sends.clone();
+            let app = Router::new().route(
+                "/token",
+                post(move || {
+                    let n = observed.fetch_add(1, AtomicOrdering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "access_token": format!("fixture-access-{n}"),
+                            "refresh_token": format!("fixture-refresh-{n}"),
+                            "expires_in": seconds,
+                            "token_type": "Bearer"
+                        }))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let id = "claude-receipt";
+            let provider = ProviderType::ClaudeOAuth;
+            let mut a =
+                refresh_test_account_input(id, provider, None, "fixture-old", "fixture-refresh", 1);
+            a.raw = Some(json!({"testOAuthTokenUrl":endpoint}));
+            state
+                .mutate_accounts_immediate(|store| {
+                    store.upsert(a);
+                })
+                .await
+                .unwrap();
+            let check = || state.refresh_managed_account_if_needed(provider, id);
+            tokio::try_join!(check(), check()).unwrap();
+            check().await.unwrap();
+            check().await.unwrap();
+            assert_eq!(sends.load(AtomicOrdering::SeqCst), 1);
+            let disk = AccountStore::load_or_default(&state.config_dir).unwrap();
+            let current = disk.find_for_provider(provider, Some(id)).unwrap();
+            assert_eq!(current.token_refresh_generation, 2);
+            assert_eq!(current.refresh_token.as_deref(), Some("fixture-refresh-0"));
+            let due = current.expires_at.unwrap() - (seconds * 500).min(180_000);
+            assert!(due_native_refresh_candidates(&disk, due - 1).is_empty());
+            assert_eq!(due_native_refresh_candidates(&disk, due).len(), 1);
+            state
+                .refresh_managed_account_now(provider, id)
+                .await
+                .unwrap();
+            assert_eq!(sends.load(AtomicOrdering::SeqCst), 2);
+            server.abort();
+            let config_dir = state.config_dir.clone();
+            drop(state);
+            fs::remove_dir_all(config_dir).unwrap();
+        }
     }
 
     #[tokio::test]

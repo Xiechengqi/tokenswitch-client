@@ -7,6 +7,7 @@ pub(crate) const STALE_SOURCE: &str = "devin_cached_model_configs";
 pub(crate) const STATIC_SOURCE: &str = "devin_embedded_model_catalog";
 pub(crate) const DEFAULT_OUTPUT_LIMIT: u64 = 64_000;
 const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const SPECIAL_LANES: [&str; 4] = ["-fast", "-priority", "-lightning", "-1m"];
 
 #[derive(Message)]
 struct CatalogResponse {
@@ -182,17 +183,19 @@ impl DevinCatalog {
             return self
                 .models
                 .get("devin/swe-2")
-                .or_else(|| self.models.values().next())
+                .or_else(|| {
+                    // Catalog order carries no default or pricing information.
+                    let mut ordinary = self
+                        .models
+                        .values()
+                        .filter(|model| !SPECIAL_LANES.iter().any(|lane| model.id.ends_with(lane)));
+                    let only = ordinary.next()?;
+                    ordinary.next().is_none().then_some(only)
+                })
                 .map(|model| (model, None))
                 .ok_or(DevinModelError::Unavailable);
         }
         let bare = name.strip_prefix("devin/").unwrap_or(name);
-        if let Some(model) = self
-            .models
-            .get(&format!("devin/{}", bare.to_ascii_lowercase()))
-        {
-            return Ok((model, None));
-        }
         // An explicitly configured exact UID selects its matching variant.
         self.models
             .values()
@@ -202,6 +205,11 @@ impl DevinCatalog {
                     .iter()
                     .find(|(_, uid)| uid.eq_ignore_ascii_case(bare))
                     .map(|(effort, _)| (model, Some(*effort)))
+            })
+            .or_else(|| {
+                self.models
+                    .get(&format!("devin/{}", bare.to_ascii_lowercase()))
+                    .map(|model| (model, None))
             })
             .ok_or(DevinModelError::Unavailable)
     }
@@ -308,7 +316,7 @@ pub(crate) fn uid_effort(uid: &str) -> Option<&'static str> {
 
 fn split_uid(uid: &str) -> (String, Option<&'static str>) {
     let lower = uid.to_ascii_lowercase();
-    for lane in ["-fast", "-priority", "-lightning", "-1m", ""] {
+    for lane in SPECIAL_LANES.into_iter().chain([""]) {
         let Some(model) = lower.strip_suffix(lane) else {
             continue;
         };
@@ -327,6 +335,42 @@ fn split_uid(uid: &str) -> (String, Option<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devin_auto_requires_a_known_default_or_one_unambiguous_ordinary_group() {
+        let build = |names: &[&str]| {
+            DevinCatalog::build(
+                names
+                    .iter()
+                    .map(|uid| ModelConfig {
+                        uid: (*uid).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                LIVE_SOURCE,
+                Some(1),
+            )
+            .unwrap()
+        };
+        for lane in SPECIAL_LANES {
+            let special = format!("a-high{lane}");
+            for names in [[special.as_str(), "b-low"], ["b-low", special.as_str()]] {
+                let catalog = build(&names);
+                let (model, effort) = catalog.resolve("auto").unwrap();
+                assert_eq!(model.uid(effort).unwrap(), "b-low");
+                let (model, effort) = catalog.resolve(&special).unwrap();
+                assert_eq!(model.uid(effort).unwrap(), special);
+            }
+            assert!(build(&[&special]).resolve("auto").is_err());
+        }
+        assert!(build(&["a-high", "b-low"]).resolve("auto").is_err());
+        let catalog = build(&["swe-2-high", "b-low", "swe-2-none"]);
+        let (model, effort) = catalog.resolve("auto(off)").unwrap();
+        assert_eq!(model.uid(effort).unwrap(), "swe-2-none");
+        let catalog = build(&["a-high", "a-high-low"]);
+        let (model, effort) = catalog.resolve("a-high").unwrap();
+        assert_eq!(model.uid(effort).unwrap(), "a-high");
+    }
 
     #[test]
     fn devin_group_defaults_are_independent_of_explicit_uids_and_fast_lanes() {

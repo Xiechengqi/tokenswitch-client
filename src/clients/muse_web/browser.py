@@ -213,11 +213,21 @@ def references(command, page):
     return files
 
 
-def media_diagnosis(text, error_code=None):
+def media_diagnosis(text, error_code=None, *, video=True):
     # Read a service code only from the current assistant container. Model
     # prose containing the literal error code is not a service response.
     text = " ".join(unicodedata.normalize("NFKC", text).lower().split())
-    if len(text) > 2000 or re.search(
+    if len(text) > 2000:
+        return None
+    if video:
+        # Remove only a final, standalone offer to switch media. Keep the
+        # original question/quotation and recovery checks on the diagnosis.
+        text = re.sub(
+            r"(?:[.!。!,]\s*)(?:would you like (?:me )?to (?:try|generate|create) an image(?: instead)?"
+            r"|(?:是否|要不要)(?:改为|改為|换成|換成|改成)(?:生成)?(?:图片|圖片|图像|圖像))\?$",
+            "", text,
+        )
+    if re.search(
         r"\?|[“”「」『』\"`]|(?:^|\s)>|\b(?:quoted?|said|says|example|if|whether|(?<!could )not|never|hasn['’]t|haven['’]t|isn['’]t)\b"
         r"|\bno\s+(?:\w+\s+){0,3}(?:video|media|generation|quota|limit)\b"
         r"|(?:未|没|沒)(?:有)?(?:失败|失敗)"
@@ -227,15 +237,17 @@ def media_diagnosis(text, error_code=None):
     ):
         return None
     if re.search(
-        r"\b(?:generating|rendering(?! failed)|pending|queued|in progress|has (?:been )?reset|was reset|restored|available again|resumed)\b"
-        r"|正在(?:生成|渲染)|生成中|渲染中|排队|排隊|已恢复|已恢復|已重置|可继续|可繼續", text
+        r"\b(?:generating|rendering(?! failed)|pending|queued|in progress|has (?:been )?reset|was reset|restored|available again|resumed|video (?:is )?ready|successfully generated)\b"
+        r"|正在(?:生成|渲染)|生成中|渲染中|排队|排隊|已恢复|已恢復|已重置|可继续|可繼續|生成成功|生成完成|已生成视频|已生成影片", text
     ):
         return None
-    if error_code == "video_weekly_budget_exhausted" or re.search(
-        r"\b(?:video|media)(?: generation)?(?: weekly| daily| rolling 24\s*h)? (?:quota|limit)\s+(?:(?:has been|is|was)\s+)?(?:exhausted|reached|exceeded|used up)\b"
+    if re.search(r"\bapi\b|接口|(?:图片|圖片|图像|圖像|image).{0,18}(?:额度|額度|配额|配額|quota|limit|allowance)", text):
+        return None
+    if video and (error_code == "video_weekly_budget_exhausted" or re.search(
+        r"\b(?:video|media)(?: generation)?(?: weekly| daily| rolling 24\s*h)? (?:quota|limit|allowance)\s+(?:(?:has been|is|was)\s+)?(?:exhausted|reached|exceeded|used up|depleted)\b"
         r"|\byou(?:['’]ve| have)? (?:reached|exceeded|used up) your (?:weekly |daily )?(?:video|media)(?: generation)? (?:limit|quota)\b"
         r"|(?:视频|視頻|影片|媒体|媒體)[^。！？.!?]{0,32}(?:额度|額度|配额|配額|限额|限額)(?:已经|已經|已)?(?:用完|耗尽|耗盡|用盡|达到上限|達到上限|不足)", text
-    ):
+    )):
         return (429, "muse_media_quota_exhausted")
     if re.search(r"service (?:is )?(?:busy|unavailable)|(?:服务|服務|系统|系統).{0,6}(?:繁忙|忙碌|暂不可用)", text):
         return (503, "muse_media_busy")
@@ -300,17 +312,17 @@ def turn_text(page, baseline, media=False):
             });
     }""", [USER,baseline["messages"]])
     if media:
-        return media_turn(parts, baseline["previous"])
+        return media_turn(parts, baseline["previous"], video=media == "video")
     return "\n\n".join(text for text, _ in parts if text)
 
 
-def media_turn(parts, previous):
+def media_turn(parts, previous, *, video=True):
     fresh = [(text, code) for text, code in parts if (text or code) and fingerprint(text) not in previous]
     message = "\n\n".join(text for text, _ in fresh)
     # Keep the whole turn for the stability check. Only the newest bubble can
     # settle the task, and its service code belongs to that bubble alone.
     latest, code = fresh[-1] if fresh else ("", None)
-    return (message, code), media_diagnosis(latest, code)
+    return (message, code), media_diagnosis(latest, code, video=video)
 
 
 
@@ -499,7 +511,7 @@ def run(context, command):
                                     return result
                             next_viewer = time.monotonic() + 10
                 if prompts and fresh and not direct and not posters:
-                    message, failure = turn_text(page, baseline, media=True)
+                    message, failure = turn_text(page, baseline, media=action)
                     stable = stable + 1 if failure and message == previous else 0
                     previous = message
                     if failure and stable >= 5:

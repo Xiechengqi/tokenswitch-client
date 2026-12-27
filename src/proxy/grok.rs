@@ -4299,6 +4299,64 @@ mod tests {
     }
 
     #[test]
+    fn grok_conflicting_limits_are_independent_of_alias_and_header_order() {
+        let now = 1_810_000_000_000;
+        for name in REMAINING_REQUESTS {
+            for (a, b) in [("1", "0"), ("0", "1")] {
+                let mut h = HeaderMap::new();
+                for (k, v) in [
+                    (REMAINING_REQUESTS[0], a),
+                    (name, b),
+                    (name, "bad"),
+                    (RESET_REQUESTS[0], "8"),
+                    (RESET_REQUESTS[0], "300"),
+                    (RESET_REQUESTS[1], "7"),
+                    (REMAINING_TOKENS[0], "25"),
+                    (RESET_TOKENS[1], "5"),
+                    ("retry-after", "-1"),
+                ] {
+                    h.append(k, v.parse().unwrap());
+                }
+                for _ in 0..2 {
+                    assert_eq!(
+                        grok_limit_deadline(&h, now),
+                        (now + 300_000, "window_reset")
+                    );
+                    assert_eq!(
+                        conflicting_limit_dimensions(&h, now).collect::<Vec<_>>(),
+                        ["requests"]
+                    );
+                }
+                h.append(REMAINING_TOKENS[0], "0".parse().unwrap());
+                h.append(RESET_TOKENS[0], "6m".parse().unwrap());
+                assert_eq!(grok_limit_deadline(&h, now).0, now + 360_000);
+                assert_eq!(
+                    conflicting_limit_dimensions(&h, now).collect::<Vec<_>>(),
+                    ["requests", "tokens"]
+                );
+                h.append(RESET_TOKENS[0], "1000h".parse().unwrap());
+                assert_eq!(grok_limit_deadline(&h, now).0, now + 8 * 86_400_000);
+                for seconds in [0, 3] {
+                    h.insert("retry-after", seconds.to_string().parse().unwrap());
+                    assert_eq!(
+                        grok_limit_deadline(&h, now),
+                        (now + seconds * 1000, "retry_after")
+                    );
+                }
+            }
+        }
+        let mut h = HeaderMap::new();
+        for reset in ["60", "1m", "invalid"] {
+            h.append(RESET[0], reset.parse().unwrap());
+        }
+        assert_eq!(conflicting_limit_dimensions(&h, now).count(), 0);
+        assert_eq!(
+            grok_limit_deadline(&h, now),
+            (now + 60_000, "generic_reset")
+        );
+    }
+
+    #[test]
     fn grok_zero_retry_observation_requires_a_valid_future_reset_and_never_overrides_zero() {
         let now = 1_700_000_000_000;
         let mut headers = HeaderMap::new();
@@ -5016,13 +5074,36 @@ pub(super) fn limit_evidence(body: &[u8], sent: Option<&str>) -> (&'static str, 
     (model_match, category)
 }
 
-fn reset_hint(headers: &HeaderMap, now_ms: i64, names: [&str; 2]) -> Option<i64> {
+fn hint_bounds<T: Copy + Ord>(
+    headers: &HeaderMap,
+    names: [&str; 2],
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<(T, T)> {
     names
         .into_iter()
-        .find_map(|name| grok_reset_deadline(headers.get(name)?.to_str().ok()?.trim(), now_ms))
+        .flat_map(|name| headers.get_all(name).iter())
+        .filter_map(|value| parse(value.to_str().ok()?.trim()))
+        .map(|x| (x, x))
+        .reduce(|(min, max), (x, _)| (min.min(x), max.max(x)))
+}
+
+fn reset_bounds(headers: &HeaderMap, now_ms: i64, names: [&str; 2]) -> Option<(i64, i64)> {
+    hint_bounds(headers, names, |s| grok_reset_deadline(s, now_ms))
+}
+
+fn remaining_bounds(headers: &HeaderMap, names: [&str; 2]) -> Option<(u64, u64)> {
+    hint_bounds(headers, names, |s| s.parse::<u64>().ok())
 }
 
 const RESET: [&str; 2] = ["x-ratelimit-reset", "x-rate-limit-reset"];
+const REMAINING_REQUESTS: [&str; 2] = [
+    "x-ratelimit-remaining-requests",
+    "x-rate-limit-remaining-requests",
+];
+const REMAINING_TOKENS: [&str; 2] = [
+    "x-ratelimit-remaining-tokens",
+    "x-rate-limit-remaining-tokens",
+];
 const RESET_REQUESTS: [&str; 2] = ["x-ratelimit-reset-requests", "x-rate-limit-reset-requests"];
 const RESET_TOKENS: [&str; 2] = ["x-ratelimit-reset-tokens", "x-rate-limit-reset-tokens"];
 
@@ -5031,7 +5112,7 @@ pub(super) fn zero_retry_reset_dimension(headers: &HeaderMap, now_ms: i64) -> Op
     if grok_retry_after_until_ms(headers, now_ms) != Some(now_ms) {
         return None;
     }
-    let present = |names| reset_hint(headers, now_ms, names).is_some();
+    let present = |names| reset_bounds(headers, now_ms, names).is_some();
     match (present(RESET_REQUESTS), present(RESET_TOKENS)) {
         (true, true) => Some("both"),
         (true, _) => Some("requests"),
@@ -5042,35 +5123,47 @@ pub(super) fn zero_retry_reset_dimension(headers: &HeaderMap, now_ms: i64) -> Op
     }
 }
 
+pub(super) fn conflicting_limit_dimensions(
+    headers: &HeaderMap,
+    now_ms: i64,
+) -> impl Iterator<Item = &'static str> {
+    let conflict = |remaining, reset| {
+        remaining_bounds(headers, remaining).is_some_and(|(lo, hi)| lo != hi)
+            || reset_bounds(headers, now_ms, reset).is_some_and(|(lo, hi)| lo != hi)
+    };
+    [
+        ("requests", conflict(REMAINING_REQUESTS, RESET_REQUESTS)),
+        ("tokens", conflict(REMAINING_TOKENS, RESET_TOKENS)),
+        (
+            "generic",
+            reset_bounds(headers, now_ms, RESET).is_some_and(|(lo, hi)| lo != hi),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, conflicting)| conflicting.then_some(label))
+}
+
 pub(super) fn grok_limit_deadline(headers: &HeaderMap, now_ms: i64) -> (i64, &'static str) {
     if let Some(until) = grok_retry_after_until_ms(headers, now_ms) {
         return (until, "retry_after");
     }
 
-    let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
-    let remaining = |name: &str, alias: &str| {
-        [name, alias]
-            .into_iter()
-            .filter_map(header)
-            .find_map(|value| value.parse::<u64>().ok())
+    let reset = |names| {
+        reset_bounds(headers, now_ms, names).map(|(_, hi)| {
+            hi.min(now_ms.saturating_add(super::MAX_UPSTREAM_RATE_LIMIT_COOLDOWN_MS))
+        })
     };
-    let generic = reset_hint(headers, now_ms, RESET);
+    let generic = reset(RESET);
     let windows = [
+        (REMAINING_REQUESTS, RESET_REQUESTS),
+        (REMAINING_TOKENS, RESET_TOKENS),
+    ]
+    .map(|(remaining, deadline)| {
         (
-            remaining(
-                "x-ratelimit-remaining-requests",
-                "x-rate-limit-remaining-requests",
-            ),
-            reset_hint(headers, now_ms, RESET_REQUESTS),
-        ),
-        (
-            remaining(
-                "x-ratelimit-remaining-tokens",
-                "x-rate-limit-remaining-tokens",
-            ),
-            reset_hint(headers, now_ms, RESET_TOKENS),
-        ),
-    ];
+            remaining_bounds(headers, remaining).map(|(lo, _)| lo),
+            reset(deadline),
+        )
+    });
     let fallback = generic
         .map(|until| (until, "generic_reset"))
         .unwrap_or_else(|| (now_ms.saturating_add(60_000), "default"));

@@ -961,6 +961,19 @@ impl TraeSseDecoder {
         self.complete
     }
 
+    /// Usage is normally emitted on the verified terminal. A failed generation
+    /// can still have a validated cumulative receipt, never a success frame.
+    pub(super) fn observe_failed_usage(
+        &self,
+        sink: &mut super::streaming::StreamUsageAccumulator,
+    ) -> bool {
+        let Some(usage) = &self.usage else {
+            return false;
+        };
+        sink.observe_json(&json!({"usage":usage}));
+        true
+    }
+
     pub fn push_classified(&mut self, chunk: Bytes) -> Result<Bytes, TraeSseDecodeError> {
         if self.complete && !chunk.is_empty() {
             return Err(ProxyError::bad_gateway("Trae SSE emitted bytes after completion").into());
@@ -1258,6 +1271,20 @@ impl TraeSseDecoder {
     ) -> Result<(), TraeSseDecodeError> {
         if let Some(reason) = object.get("finish_reason").filter(|value| !value.is_null()) {
             let reason = required_nonempty_string(reason, "Trae finish_reason")?;
+            match reason {
+                "stop" | "tool_calls" | "length" => {}
+                "abort" | "aborted" | "cancelled" | "canceled" | "network_error" | "error"
+                | "content_filter" => {
+                    return Err(
+                        ProxyError::bad_gateway("Trae generation ended unsuccessfully").into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        ProxyError::bad_gateway("Trae reported an unknown finish reason").into(),
+                    )
+                }
+            }
             if !self.finish_reason.is_empty() && self.finish_reason != reason {
                 return Err(ProxyError::bad_gateway("Trae conflicting finish reasons").into());
             }

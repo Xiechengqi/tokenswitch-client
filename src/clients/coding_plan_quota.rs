@@ -656,6 +656,102 @@ mod tests {
     }
 
     #[test]
+    fn zhipu_both_regions_keep_failures_and_duplicated_weeks_out_of_shared_resets() {
+        use crate::domain::providers::registry::profile_by_id;
+        let now = 1_800_000_000_000i64;
+        let clock = (now + 60_000).to_string();
+        let row = json!({"type":"CREDIT_LIMIT","unit":"6","number":"1","percentage":"0","nextResetTime":clock});
+        for (region, origin) in [
+            ("cn", "https://open.bigmodel.cn"),
+            ("global", "https://api.z.ai"),
+        ] {
+            for app in ["claude", "codex"] {
+                let profile = profile_by_id(&format!("{app}.zhipu_glm_{region}")).unwrap();
+                let quota = &profile.coding_plan.as_ref().unwrap().quota;
+                let request = build_standard_request(
+                    &test_client(),
+                    quota,
+                    &CodingPlanQuotaCredentials::inference("plan-key".into()),
+                )
+                .unwrap();
+                assert_eq!(
+                    request.url().as_str(),
+                    format!("{origin}/api/monitor/usage/quota/limit")
+                );
+                assert_eq!(request.headers()[AUTHORIZATION], "plan-key");
+                let parse = |body: &Value| parse_standard_quota(quota.adapter, body, now);
+                let good = json!({"code":"200","data":{"limits":[row]}});
+                assert_eq!(
+                    parse(&good)
+                        .unwrap()
+                        .account_reset_window
+                        .unwrap()
+                        .ends_at_ms,
+                    now + 60_000
+                );
+                assert!(parse(&json!({"data":{"limits":[row,row]}}))
+                    .unwrap()
+                    .account_reset_window
+                    .is_none());
+                for path in ["", "/data"] {
+                    for bad in [
+                        json!({"errors":[{"code":403}]}),
+                        json!({"success":false}),
+                        json!({"code":"403"}),
+                    ] {
+                        let mut body = good.clone();
+                        body.pointer_mut(path)
+                            .unwrap()
+                            .as_object_mut()
+                            .unwrap()
+                            .extend(bad.as_object().unwrap().clone());
+                        assert!(parse(&body).is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_regional_remains_endpoints_isolate_conflicting_weeks() {
+        use crate::domain::providers::registry::profile_by_id;
+        let now = 1_800_000_000_000i64;
+        for (region, origin) in [
+            ("cn", "https://api.minimaxi.com"),
+            ("global", "https://api.minimax.io"),
+        ] {
+            for app in ["claude", "codex"] {
+                let profile = profile_by_id(&format!("{app}.minimax_{region}")).unwrap();
+                let quota = &profile.coding_plan.as_ref().unwrap().quota;
+                let request = build_standard_request(
+                    &test_client(),
+                    quota,
+                    &CodingPlanQuotaCredentials::inference("plan-key".into()),
+                )
+                .unwrap();
+                assert_eq!(
+                    request.url().as_str(),
+                    format!("{origin}/v1/api/openplatform/coding_plan/remains")
+                );
+                assert_eq!(request.headers()[AUTHORIZATION], "Bearer plan-key");
+                let mut row = json!({"model_name":"general","current_interval_remaining_percent":60,
+                    "current_weekly_status":1,"current_weekly_remaining_percent":100,"weekly_end_time":now+60_000});
+                let parse = |v: &Value| {
+                    parse_standard_quota(quota.adapter, &json!({"model_remains":[v]}), now).unwrap()
+                };
+                assert_eq!(
+                    parse(&row).account_reset_window.unwrap().ends_at_ms,
+                    now + 60_000
+                );
+                row["currentWeeklyStatus"] = json!(3);
+                let partial = parse(&row);
+                assert_eq!(partial.windows.len(), 1);
+                assert!(partial.account_reset_window.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn standard_request_builders_lock_auth_and_endpoint_contracts() {
         let client = test_client();
         let credentials = CodingPlanQuotaCredentials::inference("plan-key".to_string());

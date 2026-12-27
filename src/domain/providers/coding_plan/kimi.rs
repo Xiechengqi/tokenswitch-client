@@ -43,6 +43,10 @@ impl KimiUsage {
             warnings: Vec::new(),
             observed_at_ms,
         };
+        if super::reject_quota_failure(body).is_err() {
+            parsed.warn("usage", "failed quota response");
+            return parsed;
+        }
         if let Some(v) = body.get("usage") {
             parsed.read("usage", (Kind::Weekly, scope(v)), Metric::Count, v);
         }
@@ -113,6 +117,20 @@ impl KimiUsage {
     }
 
     fn read(&mut self, source: &str, key: Key, metric: Metric, value: &Value) {
+        let reading = read_metric(metric, value);
+        // Historical usage and seven_day receipts can carry just a clock.
+        // Never borrow a clock from a malformed reading for another source.
+        let legacy_clock = match source {
+            "usage" => ["limit", "Limit", "used", "Used", "remaining", "Remaining"]
+                .iter()
+                .all(|k| value.get(*k).is_none()),
+            "seven_day" => value.get("utilization").is_none(),
+            _ => false,
+        };
+        if reading.is_err() && !legacy_clock {
+            self.warn(source, "missing or invalid consumption");
+            return;
+        }
         for field in [
             "reset_time",
             "resetTime",
@@ -136,7 +154,7 @@ impl KimiUsage {
                 }
             }
         }
-        let Ok((percent, used, limit)) = read_metric(metric, value) else {
+        let Ok((percent, used, limit)) = reading else {
             self.warn(source, "missing or invalid consumption");
             return;
         };
@@ -393,7 +411,11 @@ fn read_metric(metric: Metric, value: &Value) -> anyhow::Result<(f64, Option<f64
                     .or_else(|| value.get("usedRatio"))
                     .context("missing ratio")?,
             )?;
-            if !(0.0..=1.0).contains(&ratio) {
+            if !(0.0..=1.0).contains(&ratio)
+                || value
+                    .get("usedRatio")
+                    .is_some_and(|v| strict_number(v).ok() != Some(ratio))
+            {
                 bail!("invalid ratio");
             }
             Ok((ratio * 100.0, None, None))
@@ -453,6 +475,48 @@ mod tests {
         );
         assert_eq!(key.account_reset_window, kimi_observation(&body, NOW));
         assert_eq!(key.account_reset_window.unwrap().ends_at_ms, end);
+    }
+
+    #[test]
+    fn kimi_modern_week_needs_its_own_valid_reading_for_both_credentials() {
+        let end = NOW + 60_000;
+        for week in [
+            json!({"reset_time":end}),
+            json!({"used_ratio":1.2,"reset_time":end}),
+            json!({"used_ratio":0.3,"usedRatio":0.1,"reset_time":end}),
+        ] {
+            let mut body = json!({"usages":{"limit_5h":{"used_ratio":0.3},"limit_7d":week}});
+            let key = parse_kimi_quota(&body, NOW).unwrap();
+            assert_eq!(key.windows.len(), 1);
+            assert_eq!(key.windows[0].kind, Kind::FiveHour);
+            let tiers = KimiUsage::parse(&body, NOW).into_account_tiers();
+            assert_eq!(tiers.len(), 1);
+            assert_eq!(tiers[0].name, "five_hour");
+            assert_eq!(tiers[0].utilization, Some(0.3));
+            assert_eq!(key.account_reset_window, None);
+            assert_eq!(kimi_observation(&body, NOW), None);
+            body["usages"]["limit7d"] = json!({"usedRatio":0});
+            assert_eq!(kimi_observation(&body, NOW), None);
+            body["usages"]["limit7d"]["resetTime"] = json!(end + 1);
+            let valid = parse_kimi_quota(&body, NOW).unwrap().account_reset_window;
+            assert_eq!(valid, kimi_observation(&body, NOW));
+            assert_eq!(valid.unwrap().ends_at_ms, end + 1);
+        }
+        for ratio in [0, 1] {
+            let body = json!({"usages":{"limit7d":{"usedRatio":ratio,"resetTime":end},
+                "limit_7d":{"used_ratio":ratio,"reset_time":end}}});
+            assert_eq!(kimi_observation(&body, NOW).unwrap().ends_at_ms, end);
+            assert!(kimi_observation(&body, end).is_none());
+            let failed = json!({"usages":body["usages"],"success":false});
+            assert!(kimi_observation(&failed, NOW).is_none());
+            assert!(parse_kimi_quota(&failed, NOW).is_err());
+        }
+        assert_eq!(
+            kimi_observation(&json!({"usage":{"reset_at":end}}), NOW)
+                .unwrap()
+                .ends_at_ms,
+            end
+        );
     }
 
     #[test]

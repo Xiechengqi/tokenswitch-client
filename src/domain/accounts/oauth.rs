@@ -1078,9 +1078,50 @@ pub fn build_authorization_code_request(
 }
 
 pub fn token_expires_soon(account: &Account, now_ms: i64) -> bool {
-    account
-        .expires_at
-        .is_some_and(|expires_at| expires_at.saturating_sub(now_ms) <= TOKEN_REFRESH_BUFFER_MS)
+    account.expires_at.is_some_and(|expires_at| {
+        let remaining = expires_at.saturating_sub(now_ms);
+        if remaining <= 0 || remaining > TOKEN_REFRESH_BUFFER_MS {
+            return remaining <= 0;
+        }
+        let lead = refresh_receipt_lifetime_ms(account)
+            .filter(|lifetime| *lifetime >= remaining)
+            .map_or(TOKEN_REFRESH_BUFFER_MS, |lifetime| {
+                (lifetime / 2).min(TOKEN_REFRESH_BUFFER_MS)
+            });
+        remaining <= lead
+    })
+}
+
+// Only a receipt for the current access token can shorten the lead time.
+// Quota observations, failed attempts and changes to account metadata do not
+// represent token issuance. The receipt survives a restart with the account.
+fn refresh_receipt_lifetime_ms(account: &Account) -> Option<i64> {
+    if !matches!(
+        account.provider_type,
+        ProviderType::ClaudeOAuth
+            | ProviderType::CodexOAuth
+            | ProviderType::GrokOAuth
+            | ProviderType::KimiCode
+    ) {
+        return None;
+    }
+    let raw = account.raw.as_ref()?;
+    let access = account
+        .access_token
+        .as_deref()
+        .filter(|token| !token.trim().is_empty())?;
+    if raw
+        .get("access_token")
+        .or_else(|| raw.get("accessToken"))?
+        .as_str()?
+        != access
+    {
+        return None;
+    }
+    raw.get("expires_in")
+        .or_else(|| raw.get("expiresIn"))?
+        .as_i64()?
+        .checked_mul(1000)
 }
 
 pub fn build_refresh_request(
@@ -2818,6 +2859,27 @@ mod tests {
         let account = account(ProviderType::CodexOAuth);
         assert!(token_expires_soon(&account, 920_001));
         assert!(!token_expires_soon(&account, 919_999));
+    }
+
+    #[test]
+    fn claude_short_token_lead_requires_a_current_receipt() {
+        let mut a = account(ProviderType::ClaudeOAuth);
+        a.access_token = Some("current".into());
+        a.expires_at = Some(220_000);
+        a.raw = Some(json!({"accessToken":"current","expiresIn":120}));
+        assert!(!token_expires_soon(&a, 159_999));
+        assert!(token_expires_soon(&a, 160_000));
+        assert!(token_expires_soon(&a, 220_000));
+        assert!(token_expires_soon(&a, 99_999)); // inconsistent issuance time
+        for raw in [
+            json!({}),
+            json!({"access_token":"old","expires_in":120}),
+            json!({"access_token":"current","expires_in":0}),
+            json!({"access_token":"current","expires_in":i64::MAX}),
+        ] {
+            a.raw = Some(raw);
+            assert!(token_expires_soon(&a, 100_001));
+        }
     }
 
     #[test]

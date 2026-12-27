@@ -65,6 +65,14 @@ async fn trae_r6_origin_mode(
             if mode == "refusal" {
                 return (StatusCode::UNAUTHORIZED,axum::Json(json!({"error":{"code":4015,"message":"do not reflect"}}))).into_response();
             }
+            if mode == "aborted" {
+                let stream=async_stream::stream!{
+                    yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b"event: output\ndata: {\"response\":\"partial\"}\n\n"));
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    yield Ok(Bytes::from_static(b"event: done\ndata: {\"finish_reason\":\"aborted\",\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n"));
+                };
+                return ([(CONTENT_TYPE,"text/event-stream")],Body::from_stream(stream)).into_response();
+            }
             if mode == "late" {
                 let stream=async_stream::stream!{
                     yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b"event: output\ndata: {\"response\":\"partial\"}\n\n"));
@@ -489,6 +497,43 @@ async fn trae_namespace_custom_tool_continuation_matches_explicit_history() {
         assert_eq!(sent[1]["messages"], sent[2]["messages"]);
         assert_eq!(sent[1]["messages"][2]["tool_call_id"], "call_first");
         server.abort();
+    }
+}
+
+#[tokio::test]
+async fn trae_aborted_generation_preserves_usage_and_never_commits_a_continuation() {
+    for kind in [
+        ProviderType::TraeSolo,
+        ProviderType::TraeRaw,
+        ProviderType::TraeIntl,
+    ] {
+        for stream in [true, false] {
+            let route = ProxyRoute::CodexResponses;
+            let label = format!("trae-abort-{kind:?}-{stream}");
+            let (origin, sent, refreshes, server) = trae_r6_origin_mode("aborted").await;
+            let state = forwarder_test_state(&label);
+            let id = r5_timing_install_trae(&state, kind, route.app(), &origin).await;
+            let (path, body) = trae_r6_input(route, stream, "omitted");
+            let result = trae_r6_forward(state.clone(), route, &id, path, body).await;
+            if stream {
+                let frames = trae_json_frames(&collect_response_body(result.unwrap()).await);
+                assert_eq!(frames.last().unwrap()["type"], "response.failed", "{label}");
+                assert!(!frames.iter().any(|f| f["type"] == "response.completed"));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().status,
+                    StatusCode::BAD_GATEWAY,
+                    "{label}"
+                );
+            }
+            assert_eq!(sent.lock().unwrap().len(), 1, "{label}");
+            assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+            assert_eq!(state.previous_response_cache_stats().current_entries, 0);
+            let usage = state.usage_snapshot().await;
+            assert_eq!(usage.logs.len(), 1, "{label}");
+            assert_eq!(usage.logs[0].total_tokens, Some(5), "{label}");
+            server.abort();
+        }
     }
 }
 

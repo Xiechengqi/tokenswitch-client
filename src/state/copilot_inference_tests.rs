@@ -135,11 +135,12 @@ async fn copilot_inference_plan_revalidates_capabilities_and_all_token_scope_com
         .await
         .is_ok());
     let now = crate::infra::time::now_ms() as i64;
-    for dimension in ["reasoning", "vision", "non-streaming output"] {
+    for dimension in ["reasoning", "vision", "output", "non-streaming output"] {
         let mut narrowed = plan.descriptor().clone();
         match dimension {
             "reasoning" => narrowed.reasoning_efforts = Some(vec!["low".into()]),
             "vision" => narrowed.supports_vision = Some(false),
+            "output" => narrowed.max_output_tokens = Some(8),
             _ => narrowed.max_non_streaming_output_tokens = Some(8),
         }
         state

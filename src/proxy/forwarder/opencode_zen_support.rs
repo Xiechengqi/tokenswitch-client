@@ -372,6 +372,7 @@ async fn forward_opencode_zen_inner(
                 message: "OpenCode Zen first-byte deadline exceeded before generation".into(),
             });
         }
+        admitted.ensure_current(&model)?;
         series
             .lock()
             .await
@@ -390,6 +391,7 @@ async fn forward_opencode_zen_inner(
             Some(zen::base_model_id(&model)),
         )
         .await?;
+        admitted.ensure_current(&model)?;
         series.lock().await.sent();
         observation.sending();
         let mut response = zen_post(
@@ -476,6 +478,7 @@ async fn forward_opencode_zen_inner(
                 ) {
                     let continuation_result = async {
                         zen::check_lane(origin, &model, continuation.lane_profile)?;
+                        admitted.ensure_free_continuation(&model)?;
                         series
                             .lock()
                             .await
@@ -504,6 +507,7 @@ async fn forward_opencode_zen_inner(
                                     "OpenCode Zen request log disappeared before continuation",
                                 )
                             })?;
+                        admitted.ensure_free_continuation(&model)?;
                         series.lock().await.sent();
                         observation.sending();
                         let continuation_started = Instant::now();

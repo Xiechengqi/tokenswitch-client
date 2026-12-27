@@ -544,38 +544,67 @@ fn backfill_chat_reasoning(body: &mut Map<String, Value>) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    let mut latest_reasoning = None::<String>;
+    // Only adjacent assistant fragments can belong to the same generation.
+    // Never learn a reasoning value from a fallback we inserted ourselves.
+    let mut latest = None::<std::sync::Arc<str>>;
+    let mut by_call = std::collections::HashMap::<String, Option<std::sync::Arc<str>>>::new();
     for message in messages {
-        let Some(message) = message.as_object_mut() else {
-            continue;
-        };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        if message["role"] != "assistant" {
+            latest = None;
+            by_call.clear();
             continue;
         }
-        if let Some(reasoning) = message
-            .get("reasoning_content")
-            .and_then(Value::as_str)
+        let calls = message["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let ids = calls
+            .iter()
+            .filter_map(|c| c["id"].as_str().filter(|id| !id.is_empty()));
+        if let Some(reasoning) = message["reasoning_content"]
+            .as_str()
             .and_then(usable_kimi_reasoning)
         {
-            latest_reasoning = Some(reasoning);
-        }
-        let has_tool_calls = message
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .is_some_and(|calls| !calls.is_empty());
-        let missing_reasoning = message
-            .get("reasoning_content")
-            .and_then(Value::as_str)
-            .and_then(usable_kimi_reasoning)
-            .is_none();
-        if !has_tool_calls || !missing_reasoning {
+            let reasoning = std::sync::Arc::<str>::from(reasoning);
+            for id in ids {
+                by_call
+                    .entry(id.to_owned())
+                    .and_modify(|prev| {
+                        if prev.as_ref() != Some(&reasoning) {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(reasoning.clone()));
+            }
+            latest = Some(reasoning);
             continue;
         }
-        let fallback = latest_reasoning
-            .clone()
-            .or_else(|| visible_message_text(message))
+        if calls.is_empty() {
+            continue;
+        }
+        // A parallel group can use a replay only when all matched calls agree.
+        // Retain the adjacent-fragment fallback for a group with all new IDs.
+        let mut matches = ids.filter_map(|id| by_call.get(id));
+        let prior = match matches.next() {
+            Some(first) => {
+                let mut matched = 1;
+                let agree = matches.all(|v| {
+                    matched += 1;
+                    v == first
+                });
+                if agree && matched == calls.len() {
+                    first.as_deref()
+                } else {
+                    None
+                }
+            }
+            None => latest.as_deref(),
+        };
+        let fallback = prior
+            .map(str::to_owned)
+            .or_else(|| message.as_object().and_then(visible_message_text))
             .unwrap_or_else(|| KIMI_REASONING_UNAVAILABLE.to_string());
-        message.insert("reasoning_content".to_string(), Value::String(fallback));
+        message["reasoning_content"] = Value::String(fallback);
     }
 }
 
@@ -898,6 +927,33 @@ mod tests {
             body["messages"][1]["reasoning_content"],
             json!("signed prior")
         );
+    }
+
+    #[test]
+    fn k3_chat_scopes_reasoning_to_the_assistant_group_and_matching_calls() {
+        for role in ["user", "system", "developer", "tool"] {
+            let mut body = json!({"messages":[
+                {"role":"assistant","reasoning_content":"one","tool_calls":[{"id":"a"}]},
+                {"role":"assistant","reasoning_content":"two","tool_calls":[{"id":"b"}]},
+                {"role":"assistant","tool_calls":[{"id":"a"}]},
+                {"role":"assistant","tool_calls":[{"id":"b"},{"id":"a"}]},
+                {"role":role,"content":"boundary"},
+                {"role":"assistant","tool_calls":[{"id":"a"}]},
+                {"role":"assistant","reasoning_content":"new","tool_calls":[{"id":"a"}]},
+                {"role":"assistant","tool_calls":[{"id":"a"}]},
+                {"role":"assistant","content":"plain"},
+                {"role":"assistant","content":"mixed","tool_calls":[{"id":"a"},{"id":"unseen"}]}
+            ]});
+            backfill_chat_reasoning(body.as_object_mut().unwrap());
+            let rows = &body["messages"];
+            assert_eq!(rows[2]["reasoning_content"], "one");
+            assert_eq!(rows[3]["reasoning_content"], KIMI_REASONING_UNAVAILABLE);
+            assert_eq!(rows[5]["reasoning_content"], KIMI_REASONING_UNAVAILABLE);
+            assert_eq!(rows[6]["reasoning_content"], "new");
+            assert_eq!(rows[7]["reasoning_content"], "new");
+            assert!(rows[8].get("reasoning_content").is_none());
+            assert_eq!(rows[9]["reasoning_content"], "mixed");
+        }
     }
 
     #[test]

@@ -427,9 +427,7 @@ impl GenericForwardingAdapter {
     ) -> Result<AdapterRequest, ProxyError> {
         let streaming =
             route_implies_stream(route, gemini_path) || is_stream_requested(&prepared.body);
-        if let Some(limit) = plan.output_token_limit(streaming) {
-            prepared.apply_catalog_budget(plan, route, limit, streaming)?;
-        }
+        prepared.apply_catalog_budget(plan, route, streaming)?;
         let mut request = self.transform_request_inner(
             prepared.body.clone(),
             stored,
@@ -2272,6 +2270,18 @@ fn upstream_path_for_provider(
     upstream_path(upstream_format, route, gemini_path, request)
 }
 
+pub(super) fn google_gemini_stream(stored: &StoredProvider) -> bool {
+    stored.provider_type == ProviderType::Gemini
+        && base_url_for_upstream(UpstreamFormat::GeminiNative, stored)
+            .ok()
+            .and_then(|base| reqwest::Url::parse(&base).ok())
+            .is_some_and(|url| {
+                url.scheme() == "https"
+                    && url.host_str() == Some("generativelanguage.googleapis.com")
+                    && url.port().is_none()
+            })
+}
+
 fn base_url_for_upstream(
     upstream_format: UpstreamFormat,
     stored: &StoredProvider,
@@ -3934,12 +3944,14 @@ impl CopilotPreparedRequest {
         &mut self,
         plan: &crate::state::CopilotInferencePlan,
         route: ProxyRoute,
-        limit: u64,
         streaming: bool,
     ) -> Result<(), ProxyError> {
         let mut body: Value = serde_json::from_slice(&self.body)
             .map_err(|_| ProxyError::bad_request("invalid prepared Copilot body"))?;
-        validate_copilot_output_budget(plan, &body, route, limit, streaming)?;
+        validate_copilot_output_budget(plan, &body, route, streaming)?;
+        let Some(limit) = plan.output_token_limit(streaming) else {
+            return Ok(());
+        };
         // Only the Chat/Responses/Gemini to Messages bridges insert this default.
         if plan.endpoint != crate::domain::accounts::copilot::CopilotEndpoint::Messages
             || matches!(
@@ -4000,9 +4012,9 @@ pub(super) fn validate_copilot_output_budget(
     plan: &crate::state::CopilotInferencePlan,
     body: &Value,
     route: ProxyRoute,
-    limit: u64,
     streaming: bool,
 ) -> Result<(), ProxyError> {
+    let limit = plan.output_token_limit(streaming);
     let fields: &[&str] = match route {
         ProxyRoute::Gemini => &[
             "/generationConfig/maxOutputTokens",
@@ -4020,9 +4032,17 @@ pub(super) fn validate_copilot_output_budget(
         ],
         _ => &[],
     };
+    let responses = matches!(
+        route,
+        ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+    );
+    let mut explicit = None;
     for &field in fields {
         if let Some(value) = body.pointer(field).filter(|value| !value.is_null()) {
-            if value.as_u64().is_none_or(|n| n > limit) {
+            let count = value.as_u64();
+            if count.is_none_or(|n| n == 0 || limit.is_some_and(|cap| n > cap))
+                || (responses && explicit.is_some() && explicit != count)
+            {
                 let context = if !streaming
                     && plan.endpoint == crate::domain::accounts::copilot::CopilotEndpoint::Messages
                 {
@@ -4030,14 +4050,16 @@ pub(super) fn validate_copilot_output_budget(
                 } else {
                     ""
                 };
+                let cap = limit.map_or_else(String::new, |cap| format!(" ({context}limit {cap})"));
                 return Err(ProxyError {
                     status: axum::http::StatusCode::BAD_REQUEST,
                     ..ProxyError::protocol_incompatible(format!(
-                        "Copilot model {} requires an integer output budget within {field} ({context}limit {limit}) on {}",
+                        "Copilot model {} requires a consistent positive integer output budget at {field}{cap} on {}",
                         plan.model(), plan.endpoint.path()
                     ))
                 });
             }
+            explicit = count;
         }
     }
     Ok(())

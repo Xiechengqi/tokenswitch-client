@@ -26,6 +26,8 @@ Request plan 保留模型描述、目录有效期以及完整 auth scope，发�
 
 当前账号目录的正数 `max_output_tokens` 约束 Chat、Responses、Messages 的最终模型。非流式 Messages 再与正数 `max_non_streaming_output_tokens` 取小值。显式超限返回 HTTP 400，包含发生问题的字段，生成端点调用数为零。桥接到 Messages 时，缺省输出预算取桥接默认值与有效上限的较小值。源字段和最终出站字段均受检查。准备完成后若目录撤权或更新了模型能力，旧请求在发送前终止。
 
+Responses 顶层预算的别名须为相同的正整数。模型目录的输出上限只约束请求预算，尚无会话中途切换预算的协议依据。直接的 `input[].configuration_update` 里出现 `max_output_tokens`、`max_completion_tokens` 或 `max_tokens` 时本地拒绝，即使后续更新覆盖该值。工具参数和结果不参与控制字段检查。
+
 Native Messages 加固定 `anthropic-version: 2023-06-01`，不经 Chat 透传签名 thinking、工具历史和 cache 正文。Native Responses 不经 Chat 透传 encrypted reasoning、previous_response_id 与原生 input。终态检测、错误和流/非流聚合按实际选中的协议运行；不以 EOF 伪造完成。
 
 ## Premium 用量与 Share 月界

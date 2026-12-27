@@ -117,6 +117,7 @@ async fn trae_r7_prepared_catalog_transition(change: &str) {
                 tool_contract,
                 simulate_tools: false,
                 request_memory: None,
+                failure_usage: &mut None,
                 value_attempt: None,
                 timing: &timing,
             }))

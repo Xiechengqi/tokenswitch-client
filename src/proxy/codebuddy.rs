@@ -851,8 +851,7 @@ impl CodeBuddySseDecoder {
                 self.inspect_failure_usage = choice
                     .get("finish_reason")
                     .and_then(Value::as_str)
-                    .and_then(super::transforms::chat_failure_reason)
-                    .is_some();
+                    .is_some_and(buddy_failed_finish);
                 if let Some(reason) = buddy_finish_reason(choice.get("finish_reason"))? {
                     self.tool_guard.check_finish(reason)?;
                     self.saw_finish_reason = true;
@@ -1205,6 +1204,12 @@ fn missing_buddy_finish_reason() -> ProxyError {
     ProxyError::bad_gateway("CodeBuddy Chat SSE ended without a choice finish_reason")
 }
 
+// Only known failed generations can have a metered tail. Unknown finish
+// reasons remain protocol errors without any further reads.
+fn buddy_failed_finish(reason: &str) -> bool {
+    matches!(reason, "abort" | "aborted" | "error" | "network_error")
+}
+
 fn buddy_finish_reason(value: Option<&Value>) -> Result<Option<&str>, ProxyError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -1217,8 +1222,11 @@ fn buddy_finish_reason(value: Option<&Value>) -> Result<Option<&str>, ProxyError
     }
     match reason {
         "stop" | "tool_calls" | "length" | "content_filter" => Ok(Some(reason)),
+        _ if buddy_failed_finish(reason) => Err(ProxyError::bad_gateway(
+            "CodeBuddy Chat SSE reported an unsuccessful finish_reason",
+        )),
         _ => Err(ProxyError::bad_gateway(
-            "CodeBuddy Chat SSE reported an unsuccessful or unsupported finish_reason",
+            "CodeBuddy Chat SSE reported an unsupported finish_reason",
         )),
     }
 }
@@ -1948,6 +1956,38 @@ mod tests {
 
     fn chunk(value: Value) -> Bytes {
         Bytes::from(format!("data: {value}\n\n"))
+    }
+
+    #[test]
+    fn buddy_only_known_failed_generations_collect_bounded_receipts() {
+        let usage = chunk(
+            json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}),
+        );
+        for reason in ["abort", "aborted", "network_error", "error", "unexpected"] {
+            for joined in [true, false] {
+                let mut decoder = CodeBuddySseDecoder::default();
+                decoder.enable_value_usage();
+                let mut data=chunk(json!({"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":reason}]})).to_vec();
+                let mut tail = usage.to_vec();
+                tail.extend_from_slice(&usage);
+                tail.extend_from_slice(b"data: [DONE]\n\n");
+                if joined {
+                    data.extend_from_slice(&tail);
+                }
+                assert!(decoder.push_classified(Bytes::from(data)).is_err());
+                let mut remaining = 4;
+                let more = decoder.failure_usage_tail(&[], &mut remaining).unwrap();
+                let known = reason != "unexpected";
+                assert_eq!(more, known && !joined);
+                if more {
+                    assert!(!decoder.failure_usage_tail(&tail, &mut remaining).unwrap());
+                }
+                decoder.finish_failure_usage_tail(false);
+                let observed = decoder.take_value_usage().unwrap().snapshot();
+                assert_eq!(observed.usage.total_tokens, known.then_some(5), "{reason}");
+                assert!(decoder.finish_classified().is_err());
+            }
+        }
     }
 
     #[test]

@@ -6897,6 +6897,12 @@ fn anthropic_message_to_gemini_content(
     };
     let mut parts = Vec::new();
     for block in anthropic_content_blocks(message) {
+        // Preserve Gemini server-tool carriers returned by the whole-response
+        // adapter. They are not client function calls and own their signatures.
+        if role == "model" && gemini_server_tool_part(block) {
+            parts.push(block.clone());
+            continue;
+        }
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             parts.push(anthropic_block_to_gemini_part(block));
             continue;
@@ -7544,6 +7550,22 @@ fn anthropic_block_to_openai_response_content(role: &str, block: &Value) -> Valu
         .into_iter()
         .next()
         .unwrap_or_else(|| json!({"type": responses_text_part_type(role), "text": ""}))
+}
+
+fn gemini_server_tool_part(block: &Value) -> bool {
+    let Some(fields) = block.as_object() else {
+        return false;
+    };
+    fields.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "toolCall" | "toolResponse" | "thoughtSignature" | "thought_signature"
+        )
+    }) && (fields.contains_key("toolCall") ^ fields.contains_key("toolResponse"))
+        && fields
+            .get("toolCall")
+            .or_else(|| fields.get("toolResponse"))
+            .is_some_and(Value::is_object)
 }
 
 fn anthropic_block_to_gemini_part(block: &Value) -> Value {

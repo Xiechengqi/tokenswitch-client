@@ -254,6 +254,59 @@ async fn r7_kiro_amazon_q_origin_recovery_keeps_business_payload_and_single_repl
 }
 
 #[tokio::test]
+async fn amazon_q_partial_catalog_blocks_default_and_explicit_generation_for_both_apps() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(uri.path(), "/models");
+            axum::Json(json!({
+                "models":[{"modelId":"amazon-q-test-model"}],
+                "defaultModel":{"modelId":"amazon-q-test-model"},
+                "nextPageToken":"not-a-cli-cursor"
+            }))
+        }
+    });
+    let (url, server) = kiro_loopback(app).await;
+    let name = "amazon-q-partial-generation";
+    let state = forwarder_test_state(name);
+    let (claude, codex, _) = install_amazon_q_test_bundle(
+        &state,
+        name,
+        url.clone(),
+        format!("{url}/models"),
+        url.clone(),
+    )
+    .await;
+    for (provider, route) in [
+        (claude, ProxyRoute::ClaudeMessages),
+        (codex, ProxyRoute::CodexResponses),
+    ] {
+        for model in ["auto", "amazon-q-test-model"] {
+            let body = if route == ProxyRoute::ClaudeMessages {
+                json!({"model":model,"messages":[{"role":"user","content":"ping"}],"max_tokens":32})
+            } else {
+                json!({"model":model,"input":"ping","max_output_tokens":32})
+            };
+            let result = Box::pin(forward_for_test_surface(
+                state.clone(),
+                route,
+                provider.clone(),
+                None,
+                HeaderMap::new(),
+                Bytes::from(body.to_string()),
+            ))
+            .await;
+            assert!(result.is_err(), "{model} {route:?}");
+        }
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    server.abort();
+}
+
+#[tokio::test]
 async fn r7_amazon_q_state_recreation_fences_a_paused_discovery() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());

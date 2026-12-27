@@ -525,6 +525,47 @@ fn trae_raw_rejects_native_call_objects_and_arrays_even_with_simulation() {
 }
 
 #[test]
+fn trae_rejects_failed_and_unknown_finishes_before_releasing_tools() {
+    for reason in [
+        "abort",
+        "aborted",
+        "cancelled",
+        "network_error",
+        "error",
+        "content_filter",
+        "future_reason",
+    ] {
+        let mut solo = TraeSseDecoder::with_contract("fixture", weather_contract("auto"));
+        let args = json!({"city":"Beijing"}).to_string();
+        let tool = solo_wire(
+            "output",
+            json!({"tool_calls":[{"index":0,"id":"c","function_call":{"name":"Weather","arguments":args}}]}),
+        );
+        let pending = solo.push_classified(Bytes::from(tool)).unwrap();
+        assert!(!String::from_utf8_lossy(&pending).contains("Weather"));
+        let end = solo_wire("done", json!({"finish_reason":reason}));
+        assert!(solo.push_classified(Bytes::from(end)).is_err());
+        assert!(!solo.is_terminal());
+        assert!(solo.snapshot_completion().is_err());
+        let mut lines = TraeSseDecoder::new("fixture");
+        lines.enable_verified_lines();
+        let wire =
+            format!("data: {{\"response\":\"hi\",\"finish_reason\":\"{reason}\"}}\ndata: [DONE]\n");
+        assert!(lines
+            .push_classified(Bytes::from(wire))
+            .and_then(|_| lines.finish_classified())
+            .is_err());
+        for simulation in [true, false] {
+            let mut raw = TraeSseDecoder::with_raw("fixture", weather_contract("auto"), simulation);
+            let wire = solo_wire("output", json!({"response":"hi","finish_reason":reason}))
+                + &solo_wire("done", json!({}));
+            assert!(raw.push_classified(Bytes::from(wire)).is_err());
+            assert!(!raw.is_terminal());
+        }
+    }
+}
+
+#[test]
 fn trae_explicit_stop_is_distinct_from_an_omitted_reason() {
     for (first, last) in [
         ("stop", "length"),

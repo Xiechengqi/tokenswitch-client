@@ -153,6 +153,67 @@ async fn kimi_r7_invalid(cases: Vec<Value>) {
 }
 
 #[tokio::test]
+async fn kimi_tool_replay_does_not_copy_reasoning_across_user_turns() {
+    let (endpoint, seen, _, server) = kimi_r7_fixture(false).await;
+    let state = forwarder_test_state("kimi-turns");
+    let provider = kimi_r7_profiles(&state, "kimi-turns", &endpoint).await;
+    for route in [ProxyRoute::CodexChatCompletions, ProxyRoute::ClaudeMessages] {
+        for disabled in [false, true] {
+            let messages = if route == ProxyRoute::CodexChatCompletions {
+                json!([
+                    {"role":"user","content":"first"},
+                    {"role":"assistant","content":"ok","reasoning_content":"first-turn-only"},
+                    {"role":"user","content":"next"},
+                    {"role":"assistant","content":"checking","tool_calls":[
+                        {"id":"a","type":"function","function":{"name":"inspect","arguments":"{}"}},
+                        {"id":"b","type":"function","function":{"name":"inspect","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"b","content":"2"},
+                    {"role":"tool","tool_call_id":"a","content":"1"}
+                ])
+            } else {
+                json!([
+                    {"role":"user","content":"first"},
+                    {"role":"assistant","content":[{"type":"thinking","thinking":"first-turn-only","signature":"s"},{"type":"text","text":"ok"}]},
+                    {"role":"user","content":"next"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"inspect","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"1"}]}
+                ])
+            };
+            let mut controls = json!({"messages":messages});
+            if disabled {
+                controls["thinking"] = json!({"type":"disabled"});
+            }
+            let (path, body) = kimi_r7_input(route, false, &controls);
+            let response = Box::pin(forward_for_test_surface(
+                state.clone(),
+                route,
+                provider.clone(),
+                path,
+                HeaderMap::new(),
+                body,
+            ))
+            .await
+            .unwrap();
+            collect_response_body(response).await;
+            let (_, wire) = seen.lock().unwrap().pop().unwrap();
+            let current = &wire["messages"][3];
+            assert!(!current.to_string().contains("first-turn-only"));
+            if route == ProxyRoute::CodexChatCompletions {
+                assert_eq!(wire["messages"][1]["reasoning_content"], "first-turn-only");
+                assert_eq!(
+                    current["reasoning_content"].as_str(),
+                    (!disabled).then_some("checking")
+                );
+                assert_eq!(wire["messages"][4]["tool_call_id"], "b");
+            } else {
+                assert_eq!(current["content"], messages[3]["content"]);
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn r7_kimi_conflicting_source_controls_fail_before_network() {
     kimi_r7_invalid(vec![
         json!({"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}),

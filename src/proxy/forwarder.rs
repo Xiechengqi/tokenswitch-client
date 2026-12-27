@@ -4705,7 +4705,7 @@ async fn forward_with_attempt_inner(
                 ));
             }
             let streaming = final_body["stream"] == true;
-            if let Some(limit) = plan.output_token_limit(streaming) {
+            {
                 use crate::domain::accounts::copilot::CopilotEndpoint;
                 let endpoint_route = match plan.endpoint {
                     CopilotEndpoint::Messages => ProxyRoute::ClaudeMessages,
@@ -4716,7 +4716,6 @@ async fn forward_with_attempt_inner(
                     plan,
                     &final_body,
                     endpoint_route,
-                    limit,
                     streaming,
                 )?;
             }
@@ -23569,6 +23568,9 @@ async fn maybe_mark_upstream_rate_limited(
             if let Some(dimension) = super::grok::zero_retry_reset_dimension(headers, now) {
                 crate::metrics::record_grok_zero_retry_reset(dimension, category);
             }
+            for dimension in super::grok::conflicting_limit_dimensions(headers, now) {
+                crate::metrics::record_grok_limit_conflict(dimension);
+            }
             let (_, reset_source) = super::grok::grok_limit_deadline(headers, now);
             let applied = state
                 .mark_grok_cooldown(account_id, wire, until, message)
@@ -26288,6 +26290,7 @@ async fn forward_trae_metered(
             tool_contract,
             simulate_tools,
             request_memory: request_memory.as_ref(),
+            failure_usage: &mut request_context.value_observed_usage,
             value_attempt: value_attempt.as_ref(),
             timing: &timing,
         })
@@ -26354,8 +26357,15 @@ async fn forward_trae_metered(
             return await_provider_stream_task(task, "Trae").await;
         }
 
-        match aggregate_trae_nonstream(&state, &execution, &runtime, wire, request_memory.as_ref())
-            .await
+        match aggregate_trae_nonstream(
+            &state,
+            &execution,
+            &runtime,
+            wire,
+            request_memory.as_ref(),
+            &mut request_context.value_observed_usage,
+        )
+        .await
         {
             Ok((canonical, canonical_memory)) => {
                 let cache_snapshot = if continuation.is_some() {
@@ -26439,6 +26449,7 @@ struct TraeGenerationOptions<'a> {
     tool_contract: super::trae::TraeToolContract,
     simulate_tools: bool,
     request_memory: Option<&'a RequestMemoryBudget>,
+    failure_usage: &'a mut Option<TokenUsage>,
     value_attempt: Option<&'a crate::state::ValueAttemptGuard>,
     timing: &'a TimingSlot,
 }
@@ -26471,6 +26482,7 @@ async fn send_trae_generation(
         tool_contract,
         simulate_tools,
         request_memory,
+        failure_usage,
         value_attempt,
         timing,
     } = options;
@@ -26602,15 +26614,15 @@ async fn send_trae_generation(
         };
         let remaining = prelude_deadline.saturating_duration_since(tokio::time::Instant::now());
         let timeout = Some(timeout.map_or(remaining, |timeout| timeout.min(remaining)));
-        let next = trae_next_wire_chunk(&mut inner, timeout, forward_timing.as_ref()).await?;
-        let Some(chunk) = next else {
-            let tail = decoder.finish_classified().map_err(|error| {
-                if decoder.has_semantic_output() {
-                    TraeForwardAttemptError::Proxy(error.into_proxy_error())
-                } else {
-                    map_trae_decode_error(error)
-                }
+        let next = trae_next_wire_chunk(&mut inner, timeout, forward_timing.as_ref())
+            .await
+            .inspect_err(|_| {
+                record_trae_failure_usage(&decoder, failure_usage);
             })?;
+        let Some(chunk) = next else {
+            let tail = decoder
+                .finish_classified()
+                .map_err(|error| map_trae_decode_error(error, &decoder, failure_usage))?;
             observe_trae_canonical(&mut timing_detector, &tail);
             if !trae_runtime_is_current(state, execution, runtime).await {
                 return Err(TraeForwardAttemptError::Proxy(ProxyError::conflict(
@@ -26626,13 +26638,9 @@ async fn send_trae_generation(
             });
         };
         received_chunk = true;
-        let canonical = decoder.push_classified(chunk).map_err(|error| {
-            if decoder.has_semantic_output() {
-                TraeForwardAttemptError::Proxy(error.into_proxy_error())
-            } else {
-                map_trae_decode_error(error)
-            }
-        })?;
+        let canonical = decoder
+            .push_classified(chunk)
+            .map_err(|error| map_trae_decode_error(error, &decoder, failure_usage))?;
         observe_trae_canonical(&mut timing_detector, &canonical);
         if !canonical.is_empty() {
             if !trae_runtime_is_current(state, execution, runtime).await {
@@ -26651,7 +26659,26 @@ async fn send_trae_generation(
     }
 }
 
-fn map_trae_decode_error(error: super::trae::TraeSseDecodeError) -> TraeForwardAttemptError {
+fn record_trae_failure_usage(
+    decoder: &super::trae::TraeSseDecoder,
+    failure_usage: &mut Option<TokenUsage>,
+) -> bool {
+    let mut observed = StreamUsageAccumulator::default();
+    if decoder.observe_failed_usage(&mut observed) {
+        *failure_usage = Some(observed.snapshot().usage);
+    }
+    observed.has_billable_evidence()
+}
+
+fn map_trae_decode_error(
+    error: super::trae::TraeSseDecodeError,
+    decoder: &super::trae::TraeSseDecoder,
+    failure_usage: &mut Option<TokenUsage>,
+) -> TraeForwardAttemptError {
+    let billable = record_trae_failure_usage(decoder, failure_usage);
+    if decoder.has_semantic_output() || billable {
+        return TraeForwardAttemptError::Proxy(error.into_proxy_error());
+    }
     match error {
         super::trae::TraeSseDecodeError::Upstream(error) => {
             TraeForwardAttemptError::Upstream(error)
@@ -26772,6 +26799,7 @@ async fn aggregate_trae_nonstream(
     runtime: &super::trae_runtime::PreparedTraeRuntime,
     mut wire: PreparedTraeWireResponse,
     request_memory: Option<&RequestMemoryBudget>,
+    failure_usage: &mut Option<TokenUsage>,
 ) -> Result<(Value, Option<RequestMemoryReservation>), TraeForwardAttemptError> {
     // The decoder already owns the aggregate; discard its redundant first delta.
     wire.first_canonical = Bytes::new();
@@ -26789,16 +26817,19 @@ async fn aggregate_trae_nonstream(
                 let tail = wire
                     .decoder
                     .finish_classified()
-                    .map_err(map_trae_decode_error)?;
+                    .map_err(|error| map_trae_decode_error(error, &wire.decoder, failure_usage))?;
                 wire.observe_canonical(&tail);
                 break;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                record_trae_failure_usage(&wire.decoder, failure_usage);
+                return Err(error);
+            }
         };
         let canonical = wire
             .decoder
             .push_classified(chunk)
-            .map_err(map_trae_decode_error)?;
+            .map_err(|error| map_trae_decode_error(error, &wire.decoder, failure_usage))?;
         wire.observe_canonical(&canonical);
         if !trae_runtime_is_current(state, execution, runtime).await {
             return Err(TraeForwardAttemptError::Proxy(ProxyError::conflict(
@@ -26925,6 +26956,9 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
             usage: StreamUsageAccumulator::default(),
         };
         let _continuation = continuation;
+        // The decoder defers publishing usage until a clean terminal. Keep
+        // cancellation and transport failure aware of validated receipts.
+        wire.decoder.observe_failed_usage(&mut interrupt_guard.usage);
         let mut keepalive = super::downstream_keepalive::DownstreamKeepalive::new(Duration::from_secs(15));
         if let Some(keepalive) = &mut keepalive {
             keepalive.commit(tokio::time::Instant::now());
@@ -26984,6 +27018,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 Ok(Some(chunk)) => match wire.decoder.push_classified(chunk) {
                     Ok(canonical) => canonical,
                     Err(error) => {
+                        wire.decoder.observe_failed_usage(&mut interrupt_guard.usage);
                         let error = error.into_proxy_error();
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
                         if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
@@ -26995,6 +27030,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                 Ok(None) => match wire.decoder.finish_classified() {
                     Ok(canonical) => canonical,
                     Err(error) => {
+                        wire.decoder.observe_failed_usage(&mut interrupt_guard.usage);
                         let error = error.into_proxy_error();
                         if let Some(timing) = &forward_timing { timing.observe_terminal(TimingResult::Failed); }
                         if let Some(frame) = delivery.failed(&mut interrupt_guard, &error).await {
@@ -27019,6 +27055,7 @@ async fn forward_trae_stream(options: TraeStreamOptions) -> Result<Response, Pro
                     return;
                 }
             };
+            wire.decoder.observe_failed_usage(&mut interrupt_guard.usage);
             if !trae_runtime_is_current(&state, &execution, &runtime).await {
                 let error = ProxyError::conflict(
                     "Trae Provider or bound account changed during inference",
@@ -28085,7 +28122,7 @@ async fn send_qoder_generation(
     let mut received_chunk = false;
     loop {
         let timeout = if received_chunk {
-            execution.stream_idle_timeout()
+            decoder.read_timeout(execution.stream_idle_timeout(), execution.request_timeout())
         } else {
             execution.stream_first_byte_timeout()
         };
@@ -28140,6 +28177,14 @@ async fn qoder_next_wire_chunk(
     timing: Option<&ForwardTiming>,
 ) -> Result<Option<Bytes>, QoderForwardAttemptError> {
     let _read_wait = timing.map(|timing| timing.wait(WaitKind::UpstreamRead));
+    // Tokio can poll an already-ready stream before an expired sleep. Do
+    // not allow a queued EOF or a train of bytes to bypass the deadline.
+    if timeout == Some(Duration::ZERO) {
+        return Err(QoderForwardAttemptError::Proxy(ProxyError {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "Qoder generation stream deadline expired".into(),
+        }));
+    }
     let next = match timeout {
         Some(timeout) => tokio::time::timeout(timeout, inner.try_next())
             .await
@@ -28347,7 +28392,8 @@ async fn aggregate_qoder_nonstream(
     while !wire.decoder.is_terminal() {
         let chunk = match qoder_next_wire_chunk(
             &mut wire.inner,
-            execution.stream_idle_timeout(),
+            wire.decoder
+                .read_timeout(execution.stream_idle_timeout(), execution.request_timeout()),
             timing.as_ref(),
         )
         .await
@@ -28861,7 +28907,8 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
             // Keep the SAME read/timeout future alive across heartbeats. A
             // downstream comment must not restart an upstream idle deadline.
             let next = {
-                let read = qoder_next_wire_chunk(&mut wire.inner, execution.stream_idle_timeout(), timing.as_ref());
+                let timeout = wire.decoder.read_timeout(execution.stream_idle_timeout(), execution.request_timeout());
+                let read = qoder_next_wire_chunk(&mut wire.inner, timeout, timing.as_ref());
                 tokio::pin!(read);
                 loop {
                     let deadline = qoder_keepalive.deadline().expect("committed Qoder stream");
@@ -50330,6 +50377,106 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn short_token_refresh_does_not_resubmit_recent_native_grants() {
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for provider in [
+            ProviderType::CodexOAuth,
+            ProviderType::GrokOAuth,
+            ProviderType::KimiCode,
+        ] {
+            let name = "short-receipt";
+            let state = forwarder_test_state(name);
+            let id = format!("{name}-account");
+            let mut profile = None;
+            let access = match provider {
+                ProviderType::CodexOAuth => {
+                    signed_openai_access_token(&format!("{name}-workspace")).await
+                }
+                ProviderType::GrokOAuth => {
+                    profile = Some(json!({"verifiedGrokClaims":{"subject":"subject-a"}}));
+                    "fixture-grok".to_string()
+                }
+                ProviderType::KimiCode => {
+                    let device =
+                        crate::domain::kimi_cli::KimiDeviceIdentity::stable_for_account(&id);
+                    crate::domain::kimi_cli::enrich_profile(
+                        &mut profile,
+                        Some("fixture-user"),
+                        &device,
+                    );
+                    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(br#"{"userId":"fixture-user"}"#);
+                    format!("fixture.{payload}.fixture")
+                }
+                _ => unreachable!(),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+            let sends = std::sync::Arc::new(AtomicUsize::new(0));
+            let observed = sends.clone();
+            let app = axum::Router::new().route(
+                "/token",
+                axum::routing::post(move || {
+                    let n = observed.fetch_add(1, Ordering::SeqCst);
+                    let access = access.clone();
+                    async move {
+                        axum::Json(json!({
+                            "access_token": access,
+                            "refresh_token": format!("fixture-rotated-{n}"),
+                            "expires_in": 120,
+                            "token_type": "Bearer"
+                        }))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            if provider == ProviderType::CodexOAuth {
+                configure_codex_refresh_test_account(&state, name, endpoint.clone()).await;
+            } else {
+                state
+                    .mutate_accounts_immediate(|store| {
+                        store.upsert(
+                            serde_json::from_value(json!({
+                                "id":id,"providerType":provider.as_str(),"profile":profile,
+                                "accessToken":"fixture-initial","refreshToken":"fixture-refresh",
+                                "raw":{"testOAuthTokenUrl":endpoint},"expiresAt":1
+                            }))
+                            .unwrap(),
+                        );
+                    })
+                    .await
+                    .unwrap();
+            }
+            state
+                .refresh_managed_account_now(provider, &id)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let account = state.find_account_by_id(&id).await.unwrap();
+                assert_eq!(account.raw.unwrap()["testOAuthTokenUrl"], endpoint);
+                state
+                    .refresh_managed_account_if_needed(provider, &id)
+                    .await
+                    .unwrap();
+            }
+            server.abort();
+            assert_eq!(sends.load(Ordering::SeqCst), 1, "{provider:?}");
+            let current = state.find_account_by_id(&id).await.unwrap();
+            assert_eq!(current.refresh_token.as_deref(), Some("fixture-rotated-0"));
+            let expires = current.expires_at.unwrap();
+            assert!(!crate::domain::accounts::oauth::token_expires_soon(
+                &current,
+                expires - 60_001
+            ));
+            assert!(crate::domain::accounts::oauth::token_expires_soon(
+                &current,
+                expires - 60_000
+            ));
+        }
     }
 
     struct TestCodexUpstream {

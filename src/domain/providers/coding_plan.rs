@@ -793,7 +793,8 @@ pub fn parse_mimo_quota(body: &Value, observed_at_ms: i64) -> anyhow::Result<Cod
             .filter(|n| *n < 1 << 53)
             .context("invalid MiMo credits")
     }
-    if body["object"] != "token_plan" || !body["error"].is_null() || body["success"] == false {
+    reject_quota_failure(body)?;
+    if body["object"] != "token_plan" {
         bail!("invalid MiMo plan response");
     }
     let start = period_time(&body["period"]["start_at"])?;
@@ -949,11 +950,9 @@ pub fn parse_minimax_quota(
         .into_iter()
         .flatten()
     {
-        let status = base
-            .get("status_code")
-            .or_else(|| base.get("statusCode"))
+        let status = minimax_value(base, "status_code", "statusCode", strict_i64)?
             .context("MiniMax base response is missing status code")?;
-        if strict_i64(status)? != 0 {
+        if status != 0 {
             bail!("MiniMax quota response reports failure");
         }
     }
@@ -1003,11 +1002,14 @@ pub fn parse_minimax_quota(
         "endTime",
     )?);
 
-    let weekly_status = item
-        .get("current_weekly_status")
-        .or_else(|| item.get("currentWeeklyStatus"))
-        .map(strict_i64)
-        .transpose()?;
+    let weekly_status = minimax_value(
+        item,
+        "current_weekly_status",
+        "currentWeeklyStatus",
+        strict_i64,
+    )
+    .ok()
+    .flatten();
     if matches!(weekly_status, Some(1 | 2)) {
         let weekly = parse_minimax_window(
             item,
@@ -1025,7 +1027,11 @@ pub fn parse_minimax_quota(
             "weeklyEndTime",
         );
         if weekly_status == Some(1) {
-            windows.push(weekly?);
+            match weekly {
+                Ok(window) => windows.push(window),
+                Err(error) if error.is::<MinimaxConflict>() => (),
+                Err(error) => return Err(error),
+            }
         } else if let Ok(exhausted) = weekly {
             // A positive remainder contradicts status 2. Preserve the
             // independent interval without granting a weekly reset.
@@ -1129,7 +1135,23 @@ pub fn parse_volcengine_coding_quota(
     observed_at_ms: i64,
 ) -> anyhow::Result<CodingPlanQuotaView> {
     reject_volcengine_error(body)?;
+    // An HTTP 200 can still carry a gateway error alongside a stale Result.
+    reject_quota_failure(body)?;
     let result = body.get("Result").unwrap_or(body);
+    if let Some(inner) = body.get("Result") {
+        reject_quota_failure(inner)?;
+        reject_volcengine_error(inner)?;
+    }
+    if body
+        .pointer("/ResponseMetadata/Action")
+        .is_some_and(|v| v != "GetCodingPlanUsage")
+        || result.get("Status").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("success"))
+        })
+    {
+        bail!("Volcengine Coding Plan returned a different action or unsuccessful status");
+    }
     let values = result
         .get("QuotaUsage")
         .and_then(Value::as_array)
@@ -1187,6 +1209,24 @@ pub fn parse_volcengine_coding_quota(
     Ok(view)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("MiniMax quota fields disagree")]
+struct MinimaxConflict;
+
+fn minimax_value<T: PartialEq>(
+    item: &Value,
+    snake: &str,
+    camel: &str,
+    parse: impl Fn(&Value) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let first = item.get(snake).map(&parse).transpose()?;
+    let second = item.get(camel).map(parse).transpose()?;
+    if first.is_some() && second.is_some() && first != second {
+        return Err(MinimaxConflict.into());
+    }
+    Ok(first.or(second))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_minimax_window(
     item: &Value,
@@ -1203,21 +1243,22 @@ fn parse_minimax_window(
     end_snake: &str,
     end_camel: &str,
 ) -> anyhow::Result<CodingPlanQuotaWindow> {
-    let percent = item
-        .get(percent_snake)
-        .or_else(|| item.get(percent_camel))
-        .map(strict_percentage)
-        .transpose()?;
-    let total = item
-        .get(total_snake)
-        .or_else(|| item.get(total_camel))
-        .map(strict_non_negative)
-        .transpose()?;
-    let remaining_count = item
-        .get(remaining_snake)
-        .or_else(|| item.get(remaining_camel))
-        .map(strict_non_negative)
-        .transpose()?;
+    let percent = minimax_value(item, percent_snake, percent_camel, strict_percentage)?;
+    let total = minimax_value(item, total_snake, total_camel, strict_non_negative)?;
+    let remaining_count =
+        minimax_value(item, remaining_snake, remaining_camel, strict_non_negative)?;
+    // The Coding Plan remains endpoint reports remaining calls in usage_count.
+    // Both counts can be zero placeholders on percentage-only plans.
+    if let (Some(p), Some(n), Some(left)) = (percent, total, remaining_count) {
+        let precision = p
+            .to_string()
+            .split_once('.')
+            .map_or(0, |(_, digits)| digits.len().min(12));
+        let rounding = 0.5 * 10_f64.powi(-(precision as i32));
+        if left > n || (n > 0.0 && (p - left / n * 100.0).abs() > rounding + 1e-9) {
+            return Err(MinimaxConflict.into());
+        }
+    }
     let (utilization, used, limit) = if let Some(remaining) = percent {
         (100.0 - remaining, None, None)
     } else if let (Some(total), Some(remaining)) = (total, remaining_count) {
@@ -1232,32 +1273,36 @@ fn parse_minimax_window(
     } else {
         bail!("MiniMax quota window has neither remaining percent nor validated counts");
     };
-    let duration = item
-        .get(duration_snake)
-        .or_else(|| item.get(duration_camel))
-        .map(strict_i64)
-        .transpose()?;
-    let end = item.get(end_snake).or_else(|| item.get(end_camel));
-    let resets_at_ms = match duration {
-        Some(0) => Some(
-            optional_reset_ms(end, observed_at_ms)?
-                .filter(|end| *end > observed_at_ms)
-                .context("MiniMax zero reset duration requires a future absolute end time")?,
-        ),
-        Some(duration @ 1..=MAX_RESET_FUTURE_MS) => {
-            let derived = validate_reset_ms(
-                observed_at_ms
-                    .checked_add(duration)
-                    .context("MiniMax quota reset duration overflow")?,
-                observed_at_ms,
-            )?;
-            match optional_reset_ms(end, observed_at_ms)? {
-                Some(absolute) if absolute != derived => None,
-                _ => Some(derived),
+    let duration = minimax_value(item, duration_snake, duration_camel, strict_i64);
+    let end = minimax_value(item, end_snake, end_camel, |v| {
+        optional_reset_ms(Some(v), observed_at_ms)
+    });
+    let resets_at_ms = if duration.as_ref().is_err_and(|e| e.is::<MinimaxConflict>())
+        || end.as_ref().is_err_and(|e| e.is::<MinimaxConflict>())
+    {
+        None
+    } else {
+        let end = end?.flatten();
+        match duration? {
+            Some(0) => Some(
+                end.filter(|end| *end > observed_at_ms)
+                    .context("MiniMax zero reset duration requires a future absolute end time")?,
+            ),
+            Some(duration @ 1..=MAX_RESET_FUTURE_MS) => {
+                let derived = validate_reset_ms(
+                    observed_at_ms
+                        .checked_add(duration)
+                        .context("MiniMax quota reset duration overflow")?,
+                    observed_at_ms,
+                )?;
+                match end {
+                    Some(absolute) if absolute != derived => None,
+                    _ => Some(derived),
+                }
             }
+            Some(_) => bail!("MiniMax quota reset duration is invalid"),
+            None => end,
         }
-        Some(_) => bail!("MiniMax quota reset duration is invalid"),
-        None => optional_reset_ms(end, observed_at_ms)?,
     };
     Ok(CodingPlanQuotaWindow {
         kind,
@@ -1934,6 +1979,50 @@ mod tests {
     }
 
     #[test]
+    fn minimax_weekly_conflicts_do_not_override_an_independent_interval() {
+        let parse = |extra: Value| {
+            let mut row = json!({"model_name":"general","current_interval_remaining_percent":60,
+                "current_weekly_status":1,"current_weekly_remaining_percent":100,"weekly_end_time":NOW+60_000});
+            row.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_minimax_quota(&json!({"model_remains":[row]}), NOW).unwrap()
+        };
+        for conflict in [
+            json!({"currentWeeklyStatus":3}),
+            json!({"currentWeeklyRemainingPercent":0}),
+            json!({"current_weekly_total_count":100,"current_weekly_usage_count":0}),
+            json!({"currentWeeklyTotalCount":100,"current_weekly_total_count":10}),
+            json!({"currentWeeklyUsageCount":1,"current_weekly_usage_count":10}),
+            json!({"current_weekly_remaining_percent":33.2,"currentWeeklyTotalCount":3,"currentWeeklyUsageCount":1}),
+        ] {
+            let view = parse(conflict);
+            assert_eq!(view.windows.len(), 1);
+            assert_eq!(view.windows[0].utilization, 40.);
+            assert!(view.account_reset_window.is_none());
+        }
+        for conflict in [
+            json!({"weeklyEndTime":NOW+90_000}),
+            json!({"weeklyRemainsTime":60_000,"weekly_remains_time":40_000}),
+        ] {
+            let view = parse(conflict);
+            assert_eq!(view.windows[1].utilization, 0.);
+            assert!(view.windows[1].resets_at_ms.is_none());
+            assert!(view.account_reset_window.is_none());
+        }
+        for valid in [
+            json!({"currentWeeklyStatus":"1","currentWeeklyRemainingPercent":"100","weeklyEndTime":(NOW+60_000)/1000}),
+            json!({"current_weekly_remaining_percent":33.3,"currentWeeklyTotalCount":3,"currentWeeklyUsageCount":1}),
+            json!({"currentWeeklyTotalCount":0,"currentWeeklyUsageCount":0}),
+        ] {
+            assert_eq!(
+                parse(valid).account_reset_window.unwrap().ends_at_ms,
+                NOW + 60_000
+            );
+        }
+    }
+
+    #[test]
     fn minimax_parser_inverts_percent_and_accepts_count_variant() {
         let percent = parse_minimax_quota(
             &json!({
@@ -2037,6 +2126,45 @@ mod tests {
     }
 
     #[test]
+    fn volcengine_coding_does_not_publish_valid_rows_from_failed_actions() {
+        let good = json!({"ResponseMetadata":{"RequestId":"local","Action":"GetCodingPlanUsage"},
+            "Result":{"Status":"ok","QuotaUsage":[{"Level":"weekly","Percent":21,"ResetTimestamp":(NOW+60_000)/1000}]}});
+        assert_eq!(
+            parse_volcengine_coding_quota(&good, NOW)
+                .unwrap()
+                .account_reset_window
+                .unwrap()
+                .ends_at_ms,
+            NOW + 60_000
+        );
+        for (path, flag) in [
+            ("", json!({"errors":[{"code":403}]})),
+            ("", json!({"code":403})),
+            ("", json!({"success":false})),
+            (
+                "/ResponseMetadata",
+                json!({"Error":{"Code":"AccessDenied"}}),
+            ),
+            ("/ResponseMetadata", json!({"Action":"GetAFPUsage"})),
+            ("/Result", json!({"Error":{"Code":"AccessDenied"}})),
+            ("/Result", json!({"Status":"failed"})),
+            ("/Result", json!({"success":false})),
+        ] {
+            let mut invalid = good.clone();
+            invalid
+                .pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .extend(flag.as_object().unwrap().clone());
+            assert!(
+                parse_volcengine_coding_quota(&invalid, NOW).is_err(),
+                "{path} {flag}"
+            );
+        }
+    }
+
+    #[test]
     fn volcengine_parsers_validate_windows_and_values() {
         let afp = parse_volcengine_afp_quota(
             &json!({"Result":{
@@ -2136,6 +2264,20 @@ mod tests {
         let start = 1_767_225_600_000;
         let end = 1_798_761_600_000;
         let view = parse_mimo_quota(&raw, start).unwrap();
+        for flag in [
+            json!({"errors":[{"code":403}]}),
+            json!({"code":403}),
+            json!({"code":"403"}),
+            json!({"success":false}),
+            json!({"error":{"message":"expired"}}),
+        ] {
+            let mut failed = raw.clone();
+            failed
+                .as_object_mut()
+                .unwrap()
+                .extend(flag.as_object().unwrap().clone());
+            assert!(parse_mimo_quota(&failed, start).is_err());
+        }
         assert_eq!(view.plan.as_deref(), Some("annual_pro"));
         assert!(view.account_reset_window.is_none());
         let w = &view.windows[0];

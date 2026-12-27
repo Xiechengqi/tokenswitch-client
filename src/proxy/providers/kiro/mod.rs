@@ -403,15 +403,19 @@ pub(crate) async fn prepare_bound_request(
                 )));
             }
         }
-        if authorized
-            .supported_input_types
-            .as_ref()
-            .is_some_and(|types| !types.iter().any(|t| t == "image"))
-            && driver::has_image_input(request_body)
-        {
-            return Err(ProxyError::bad_request(
-                "Kiro model does not accept image input",
-            ));
+        if let Some(types) = &authorized.supported_input_types {
+            // Kiro always encodes a textual user message, also for images
+            // and tool results. Missing capabilities retain legacy behavior.
+            if !types.iter().any(|t| t == "text") {
+                return Err(ProxyError::bad_request(
+                    "Kiro model does not accept text input",
+                ));
+            }
+            if !types.iter().any(|t| t == "image") && driver::has_image_input(request_body) {
+                return Err(ProxyError::bad_request(
+                    "Kiro model does not accept image input",
+                ));
+            }
         }
         capabilities = authorized.capabilities;
         account = authorized.account;

@@ -87,6 +87,34 @@ async fn r7_amazon_q_failed_flight_is_shared_but_later_request_retries() {
 }
 
 #[tokio::test]
+async fn amazon_q_partial_page_invalidates_prior_grants_and_recovers_on_complete_data() {
+    let mut partial = page("old");
+    partial["errors"] = json!([{"code":403}]);
+    let (endpoint, calls, server) = fixture(vec![
+        (200, page("old"), 0),
+        (200, partial, 0),
+        (500, json!({}), 0),
+        (200, json!({"models":[],"hasMore":false}), 0),
+        (200, page("new"), 0),
+    ])
+    .await;
+    let cache = resident::RuntimeCache::with_parent(ResidentMemoryBudget::new(None));
+    assert!(query(&cache, &endpoint).await.model("old").is_some());
+    cache.age_for_test(CACHE_TTL_MS + 10).await;
+    for _ in 0..2 {
+        let failed = query(&cache, &endpoint).await;
+        assert!(failed.fetched_at_ms.is_none() && failed.descriptors.is_empty());
+    }
+    let empty = query(&cache, &endpoint).await;
+    assert!(empty.fetched_at_ms.is_some() && empty.descriptors.is_empty());
+    cache.age_for_test(CACHE_TTL_MS + 10).await;
+    let recovered = query(&cache, &endpoint).await;
+    assert!(recovered.model("new").is_some() && recovered.model("old").is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
+}
+
+#[tokio::test]
 async fn r7_amazon_q_transient_stale_is_exact_scope_and_denial_revokes_it() {
     for denial in [401, 403, 200] {
         let (endpoint, calls, server) = fixture(vec![

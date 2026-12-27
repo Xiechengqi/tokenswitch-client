@@ -1134,6 +1134,75 @@ async fn copilot_messages_non_streaming_limit_applies_to_final_budget_and_bridge
 }
 
 #[tokio::test]
+async fn copilot_responses_output_controls_are_scoped_and_checked_before_send() {
+    use crate::domain::accounts::copilot::CopilotEndpoint::Responses;
+    let update = |key: &str, value: Value| json!({"type":"configuration_update",(key):value});
+    let fields = ["max_output_tokens", "max_completion_tokens", "max_tokens"];
+    let mut cases = vec![
+        (json!({"max_output_tokens":128}), vec![], true),
+        (json!({"max_output_tokens":129}), vec![], false),
+        (json!({"max_output_tokens":0}), vec![], false),
+        (
+            json!({"max_tokens":127,"max_output_tokens":128}),
+            vec![],
+            false,
+        ),
+        (
+            json!({"max_output_tokens":128}),
+            vec![
+                json!({"type":"function_call_output","call_id":"c","output":update(fields[0],json!(129)).to_string()}),
+            ],
+            true,
+        ),
+    ];
+    // No Copilot contract for switching output budgets within a Responses turn.
+    for field in fields {
+        for value in [json!(128), json!(129), json!(-1), json!(1.5), Value::Null] {
+            cases.push((
+                json!({}),
+                vec![
+                    update(field, value),
+                    update(field, json!(32)),
+                    update("reasoning_effort", json!("low")),
+                ],
+                false,
+            ));
+        }
+    }
+    for (i, (mut body, controls, allowed)) in cases.into_iter().enumerate() {
+        let controls_without_limit = controls
+            .first()
+            .is_some_and(|c| c["max_output_tokens"] == 128);
+        let mut input = vec![json!({"role":"user","content":"hello"})];
+        input.extend(controls);
+        let input = Value::Array(input);
+        body["model"] = json!("opaque-model");
+        body["input"] = input.clone();
+        let stream = i % 2 == 1;
+        body["stream"] = json!(stream);
+        let caps = if controls_without_limit {
+            json!({"type":"chat"})
+        } else {
+            json!({"type":"chat","limits":{"max_output_tokens":128}})
+        };
+        let (result, sent) = copilot_send_with_catalog(
+            &format!("copilot-scope-{i}"),
+            Responses,
+            ProxyRoute::CodexResponses,
+            caps,
+            body,
+            stream,
+        )
+        .await;
+        assert_eq!(result.is_ok(), allowed, "{i} {result:?}");
+        assert_eq!(sent.len(), usize::from(allowed), "{i}");
+        if allowed {
+            assert_eq!(sent[0]["input"], input);
+        }
+    }
+}
+
+#[tokio::test]
 async fn copilot_catalog_output_limits_cover_every_native_endpoint_and_budget_alias() {
     use crate::domain::accounts::copilot::CopilotEndpoint::*;
     for (endpoint, route, field) in [

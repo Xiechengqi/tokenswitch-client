@@ -1879,11 +1879,41 @@ mod tests {
                 .iter()
                 .any(|item| item.route == route && item.path == path));
             assert!(contract.models.iter().any(|item| item.id == model));
+            assert_eq!(
+                contract
+                    .models
+                    .iter()
+                    .any(|item| item.id == "qwen3-max-2026-01-23"),
+                profile_id == "codex.bailian_coding_plan_cn",
+                "{profile_id}"
+            );
             assert_eq!(contract.quota.adapter, CodingPlanQuotaAdapter::Unavailable);
             assert!(contract.quota.endpoint.is_none());
             assert!(contract.quota.credential_slots.is_empty());
             assert!(!contract.error.retry_same_credential_once_on_401);
             assert!(!contract.error.retry_after_commit);
+        }
+    }
+
+    #[test]
+    fn mimo_singapore_has_only_local_inference_and_no_quota_credentials() {
+        use crate::domain::providers::coding_plan::CodingPlanQuotaAdapter;
+        for app in ["claude", "codex"] {
+            let profile = profile_by_id(&format!("{app}.xiaomi_mimo_token_plan_sgp")).unwrap();
+            let plan = profile.coding_plan.as_ref().unwrap();
+            assert_eq!(
+                plan.inference.fixed_origin,
+                "https://token-plan-sgp.xiaomimimo.com"
+            );
+            assert_eq!(
+                plan.models
+                    .iter()
+                    .map(|model| model.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["mimo-v2.5-pro", "mimo-v2.5"]
+            );
+            assert_eq!(plan.quota.adapter, CodingPlanQuotaAdapter::Unavailable);
+            assert!(plan.quota.endpoint.is_none() && plan.quota.credential_slots.is_empty());
         }
     }
 

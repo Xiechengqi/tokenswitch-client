@@ -159,7 +159,7 @@ impl StreamEventTransformer {
         let downstream = downstream_format_for_route(route);
         let grok_search = (stored.provider_type == ProviderType::GrokOAuth)
             .then(|| super::grok::HostedSearchTools::new(&responses_tool_context));
-        let bridge = match (upstream, downstream) {
+        let mut bridge = match (upstream, downstream) {
             (Some(UpstreamFormat::OpenAiResponses), UpstreamFormat::OpenAiResponses)
                 if stored.provider_type == ProviderType::GrokOAuth =>
             {
@@ -269,6 +269,17 @@ impl StreamEventTransformer {
             }
             _ => None,
         };
+        // Google streamGenerateContent delivers parts as deltas. Compatible
+        // gateways can instead send cumulative snapshots of the current block.
+        match &mut bridge {
+            Some(StreamBridgeState::GeminiAnthropic(source)) => {
+                source.delta_parts = super::adapters::google_gemini_stream(stored)
+            }
+            Some(StreamBridgeState::GeminiOpenAi(state)) => {
+                state.source.delta_parts = super::adapters::google_gemini_stream(stored)
+            }
+            _ => (),
+        }
         let chat_compat_path =
             if bridge.is_some() || upstream.is_some_and(|upstream| upstream != downstream) {
                 "synthesized"
@@ -2203,6 +2214,7 @@ fn gemini_tool_identity_error() -> ProxyError {
 
 #[derive(Debug, Default)]
 struct GeminiAnthropicState {
+    delta_parts: bool,
     message_id: Option<String>,
     invalid_tool_identity: bool,
     web_search_expected: bool,
@@ -2555,7 +2567,7 @@ impl GeminiAnthropicState {
                 }),
             ));
         }
-        let text = gemini_incremental_text(&mut self.text_seen, text);
+        let text = gemini_incremental_text(&mut self.text_seen, text, self.delta_parts);
         if text.is_empty() {
             return frames;
         }
@@ -2695,7 +2707,7 @@ impl GeminiAnthropicState {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            let text = gemini_incremental_text(&mut self.thinking_seen, text);
+            let text = gemini_incremental_text(&mut self.thinking_seen, text, self.delta_parts);
             if text.is_empty() {
                 if let Some(signature) = signature {
                     self.thinking_signature = Some(signature.to_string());
@@ -3118,7 +3130,10 @@ fn usage_value_u64(usage: &serde_json::Map<String, Value>, keys: &[&str]) -> Opt
         .find_map(|key| usage.get(*key).and_then(Value::as_u64))
 }
 
-fn gemini_incremental_text(seen: &mut String, incoming: &str) -> String {
+fn gemini_incremental_text(seen: &mut String, incoming: &str, delta_parts: bool) -> String {
+    if delta_parts {
+        return incoming.to_string();
+    }
     let incoming = incoming.trim_end_matches('\0');
     if incoming.is_empty() {
         return String::new();
@@ -7822,6 +7837,96 @@ mod tests {
         assert!(output.contains("\"type\":\"upstream_error\""));
         assert!(output.contains("upstream failed"));
         assert!(!output.contains("Google upstream embedded error"));
+    }
+
+    #[test]
+    fn gemini_google_deltas_and_gateway_snapshots_survive_all_three_bridges() {
+        for (route, path) in [
+            (ProxyRoute::ClaudeMessages, "/delta/text"),
+            (ProxyRoute::CodexResponses, "/delta"),
+            (ProxyRoute::CodexChatCompletions, "/choices/0/delta/content"),
+        ] {
+            for (a, b, expected, gateway) in [
+                ("哈", "哈", "哈哈", false),
+                ("go", "goal", "gogoal", false),
+                ("ABC", "A", "ABCA", false),
+                ("abc", "def", "abcdef", false),
+                ("a", "ab", "ab", true),
+            ] {
+                let mut stored = fixture_stored_provider(route.app(), ProviderType::Gemini);
+                if gateway {
+                    stored.provider.settings_config =
+                        json!({"env":{"GEMINI_BASE_URL":"https://gateway.invalid"}});
+                }
+                let mut stream = StreamEventTransformer::new_with_formats(
+                    &stored,
+                    route,
+                    transforms::ResponsesToolContext::default(),
+                    true,
+                    Some(UpstreamFormat::GeminiNative),
+                );
+                let mut wire = Vec::new();
+                for (i, text) in [a, b].iter().enumerate() {
+                    let mut input = json!({"responseId":"abc","modelVersion":"gemini","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":text}]}}]});
+                    if i == 1 {
+                        input["candidates"][0]["finishReason"] = json!("STOP");
+                    }
+                    for byte in format!("data: {input}\n\n").bytes() {
+                        wire.extend_from_slice(&stream.push(Bytes::from(vec![byte])).unwrap());
+                    }
+                }
+                wire.extend_from_slice(&stream.finish().unwrap());
+                let output = String::from_utf8(wire).unwrap();
+                let visible = output
+                    .lines()
+                    .filter_map(|s| s.strip_prefix("data:"))
+                    .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter_map(|v| v.pointer(path)?.as_str().map(str::to_owned))
+                    .collect::<String>();
+                assert_eq!(visible, expected, "{route:?} {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_server_tool_signatures_stay_with_their_own_parts() {
+        let parts = json!([
+            {"toolCall":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","args":{}},"thoughtSignature":"s1"},
+            {"functionCall":{"name":"lookup","args":{},"id":"a"}},
+            {"toolResponse":{"id":"s","toolType":"GOOGLE_SEARCH_WEB","response":{}},"thoughtSignature":"s2"},
+            {"functionCall":{"name":"lookup","args":{},"id":"b"},"thoughtSignature":"second"}]);
+        let doc = json!({"responseId":"abc","candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]});
+        let whole = transforms::gemini_response_to_anthropic(&doc).unwrap();
+        let replay =
+            transforms::anthropic_to_gemini_native(&json!({"model":"gemini-3-pro-preview",
+            "messages":[{"role":"assistant","content":whole["content"]}]}))
+            .unwrap();
+        assert_eq!(replay["contents"][0]["parts"], parts);
+        let mut state = GeminiAnthropicState {
+            delta_parts: true,
+            ..Default::default()
+        };
+        let mut frames=state.transform(&json!({"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"哈"},{"thought":true,"text":"哈"},{"text":"a"},{"text":"ab"}]}}]}));
+        frames.extend(state.transform(&doc));
+        frames.extend(state.finish_stream().unwrap());
+        let all = json_stream_frames(&frames);
+        let calls = all
+            .iter()
+            .map(|v| &v["content_block"])
+            .filter(|v| v["type"] == "tool_use")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "a");
+        assert!(calls[0]["signature"].is_null());
+        assert_eq!(calls[1]["signature"], "second");
+        let deltas = |key: &str| {
+            all.iter()
+                .filter_map(|v| v["delta"][key].as_str())
+                .collect::<String>()
+        };
+        assert_eq!(deltas("thinking"), "哈哈");
+        assert_eq!(deltas("text"), "aab");
     }
 
     #[test]

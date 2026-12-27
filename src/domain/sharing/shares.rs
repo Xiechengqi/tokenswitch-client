@@ -7742,7 +7742,11 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&usage).unwrap()).unwrap();
         let mut conflicting = raw.clone();
         conflicting["usage"] = json!({"limit":100,"used":75,"resetTime":end+1000});
-        for body in [raw.clone(), conflicting, raw] {
+        let invalid = json!({"usages":{"limit_5h":{"used_ratio":0.3},
+            "limit_7d":{"used_ratio":1.2,"reset_time":end+60_000}}});
+        let missing = json!({"usages":{"limit_5h":{"used_ratio":0.3},
+            "limit7d":{"resetTime":end+60_000}}});
+        for body in [raw.clone(), conflicting, invalid, missing, raw] {
             let obs = parse_kimi_quota(&body, now + 1)
                 .unwrap()
                 .account_reset_window;

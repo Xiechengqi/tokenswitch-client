@@ -24,7 +24,7 @@ HTTP 四入口及 WebSocket 共用按协议路径的请求清理。只有请求 
 
 `tokenswitch_grok_zero_retry_reset_total` 记录同一次 429 中 `Retry-After: 0` 与未来重置并存的情况。每个响应计一次。标签只含重置维度和结构化错误类别，覆盖请求、token、模型及容量信号。零值仍按最短一秒等待，保留账号内更晚的冷却截止，诊断不触发重试。
 
-当前 direct OAuth 收到 429 时优先采信有效的 `Retry-After`。否则读取 requests 和 tokens 各自的 remaining 和 reset。已耗尽窗口按最晚恢复时间写入该账号。某个已耗尽窗口缺期限时用通用 reset，再回落 60 秒。没有明确耗尽维度时取观测到的最早有效 reset。支持相对秒、带单位时长、epoch 秒或毫秒、RFC3339。账号截止时间限于 1 秒到 8 天，身份换代后的旧请求不能写入，同一身份的短期限不能覆盖更长冷却。[429 回环](../../src/proxy/forwarder/grok_r6_tests.rs)
+当前 direct OAuth 收到 429 时优先采信有效的 `Retry-After`。否则读取 requests 和 tokens 各自的 remaining 和 reset。两种拼写及同名重复头在各维度内取合法最小剩余量和最晚有效重置。`tokenswitch_grok_limit_conflict_total` 每次响应仅按发生冲突的维度各计一次。已耗尽窗口按最晚恢复时间写入该账号。某个已耗尽窗口缺期限时用通用 reset，再回落 60 秒。没有明确耗尽维度时取观测到的最早有效 reset。支持相对秒、带单位时长、epoch 秒或毫秒、RFC3339。账号截止时间限于 1 秒到 8 天，身份换代后的旧请求不能写入，同一身份的短期限不能覆盖更长冷却。[429 回环](../../src/proxy/forwarder/grok_r6_tests.rs)
 
 
 ## 能力边界
