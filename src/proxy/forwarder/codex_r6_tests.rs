@@ -1,3 +1,6 @@
+/// Delay in milliseconds before each event, built from the response ID.
+type ScriptedEvents = fn(&str) -> Vec<(u64, Value)>;
+
 #[derive(Clone, Copy)]
 enum CodexR6Behavior {
     Complete,
@@ -30,7 +33,7 @@ enum CodexR6Behavior {
     /// Timed events. A nonzero handshake status moves the turn to HTTP.
     Script {
         handshake: u16,
-        events: fn(&str) -> Vec<(u64, Value)>,
+        events: ScriptedEvents,
     },
 }
 

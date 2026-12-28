@@ -505,7 +505,7 @@ async fn codex_ws_turn_unauthorized_after_local_refresh() {
     refresh.server.abort();
 }
 
-fn script(handshake: u16, events: fn(&str) -> Vec<(u64, Value)>) -> CodexR6Behavior {
+fn script(handshake: u16, events: ScriptedEvents) -> CodexR6Behavior {
     CodexR6Behavior::Script { handshake, events }
 }
 
@@ -546,7 +546,7 @@ impl CodexR6Fixture {
 
 #[tokio::test]
 async fn codex_ws_turn_first_failure_keeps_code_in_stream() {
-    let cases: [(&str, fn(&str) -> Vec<(u64, Value)>); 3] = [
+    let cases: [(&str, ScriptedEvents); 3] = [
         ("context_length_exceeded", |id| {
             vec![(0, script_failed(id, "context_length_exceeded"))]
         }),
