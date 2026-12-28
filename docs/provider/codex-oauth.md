@@ -237,7 +237,7 @@ Bundle Share 和单 Provider Share 均保留以下执行策略。
 - `allowPersonalCredits`：正常 Codex 使用窗口耗尽时，仅当固定账号存在可用 personal credits 且未达到 overage limit，当前 Share 才继续可用。其他 Share 不继承该开关。
 - `autoConsumeBankedReset` 仅在升级前已有账号的 `inherit_share` 模式生效。保留旧 Share 的显式授权，真实用量请求可触发同一套实时校验。模型目录、输入计数和媒体读取不触发兑换。
 - `bankedResetExpiryLeadMinutes` 仅供旧 Share 路径使用，范围 10 到 10080 分钟，默认 60。
-- `previousResponseCacheEnabled`：只为当前 Share 和签名用户展开可重放的工具上下文。
+- `previousResponseCacheEnabled`：只为当前 Share 和签名用户展开可重放的工具上下文。新建 Share 默认开启，缺少该字段的旧记录保持关闭。编辑页不显示此项，可通过 Share 接口修改。
 
 账号设为 `before_expiry` 时，只有独立调度可以自动兑换。明确关闭会保存 `disabled`，阻止全部自动入口。两者均覆盖旧 Share 设置，手动入口继续保留。三种入口共用账号进程锁、`<config-dir>/.codex-banked-reset-locks/` 文件锁及按额度来源和券指纹去重的账本。旧 Share 在发送前还要复核 Share 版本、绑定和运行时指纹。
 
@@ -269,16 +269,32 @@ Chat 的用户消息可携带 `input_audio.data` 和 `input_audio.format`（wav 
 
 ## Previous Response 续传
 
-OpenAI OAuth 上游最终会删除不支持的 `previous_response_id`。Share 显式开启续传缓存后，Server 会在最终 body 清洗前尝试展开本地上下文，并在成功 `response.completed` 后记录下一轮所需的工具项：
+ChatGPT OAuth 在 `store:false` 下依赖产出父响应的上游连接。三种入口分别处理有效的 `previous_response_id`。
+
+- **原生 WebSocket** 每轮照常检查绑定、权限、额度和模型。仅当当前连接或相同池键的空闲连接仍存活、未超龄，且父 ID 精确匹配其最近一次成功的 `response.completed` 时，才原样发送父 ID 和增量输入。两轮实际发送的模型必须一致。上游回报的模型名只用于审计，日期别名和其他回报名均不影响续链或计费。Share、用户、Provider、runtime、账号实例、凭据代次和 workspace 也必须一致。此路径无需启用工具缓存，既不拼接工具快照，也不新建连接或回退 HTTP。新一轮写入会使旧父 ID 失效。失败、未完成、取消、中断及无法确认历史的 steer 后继轮均不提供新父 ID。客户端自发的 `generate:false` 预热成功完成后，也可用该父 ID 发送空数组或用户增量。预热不回退 HTTP 生成。图片私有预热恢复优先，未接管时按原生规则判定。私有保存和改写历史的 Chat 桥接仍需通过各自的私有恢复检查。
+- **Router WebSocket 转发的 POST** 默认关闭上游 WS 桥接。关闭时即使已有工具快照，带父 ID 的请求仍返回 HTTP 409，无父 ID 时沿用原 HTTP 流程。
+- **普通 HTTP POST** 保留工具快照兼容。启用 Share 续传缓存后，在最终清洗前展开快照并移除父 ID。快照不含用户问题、助手消息或推理，不能还原完整对话。需要完整上下文的客户端应每轮发送完整历史。官方 Codex CLI 走 HTTP 时即如此，不受影响。
+
+设置 `TOKENSWITCH_CODEX_WS_TURN_BRIDGE=1` 可试用 Router 单轮桥接（默认 `0`，真实上游 `live_pending`）。仅匹配已绑定 Share 的 `oauth.openai_codex`、已开启供应商 WebSocket、带 `x-tokenswitch-responses-websocket: 1` 的签名 `POST /v1/responses`。Token Market、compact 和普通请求沿用原路径。没有可用会话键时，完整请求继续走 HTTP，带父 ID 返回 409。
+
+每个 POST 对应一个 `response.create`，使用该轮 Router 请求号重新准入、计量和结算。上游按原生规则从空闲池选取连接，同会话并发使用独立连接。逐轮状态通过帧内 `client_metadata` 传递。此路径不做 HTTP 自动上下文压缩。只有能独立执行的请求在可能写出前才允许桥内 HTTP 回退。上游以 404、405 或 426 拒绝 WebSocket 握手时同样改走 HTTP。
+
+错误按 HTTP 路径的规则交付。向客户端发出首个事件前，限流、计费、容量、父 ID 失效，以及带 4xx/5xx `status` 的 `type:error` 帧转为相应 HTTP 状态。`context_length_exceeded`、`invalid_prompt`、`cyber_policy` 等其余 `response.failed` 始终作为 SSE 终态原样交付，保留错误码。`response.created` 等生命周期事件最多扣留约 40 ms，随后发出响应头和这些事件，不等待首个文本。放行后的失败只以 SSE 终态结束，不再重试。首内容截止时间不因放行而延长。改走 HTTP 回退后只返回回退请求的错误，不返回先前的握手错误。
+
+文本保活从首事件提交后开始。用量在发送终态前结算。发送终态前最多等待两秒让桥退出并归还或关闭连接，超时仍交付终态，只影响该连接能否复用。`tokenswitch_codex_ws_turn_total` 的 `result` 区分 `full_request`、`native_continuation`、`continuation_unavailable`、`http_fallback` 和 `exit_timeout`。
+
+无法续链时返回 `previous_response_not_found`，参数为 `previous_response_id`。原生 WS 返回同轮 409 错误帧，客户端可在同一下游连接移除父 ID 并带完整历史重发。身份或策略变化可能要求重连。真实上游验证状态为 `live_pending`。
+
+以下规则适用于工具快照和私有工具恢复。
 
 - namespace 为 Share id、规范化签名 principal、Provider id/revision、RuntimePlan fingerprint、Account id/进程内实例/身份与刷新代次、凭据摘要、verified workspace 和 response id；缺 principal 时禁用，不创建匿名共享空间。同 workspace 下更换账号或同代次直接变更凭据不会复用旧工具上下文；摘要不保留明文凭据。
 - `previous_response_id` 是不透明身份，读取时保留客户端原文；缓存键只接受非空、长度至多 512 字节且无首尾空白的精确 ID，不把 `" resp"` 与 `"resp"` 合并。上游返回的 ID 也不裁剪后入库。空白、超长或类型错误的 ID 会在生成前被拒绝。
 - HTTP 在最终 OAuth Authorization 确定后复核作用域：已注入历史上下文而身份漂移时发网前返回 409；不依赖旧上下文的成功请求只在最终凭据作用域写入。WebSocket 每轮核对连接 Authorization 与当前账号，不一致时要求重连。
 - 只缓存带非空 `call_id` 的工具调用与结果，删除上游条目 `id`。`function_call_output` 如果只有非空 `name` 并且省略 `call_id`，会原样转发，不参与配对或缓存。消息、推理、`encrypted_content`、图片和网页搜索内容均不缓存。
 - 字符串输入转换为用户消息，原文保留。工具历史完整重合时只保留一份。部分重放、同一 ID 对应不同调用、重复项、结果在调用之前或缺少配对时，Server 要求客户端重新发送完整历史。
-- OAuth 请求携带有效的父 ID 时，只有能恢复对应作用域的工具快照才会继续。缓存未启用、过期、跨身份、仅有文本历史或恢复冲突时，返回 HTTP 409 或同轮 WebSocket 错误帧，错误码为 `previous_response_not_found`，参数为 `previous_response_id`。客户端应移除父 ID 后带完整历史重发。
-- 工具 `call_id` 同样是不透明身份：只用裁剪结果判断是否全空，缓存、注入、判重和缺历史判断均保留原始字节；`" call-a "` 与 `"call-a"` 不合并。工具结果还须匹配对应调用类型，单有相同 ID 的另一种工具调用不构成可续链的配对。`tool_search_output` 与兼容的 `tool_search_call_output` 都只匹配 `tool_search_call`；带 `previous_response_id` 却缺历史调用时，两种结果均在 HTTP/WS 发网前按 409 失败关闭。
-- HTTP 非流聚合、SSE、WebSocket 和 WS 到 HTTP fallback 共用该语义；只有 completed 写入，failed/incomplete/error 清空当前轮状态。
+- 普通 HTTP 请求携带有效的父 ID 时，只有能恢复对应作用域的工具快照才会继续。缓存未启用、过期、跨身份、仅有文本历史或恢复冲突时，返回 HTTP 409 或同轮 WebSocket 错误帧，错误码为 `previous_response_not_found`，参数为 `previous_response_id`。客户端应移除父 ID 后带完整历史重发。
+- 工具 `call_id` 同样是不透明身份：只用裁剪结果判断是否全空，缓存、注入、判重和缺历史判断均保留原始字节；`" call-a "` 与 `"call-a"` 不合并。工具结果还须匹配对应调用类型，单有相同 ID 的另一种工具调用不构成可续链的配对。`tool_search_output` 与兼容的 `tool_search_call_output` 都只匹配 `tool_search_call`；带 `previous_response_id` 却缺历史调用时，两种结果在快照恢复时均按 409 失败关闭。
+- HTTP 非流聚合、SSE、WebSocket 和 WS 到 HTTP fallback 共用快照写入规则；只有 completed 写入，failed/incomplete/error 清空当前轮状态。
 - TTL 为 10 分钟；单条最多 8 MiB、200 items，全进程最多 64 MiB、2000 条，并按最近最少使用淘汰。expired、按条目/字节淘汰和 oversized/item-limit 拒绝会留下最多 2 分钟、全进程最多 4000 个且带完整 scope 的 tombstone；Prometheus 同时发布 current/high-water entries/bytes、tombstone、hit/miss/expiry/eviction/rejection 和 required-context-unavailable 统计。
 
 该缓存只弥补 ChatGPT OAuth `store=false` 下的工具续传，不保存完整对话，也不能跨 Share、用户、runtime、账号 workspace 或重绑后的 Provider 使用。
@@ -568,7 +584,7 @@ Server 在发送 Codex refresh POST 前，以 grant 摘要在当前数据目录�
 - Referral eligibility/send/tracking 固定 Provider revision、账号和 workspace；reward 数量来自实时 eligibility，首次 401 只刷新该账号，Cloudflare challenge 不误报成无资格。
 - Personal credits、自动 Reset、模型 cooldown 和 previous-response cache 分别按 Share/runtime 执行；切换 Share、用户、workspace、账号代际或 Provider revision 后不得命中旧状态。
 - 自动 Reset 的同一候选在并发请求、进程重启锁竞争和 401 重试下只使用同一幂等 ID，其他账号上游请求数为零。
-- SSE/WS 续传只保留 tool call/call output，failed/incomplete 不写入，缺签名 principal 时始终 cache miss。
+- SSE/WS 写入的工具快照只保留 tool call/call output，failed/incomplete 不写入，缺签名 principal 时始终 cache miss。
 
 真实 OAuth、compact body-signal、Lite capability、routing hint、订阅权限、图片能力和长连接生产可用性仍需要按 [`real-acceptance-runbook.md`](../acceptance/real-acceptance-runbook.md) 使用专用测试账号取证；当前没有可用真实 OAuth 凭据时统一标记为 `live_pending`，离线测试不能替代真实上游验收。
 

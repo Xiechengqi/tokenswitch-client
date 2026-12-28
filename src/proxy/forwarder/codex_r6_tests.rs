@@ -2,6 +2,14 @@
 enum CodexR6Behavior {
     Complete,
     ToolComplete,
+    ReportModel(&'static str),
+    ClientPrewarm,
+    CloseAfterComplete,
+    LargeTurn,
+    HoldTurn,
+    RejectTurn(u16),
+    FailSecond,
+    CancelSecond,
     HostedSearch {
         fallback: bool,
     },
@@ -17,6 +25,13 @@ enum CodexR6Behavior {
     },
     UnauthorizedOnce,
     Fallback,
+    /// Token Market admission needs the committed SQLite authority.
+    Market,
+    /// Timed events. A nonzero handshake status moves the turn to HTTP.
+    Script {
+        handshake: u16,
+        events: fn(&str) -> Vec<(u64, Value)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -153,6 +168,7 @@ struct CodexR6Fixture {
     observations: Arc<StdMutex<Vec<CodexR6Observation>>>,
     cache_keys: StdMutex<Vec<String>>,
     handshakes: Arc<StdMutex<Vec<HeaderMap>>>,
+    closed: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
     upstream: tokio::task::JoinHandle<()>,
 }
@@ -184,12 +200,34 @@ impl CodexR6Fixture {
         let connections = Arc::new(AtomicUsize::new(0));
         let handshakes = Arc::new(StdMutex::new(Vec::new()));
         let captured_handshakes = handshakes.clone();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let ws_closed = closed.clone();
         let http_calls = Arc::new(AtomicUsize::new(0));
         let ws_route = axum::routing::get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
             let observed = observed.clone();
+            let closed = ws_closed.clone();
             captured_handshakes.lock().unwrap().push(headers.clone());
             let connection = connections.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
+                if let CodexR6Behavior::RejectTurn(status) = behavior {
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        [("retry-after", "7")],
+                        axum::Json(json!({"error":{"code":"fixture_rejection"}})),
+                    )
+                        .into_response();
+                }
+                if let CodexR6Behavior::Script {
+                    handshake: status @ 1..,
+                    ..
+                } = behavior
+                {
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        axum::Json(json!({"error":{"code":"fixture_handshake"}})),
+                    )
+                        .into_response();
+                }
                 if matches!(behavior, CodexR6Behavior::UnauthorizedOnce) && connection == 1 {
                     return (StatusCode::UNAUTHORIZED, "expired token").into_response();
                 }
@@ -223,7 +261,29 @@ impl CodexR6Fixture {
                             observations.len()
                         };
                         let id = format!("resp_r6_{connection}_{index}");
+                        if let CodexR6Behavior::Script { events, .. } = behavior {
+                            for (delay, event) in events(&id) {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                if socket.send(AxumWsMessage::Text(event.to_string())).await.is_err() { return; }
+                            }
+                            continue;
+                        }
                         let events = match behavior {
+                            CodexR6Behavior::HoldTurn => vec![
+                                json!({"type":"response.created","response":{"id":id}}),
+                                json!({"type":"response.output_text.delta","delta":id}),
+                            ],
+                            CodexR6Behavior::LargeTurn => vec![
+                                json!({"type":"response.created","response":{"id":id}}),
+                                json!({"type":"response.output_text.delta","delta":"abc\n".repeat(65536)}),
+                                codex_r6_completed(&id),
+                            ],
+                            CodexR6Behavior::CancelSecond if index == 2 => vec![
+                                json!({"type":"response.cancelled","response":{"id":id,"status":"cancelled"}}),
+                            ],
+                            CodexR6Behavior::FailSecond if index == 2 => vec![
+                                json!({"type":"response.failed","response":{"id":id,"status":"failed","error":{"code":"invalid_request_error","message":"fixture failure"}}}),
+                            ],
                             CodexR6Behavior::Window(reply) => reply.events(),
                             CodexR6Behavior::InvalidImage { placement, .. } => vec![codex_r6_invalid_image(placement)],
                             CodexR6Behavior::Billing { code, failed } => vec![
@@ -235,11 +295,12 @@ impl CodexR6Fixture {
                         for event in events {
                             if socket.send(AxumWsMessage::Text(event.to_string())).await.is_err() { return; }
                         }
-                        if matches!(behavior, CodexR6Behavior::Window(_) | CodexR6Behavior::InvalidImage { .. } | CodexR6Behavior::Billing { .. }) {
+                        if matches!(behavior, CodexR6Behavior::CloseAfterComplete | CodexR6Behavior::Window(_) | CodexR6Behavior::InvalidImage { .. } | CodexR6Behavior::Billing { .. }) {
                             let _ = socket.send(AxumWsMessage::Close(None)).await;
                             return;
                         }
                     }
+                closed.fetch_add(1,Ordering::SeqCst);
                 }).into_response()
             }
         });
@@ -265,6 +326,16 @@ impl CodexR6Fixture {
                 }
                 match behavior {
                     CodexR6Behavior::Window(reply) => reply.http_reply(),
+                    CodexR6Behavior::Script { events, .. } => (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(futures_util::stream::iter(events("resp_r6_http")).then(
+                            |(delay, event)| async move {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                                Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"))
+                            },
+                        )),
+                    )
+                        .into_response(),
                     CodexR6Behavior::InvalidImage {
                         placement,
                         sse: true,
@@ -302,13 +373,14 @@ impl CodexR6Fixture {
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = forwarder_test_state(name);
         let hosted = matches!(behavior, CodexR6Behavior::HostedSearch { .. });
-        if hosted {
+        let committed = hosted || matches!(behavior, CodexR6Behavior::Market);
+        if committed {
             crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
         }
         let endpoint = format!("http://{upstream_address}");
         let (state, execution) =
             codex_bridge_test_context_with_state(state, name, endpoint.clone()).await;
-        if hosted {
+        if committed {
             let dir = state.config_dir.clone();
             state
                 .try_mutate_providers_immediate(move |providers| providers.promote_to_s2(&dir))
@@ -405,6 +477,7 @@ impl CodexR6Fixture {
             observations,
             cache_keys: StdMutex::new(Vec::new()),
             handshakes,
+            closed,
             server,
             upstream,
         }
@@ -435,6 +508,16 @@ impl CodexR6Fixture {
             .await
     }
 
+    async fn restore_loopback_plan(&self) {
+        // Restore only this synthetic Provider's authored loopback plan after
+        // a credential write rebuilt runtime plans. Production code receives
+        // its binding through the normal Router Share selector below.
+        let mut providers = self.state.providers.read().await.clone();
+        Arc::make_mut(&mut providers.runtime_index)
+            .insert_plan_for_test(self.execution.plan.as_ref().clone());
+        self.state.replace_provider_store_for_test(providers).await;
+    }
+
     async fn send_turn(
         &self,
         beta: Option<&str>,
@@ -444,13 +527,7 @@ impl CodexR6Fixture {
         body: Value,
     ) -> Vec<Value> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        // Restore only this synthetic Provider's authored loopback plan after
-        // a credential write rebuilt runtime plans. Production code receives
-        // its binding through the normal Router Share selector below.
-        let mut providers = self.state.providers.read().await.clone();
-        Arc::make_mut(&mut providers.runtime_index)
-            .insert_plan_for_test(self.execution.plan.as_ref().clone());
-        self.state.replace_provider_store_for_test(providers).await;
+        self.restore_loopback_plan().await;
         let mut request = format!("ws://{}/responses", self.address)
             .into_client_request()
             .unwrap();
@@ -1017,6 +1094,12 @@ fn codex_r6_completed_for_behavior(
     generation: usize,
 ) -> Value {
     let mut event = codex_r6_completed(id);
+    if let CodexR6Behavior::ReportModel(model) = behavior {
+        event["response"]["model"] = json!(model);
+    }
+    if matches!(behavior, CodexR6Behavior::ClientPrewarm) && generation == 1 {
+        event["response"]["output"] = json!([]);
+    }
     if matches!(behavior, CodexR6Behavior::ToolComplete) {
         event["response"]["output"].as_array_mut().unwrap().insert(0,json!({"id":"fc_lookup","type":"function_call","call_id":"call_lookup","name":"lookup","arguments":"{\"id\":\"business-id\"}","status":"completed"}));
     }

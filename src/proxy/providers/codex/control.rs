@@ -150,6 +150,10 @@ impl InterruptState {
         true
     }
 
+    pub(in crate::proxy) fn requested(&self) -> bool {
+        self.requested
+    }
+
     pub(in crate::proxy) fn finish_generation(&mut self) {
         self.terminal_seen = true;
     }

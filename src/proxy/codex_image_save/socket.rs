@@ -67,6 +67,13 @@ impl Socket {
         }
     }
 
+    pub(in crate::proxy) fn tool_parent(&self, id: &str) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.image.as_ref()?.step.as_ref())
+            .is_some_and(|step| step.matches_parent(id))
+    }
+
     pub(in crate::proxy) fn deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|p| p.at + SAVE_TTL)
     }

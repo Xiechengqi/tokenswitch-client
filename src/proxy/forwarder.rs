@@ -2,6 +2,8 @@ mod claude_compression;
 mod claude_request_gzip;
 mod codex_chat_bridge;
 mod codex_continuation;
+mod codex_native;
+pub(crate) mod codex_ws_turn;
 mod devin;
 mod grok_inline;
 pub(crate) mod grok_resources;
@@ -205,6 +207,8 @@ const DEFAULT_CODEX_WEBSOCKET_CACHE_IDLE_MS: u64 = 5 * 60 * 1000;
 const DEFAULT_CODEX_WEBSOCKET_CACHE_MAX_AGE_MS: u64 = 55 * 60 * 1000;
 const MAX_CODEX_HTTP_FALLBACK_SSE_EVENT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RESPONSES_SEMANTIC_PRELUDE_MESSAGES: usize = 32;
+/// How long a complete Codex lifecycle event may delay the response headers.
+const CODEX_LIFECYCLE_HOLD: Duration = Duration::from_millis(40);
 const MAX_RESPONSES_SEMANTIC_PRELUDE_BYTES: usize = 1024 * 1024;
 const CODEX_RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
 const CODEX_RESPONSES_LITE_WS_METADATA: &str =
@@ -400,6 +404,8 @@ struct ResponsesUpstreamWebSocket {
     pool_memory: Option<crate::infra::resident_memory::ResidentMemoryReservation>,
     // Accounted in size_of::<Self>() for active and idle ownership alike.
     message_limit: Option<usize>,
+    native_binding: Option<codex_native::Binding>,
+    native_parent: Option<codex_native::Parent>,
     completed_response_ids: super::codex_negotiation::CompletedResponseIds,
 }
 
@@ -534,6 +540,8 @@ impl ResponsesUpstreamWebSocket {
             _memory: socket_memory,
             pool_memory: None,
             message_limit: None,
+            native_binding: None,
+            native_parent: None,
             completed_response_ids: Default::default(),
         })
     }
@@ -795,6 +803,7 @@ impl ResponsesWebSocketPool {
             entries.retain(|entry| {
                 entry.last_used_at.elapsed() < policy.idle_timeout
                     && entry.created_at.elapsed() < policy.max_age
+                    && codex_native::connected(entry)
             });
             self.total = self
                 .total
@@ -3209,6 +3218,29 @@ async fn forward_with_attempt_inner(
             return super::openai_estimate::response(body, &execution.plan.model_policy, true)
                 .await;
         }
+        if codex_ws_turn::eligible(route, &headers, &execution, &request_context) {
+            audit_forward_attempt(
+                &state,
+                route,
+                &request_context,
+                &execution.runtime_stored_view(),
+                &attempt_context,
+            );
+            let budget = attempt_context
+                .request_memory()
+                .expect("initialized POST budget")
+                .clone();
+            return Box::pin(codex_ws_turn::forward(
+                state,
+                headers,
+                execution,
+                request_context,
+                body,
+                budget,
+                share_invocation_guard,
+            ))
+            .await;
+        }
         if share_invocation_guard.is_some() {
             begin_share_quota_usage(&state, app, &mut request_context).await?;
         }
@@ -3300,6 +3332,10 @@ async fn forward_with_attempt_inner(
         kiro_provider::enforce_disabled_compaction_contract(stored.provider_type, route, &body)?;
         let codex_request_intent = if execution.driver_is("oauth.openai_codex") {
             let mut intent = super::codex_request_policy::extract_intent_from_bytes(&body);
+            if codex_native::reject_router_parent(route, &headers, intent.parent_present) {
+                state.record_previous_response_context_unavailable();
+                return Err(ProxyError::codex_parent_unavailable());
+            }
             intent.native_responses = matches!(
                 route,
                 ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
@@ -6370,8 +6406,7 @@ async fn forward_with_attempt_inner(
                                             })
                                         {
                                             release_at.get_or_insert_with(|| {
-                                                tokio::time::Instant::now()
-                                                    + Duration::from_millis(40)
+                                                tokio::time::Instant::now() + CODEX_LIFECYCLE_HOLD
                                             });
                                         }
                                         semantic_decision = semantic_prelude_decision(
@@ -9113,8 +9148,30 @@ pub(crate) async fn forward_admitted_responses_ws(
         ));
     };
     drop(providers);
+    let options =
+        prepare_responses_bridge(&state, &headers, ingress_route, request_context, execution)
+            .await?;
+    let response = ws.on_upgrade(move |socket| async move {
+        let _transfer = permit;
+        let _downstream_connection_guard = downstream_connection_guard;
+        let _share_invocation_guard = share_invocation_guard;
+        if let Err(error) = bridge_responses_websocket(socket, options).await {
+            tracing::warn!(error = %error, "responses websocket bridge failed");
+        }
+    });
+    Ok(response)
+}
+
+async fn prepare_responses_bridge(
+    state: &ServerState,
+    headers: &HeaderMap,
+    ingress_route: ProxyRoute,
+    mut request_context: UsageLogContext,
+    execution: ProviderExecution,
+) -> Result<ResponsesWebsocketBridgeOptions, ProxyError> {
+    let route = ProxyRoute::CodexResponses;
     let stored = execution.runtime_stored_view();
-    ensure_managed_credential_persistence_available(&state, &execution)?;
+    ensure_managed_credential_persistence_available(state, &execution)?;
     if !execution.driver_is("oauth.openai_codex")
         && !execution.driver_is("oauth.grok_responses")
         && !openai_key::enabled(&execution)
@@ -9125,13 +9182,12 @@ pub(crate) async fn forward_admitted_responses_ws(
     }
     if execution.driver_is("oauth.grok_responses") {
         super::grok::ensure_route_supported(ingress_route)?;
-        request_context.session_id = grok_resources::session(&headers);
-        ensure_grok_account_capability(&state, &execution, GrokAccountCapability::Websocket)
-            .await?;
+        request_context.session_id = grok_resources::session(headers);
+        ensure_grok_account_capability(state, &execution, GrokAccountCapability::Websocket).await?;
     }
     ensure_codex_websocket_enabled(&stored)?;
-    validate_codex_allowed_client(&stored, route, &headers, request_context.share_id.is_some())?;
-    refresh_execution_managed_account_if_needed(&state, &execution).await?;
+    validate_codex_allowed_client(&stored, route, headers, request_context.share_id.is_some())?;
+    refresh_execution_managed_account_if_needed(state, &execution).await?;
     state.ensure_codex_model_capabilities(&execution).await;
     let mut session_id = if execution.driver_is("oauth.grok_responses") {
         request_context
@@ -9163,7 +9219,7 @@ pub(crate) async fn forward_admitted_responses_ws(
     }
     let ws_mode = if openai_key::enabled(&execution) {
         ResponsesWebsocketMode::OpenAiKey {
-            codex_cli: openai_key::cli_compatibility(&headers),
+            codex_cli: openai_key::cli_compatibility(headers),
         }
     } else if execution.driver_is("oauth.grok_responses") {
         ResponsesWebsocketMode::Grok
@@ -9171,12 +9227,12 @@ pub(crate) async fn forward_admitted_responses_ws(
         ResponsesWebsocketMode::Codex
     };
     let grok_turn_index = if matches!(ws_mode, ResponsesWebsocketMode::Grok) {
-        super::grok::turn_index_from_headers(&headers)
+        super::grok::turn_index_from_headers(headers)
     } else {
         None
     };
     let strict_compatibility =
-        matches!(ws_mode, ResponsesWebsocketMode::Codex) && super::codex_compat::strict(&headers)?;
+        matches!(ws_mode, ResponsesWebsocketMode::Codex) && super::codex_compat::strict(headers)?;
     let image_peer = (matches!(ws_mode, ResponsesWebsocketMode::Codex)
         && ingress_route == ProxyRoute::CodexResponses
         && !strict_compatibility
@@ -9188,19 +9244,19 @@ pub(crate) async fn forward_admitted_responses_ws(
             .as_deref()
             .is_some_and(|s| s.starts_with("req_image_test_"))
         && !request_context.is_health_check)
-        .then(|| codex_image_save::Peer::from_headers(&headers))
+        .then(|| codex_image_save::Peer::from_headers(headers))
         .flatten();
     let client_headers = if matches!(ws_mode, ResponsesWebsocketMode::Codex) {
-        codex_responses_client_headers(&headers)?
+        codex_responses_client_headers(headers)?
     } else if matches!(ws_mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
         Vec::new()
     } else {
         let mut forwarded = Vec::new();
-        append_codex_client_request_headers_owned(&mut forwarded, &headers, false);
+        append_codex_client_request_headers_owned(&mut forwarded, headers, false);
         forwarded
     };
     let target = prepare_responses_websocket_target_with_client_headers(
-        &state,
+        state,
         &execution,
         ws_mode,
         session_id.as_deref(),
@@ -9218,37 +9274,23 @@ pub(crate) async fn forward_admitted_responses_ws(
     let request_timeout = execution.request_timeout();
     let first_byte_timeout = execution.stream_first_byte_timeout();
     let stream_idle_timeout = execution.stream_idle_timeout();
-    let state_for_share = state.clone();
-    let response = ws.on_upgrade(move |socket| async move {
-        let _transfer = permit;
-        let _downstream_connection_guard = downstream_connection_guard;
-        let _share_invocation_guard = share_invocation_guard;
-        if let Err(error) = bridge_responses_websocket(
-            socket,
-            ResponsesWebsocketBridgeOptions {
-                image_peer,
-                strict_compatibility,
-                headers: target.headers,
-                connect_timeout: request_timeout,
-                first_byte_timeout,
-                stream_idle_timeout,
-                ws_url: target.ws_url,
-                pool_key: target.pool_key,
-                mode: ws_mode,
-                grok_session_id: session_id,
-                grok_turn_index,
-                single_upstream_model: websocket_upstream_model,
-                request_context,
-                state: &state_for_share,
-                execution,
-            },
-        )
-        .await
-        {
-            tracing::warn!(error = %error, "responses websocket bridge failed");
-        }
-    });
-    Ok(response)
+    Ok(ResponsesWebsocketBridgeOptions {
+        image_peer,
+        strict_compatibility,
+        headers: target.headers,
+        connect_timeout: request_timeout,
+        first_byte_timeout,
+        stream_idle_timeout,
+        ws_url: target.ws_url,
+        pool_key: target.pool_key,
+        mode: ws_mode,
+        grok_session_id: session_id,
+        grok_turn_index,
+        single_upstream_model: websocket_upstream_model,
+        request_context,
+        state: state.clone(),
+        execution,
+    })
 }
 
 fn codex_websocket_enabled(stored: &StoredProvider) -> bool {
@@ -14885,7 +14927,7 @@ fn responses_websocket_http_replay_allowed(
 }
 
 #[derive(Clone)]
-struct ResponsesWebsocketBridgeOptions<'a> {
+struct ResponsesWebsocketBridgeOptions {
     image_peer: Option<codex_image_save::Peer>,
     strict_compatibility: bool,
     headers: Vec<(String, String)>,
@@ -14899,7 +14941,7 @@ struct ResponsesWebsocketBridgeOptions<'a> {
     grok_turn_index: Option<u64>,
     single_upstream_model: Option<String>,
     request_context: UsageLogContext,
-    state: &'a ServerState,
+    state: ServerState,
     execution: ProviderExecution,
 }
 
@@ -15026,6 +15068,9 @@ fn emit_websocket_turn_terminal(
     first_token_ms: Option<u128>,
     stream_status: &str,
 ) {
+    if codex_ws_turn::active() {
+        return;
+    }
     let interrupted = status_code == 499
         || matches!(
             stream_status,
@@ -15139,82 +15184,40 @@ impl ResponsesWebsocketUsageTurn {
                 crate::domain::sharing::capability_intent::binding_fingerprint(&runtime)
             });
         let sent_model = model.actual_model.clone().or_else(|| model.model.clone());
-        let parent_request_id = request_context.request_id.clone();
-        // Share exports accept only req_* IDs or UUIDs. A turn is a distinct
-        // inference and must never reuse the handshake request ID.
-        let turn_id = new_audit_correlation_id(if request_context.share_id.is_some() {
-            "req_turn"
+        let (parent_request_id, turn_id) = if codex_ws_turn::active() {
+            (
+                None,
+                request_context.request_id.clone().expect("POST request ID"),
+            )
         } else {
-            "turn"
-        });
+            let prefix = if request_context.share_id.is_some() {
+                "req_turn"
+            } else {
+                "turn"
+            };
+            (
+                request_context.request_id.clone(),
+                new_audit_correlation_id(prefix),
+            )
+        };
         request_context.request_id = Some(turn_id.clone());
         request_context.started_at_ms = Some(current_time_ms());
         begin_share_quota_usage(state, stored.app, &mut request_context).await?;
         request_context.is_streaming = true;
         request_context.stream_status = Some("pending".to_string());
-        let mut accepted = AuditEvent::new("inference.request.accepted");
-        accepted.request_id = Some(turn_id.clone());
-        accepted.parent_request_id.clone_from(&parent_request_id);
-        accepted.connection_id = Some(connection_id.to_string());
-        accepted.turn_id = Some(turn_id.clone());
-        accepted.app = Some(stored.app.as_str().to_string());
-        accepted.surface = Some("openai".to_string());
-        accepted.operation = Some("responses_websocket_turn".to_string());
-        accepted.route = Some("/v1/responses".to_string());
-        accepted.method = Some("WS".to_string());
-        accepted.requested_model.clone_from(&model.requested_model);
-        accepted.actual_model.clone_from(&model.actual_model);
-        accepted.streaming = Some(true);
-        let rejected = accepted.clone();
-        let audit_admitted = match state.emit_audit_event(accepted) {
-            Ok(cursor) => cursor.is_some(),
-            Err(error) => {
-                let mut rejected = rejected;
-                rejected.event = "inference.request.rejected".to_string();
-                rejected.status_code = Some(StatusCode::SERVICE_UNAVAILABLE.as_u16());
-                rejected.outcome = Some("rejected".to_string());
-                rejected.stage = Some("audit_admission".to_string());
-                rejected.error_code = Some("tokenswitch_audit_unavailable".to_string());
-                rejected.error_class = Some("audit_unavailable".to_string());
-                rejected.component = Some("audit_spool".to_string());
-                rejected.failure_kind = Some("admission".to_string());
-                rejected.error_fingerprint = Some(error_fingerprint(
-                    "audit_spool",
-                    "admission",
-                    &error.to_string(),
-                ));
-                rejected.retry_decision = Some("retry_later".to_string());
-                rejected.retryable = Some(true);
-                state.emit_audit_event_backpressured_best_effort(rejected);
-                tracing::error!(
-                    target: "tokenswitch_client::request_audit",
-                    request_id = %turn_id,
-                    parent_request_id = parent_request_id.as_deref().unwrap_or("-"),
-                    connection_id,
-                    error = %error,
-                    error_code = "tokenswitch_audit_unavailable",
-                    "websocket request audit admission failed"
-                );
-                return Err(ProxyError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: format!("request audit is temporarily unavailable: {error}"),
-                });
-            }
+        // The signed POST middleware already owns admission and the terminal audit.
+        let audit_admitted = if codex_ws_turn::active() {
+            false
+        } else {
+            Self::admit_socket_audit(
+                state,
+                stored,
+                &model,
+                &turn_id,
+                parent_request_id.as_deref(),
+                connection_id,
+            )?
         };
-        if audit_admitted {
-            state.register_audit_request(&turn_id);
-        }
-        tracing::info!(
-            target: "tokenswitch_client::request_audit",
-            event = "inference.request.accepted",
-            request_id = %turn_id,
-            parent_request_id = parent_request_id.as_deref().unwrap_or("-"),
-            connection_id,
-            turn_id = %turn_id,
-            app = stored.app.as_str(),
-            operation = "responses_websocket_turn",
-            "websocket inference turn accepted"
-        );
         let started = Instant::now();
         let mut pending_audit = audit_admitted.then(|| PendingWebsocketTurnAudit {
             state: state.clone(),
@@ -15269,6 +15272,80 @@ impl ResponsesWebsocketUsageTurn {
             chat_bridge: None,
             bridge_summary: None,
         })
+    }
+
+    fn admit_socket_audit(
+        state: &ServerState,
+        stored: &StoredProvider,
+        model: &UsageModelMetadata,
+        turn_id: &str,
+        parent_request_id: Option<&str>,
+        connection_id: &str,
+    ) -> Result<bool, ProxyError> {
+        let mut accepted = AuditEvent::new("inference.request.accepted");
+        accepted.request_id = Some(turn_id.to_owned());
+        accepted.parent_request_id = parent_request_id.map(str::to_owned);
+        accepted.connection_id = Some(connection_id.to_string());
+        accepted.turn_id = Some(turn_id.to_owned());
+        accepted.app = Some(stored.app.as_str().to_string());
+        accepted.surface = Some("openai".to_string());
+        accepted.operation = Some("responses_websocket_turn".to_string());
+        accepted.route = Some("/v1/responses".to_string());
+        accepted.method = Some("WS".to_string());
+        accepted.requested_model.clone_from(&model.requested_model);
+        accepted.actual_model.clone_from(&model.actual_model);
+        accepted.streaming = Some(true);
+        let rejected = accepted.clone();
+        let audit_admitted = match state.emit_audit_event(accepted) {
+            Ok(cursor) => cursor.is_some(),
+            Err(error) => {
+                let mut rejected = rejected;
+                rejected.event = "inference.request.rejected".to_string();
+                rejected.status_code = Some(StatusCode::SERVICE_UNAVAILABLE.as_u16());
+                rejected.outcome = Some("rejected".to_string());
+                rejected.stage = Some("audit_admission".to_string());
+                rejected.error_code = Some("tokenswitch_audit_unavailable".to_string());
+                rejected.error_class = Some("audit_unavailable".to_string());
+                rejected.component = Some("audit_spool".to_string());
+                rejected.failure_kind = Some("admission".to_string());
+                rejected.error_fingerprint = Some(error_fingerprint(
+                    "audit_spool",
+                    "admission",
+                    &error.to_string(),
+                ));
+                rejected.retry_decision = Some("retry_later".to_string());
+                rejected.retryable = Some(true);
+                state.emit_audit_event_backpressured_best_effort(rejected);
+                tracing::error!(
+                    target: "tokenswitch_client::request_audit",
+                    request_id = %turn_id,
+                    parent_request_id = parent_request_id.unwrap_or("-"),
+                    connection_id,
+                    error = %error,
+                    error_code = "tokenswitch_audit_unavailable",
+                    "websocket request audit admission failed"
+                );
+                return Err(ProxyError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: format!("request audit is temporarily unavailable: {error}"),
+                });
+            }
+        };
+        if audit_admitted {
+            state.register_audit_request(turn_id);
+        }
+        tracing::info!(
+            target: "tokenswitch_client::request_audit",
+            event = "inference.request.accepted",
+            request_id = %turn_id,
+            parent_request_id = parent_request_id.unwrap_or("-"),
+            connection_id,
+            turn_id = %turn_id,
+            app = stored.app.as_str(),
+            operation = "responses_websocket_turn",
+            "websocket inference turn accepted"
+        );
+        Ok(audit_admitted)
     }
 
     async fn admit_generation(&mut self, body: &Value, body_len: usize) -> Result<(), ProxyError> {
@@ -15961,20 +16038,20 @@ fn scoped_responses_websocket_pool_key(
     )
 }
 
-fn bridge_responses_websocket<'a>(
+fn bridge_responses_websocket(
     downstream: WebSocket,
-    options: ResponsesWebsocketBridgeOptions<'a>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send + 'a>> {
+    options: ResponsesWebsocketBridgeOptions,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send>> {
     if matches!(options.mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
         return Box::pin(openai_streams::serve(downstream, options));
     }
     bridge_responses_stream(ResponsesClient::Socket(Box::new(downstream)), options)
 }
 
-fn bridge_responses_stream<'a>(
+fn bridge_responses_stream(
     downstream: ResponsesClient,
-    options: ResponsesWebsocketBridgeOptions<'a>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send + 'a>> {
+    options: ResponsesWebsocketBridgeOptions,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send>> {
     Box::pin(async move {
         let timing = TimingSlot::default();
         timing
@@ -15992,7 +16069,7 @@ fn bridge_responses_stream<'a>(
 
 async fn bridge_responses_websocket_inner(
     downstream: ResponsesClient,
-    options: ResponsesWebsocketBridgeOptions<'_>,
+    options: ResponsesWebsocketBridgeOptions,
     timing_slot: TimingSlot,
 ) -> Result<(), ProxyError> {
     let ResponsesWebsocketBridgeOptions {
@@ -16012,6 +16089,7 @@ async fn bridge_responses_websocket_inner(
         state,
         mut execution,
     } = options;
+    let state = &state;
     let mut account_in_flight_guard = None;
     let base_first = first_byte_timeout;
     let base_idle = stream_idle_timeout;
@@ -16030,11 +16108,14 @@ async fn bridge_responses_websocket_inner(
     let mut waiting_parent: Option<String> = None;
     let mut created_seen = false;
     let mut steered_connection = false;
+    let mut native_turn = None;
     let mut allow_steer = false;
     let mut cooldown = openai_ws::Cooldown::default();
     let mut submission = Submission::NotSent;
     let mut emitted_business_event = false;
     let mut pending_lifecycle_messages = Vec::new();
+    // Only a signed POST turn has response headers waiting for these events.
+    let mut lifecycle_release_at: Option<tokio::time::Instant> = None;
     let mut semantic_provider_outcome_recorded = false;
     let mut active_response_body = None;
     let mut active_response_intent = None;
@@ -16077,6 +16158,51 @@ async fn bridge_responses_websocket_inner(
                     _ = async { if let Some(at)=expiry { tokio::time::sleep_until(at.into()).await; } }, if !response_in_flight && expiry.is_some() => {
                         image_socket.clear();
                     }
+                    // The first-content deadline stays unchanged. Later failures are in-band.
+                    _ = async { if let Some(at)=lifecycle_release_at { tokio::time::sleep_until(at).await; } },
+                        if lifecycle_release_at.is_some() && !pending_lifecycle_messages.is_empty() =>
+                    {
+                        for pending in std::mem::take(&mut pending_lifecycle_messages) {
+                            match send_responses_websocket_message(
+                                &mut downstream,
+                                &mut output_patcher,
+                                mode,
+                                pending,
+                                active_attempt.request_memory(),
+                                active_tool_argument_memory.as_ref(),
+                            )
+                            .await
+                            {
+                                Ok(false) => {}
+                                Ok(true) => return Ok(()),
+                                Err(error) if error.is_request_memory_exhausted() => {
+                                    let _failed_entry = entry.take();
+                                    let error_body = websocket_stream_error_body(
+                                        error.client_message(),
+                                        error.error_code(),
+                                    );
+                                    return terminate_responses_websocket_with_error(
+                                        &mut downstream,
+                                        &mut output_patcher,
+                                        mode,
+                                        state,
+                                        &execution,
+                                        &mut pending_lifecycle_messages,
+                                        error,
+                                        Some("memory_capacity"),
+                                        error_body,
+                                        None,
+                                        &mut active_usage_turn,
+                                    )
+                                    .await;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if let Some(reservation) = active_semantic_prelude_memory.as_ref() {
+                            let _ = reservation.resize(0);
+                        }
+                    }
                     downstream_message = downstream.next() => {
                         let Some(message) = downstream_message else {
                             if let Some(timing) = active_attempt.request_memory().and_then(RequestMemoryBudget::timing) {
@@ -16118,7 +16244,7 @@ async fn bridge_responses_websocket_inner(
                             AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {}
                         }
                         let inbound_received_at = Instant::now();
-                        let (message, resumed_delivery) = if expiry.is_some() && !response_in_flight && !session_image_controls {
+                        let resumed = if expiry.is_some() && !response_in_flight && !session_image_controls {
                             // Even a private empty delta may only resume the exact account,
                             // credential and workspace that produced its parent.
                             let binding = if state.share_uses_codex_tool_billing(&request_context).await {
@@ -16127,15 +16253,17 @@ async fn bridge_responses_websocket_inner(
                                     Some(authorization_from_owned_headers(&headers).unwrap_or("")),
                                 ).await
                             } else { None };
-                            image_socket.resume(state,binding.as_ref(),&message).unwrap_or((message,None))
-                        } else { (message,None) };
+                            image_socket.resume(state,binding.as_ref(),&message)
+                        } else { None };
+                        let private_resume = resumed.is_some();
+                        let (message, resumed_delivery) = resumed.unwrap_or((message,None));
                         let inbound_message_bytes = axum_websocket_message_payload_len(&message);
                         let mut incoming_turn_memory = if response_in_flight {
                             None
                         } else {
-                            let budget = RequestMemoryBudget::new(
+                            let budget = codex_ws_turn::budget().unwrap_or_else(|| RequestMemoryBudget::new(
                                 state.request_body_limits.memory_budget_bytes,
-                            );
+                            ));
                             let reservation = match budget.reserve(
                                 RequestMemoryComponent::InboundRaw,
                                 inbound_message_bytes,
@@ -16221,6 +16349,7 @@ async fn bridge_responses_websocket_inner(
                                         active_response_body.as_ref().unwrap(), id.unwrap(), wire.len(),
                                     )).await {
                                         Ok(pending) => {
+                                            native_turn = None;
                                             steered_connection = true;
                                             steer = Some(pending);
                                         },
@@ -16327,10 +16456,7 @@ async fn bridge_responses_websocket_inner(
                                     .known_continuation_mismatch(key, id)
                             });
                             if mismatch {
-                                state.record_previous_response_context_unavailable();
-                                let error = ProxyError::codex_parent_unavailable();
-                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
-                                    .await.map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
+                                codex_native::reject(state, &mut downstream, None).await?;
                                 continue;
                             }
                         }
@@ -16474,11 +16600,16 @@ async fn bridge_responses_websocket_inner(
                         } else {
                             None
                         };
+                        let parent_id = original_response_body.as_ref()
+                            .filter(|_| starts_response && mode == ResponsesWebsocketMode::Codex)
+                            .and_then(previous_response_id_from_value);
+                        let private_tools = parent_id.is_some_and(|id| image_socket.tool_parent(id));
+                        let native_id = parent_id.filter(|_| !private_tools);
                         let mut previous_context_wire_memory = None;
                         if matches!(mode, ResponsesWebsocketMode::Codex) {
                             if let Some(body) = original_response_body.as_ref() {
                                 let error = match codex_continuation::has_parent(body) {
-                                    Ok(true) if previous_response_cache_scope.is_none() => {
+                                    Ok(true) if private_tools && previous_response_cache_scope.is_none() => {
                                         state.record_previous_response_context_unavailable();
                                         Some(ProxyError::codex_parent_unavailable())
                                     }
@@ -16492,7 +16623,7 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        if let Some(scope) = previous_response_cache_scope.as_ref() {
+                        if let Some(scope) = previous_response_cache_scope.as_ref().filter(|_| private_tools) {
                             previous_context_wire_memory = match inject_previous_response_context_into_websocket_message_with_memory(
                                 state,
                                 scope,
@@ -16589,6 +16720,12 @@ async fn bridge_responses_websocket_inner(
                         } else {
                             (message, None)
                         };
+                        let message = if let Some(id) = native_id {
+                            codex_update_tool_frame(message, |target| {
+                                target["previous_response_id"] = Value::String(id.to_owned());
+                                true
+                            })?
+                        } else { message };
                         if matches!(mode, ResponsesWebsocketMode::Codex) && super::codex_compat::enabled(strict_compatibility) {
                             if let Some(raw) = original_response_body.as_ref() {
                                 let wire = responses_websocket_http_body(&message)?;
@@ -16734,11 +16871,15 @@ async fn bridge_responses_websocket_inner(
                                     save=codex_image_save::prepare(state,&execution,&request_context,cli,&mut effective_response_body,
                                         state.request_body_limits.default_bytes.saturating_sub(inbound_message_bytes));
                                 }
-                            } else if image_policy_enabled && intent.parent_present {
+                            } else if image_policy_enabled && private_tools {
                                 if let (Some(binding),Some(original)) =
                                     (previous_response_cache_scope.as_ref(),original_response_body.as_ref()) {
                                     save=image_socket.resume_tools(state,binding,original,&mut effective_response_body).unwrap_or_default();
                                 }
+                            }
+                            if private_tools && !(save.continuation && save.changed) {
+                                codex_native::reject(state, &mut downstream, timing_slot.get()).await?;
+                                continue;
                             }
                             if save.changed {
                                 message=codex_update_tool_frame(message,|wire|{
@@ -16805,6 +16946,25 @@ async fn bridge_responses_websocket_inner(
                                 downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
                                     .await.map_err(|error| ProxyError::bad_gateway(error.to_string()))?;
                                 continue;
+                            }
+                            native_turn = if mode == ResponsesWebsocketMode::Codex
+                                && !private_resume && !save.changed && !save.continuation
+                                && chat_bridge.is_none()
+                            {
+                                codex_native::Turn::new(
+                                    codex_native::binding(&execution, &accounts, &request_context, &headers),
+                                    &effective_response_body,
+                                )
+                            } else { None };
+                            if let Some(id) = native_id {
+                                let key = pool_key.as_deref().filter(|_| !session_hosted_tools && !steered_connection);
+                                let Some(cached) = codex_native::select(
+                                    &mut entry, key, native_turn, id, websocket_message_payload_len(&message),
+                                ) else {
+                                    codex_native::reject(state, &mut downstream, timing_slot.get()).await?;
+                                    continue;
+                                };
+                                entry_was_cached = cached;
                             }
                             let requested_response_body = original_response_body
                                 .as_ref()
@@ -16883,6 +17043,10 @@ async fn bridge_responses_websocket_inner(
                             }
                             if let Some(metadata) = policy_metadata {
                                 apply_codex_policy_metadata(&mut turn_context, metadata);
+                            }
+                            if native_id.is_some() && !entry.as_ref().is_some_and(codex_native::live) {
+                                codex_native::reject(state, &mut downstream, timing_slot.get()).await?;
+                                continue;
                             }
                             active_usage_turn = Some(
                                 ResponsesWebsocketUsageTurn::start(
@@ -16993,6 +17157,9 @@ async fn bridge_responses_websocket_inner(
                             }
                             semantic_provider_outcome_recorded = false;
                             if entry.is_none() {
+                                if native_id.is_some() {
+                                    return Err(ProxyError::codex_parent_unavailable());
+                                }
                                 if refresh_target_before_connect {
                                     let forwarded_headers = codex_client_headers_from_owned(&headers);
                                     let target = prepare_responses_websocket_target_with_client_headers(
@@ -17233,10 +17400,6 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        // A failed socket write can still have reached the upstream.
-                        if starts_response && !matches!(mode, ResponsesWebsocketMode::Grok) {
-                            submission = Submission::PossiblySent;
-                        }
                         let send_result = {
                             let _account_read_guard = if starts_response {
                                 let accounts = lock_responses_websocket_turn_accounts(state, &execution, mode).await?;
@@ -17244,10 +17407,57 @@ async fn bridge_responses_websocket_inner(
                                     && (execution.grok_wire.is_none() || wire_grok_credential(&execution, &accounts, &headers) != execution.grok_wire) {
                                     return Err(ProxyError::conflict("Grok WebSocket credential changed, reconnect"));
                                 }
+                                if mode == ResponsesWebsocketMode::Codex {
+                                    let socket = entry.as_mut().expect("connected before send");
+                                    if native_id.is_some() && !codex_native::live(socket) {
+                                        drop(accounts);
+                                        finish_active_websocket_usage(
+                                            &mut active_usage_turn, 409, "failed",
+                                            Some("Previous response unavailable".into()),
+                                        ).await;
+                                        entry.take();
+                                        account_in_flight_guard.take();
+                                        response_in_flight = false;
+                                        submission = Submission::NotSent;
+                                        active_response_body = None;
+                                        active_response_intent = None;
+                                        release_responses_websocket_turn_memory(
+                                            None, &mut active_attempt, &mut active_normalized_memory,
+                                            &mut active_semantic_prelude_memory, &mut active_tool_argument_memory,
+                                            &mut active_grok_reasoning_replay, &mut active_grok_reasoning_retry_message,
+                                            &mut active_grok_reasoning_retry_memory,
+                                        );
+                                        codex_native::reject(state, &mut downstream, timing_slot.get()).await?;
+                                        continue;
+                                    }
+                                    let binding = codex_native::binding(&execution, &accounts, &request_context, &headers);
+                                    if socket.socket.native_binding.is_some() && socket.socket.native_binding != binding {
+                                        return Err(ProxyError::conflict("Codex WebSocket binding changed; reconnect"));
+                                    }
+                                    socket.socket.native_binding = binding;
+                                    let current = codex_native::Turn::new(
+                                        binding,
+                                        active_response_body.as_ref().expect("create has body"),
+                                    );
+                                    if native_turn != current {
+                                        if native_id.is_some() {
+                                            return Err(ProxyError::conflict("Codex WebSocket binding changed; reconnect"));
+                                        }
+                                        native_turn = None;
+                                    }
+                                    socket.socket.native_parent = None;
+                                }
                                 Some(accounts)
                             } else {
                                 None
                             };
+                            // A failed socket write can still have reached the upstream.
+                            if starts_response && !matches!(mode, ResponsesWebsocketMode::Grok) {
+                                if codex_ws_turn::active() {
+                                    codex_ws_turn::record(if native_id.is_some() { "native_continuation" } else { "full_request" });
+                                }
+                                submission = Submission::PossiblySent;
+                            }
                             entry
                                 .as_ref()
                                 .expect("upstream websocket is connected")
@@ -18009,8 +18219,21 @@ async fn bridge_responses_websocket_inner(
                                 _ => None,
                             }
                         };
+                        if codex_ws_turn::before_output() {
+                            if let Some(SemanticObservation::Failure(failure) | SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
+                                if let Some(error) = codex_ws_turn::failure(state, &execution, active_usage_turn.as_ref(), failure, &message).await {
+                                    finish_active_websocket_usage(&mut active_usage_turn, error.status.as_u16(), "failed", Some(failure.display_message())).await;
+                                    return Err(error);
+                                }
+                            }
+                        }
                         // A definitive per-turn quota or capacity rejection ends this generation on either wire envelope.
                         let mut semantic_observation = semantic_observation;
+                        if codex_ws_turn::active() {
+                            if let Some(SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
+                                semantic_observation = Some(SemanticObservation::Failure(failure.clone()));
+                            }
+                        }
                         let mut codex_limit_terminal = false;
                         if response_in_flight && matches!(mode, ResponsesWebsocketMode::Codex) {
                             if let Some(SemanticObservation::Failure(failure) | SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
@@ -18344,6 +18567,11 @@ async fn bridge_responses_websocket_inner(
                                 .await;
                             }
                             pending_lifecycle_messages.push(message);
+                            if codex_ws_turn::active() {
+                                lifecycle_release_at.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + CODEX_LIFECYCLE_HOLD
+                                });
+                            }
                             continue;
                         }
                         if let Some(failure) = semantic_observation
@@ -18494,6 +18722,10 @@ async fn bridge_responses_websocket_inner(
                                     terminal_response_ids.remember(entry.created_at, id);
                                     if matches!(semantic_terminal, Some(SemanticTerminal::Success)) {
                                         entry.socket.completed_response_ids.remember(id);
+                                        if !codex_interrupt.requested() && steer.is_none() {
+                                            entry.socket.native_parent = native_turn.take()
+                                                .and_then(|turn| turn.completed(&message, id));
+                                        }
                                     }
                                 }
                                 codex_interrupt.finish_generation();
@@ -18578,6 +18810,7 @@ async fn bridge_responses_websocket_inner(
                                         message, active_attempt.request_memory(), active_tool_argument_memory.as_ref()).await?;
                                     return Err(ProxyError::bad_gateway("Unconfirmed steering continuation"));
                                 }
+                                native_turn = None;
                                 waiting_parent = Some(pending.parent);
                                 active_usage_turn = Some(*pending.turn);
                                 active_response_started_at = Some(Instant::now());
@@ -19360,7 +19593,10 @@ fn websocket_connect_fallback_source(
             StatusCode::UPGRADE_REQUIRED | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_FOUND,
             _,
             _,
-        )) if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) => {
+        )) if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. })
+            || codex_ws_turn::active() =>
+        {
+            // A POST caller cannot act on an upgrade error itself.
             Some("handshake_unsupported")
         }
         Some((status, _, _)) if status.is_server_error() => Some("handshake_server_error"),
@@ -19489,6 +19725,10 @@ fn run_codex_websocket_http_fallback<'a>(
     Box<dyn std::future::Future<Output = Result<CodexHttpFallbackOutcome, ProxyError>> + Send + 'a>,
 > {
     Box::pin(async move {
+        if codex_ws_turn::active() {
+            codex_ws_turn::record("http_fallback");
+            codex_ws_turn::begin_attempt();
+        }
         if execution.driver_is("oauth.grok_responses")
             && !response_body["previous_response_id"].is_null()
         {
@@ -20173,6 +20413,14 @@ fn run_codex_websocket_http_fallback<'a>(
                     provider_outcome_from_status(status.as_u16()),
                 )
                 .await;
+                if codex_ws_turn::before_output() {
+                    codex_ws_turn::upstream_error(
+                        status,
+                        response_headers.clone(),
+                        body.clone(),
+                        limit.as_ref(),
+                    );
+                }
                 let class = if execution.driver_is("oauth.grok_responses") {
                     super::classify_grok_error(status, &response_headers, &body)
                 } else {
@@ -20326,6 +20574,17 @@ fn run_codex_websocket_http_fallback<'a>(
                             },
                         )
                         .await;
+                        if codex_ws_turn::before_output() {
+                            let error = codex::semantic_rate_limit_error(&failure, &limit);
+                            finish_active_websocket_usage(
+                                active_usage_turn,
+                                error.status.as_u16(),
+                                "failed",
+                                Some(failure.display_message()),
+                            )
+                            .await;
+                            return Err(error);
+                        }
                         let needs_failed_terminal = !replay_payloads.iter().any(|payload| {
                             responses_payload_terminal(payload).is_some_and(|terminal| {
                                 matches!(terminal, SemanticTerminal::Failure(_))
@@ -20369,6 +20628,7 @@ fn run_codex_websocket_http_fallback<'a>(
                     }
                     if is_openai_capacity_shed_failure(&failure)
                         && execution.driver_is("oauth.openai_codex")
+                        && !codex_ws_turn::output_started()
                     {
                         let capacity_source = capacity_shed_retry_source(&failure);
                         if let Some(delay) = take_codex_http_fallback_capacity_retry(
@@ -20457,6 +20717,20 @@ fn run_codex_websocket_http_fallback<'a>(
                         },
                     )
                     .await;
+                    if codex_ws_turn::before_output()
+                        && is_openai_capacity_shed_failure(&failure)
+                        && execution.driver_is("oauth.openai_codex")
+                    {
+                        let error = codex_capacity_error(&failure, &response_headers);
+                        finish_active_websocket_usage(
+                            active_usage_turn,
+                            error.status.as_u16(),
+                            "failed",
+                            Some(failure.display_message()),
+                        )
+                        .await;
+                        return Err(error);
+                    }
                     tracing::debug!(
                         error = %failure.display_message(),
                         "forwarding Responses semantic failure after HTTP fallback failover exhausted"
@@ -20514,8 +20788,9 @@ fn run_codex_websocket_http_fallback<'a>(
                             .or(failure.retry_after_ms);
                         let rate_limited = is_openai_rate_limit_failure(&failure)
                             && execution.driver_is("oauth.openai_codex");
+                        let mut http_error = None;
                         if rate_limited {
-                            record_codex_semantic_rate_limit(
+                            let limit = record_codex_semantic_rate_limit(
                                 state,
                                 execution,
                                 &response_headers,
@@ -20524,6 +20799,11 @@ fn run_codex_websocket_http_fallback<'a>(
                                 rate_limit_model.as_deref(),
                             )
                             .await;
+                            http_error = Some(codex::semantic_rate_limit_error(&failure, &limit));
+                        } else if is_openai_capacity_shed_failure(&failure)
+                            && execution.driver_is("oauth.openai_codex")
+                        {
+                            http_error = Some(codex_capacity_error(&failure, &response_headers));
                         }
                         record_provider_outcome(
                             state,
@@ -20539,6 +20819,16 @@ fn run_codex_websocket_http_fallback<'a>(
                             },
                         )
                         .await;
+                        if let Some(error) = http_error.filter(|_| codex_ws_turn::before_output()) {
+                            finish_active_websocket_usage(
+                                active_usage_turn,
+                                error.status.as_u16(),
+                                "failed",
+                                Some(failure.display_message()),
+                            )
+                            .await;
+                            return Err(error);
+                        }
                         let needs_failed_terminal = !replay_payloads.iter().any(|payload| {
                             responses_payload_terminal(payload).is_some_and(|terminal| {
                                 matches!(terminal, SemanticTerminal::Failure(_))
@@ -21601,6 +21891,7 @@ async fn relay_codex_http_fallback_stream(
     let mut committed_business_event = false;
     let mut observed_response_id = None;
     let mut pending_lifecycle_payloads = Vec::new();
+    let mut lifecycle_release_at: Option<tokio::time::Instant> = None;
     let mut last_error = None;
     let mut deadline = policy.first_event.map(|budget| budget.deadline);
     let mut response_repeat_tracker = policy
@@ -21714,6 +22005,25 @@ async fn relay_codex_http_fallback_stream(
                     }
                     continue;
                 }
+                _ = async { if let Some(at) = lifecycle_release_at { tokio::time::sleep_until(at).await; } },
+                    if lifecycle_release_at.is_some() && !pending_lifecycle_payloads.is_empty() =>
+                {
+                    for pending in pending_lifecycle_payloads.drain(..) {
+                        relay_codex_http_fallback_event(
+                            downstream,
+                            output_patcher,
+                            pending,
+                            request_memory,
+                            tool_argument_memory,
+                        )
+                        .await
+                        .map_err(|_| CodexHttpRelayFailure::DownstreamClosed)?;
+                    }
+                    if let Some(reservation) = semantic_prelude_memory {
+                        let _ = reservation.resize(0);
+                    }
+                    continue;
+                }
                 chunk = upstream_next => chunk?,
             };
 
@@ -21789,6 +22099,11 @@ async fn relay_codex_http_fallback_stream(
                     }
                     if let Some(outcome) = outcome {
                         return Ok(outcome);
+                    }
+                    if codex_ws_turn::active() && !pending_lifecycle_payloads.is_empty() {
+                        lifecycle_release_at.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + CODEX_LIFECYCLE_HOLD
+                        });
                     }
                     if semantic_activity {
                         deadline = policy
@@ -22913,6 +23228,9 @@ fn terminate_responses_websocket_with_error<'a>(
         )
         .await;
 
+        if codex_ws_turn::before_output() {
+            return Err(error);
+        }
         for pending in pending_lifecycle_messages.drain(..) {
             if send_responses_websocket_message(
                 downstream,
@@ -22983,6 +23301,14 @@ async fn responses_websocket_connect_error(
         state, execution, status, &headers, &body, share_id, model,
     )
     .await;
+    if codex_ws_turn::before_output() && status.is_client_error() {
+        codex_ws_turn::upstream_error(
+            status,
+            headers.clone(),
+            Bytes::copy_from_slice(&body),
+            limit.as_ref(),
+        );
+    }
     if let Some(limit) = limit.filter(codex::RateLimit::account_window) {
         return limit.account_error("Codex WebSocket handshake was rate limited");
     }
@@ -23501,6 +23827,7 @@ fn websocket_stream_error_body(message: &str, code: &str) -> String {
 }
 
 fn websocket_proxy_error_body(error: &ProxyError) -> String {
+    codex_ws_turn::remember_error(error);
     let mut value = json!({
         "type": "error",
         "error": {"message": error.client_message(), "type": error.error_type(), "code": error.error_code()}
@@ -38618,7 +38945,7 @@ fn count_tokens_metric_outcome(status: StatusCode) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::test_support::{
         fixture_app_router, record_share_router_capabilities, send_fixture_request,
         signed_share_post, signed_share_request,
@@ -38631,6 +38958,8 @@ mod tests {
     include!("forwarder/codex_tool_result_error_tests.rs");
     include!("forwarder/codex_r4_tests.rs");
     include!("forwarder/codex_r6_tests.rs");
+    include!("forwarder/codex_native_tests.rs");
+    include!("forwarder/codex_ws_turn_tests.rs");
     include!("forwarder/openai_key_tests.rs");
     include!("forwarder/codex62_tests.rs");
     include!("forwarder/codex63_tests.rs");
@@ -48082,7 +48411,7 @@ mod tests {
                                     session_id: Some(session_id.clone()),
                                     ..UsageLogContext::default()
                                 },
-                                state: &state,
+                                state: state.clone(),
                                 execution,
                             },
                         );
@@ -50088,7 +50417,7 @@ mod tests {
                                 grok_turn_index: None,
                                 single_upstream_model: None,
                                 request_context: UsageLogContext::default(),
-                                state: &state,
+                                state: state.clone(),
                                 execution,
                             },
                         )
@@ -60930,7 +61259,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     }
 
     #[tokio::test]
-    async fn codex_websocket_stale_cached_socket_after_send_does_not_replay() {
+    async fn codex_websocket_known_closed_cached_socket_is_replaced_before_send() {
         let upstream =
             spawn_test_codex_upstream(TestCodexWebSocketBehavior::CompleteThenClose).await;
         let endpoint = format!("http://{}", upstream.address);
@@ -60956,19 +61285,22 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             event.pointer("/response/id").and_then(Value::as_str) == Some("resp-before-stale")
         }));
         wait_for_cached_responses_websocket(&pool_key).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let second = send_test_bridge_request(bridge_address, "reject stale replay").await;
-        assert!(
-            second.iter().any(|event| {
-                event.pointer("/error/code").and_then(Value::as_str)
-                    == Some("upstream_closed_before_terminal")
-                    || event
-                        .pointer("/response/error/code")
-                        .and_then(Value::as_str)
-                        == Some("upstream_closed_before_terminal")
-            }),
-            "stale connection must fail without replay: {second:?}"
-        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while responses_websocket_pool()
+                .lock()
+                .unwrap()
+                .entries
+                .get(&pool_key)
+                .is_some_and(|entries| entries.iter().any(codex_native::connected))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = send_test_bridge_request(bridge_address, "fresh full request").await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["type"], "response.completed");
         assert_eq!(
             upstream
                 .http_requests
@@ -60979,7 +61311,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             upstream
                 .websocket_connections
                 .load(std::sync::atomic::Ordering::SeqCst),
-            1
+            2
         );
 
         remove_cached_responses_websocket(&pool_key).await;

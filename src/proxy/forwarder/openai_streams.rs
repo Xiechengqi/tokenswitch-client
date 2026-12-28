@@ -95,7 +95,7 @@ async fn reject(socket: &mut WebSocket, id: &str, error: ProxyError) -> Result<(
 
 pub(super) async fn serve(
     mut socket: WebSocket,
-    options: ResponsesWebsocketBridgeOptions<'_>,
+    options: ResponsesWebsocketBridgeOptions,
 ) -> Result<(), ProxyError> {
     let mut streams = BTreeMap::<String, mpsc::Sender<Frame>>::new();
     let mut jobs = FuturesUnordered::new();

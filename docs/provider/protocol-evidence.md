@@ -1,5 +1,17 @@
 # Protocol evidence policy
 
+## 2026-12-28 · Codex OAuth 同连接续链
+
+一次性只读核对 `codex2api@c5f0b276` 的 `proxy/wsrelay/manager.go`（`bindResponseConn`、`acquirePreferredConnection`）与 `proxy/wsrelay/continuation.go`。成功响应绑定物理连接，取用时复核身份、模型和连接可用性。`proxy/translator.go` 的 `preservePreviousResponseID` 保留原父 ID 并避免对增量输入修补工具配对。`CLIProxyAPI@3fd0027da` 的 `internal/runtime/executor/codex_websockets_duplex.go` 展示同连接父响应、模型约束及父响应不可用时请求完整历史的处理。
+
+只读核对 Codex CLI `codex-rs/core/src/client.rs` 的 `get_incremental_items` 与 `prewarm_websocket`。客户端按请求属性和历史前缀计算增量，能在自发的 `generate:false` 预热完成后用父 ID 发送空增量或新用户输入。Server 比较两轮实际发送的模型，回报模型仅按 CX-N10 做审计，日期别名和不同回报名均不阻断续链。图片私有恢复优先。Server 不主动创建预热，原有 `ws_prewarm` 证据门槛不变。
+
+Server 独立实现[三种续传入口](codex-oauth.md#previous-response-续传)。原生 WS 仅允许最近成功且历史一致的响应，Router WS 转 POST 默认拒绝父 ID，显式启用 `TOKENSWITCH_CODEX_WS_TURN_BRIDGE` 后复用原生连接池与父响应校验，不做 HTTP 自动压缩，普通 HTTP 保留工具快照。验证仅使用本机回环假上游，真实状态为 `live_pending`。外部仓库不参与构建、测试或运行。
+
+Router 仍逐轮签名 POST 并消费 SSE。Server 的 `codex_responses_client_headers` 白名单排除了签名、请求号和入口上限。`websocket_cache_key` 按有效握手头计算并跳过诊断头。单轮桥接还剔除客户端请求号、turn state 和 turn metadata 头，避免复用时携带首轮值。CLI 的帧内 `client_metadata` 继续随每轮发送。回环测试覆盖连续归还、并发、断开、首事件前失败与单次计量。真实上游 `live_pending`。
+
+只读核对 Codex CLI `codex-rs/codex-api/src/sse/responses.rs` 与 `endpoint/responses_websocket.rs`。客户端按 `response.failed` 内的错误码区分上下文超限、无效请求、策略拒绝、过载和额度，并把带 `status` 的 `type:error` 帧还原为 HTTP 错误。单轮桥接因此保留 SSE 内的错误码，仅把后一类帧转为对应 HTTP 状态。
+
 ## 2026-12-27 · 第三轮订阅实现核对
 
 [实施结果](enhancement-plan.md#第三轮实施结果)和[基线样本](enhancement-plan.md#第三轮实施队列)按产品对应。核对 29 个可新建订阅 Family、58 个 App 绑定，含 10 种静态套餐。采用本仓模拟 HTTP、签名 Share、事件流切分、独立存储和纯文本测试。没有新增实号证据，原协议覆盖级别不变。

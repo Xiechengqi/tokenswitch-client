@@ -189,12 +189,31 @@ async fn codex63_bound_turns_meter_updates_and_parent_only_on_ws_and_fallback() 
         let events = fixture
             .send_turn(None, None, None, "astra-next", next.clone())
             .await;
-        assert_eq!(
-            events.last().unwrap()["error"]["code"],
-            "previous_response_not_found",
-            "{events:?}"
-        );
-        assert_eq!(fixture.observations.lock().unwrap().len(), 1);
+        let full_index = if transport == "ws" {
+            assert_eq!(
+                events.last().unwrap()["type"],
+                "response.completed",
+                "{events:?}"
+            );
+            let seen = fixture.observations.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].connection, seen[1].connection);
+            assert_eq!(seen[1].body["previous_response_id"], id);
+            assert_eq!(
+                seen[1].body["input"],
+                json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}])
+            );
+            2
+        } else {
+            assert_eq!(
+                events.last().unwrap()["error"]["code"],
+                "previous_response_not_found",
+                "{events:?}"
+            );
+            assert_eq!(events.last().unwrap()["status"], 409);
+            assert_eq!(fixture.observations.lock().unwrap().len(), 1);
+            1
+        };
         let mut full = next;
         full.as_object_mut().unwrap().remove("previous_response_id");
         full["input"] = json!([{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"continue"}]);
@@ -207,13 +226,15 @@ async fn codex63_bound_turns_meter_updates_and_parent_only_on_ws_and_fallback() 
             "{events:?}"
         );
         let logs = fixture.state.usage_snapshot().await.logs;
-        assert_eq!(logs.len(), 2, "{transport}");
+        assert_eq!(logs.len(), full_index + 1, "{transport}");
         assert_eq!(logs[0].requested_reasoning_effort.as_deref(), Some("ultra"));
         assert_eq!(logs[0].effective_reasoning_effort.as_deref(), Some("max"));
-        assert_eq!(logs[1].requested_reasoning_effort, None);
-        assert_eq!(logs[1].effective_reasoning_effort, None);
+        for log in &logs[1..] {
+            assert_eq!(log.requested_reasoning_effort, None);
+            assert_eq!(log.effective_reasoning_effort, None);
+        }
         let seen = fixture.observations.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), full_index + 1);
         for row in seen.iter() {
             assert_eq!(row.transport, transport);
             let version = crate::codex_identity::configured_version();
@@ -227,13 +248,15 @@ async fn codex63_bound_turns_meter_updates_and_parent_only_on_ws_and_fallback() 
         assert_eq!(seen[0].body["reasoning"]["effort"], "low");
         assert_eq!(seen[0].body["input"][1]["reasoning"]["effort"], "max");
         assert_eq!(seen[0].body["parallel_tool_calls"], true);
-        assert_eq!(seen[1].body["parallel_tool_calls"], false);
-        assert!(seen[1].body.get("previous_response_id").is_none());
-        assert!(seen[1]
-            .body
-            .get("reasoning")
-            .and_then(|v| v.get("effort"))
-            .is_none());
+        assert!(seen[full_index].body.get("previous_response_id").is_none());
+        for row in &seen[1..] {
+            assert_eq!(row.body["parallel_tool_calls"], false);
+            assert!(row
+                .body
+                .get("reasoning")
+                .and_then(|v| v.get("effort"))
+                .is_none());
+        }
     }
 }
 

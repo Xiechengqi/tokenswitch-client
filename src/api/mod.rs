@@ -3205,6 +3205,7 @@ fn amazon_q_catalog_managed_account_binding(
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod grok_catalog_provider_tests {
+    include!("codex_ws_turn_tests.rs");
     use super::*;
     use crate::domain::providers::credentials::CredentialPatch;
     use crate::domain::providers::model::{AuthBinding, Provider, ProviderMeta};
@@ -3600,7 +3601,10 @@ mod grok_catalog_provider_tests {
             };
         let context = crate::clients::router::ingress::IngressContext {
             tunnel_zstd_bytes: None,
-            token_market: None,
+            token_market: parts
+                .extensions
+                .get::<crate::clients::router::ingress::TokenMarketContext>()
+                .cloned(),
             signature_version,
             protocol_epoch: crate::clients::router::ingress::PROTOCOL_EPOCH.to_string(),
             router_id: TEST_ROUTER_DOMAIN.to_string(),
