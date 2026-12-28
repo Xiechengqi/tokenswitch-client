@@ -1838,6 +1838,16 @@ impl ShareStore {
         updated_ids
     }
 
+    /// Only the live Share-to-source index is disposable. Retain the ledger,
+    /// usage and receipts even when the last Share for a source is gone.
+    pub(crate) fn prune_orphaned_quota_sources(&mut self) -> bool {
+        let before = self.quota_cycle_sources.len();
+        let live: BTreeSet<_> = self.shares.iter().map(|s| s.id.as_str()).collect();
+        self.quota_cycle_sources
+            .retain(|id, _| live.contains(id.as_str()));
+        before != self.quota_cycle_sources.len()
+    }
+
     pub fn delete(&mut self, share_id: &str) -> Option<ShareDeleteTombstone> {
         self.delete_with_router_target(share_id, None)
     }
@@ -1861,6 +1871,7 @@ impl ShareStore {
         if self.shares.len() == before {
             return None;
         }
+        self.quota_cycle_sources.remove(share_id);
         self.pending_router_deletes
             .retain(|pending| pending.share_id != share_id);
         let tombstone = ShareDeleteTombstone {
@@ -7524,6 +7535,45 @@ mod tests {
             subscription_expiry_fingerprint(Some(&first)),
             subscription_expiry_fingerprint(Some(&next_period))
         );
+    }
+
+    #[test]
+    fn retired_share_does_not_block_the_remaining_account_projection() {
+        let (mut store, usage, source, _) = account_quota_fixture();
+        let mut retired = codex_share_input("retired");
+        retired.provider_id = "old-provider".into();
+        store.upsert(retired).unwrap();
+        store
+            .quota_cycle_sources
+            .insert("retired".into(), source.clone());
+        let cycle = store
+            .quota_cycle_ledger
+            .source(&source)
+            .unwrap()
+            .cycle
+            .clone()
+            .unwrap();
+        store.delete("retired").unwrap();
+        assert_eq!(store.quota_cycle_sources.len(), 1);
+        // A snapshot produced by an older Client retained the deleted ID.
+        store
+            .quota_cycle_sources
+            .insert("retired".into(), source.clone());
+        assert!(store.prune_orphaned_quota_sources());
+        assert!(!store.prune_orphaned_quota_sources());
+        assert_eq!(store.quota_cycle_sources["quota-share"], source);
+        for (id, binding) in store.quota_cycle_sources.clone() {
+            store
+                .project_account_reset(&id, &binding, &usage, 3_000)
+                .unwrap();
+        }
+        let grant = &store.get("quota-share").unwrap().user_grants["a@example.com"];
+        assert!(grant
+            .account_quota_cycle
+            .as_ref()
+            .unwrap()
+            .same_cycle(&cycle));
+        assert_eq!(store.pending_router_deletes.len(), 1);
     }
 
     #[test]

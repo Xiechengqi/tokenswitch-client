@@ -36,7 +36,17 @@ pub(super) fn admit(
     request: &mut Request,
     limit: usize,
 ) -> Result<Option<Arc<Permit>>, StatusCode> {
-    if request.body().size_hint().lower() > limit as u64
+    admit_upload(state, request, limit, None)
+}
+
+pub(super) fn admit_upload(
+    state: &crate::state::ServerState,
+    request: &mut Request,
+    limit: usize,
+    original: Option<usize>,
+) -> Result<Option<Arc<Permit>>, StatusCode> {
+    if original.is_some_and(|size| size > limit)
+        || request.body().size_hint().lower() > limit as u64
         || request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -58,8 +68,11 @@ pub(super) fn admit(
         .unwrap_or(limit as u64)
         .min(limit as u64);
     let permit = Arc::new(
-        resources::start_with_body(Work::Inference, wire as usize)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        resources::start_with_body(
+            Work::Inference,
+            (wire as usize).max(original.unwrap_or_default()),
+        )
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );
     if crate::self_update::restart::draining(&state.market_workspace.root) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);

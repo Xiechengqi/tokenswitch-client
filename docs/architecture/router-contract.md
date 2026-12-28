@@ -90,6 +90,16 @@ Server 侧校验（`src/clients/router/ingress.rs`）：
 
 Router 通过**未签名**头 `x-tokenswitch-ingress-body-limit` 声明其上限；Server 的生效值为 `min(本地 requestBodyLimits, Router 声明)`。本地值存于 `server.json` 的 `requestBodyLimits`。
 
+### Share 隧道上传
+
+- 在 `src/api/mod.rs` 验证 v2 签名和新鲜度并完成准入后，Client 在读取正文前登记请求 ID。长上传仍须通过原始正文摘要、方法和路径校验。同一签名重放无法再次调用模型。
+- `src/api/tunnel_body.rs` 对有正文额度的 Share 分开计算首字节和空闲时间，两者均为 30 秒。只有非空数据能刷新空闲计时。总时限取 120 秒与原有按容量计算的时限中较大者。控制面空正文读取及 Client Web 仍使用原总时限。Router 的响应头时限独立生效，包含上传时间。
+- 首字节、空闲、总超时均返回 408。传输中断和长度不符返回 400，确实超出上限时返回 413。Client 在内部错误头标明阶段，Router 只在隧道内消费该头。慢上传日志记录耗时、收到的字节和速率。可结合 `tokenswitch_tunnel_upload_seconds` 和 `tokenswitch_tunnel_upload_bytes_total` 按编码与结果排查。
+- 经控制签名验证的健康 GET 可通过 `x-tokenswitch-internal-tunnel-body` 宣告 `zstd-v1`。Router 仅对该代 Share 隧道上未带 `Content-Encoding`、不经过 Token 市场的 `POST /v1/messages` 与 `POST /claude/v1/messages` 尝试压缩。原文范围为 32 KiB 至 10 MiB。压缩时，签名上下文包含原始长度 `tunnelZstdBytes` 和原文的 `bodySha256`。Client 用原始长度和传输长度中的较大者准入，只接受一个长度吻合的完整帧，复原 `Content-Length` 后交给推理层。解码失败会拒绝该次请求。
+- 两端可分别升级。建议先升级 Client，再升级 Router。旧端或未协商时保持原始正文。压缩保留模型请求原文和计费语义，传输失败后不会为了切换编码而再次投递。
+
+删除 Share、启动及重载时，Client 清理指向已移除 Share 的 `quota_cycle_sources` 索引。其他 Share 仍可根据同一账号的周周期更新额度。历史账本、用量和重置回执继续保留。
+
 ## 7. Share 契约 v7 兼容与 v8–v16 协商
 
 Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其只读投影须显式协商后写 v8，一次性市场试用须 `marketTrialV1`＋reader≥9 后写 v9，USD 等值配额须 `usdEquivalentQuotaV1`＋reader≥10 后写 v10。v11/v12 分别须 `resourceValueQuotaV2` / `quotaUnitConversionV1`，v13/v14 须 `shareCapabilityPolicyV1` / `shareGrantCapabilitiesV1` 且 reader 达到对应版本。Router 滚动升级可读 v2..v16，Share Market 最低版本仍 v5。`cacheCreationTtlV1` 为独立日志能力；`shareRequestClientIdentityV1` 也是独立日志能力，协商后请求日志才附 `clientFamily` / `clientVersion`（见 `docs/provider/agent-client-compatibility.md`）。各版本在 v2 的统一 Share 访问边界上逐步追加：

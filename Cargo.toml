@@ -87,6 +87,7 @@ flate2 = "1"
 tiktoken-rs = "=0.12.1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tiktoken-rs = "=0.12.1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

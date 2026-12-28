@@ -28,6 +28,7 @@ pub(in crate::api) mod settings;
 pub(in crate::api) mod shares;
 pub(in crate::api) mod subscription_quota;
 pub(crate) mod terminal;
+mod tunnel_body;
 pub(in crate::api) mod types;
 pub(crate) mod usage;
 
@@ -1076,6 +1077,8 @@ async fn verify_router_ingress(
         INGRESS_CONTEXT_HEADER,
         INGRESS_SIGNATURE_HEADER,
         crate::clients::router::ingress::INGRESS_BODY_LIMIT_HEADER,
+        tunnel_body::CAPABILITY,
+        crate::clients::router::ingress::INTERNAL_INGRESS_ERROR_HEADER,
         "x-tokenswitch-share-id",
         "x-tokenswitch-share-subdomain",
         "x-tokenswitch-share-host",
@@ -1202,7 +1205,7 @@ async fn verify_router_ingress(
         body_limit
     };
     let permit = if context.share_id.is_some() {
-        match edge::admit(&state, &mut request, body_limit) {
+        match edge::admit_upload(&state, &mut request, body_limit, context.tunnel_zstd_bytes) {
             Ok(permit) => permit,
             Err(status) => {
                 let reason = if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -1233,6 +1236,31 @@ async fn verify_router_ingress(
     } else {
         None
     };
+    // Claim the verified envelope before awaiting a potentially long body.
+    // Otherwise two parallel uploads can both finish after the replay TTL.
+    match state.accept_router_ingress_request(&context, chrono::Utc::now().timestamp_millis()) {
+        crate::clients::router::ingress::IngressReplayDecision::Accepted => {}
+        crate::clients::router::ingress::IngressReplayDecision::Replay => {
+            return audited_router_ingress_rejection(
+                &state,
+                &audit_method,
+                &audit_path,
+                &transport_request_id,
+                "replayed_request_id",
+                None,
+            );
+        }
+        crate::clients::router::ingress::IngressReplayDecision::Capacity => {
+            return audited_router_ingress_rejection(
+                &state,
+                &audit_method,
+                &audit_path,
+                &transport_request_id,
+                "replay_cache_capacity",
+                None,
+            );
+        }
+    }
     if context.signature_version == crate::clients::router::ingress::SIGNATURE_VERSION_V2 {
         let method = request.method().as_str().to_string();
         let path_and_query = request
@@ -1240,46 +1268,34 @@ async fn verify_router_ingress(
             .path_and_query()
             .map(|target| target.as_str().to_string())
             .unwrap_or_else(|| "/".to_string());
-        let (parts, body) = request.into_parts();
-        let read = axum::body::to_bytes(body, body_limit);
-        let deadline = 15
-            + 2 * (body_limit / crate::infra::resources::MIB)
-                .saturating_sub(1)
-                .min(120);
-        let result =
-            match tokio::time::timeout(std::time::Duration::from_secs(deadline as u64), read).await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    record_ingress_rejection(
-                        &state,
-                        &audit_method,
-                        &audit_path,
-                        &transport_request_id,
-                        "request_body_timeout",
-                        StatusCode::REQUEST_TIMEOUT,
-                    );
-                    return StatusCode::REQUEST_TIMEOUT.into_response();
-                }
-            };
-        let body = match result {
+        let (mut parts, body) = request.into_parts();
+        let body = match tunnel_body::read(
+            body,
+            &mut parts.headers,
+            body_limit,
+            context.share_id.is_some(),
+            context.tunnel_zstd_bytes,
+            permit.clone(),
+        )
+        .await
+        {
             Ok(body) => body,
             Err(error) => {
-                tracing::warn!(
-                    body_limit,
-                    router_declared = router_declared.unwrap_or(0),
-                    error = %error,
-                    "router ingress request body rejected"
-                );
+                let status = error.status();
                 record_ingress_rejection(
                     &state,
                     &audit_method,
                     &audit_path,
                     &transport_request_id,
-                    "request_body_too_large",
-                    StatusCode::PAYLOAD_TOO_LARGE,
+                    error.code(),
+                    status,
                 );
-                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                let mut response = status.into_response();
+                response.headers_mut().insert(
+                    crate::clients::router::ingress::INTERNAL_INGRESS_ERROR_HEADER,
+                    HeaderValue::from_static(error.code()),
+                );
+                return response;
             }
         };
         let body_sha256 = crate::clients::router::ingress::body_sha256_hex(&body);
@@ -1322,29 +1338,6 @@ async fn verify_router_ingress(
             );
         }
         request = Request::from_parts(parts, Body::from(body));
-    }
-    match state.accept_router_ingress_request(&context, chrono::Utc::now().timestamp_millis()) {
-        crate::clients::router::ingress::IngressReplayDecision::Accepted => {}
-        crate::clients::router::ingress::IngressReplayDecision::Replay => {
-            return audited_router_ingress_rejection(
-                &state,
-                &audit_method,
-                &audit_path,
-                &transport_request_id,
-                "replayed_request_id",
-                None,
-            );
-        }
-        crate::clients::router::ingress::IngressReplayDecision::Capacity => {
-            return audited_router_ingress_rejection(
-                &state,
-                &audit_method,
-                &audit_path,
-                &transport_request_id,
-                "replay_cache_capacity",
-                None,
-            );
-        }
     }
     request.extensions_mut().insert(context.clone());
     request
@@ -1614,8 +1607,22 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         "x-tokenswitch-internal-market-error",
         proxy::policy::HEADER,
         crate::state::ClaudeLimitSignal::HEADER,
+        tunnel_body::CAPABILITY,
     ] {
         response.headers_mut().remove(name);
+    }
+    // Only the control handler can attach this extension after authenticating
+    // the health GET. No provider or public request header can advertise it.
+    if response
+        .extensions_mut()
+        .remove::<tunnel_body::Advertise>()
+        .is_some()
+        && response.status().is_success()
+    {
+        response.headers_mut().insert(
+            tunnel_body::CAPABILITY,
+            HeaderValue::from_static(tunnel_body::ZSTD),
+        );
     }
 }
 
@@ -3592,6 +3599,7 @@ mod grok_catalog_provider_tests {
                 (String::new(), String::new(), String::new())
             };
         let context = crate::clients::router::ingress::IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version,
             protocol_epoch: crate::clients::router::ingress::PROTOCOL_EPOCH.to_string(),
@@ -4376,6 +4384,89 @@ mod grok_catalog_provider_tests {
                 response.status().is_client_error(),
                 "{path}: {}",
                 response.status()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_tunnel_zstd_restores_signed_bytes_and_rejects_replay() {
+        use crate::clients::router::ingress;
+        let state = catalog_test_state("tunnel-encoding");
+        configure_test_router(&state).await;
+        let app = Router::new()
+            .route(
+                "/v1/messages",
+                post(|req: Request| async move {
+                    assert_eq!(req.headers()[header::CONTENT_LENGTH], "65536");
+                    assert!(!req.headers().contains_key(tunnel_body::CAPABILITY));
+                    let body = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
+                    assert!(body.iter().all(|&b| b == 42));
+                    StatusCode::OK
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                verify_router_ingress,
+            ));
+        let request = |id: &'static str, value: u8| async move {
+            let mut req = router_ingress_request_with_version_at(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/messages?beta=true")
+                    .header(tunnel_body::CAPABILITY, "fake")
+                    .body(Body::from(vec![42; 65536]))
+                    .unwrap(),
+                id,
+                Some("share-zstd"),
+                ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
+            let raw = URL_SAFE_NO_PAD
+                .decode(req.headers()[ingress::INGRESS_CONTEXT_HEADER].as_bytes())
+                .unwrap();
+            let mut ctx: ingress::IngressContext = serde_json::from_slice(&raw).unwrap();
+            ctx.tunnel_zstd_bytes = Some(65536);
+            let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&ctx).unwrap());
+            let mut mac = Hmac::<Sha256>::new_from_slice(TEST_CONTROL_SECRET.as_bytes()).unwrap();
+            mac.update(
+                format!(
+                    "tokenswitch-router-ingress-v2\n{}\n{encoded}",
+                    ingress::PROTOCOL_EPOCH
+                )
+                .as_bytes(),
+            );
+            req.headers_mut()
+                .insert(ingress::INGRESS_CONTEXT_HEADER, encoded.parse().unwrap());
+            req.headers_mut().insert(
+                ingress::INGRESS_SIGNATURE_HEADER,
+                URL_SAFE_NO_PAD
+                    .encode(mac.finalize().into_bytes())
+                    .parse()
+                    .unwrap(),
+            );
+            let frame = zstd::bulk::compress(&vec![value; 65536], 1).unwrap();
+            req.headers_mut()
+                .insert(header::CONTENT_LENGTH, frame.len().into());
+            *req.body_mut() = Body::from(frame);
+            req
+        };
+        let ok = app
+            .clone()
+            .oneshot(request("valid", 42).await)
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(!ok.headers().contains_key(tunnel_body::CAPABILITY));
+        for (id, byte, reason) in [
+            ("valid", 42, "replayed_request_id"),
+            ("modified", 43, "body_digest_mismatch"),
+        ] {
+            let resp = app.clone().oneshot(request(id, byte).await).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                resp.headers()[ingress::INTERNAL_INGRESS_ERROR_HEADER],
+                reason
             );
         }
     }

@@ -1227,11 +1227,18 @@ async fn connect_and_forward(
     start_reason: &str,
     spec_id: &str,
 ) -> anyhow::Result<TunnelConnectionEnd> {
-    let ssh_config = Arc::new(client::Config {
+    let mut ssh_config = client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
         ..Default::default()
-    });
+    };
+    if kind == "share-http" {
+        // Bound upload data ahead of other channels' OPENs. Window adjustments
+        // also tell the Router the Client is receiving a long request.
+        // At 250 ms RTT, 256 KiB still allows about 1 MiB/s per channel.
+        ssh_config.window_size = 256 * 1024;
+    }
+    let ssh_config = Arc::new(ssh_config);
     let (fwd_tx, fwd_rx) = bridge::queue(kind);
     let handler = TunnelHandler {
         fwd_tx,

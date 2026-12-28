@@ -21,6 +21,7 @@ pub(crate) async fn share_router_health(
         capacity.short, capacity.events, capacity.dedicated
     );
     Ok((
+        axum::Extension(crate::api::tunnel_body::Advertise),
         [("x-tokenswitch-client-web-capacity", hint)],
         Json(ShareRouterHealthResponse {
             ok: true,

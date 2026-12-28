@@ -7775,6 +7775,7 @@ impl ServerStateInner {
             shares.repair_integrity(&providers, &accounts, &reasoning_root_key.key);
         let mut shares_changed =
             quota_restored || integrity_outcomes.iter().any(|outcome| outcome.changed());
+        shares_changed |= shares.prune_orphaned_quota_sources();
         for share in &mut shares.shares {
             shares_changed |= crate::domain::sharing::market_trials::recover(share, &usage, false)
                 .map_err(anyhow::Error::msg)?;
@@ -9501,6 +9502,7 @@ impl ServerStateInner {
             )?;
         finish_step("rebuild_indexes");
         let mut shares_changed = rebased_client_share_subdomains > 0;
+        shares_changed |= shares.prune_orphaned_quota_sources();
         if restored_backup {
             for share in &mut shares.shares {
                 shares_changed |=

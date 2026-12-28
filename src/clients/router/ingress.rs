@@ -63,6 +63,9 @@ pub struct IngressContext {
     pub path_and_query: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_sha256: String,
+    /// Original byte length of a per-request zstd frame on a negotiated Share tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_zstd_bytes: Option<usize>,
     pub issued_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market: Option<TokenMarketContext>,
@@ -321,6 +324,21 @@ fn validate(
     {
         return Err(IngressContextError::InvalidField);
     }
+    if let Some(original) = context.tunnel_zstd_bytes {
+        if context.signature_version != SIGNATURE_VERSION_V2
+            || context.share_id.is_none()
+            || context.token_market.is_some()
+            || context.is_health_check
+            || context.method != "POST"
+            || !(32768..=10 * 1024 * 1024).contains(&original)
+            || !matches!(
+                context.path_and_query.split('?').next(),
+                Some("/v1/messages" | "/claude/v1/messages")
+            )
+        {
+            return Err(IngressContextError::InvalidField);
+        }
+    }
     if context.signature_version == SIGNATURE_VERSION_V2
         && (normalize_method(&context.method).as_deref() != Some(context.method.as_str())
             || normalize_path_and_query(&context.path_and_query).as_deref()
@@ -405,6 +423,7 @@ mod tests {
 
     fn valid_context() -> IngressContext {
         IngressContext {
+            tunnel_zstd_bytes: None,
             token_market: None,
             signature_version: SIGNATURE_VERSION_V2,
             protocol_epoch: PROTOCOL_EPOCH.to_string(),
