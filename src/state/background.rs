@@ -1174,6 +1174,7 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
                 })
                 .await;
             tokio::select! {
+                _=recovery.usage_recovery.wakeup.notified()=>{},
                 _=sleep(Duration::from_secs(5))=>{},
                 _=shutdown.changed()=>break,
             }

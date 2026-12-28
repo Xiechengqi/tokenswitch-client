@@ -33,6 +33,7 @@ pub(crate) mod market_termination;
 mod payload;
 pub(crate) mod quota;
 mod schema;
+pub(crate) mod usage_repair;
 pub(crate) mod value_quota;
 mod wal;
 
@@ -1233,6 +1234,52 @@ fn upsert_test_usage_log(
     Ok((degraded, ledger))
 }
 
+/// Retry only acquisition of the write lock. After BEGIN succeeds, any error
+/// must follow the existing durable-commit check, never replay the transaction.
+fn begin_usage_write(conn: &mut Connection) -> anyhow::Result<Transaction<'_>> {
+    use rusqlite::{ErrorCode, TransactionBehavior};
+    let start = Instant::now();
+    let mut retry = 0;
+    loop {
+        match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
+            Ok(tx) => {
+                if retry > 0 {
+                    tx.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                    tracing::info!(
+                        retry,
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "Usage SQLite writer lock acquired after retry"
+                    );
+                }
+                return Ok(tx);
+            }
+            Err(error) => {
+                let code = error.sqlite_error_code();
+                let busy = matches!(
+                    code,
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                );
+                tracing::warn!(
+                    ?code,
+                    retry,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "Usage SQLite BEGIN IMMEDIATE failed"
+                );
+                if !busy || retry == 2 {
+                    if retry > 0 {
+                        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                    }
+                    return Err(error).context("begin Usage SQLite UPSERT");
+                }
+                retry += 1;
+                // Two short additional waits, bounded even if the writer stalls.
+                conn.busy_timeout(Duration::from_millis(300))?;
+                std::thread::sleep(Duration::from_millis(25 * retry));
+            }
+        }
+    }
+}
+
 /// Return the committed accounting metadata with the scoped USD recovery result.
 /// Publication uses the exact metadata captured in the same write transaction.
 pub(crate) fn upsert_usage_log(
@@ -1248,9 +1295,7 @@ pub(crate) fn upsert_usage_log(
     let mut observation = CommitObservation::start("usage_upsert");
     assert_committed(config_dir)?;
     let mut connection = open_database(&database_path(config_dir), false)?;
-    let transaction = connection
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .context("begin Usage SQLite UPSERT")?;
+    let transaction = begin_usage_write(&mut connection)?;
     if let Some(expected) = expected_revision {
         use rusqlite::OptionalExtension;
         let current: Option<u64> = transaction
@@ -2610,6 +2655,46 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn usage_recovery_retries_busy_begin_and_restores_timeout() {
+        let dir = temp_dir("busy");
+        let mut writer = Connection::open(database_path(&dir)).unwrap();
+        let other = Connection::open(database_path(&dir)).unwrap();
+        let timeout = |db: &Connection| {
+            db.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u64>(0))
+                .unwrap()
+        };
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.execute_batch("ROLLBACK").unwrap();
+            other
+        });
+        begin_usage_write(&mut writer).unwrap().commit().unwrap();
+        let other = release.join().unwrap();
+        assert_eq!(timeout(&writer), SQLITE_BUSY_TIMEOUT.as_millis() as u64);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let error = begin_usage_write(&mut writer).err().unwrap();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(timeout(&writer), SQLITE_BUSY_TIMEOUT.as_millis() as u64);
+        assert!(writer.is_autocommit());
+        other.execute_batch("ROLLBACK").unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(begin_usage_write(&mut writer).is_err());
+        assert!(!writer.is_autocommit());
+        assert_eq!(timeout(&writer), 0);
+        writer.execute_batch("ROLLBACK").unwrap();
     }
 
     fn account_store_with_token(token: &str) -> AccountStore {

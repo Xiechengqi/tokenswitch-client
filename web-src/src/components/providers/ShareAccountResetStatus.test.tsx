@@ -56,3 +56,53 @@ it("keeps a normal ledger in the hover details and shows only current alerts inl
     vi.unstubAllGlobals();
   }
 });
+
+it("identifies the affected grant and keeps offline review instructions inside the details popover", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container);
+  const language = i18n.language;
+  const ref = "request_0123456789abcdef";
+  const preview: AccountResetPreview = {
+    shareId: "example", configRevision: 2, complete: true, usageWatermark: 4,
+    defaultTokenPeriod: "accountReset", rows: [],
+    accountResetCapability: { support: "supported", syncStatus: "ready", minimumContractVersion: 8 },
+    diagnostics: {
+      capacityLimited: false, readAtMs: 10, ledgerError: true, boundaryNeedsReconcile: false,
+      cycleSyncStatus: "ready", recovery: { status: "needsReview", count: 1, cause: "write", checkReason: "valueEvidence",
+        firstAtMs: 1, lastAtMs: 5, attempts: 7, ownerBlocked: true, blockedUserCount: 1, requestRef: ref, offlinePreview: true },
+    },
+  };
+  const onRecheck = vi.fn();
+  try {
+    await i18n.changeLanguage("zh");
+    await act(async () => root.render(<ShareAccountResetStatus preview={preview} onRecheck={onRecheck} />));
+    expect(container.textContent).toContain("周期已确认");
+    expect(container.textContent).toContain("已暂停 1 名用户的 API 调用，含所有者");
+    expect(container.textContent).toContain("美元等值用量待核实");
+    expect(document.body.textContent).not.toContain(ref);
+    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label]")!.click());
+    expect(document.body.textContent).toContain(`repair-share-usage --request-ref ${ref}`);
+    expect(onRecheck).not.toHaveBeenCalled();
+    const malformed: AccountResetPreview = {
+      ...preview, diagnostics: { ...preview.diagnostics!, recovery: {
+        ...preview.diagnostics!.recovery!, requestRef: ref + " --apply invalid",
+      } },
+    };
+    await act(async () => root.render(<ShareAccountResetStatus preview={malformed} />));
+    expect(document.body.textContent).not.toContain(ref);
+    expect(document.body.textContent).not.toContain("repair-share-usage");
+    await act(async () => root.render(<ShareAccountResetStatus preview={preview} loadFailed />));
+    expect(document.body.textContent).not.toContain("美元等值用量待核实");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    await i18n.changeLanguage(language);
+    vi.unstubAllGlobals();
+  }
+});

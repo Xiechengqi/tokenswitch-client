@@ -184,6 +184,7 @@ mod share_value_quota;
 pub(crate) mod token_market;
 mod usage_finalizers;
 mod usage_recovery;
+pub(crate) use usage_recovery::repair_share_usage;
 
 pub(crate) use grok_media_resident::GrokMediaMemoryCapacity;
 use grok_media_resident::GrokMediaResidentSnapshot;
@@ -14947,6 +14948,9 @@ impl ServerStateInner {
                 }
             };
             if first_terminal {
+                if log.is_streaming && log.share_id.is_some() && log.served_by_upstream() {
+                    state.usage_recovery.stream_completed(&log);
+                }
                 crate::metrics::record_provider_client_outcome(&log);
             }
             Ok(log)

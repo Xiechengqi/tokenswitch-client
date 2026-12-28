@@ -49,7 +49,15 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
   }
   const shownCycle = preview?.accountQuotaCycle ?? cycle;
   const diagnostics = preview?.diagnostics;
-  const recovery = diagnostics?.recovery;
+  const recovery = loadFailed ? undefined : diagnostics?.recovery;
+  const incident = recovery?.count === 1 ? recovery : undefined;
+  const check = incident?.checkReason;
+  const checkKnown = check && ["valueEvidence", "usageConflict", "terminalPending", "verification"].includes(check);
+  const request = incident?.requestRef;
+  const reference = request && /^request_[0-9a-f]{16}$/.test(request) && !isTenantWindow() ? request : null;
+  const blocked = recovery?.blockedUserCount;
+  const canPreview = reference && incident?.offlinePreview && incident.ownerBlocked
+    && incident.cause === "write" && check === "valueEvidence";
   const health = loadFailed ? undefined : preview?.ledgerHealth;
   const ledger = quotaLedgerDisplay(health, diagnostics?.capacityLimited);
   const format = (n: number) => n.toLocaleString(i18n.language, { maximumFractionDigits: 1 });
@@ -66,7 +74,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
     if (diagnostics?.cycleSyncStatus && state?.syncStatus === "initializing") return t(p + "cycleWaiting");
     return state ? t(accountResetStatusKey(state.syncStatus)) : t(p + "loading");
   };
-  const cause = recovery?.cause;
+  const cause = incident?.cause;
   const causeKnown = cause && ["store", "write", "conflict", "provenance", "counters", "projection", "conversion", "integrity"].includes(cause);
   const manualOnly = recovery?.count === 1 && ["store", "integrity", "provenance"].includes(cause ?? "");
   const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
@@ -92,6 +100,12 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
         {rawReason ? <p className="break-all font-mono text-muted-foreground">{t(p + "code", { code: rawReason })}</p> : null}
         {causeKnown && !manualOnly && <p>{t(p + "cause." + cause)}</p>}
         {recovery?.firstAtMs != null && <p>{t(p + "checkDetails", { time: time(recovery.firstAtMs), attempts: recovery.attempts ?? 0 })}</p>}
+        {recovery?.lastAtMs != null && !!recovery.attempts && <p>{t(p + "lastCheck", { time: time(recovery.lastAtMs) })}</p>}
+        {reference && <p className="select-all break-all font-mono">{reference}</p>}
+        {canPreview && <div className="space-y-1 border-t border-input pt-2">
+          <p>{t(p + "previewCommand")}</p>
+          <code className="block select-all break-all">tokenswitch-client config repair-share-usage --request-ref {reference}</code>
+        </div>}
         {recovery?.nextRetryAtMs != null && <p>{t(p + "nextCheck", { time: time(recovery.nextRetryAtMs) })}</p>}
         {ledger && health && <div className="space-y-1 border-t border-input pt-2 tabular-nums">
           <p>{t(p + "ledgerOnline", { count: format(health.revisionCount), limit: format(health.admissionLimit) })}</p>
@@ -124,10 +138,14 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
           ? t(p + "cycleRange", { start: time(shownCycle.startsAtMs), end: time(shownCycle.endsAtMs) })
           : t(p + "cycleOpen", { start: time(shownCycle.startsAtMs) })}
     </p> : null}
-    {(diagnostics?.ledgerError || legacyLedger) && <div className="flex flex-wrap items-center gap-x-2 rounded-md bg-amber-50 px-2 py-1 text-amber-900" role="status">
+    {!loadFailed && (diagnostics?.ledgerError || legacyLedger) && <div className="flex flex-wrap items-center gap-x-2 rounded-md bg-amber-50 px-2 py-1 text-amber-900" role="status">
       <span>{manualOnly ? t(p + "cause." + cause) : recovery?.status === "recovering" ? t(p + "recovering") : recovery?.status === "needsReview"
         ? t(p + "needsReview", { issues: recovery.count }) : t(p + "reason.ledgerUnavailable")}</span>
-      {recovery && !manualOnly && onRecheck && !loadFailed && <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onRecheck}>
+      {blocked != null && Number.isSafeInteger(blocked) && blocked >= 0 && <span className="font-medium">
+        {t(p + (blocked === 0 ? "noBlockedUsers" : recovery?.ownerBlocked ? "ownerAndUsers" : "blockedUsers"), { users: blocked })}
+      </span>}
+      {checkKnown && <span>{t(p + "check." + check)}</span>}
+      {recovery && !manualOnly && onRecheck && <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onRecheck}>
         {t(p + (checking ? "checking" : "recheck"))}
       </Button>}
     </div>}

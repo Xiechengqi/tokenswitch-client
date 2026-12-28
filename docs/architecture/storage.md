@@ -134,7 +134,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 
 ### 7.1 SQLite schema 与不变量
 
-实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 13。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
+实现见 `src/repository/server_sqlite.rs`，当前 schema version 为 14。历史迁移保留各自 checksum，并通过独立迁移追加。启动恢复、有界缓存及按需读取见 [启动恢复与历史用量](startup-recovery.md)。
 
 - `providers` 主键为 `(app, provider_id)`，保留 revision、credential generation 和原始 S2 密文 record；
 - `accounts` 主键为 `(provider_type, account_id)`，保留 auth identity/token refresh generation 和原始字段级密文；

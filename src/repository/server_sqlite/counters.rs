@@ -182,11 +182,22 @@ fn verified_record(
     require_value: bool,
     interrupted: bool,
 ) -> anyhow::Result<UsageLog> {
-    use crate::domain::usage::store::UsageState;
     ensure!(is_committed(dir)?, "accounting authority unavailable");
     let conn = open_database(&database_path(dir), true)?;
     let tx = conn.unchecked_transaction()?;
-    let log = archive::request(&tx, id)?.context("usage evidence missing")?;
+    let log = verified_tokens_in(dir, &tx, id, interrupted)?;
+    verify_metering(&tx, &log, require_value, interrupted)?;
+    Ok(log)
+}
+
+pub(super) fn verified_tokens_in(
+    dir: &Path,
+    tx: &Transaction<'_>,
+    id: &str,
+    interrupted: bool,
+) -> anyhow::Result<UsageLog> {
+    use crate::domain::usage::store::UsageState;
+    let log = archive::request(tx, id)?.context("usage evidence missing")?;
     ensure!(
         log.request_id == id
             && log.completed_at_ms > 0
@@ -197,13 +208,13 @@ fn verified_record(
             && !log.usage_estimated,
         "no observed terminal usage"
     );
-    let ledger = quota::load_runtime(dir, &tx)?;
+    let ledger = quota::load_runtime(dir, tx)?;
     ensure!(
         ledger.integrity_error.is_none() && !ledger.recovery_required.contains_key(id),
         "unresolved quota entry"
     );
     if log.quota_attribution.is_some() {
-        let entry = quota::latest(&tx, id, true)?.context("quota evidence missing")?;
+        let entry = quota::latest(tx, id, true)?.context("quota evidence missing")?;
         let mut view = ledger.metadata();
         view.insert_persisted(entry.clone())
             .map_err(anyhow::Error::msg)?;
@@ -225,8 +236,7 @@ fn verified_record(
             "inconsistent exact evidence"
         );
     }
-    verify_metering(&tx, &log, require_value, interrupted)?;
-    ensure!(get(&tx, id)?.is_none(), "Share counters pending");
+    ensure!(get(tx, id)?.is_none(), "Share counters pending");
     Ok(log)
 }
 

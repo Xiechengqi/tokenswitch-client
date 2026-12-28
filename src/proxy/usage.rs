@@ -245,6 +245,7 @@ async fn update_stream_usage_with_parse_status(
     let app = stored.app;
     let id = request_id.to_owned();
     let terminal = stream_status.map(str::to_owned);
+    let provider_id = stored.provider.id.clone();
     let zen = stored.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen;
     let task = state.track_usage_finalizer(async move {
         let state = &owner;
@@ -252,7 +253,7 @@ async fn update_stream_usage_with_parse_status(
         let stream_status = terminal.as_deref();
         let mut streaming = None;
         let persisted = state
-            .update_usage_log_if(request_id, |log| {
+            .update_stream_usage_log_if(request_id, &provider_id, |log| {
                 if superseded_stream_update(log, stream_status) {
                     return false;
                 }
