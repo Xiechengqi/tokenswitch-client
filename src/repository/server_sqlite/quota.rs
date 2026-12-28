@@ -3,6 +3,26 @@ use super::*;
 use crate::domain::sharing::quota_cycle::AccountQuotaCycle;
 use crate::domain::usage::quota_ledger::{QuotaUsageEntry, QuotaUsageLedger};
 
+use crate::domain::usage::quota_ledger::capacity::Storage;
+mod maintenance;
+mod reader;
+pub(crate) use maintenance::{maintain, Cursor, Pins};
+pub(super) use reader::{latest, Reader};
+
+fn storage(c: &Connection) -> anyhow::Result<Storage> {
+    Ok(c.prepare_cached(
+        "SELECT requests,archived,hot_bytes,archived_bytes FROM quota_storage WHERE id=1",
+    )?
+    .query_row([], |r| {
+        Ok(Storage {
+            requests: r.get(0)?,
+            archived: r.get(1)?,
+            hot_bytes: r.get(2)?,
+            archived_bytes: r.get(3)?,
+        })
+    })?)
+}
+
 const META_KEY: &str = "quota_usage_metadata_v1";
 const META_DIGEST_KEY: &str = "quota_usage_metadata_sha256_v1";
 
@@ -68,17 +88,29 @@ struct SqliteQuotaHistory {
 }
 
 impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
-    fn previous(&self, request: &str) -> Result<Option<QuotaUsageEntry>, &'static str> {
+    fn recent(&self, start: i64, now: i64, watermark: u64) -> Result<u64, &'static str> {
         (|| -> anyhow::Result<_> {
-            let connection = open_database(&database_path(&self.config_dir),true)?;
-            let row: Option<(String,String)> = connection.query_row(
-                "SELECT payload_json,payload_sha256 FROM quota_usage_entries WHERE request_id=?1 ORDER BY usage_revision DESC LIMIT 1",
-                [request], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-            row.map(|(payload,digest)| {
-                ensure!(sha256_hex(payload.as_bytes())==digest,"quota usage digest mismatch");
-                Ok(serde_json::from_str(&payload)?)
-            }).transpose()
-        })().map_err(|error| { tracing::error!(%error,"read exact quota revision failed"); "quota_usage_history_unavailable" })
+            let c = open_database(&database_path(&self.config_dir), true)?;
+            Ok(c.query_row(
+                "SELECT count(*) FROM quota_usage_entries INDEXED BY quota_hot_started
+              WHERE archive_id IS NULL AND started_at_ms BETWEEN ?1 AND ?2 AND watermark<=?3",
+                params![start, now, watermark],
+                |r| r.get(0),
+            )?)
+        })()
+        .map_err(|error| {
+            tracing::error!(%error,"quota rate read failed");
+            "quota_usage_history_unavailable"
+        })
+    }
+
+    fn previous(&self, request: &str) -> Result<Option<QuotaUsageEntry>, &'static str> {
+        open_database(&database_path(&self.config_dir), true)
+            .and_then(|c| latest(&c, request, true))
+            .map_err(|error| {
+                tracing::error!(%error,"read exact quota revision failed");
+                "quota_usage_history_unavailable"
+            })
     }
 
     fn visit_window(
@@ -162,7 +194,8 @@ impl SqliteQuotaHistory {
         // immutable in scope. Subtract each predecessor, including revisions
         // in this same delta, so a correction can reduce the total.
         let mut statement = connection.prepare(
-            "SELECT q.watermark,q.payload_json,q.payload_sha256,p.payload_json,p.payload_sha256
+            "SELECT q.watermark,q.payload_json,q.payload_sha256,q.archive_id,q.through_revision,q.through_sha256,
+                    p.payload_json,p.payload_sha256,p.archive_id,p.through_revision,p.through_sha256
              FROM quota_usage_entries q LEFT JOIN quota_usage_entries p ON p.rowid=(
                  SELECT rowid FROM quota_usage_entries
                  WHERE request_id=q.request_id AND usage_revision<q.usage_revision
@@ -176,16 +209,9 @@ impl SqliteQuotaHistory {
         let mut tokens = i128::from(prior.total.0);
         let mut requests = prior.total.1;
         let mut seen = prior.watermark;
+        let mut reader = reader::Reader::default();
         while let Some(row) = rows.next()? {
-            let decode = |i: usize| -> anyhow::Result<QuotaUsageEntry> {
-                let payload = row.get_ref(i)?.as_str()?;
-                ensure!(
-                    sha256_hex(payload.as_bytes()) == row.get_ref(i + 1)?.as_str()?,
-                    "quota usage digest mismatch"
-                );
-                Ok(serde_json::from_str(payload)?)
-            };
-            let entry = decode(1)?;
+            let entry = reader.row(&connection, row, 1)?;
             seen += 1;
             ensure!(
                 entry.watermark == seen && row.get::<_, i64>(0)? == to_sql_u64(seen)?,
@@ -200,15 +226,15 @@ impl SqliteQuotaHistory {
             {
                 continue;
             }
-            if row.get_ref(3)? == rusqlite::types::ValueRef::Null {
+            if row.get_ref(6)? == rusqlite::types::ValueRef::Null {
                 requests = requests
                     .checked_add(u64::from(entry.count_request))
                     .context("quota_request_overflow")?;
             } else {
-                let old = decode(3)?;
+                let old = reader.row(&connection, row, 6)?;
                 ensure!(
                     old.request_id == entry.request_id
-                        && old.usage_revision < entry.usage_revision
+                        && old.latest_revision() < entry.usage_revision
                         && old.watermark < entry.watermark
                         && old.share_id == entry.share_id
                         && old.user_email.eq_ignore_ascii_case(&entry.user_email)
@@ -244,7 +270,7 @@ impl SqliteQuotaHistory {
             } else {
                 ""
             };
-            let sql = format!("SELECT q.payload_json,q.payload_sha256 FROM quota_usage_entries q
+            let sql = format!("SELECT q.payload_json,q.payload_sha256,q.archive_id,q.through_revision,q.through_sha256 FROM quota_usage_entries q
                  WHERE q.source_ref=?1 AND q.source_epoch=?2 AND q.bucket_id=?3 {scope_filter}
                  AND q.started_at_ms>=?6 AND (?7 IS NULL OR q.started_at_ms<?7) AND q.watermark<=?8
                  AND NOT EXISTS(SELECT 1 FROM quota_usage_entries newer WHERE newer.request_id=q.request_id AND newer.usage_revision>q.usage_revision AND newer.watermark<=?8) {order}");
@@ -259,13 +285,9 @@ impl SqliteQuotaHistory {
                 cycle.ends_at_ms,
                 to_sql_u64(watermark)?
             ])?;
+            let mut reader = reader::Reader::default();
             while let Some(row) = rows.next()? {
-                let payload = row.get_ref(0)?.as_str()?;
-                ensure!(
-                    sha256_hex(payload.as_bytes()) == row.get_ref(1)?.as_str()?,
-                    "quota usage digest mismatch"
-                );
-                let entry: QuotaUsageEntry = serde_json::from_str(payload)?;
+                let entry = reader.row(&connection, row, 0)?;
                 visit(&entry).map_err(anyhow::Error::msg)?;
             }
             Ok(())
@@ -281,21 +303,15 @@ impl SqliteQuotaHistory {
     }
 }
 
-pub(super) fn validate_usage_log(connection: &Connection, log: &UsageLog) -> anyhow::Result<()> {
-    let mut statement=connection.prepare_cached(
-        "SELECT payload_json,payload_sha256 FROM quota_usage_entries WHERE request_id=?1 ORDER BY usage_revision DESC LIMIT 1")?;
-    let previous: Option<(String, String)> = statement
-        .query_row([&log.request_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
+pub(super) fn validate_usage_log(
+    reader: &mut Reader,
+    connection: &Connection,
+    log: &UsageLog,
+    modern: bool,
+) -> anyhow::Result<()> {
     let mut ledger = QuotaUsageLedger::default();
-    if let Some((payload, digest)) = previous {
-        ensure!(
-            sha256_hex(payload.as_bytes()) == digest,
-            "quota usage payload digest mismatch"
-        );
-        ledger
-            .insert_persisted(serde_json::from_str(&payload)?)
-            .map_err(anyhow::Error::msg)?;
+    if let Some(entry) = reader.latest(connection, &log.request_id, modern)? {
+        ledger.insert_persisted(entry).map_err(anyhow::Error::msg)?;
     }
     ledger.validate_log(log).map_err(anyhow::Error::msg)
 }
@@ -307,7 +323,7 @@ pub(super) fn reconcile_usage(connection: &mut Connection) -> anyhow::Result<()>
         "SELECT u.rowid FROM usage_records u WHERE u.request_id>?1
          AND json_extract(u.payload_json,'$.quotaAttribution') IS NOT NULL
          AND coalesce(json_extract(u.payload_json,'$.recordKind'),'user_inference')!='health_probe'
-         AND NOT EXISTS(SELECT 1 FROM quota_usage_entries q WHERE q.request_id=u.request_id AND q.usage_revision>=coalesce(json_extract(u.payload_json,'$.usageRevision'),0))
+         AND NOT EXISTS(SELECT 1 FROM quota_usage_entries q WHERE q.request_id=u.request_id AND coalesce(q.through_revision,q.usage_revision)>=u.usage_revision)
          ORDER BY u.request_id LIMIT ?2",
         |tx, log| upsert_log(tx, &log),
     )
@@ -318,7 +334,7 @@ pub(super) fn recover_pending(connection: &mut Connection) -> anyhow::Result<()>
     let mut ledger = metadata(&transaction)?;
     let changed = {
         let mut statement=transaction.prepare(
-            "SELECT q.payload_json,q.payload_sha256 FROM quota_usage_entries q WHERE json_extract(q.payload_json,'$.pending')=1 AND NOT EXISTS(SELECT 1 FROM quota_usage_entries newer WHERE newer.request_id=q.request_id AND newer.usage_revision>q.usage_revision)")?;
+            "SELECT q.payload_json,q.payload_sha256 FROM quota_usage_entries q WHERE q.archive_id IS NULL AND json_extract(q.payload_json,'$.pending')=1 AND NOT EXISTS(SELECT 1 FROM quota_usage_entries newer WHERE newer.request_id=q.request_id AND newer.usage_revision>q.usage_revision)")?;
         let mut rows = statement.query([])?;
         let mut changed = false;
         while let Some(row) = rows.next()? {
@@ -348,6 +364,11 @@ pub(super) fn load_runtime(
     connection: &Connection,
 ) -> anyhow::Result<QuotaUsageLedger> {
     let mut ledger = metadata(connection)?;
+    ledger.storage = storage(connection)?;
+    ensure!(
+        ledger.storage.archived <= ledger.watermark,
+        "invalid quota archive count"
+    );
     ledger.history = Some(std::sync::Arc::new(SqliteQuotaHistory {
         config_dir: config_dir.into(),
         projections: Default::default(),
@@ -355,30 +376,48 @@ pub(super) fn load_runtime(
     Ok(ledger)
 }
 
-pub(super) fn validate(connection: &Connection) -> anyhow::Result<()> {
-    let ledger = metadata(connection)?;
-    let mut statement = connection.prepare(
-        "SELECT payload_json,payload_sha256,request_id,usage_revision,watermark,source_ref,source_epoch,bucket_id,share_id,user_email,started_at_ms FROM quota_usage_entries ORDER BY request_id,usage_revision")?;
+// The backup reader must not migrate a staged database. Before v14 all
+// records were hot and every Usage revision had its own quota watermark.
+fn walk(
+    c: &Connection,
+    mut accept: impl FnMut(QuotaUsageEntry) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let modern = c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 14;
+    let ledger = metadata(c)?;
+    // Archive pages are chronological. A random request-id walk would
+    // decompress the same block up to 256 times. Walk the scope/time index
+    // instead, keeping all revisions of a request together. Independently
+    // count unique IDs below to detect a request split across scopes/times.
+    let cold = modern
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quota_archive_blocks)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let order = if cold {
+        "source_ref,source_epoch,bucket_id,share_id,user_email,started_at_ms,request_id,usage_revision"
+    } else {
+        "request_id,usage_revision"
+    };
+    let mut statement=c.prepare(&format!("SELECT {},request_id,usage_revision,watermark,source_ref,source_epoch,bucket_id,share_id,user_email,started_at_ms FROM quota_usage_entries ORDER BY {order}",reader::columns(modern)))?;
     let mut rows = statement.query([])?;
     let mut previous: Option<QuotaUsageEntry> = None;
+    let mut cold_pending = false;
     let mut count = 0_u64;
+    let mut stats = Storage::default();
+    let mut reader = reader::Reader::default();
     while let Some(row) = rows.next()? {
-        let payload = row.get_ref(0)?.as_str()?;
+        let entry = reader.row(c, row, 0)?;
         ensure!(
-            sha256_hex(payload.as_bytes()) == row.get_ref(1)?.as_str()?,
-            "quota usage payload digest mismatch"
-        );
-        let entry: QuotaUsageEntry = serde_json::from_str(payload)?;
-        ensure!(
-            entry.request_id == row.get_ref(2)?.as_str()?
-                && to_sql_u64(entry.usage_revision)? == row.get::<_, i64>(3)?
-                && to_sql_u64(entry.watermark)? == row.get::<_, i64>(4)?
-                && entry.attribution.source_ref == row.get_ref(5)?.as_str()?
-                && to_sql_u64(entry.attribution.source_epoch)? == row.get::<_, i64>(6)?
-                && entry.attribution.bucket_id == row.get_ref(7)?.as_str()?
-                && entry.share_id == row.get_ref(8)?.as_str()?
-                && entry.user_email == row.get_ref(9)?.as_str()?
-                && entry.attribution.started_at_ms == row.get::<_, i64>(10)?,
+            entry.request_id == row.get_ref(5)?.as_str()?
+                && entry.usage_revision == row.get::<_, u64>(6)?
+                && entry.watermark == row.get::<_, u64>(7)?
+                && entry.attribution.source_ref == row.get_ref(8)?.as_str()?
+                && entry.attribution.source_epoch == row.get::<_, u64>(9)?
+                && entry.attribution.bucket_id == row.get_ref(10)?.as_str()?
+                && entry.share_id == row.get_ref(11)?.as_str()?
+                && entry.user_email == row.get_ref(12)?.as_str()?
+                && entry.attribution.started_at_ms == row.get::<_, i64>(13)?,
             "quota normalized columns disagree with immutable payload"
         );
         ensure!(
@@ -392,10 +431,10 @@ pub(super) fn validate(connection: &Connection) -> anyhow::Result<()> {
         );
         if let Some(prior) = previous
             .as_ref()
-            .filter(|prior| prior.request_id == entry.request_id)
+            .filter(|p| p.request_id == entry.request_id)
         {
             ensure!(
-                prior.usage_revision < entry.usage_revision
+                prior.latest_revision() < entry.usage_revision
                     && prior.watermark < entry.watermark
                     && prior.attribution == entry.attribution
                     && prior.parent_request_id == entry.parent_request_id
@@ -404,19 +443,54 @@ pub(super) fn validate(connection: &Connection) -> anyhow::Result<()> {
                     && prior.user_email.eq_ignore_ascii_case(&entry.user_email),
                 "quota_revision_conflict"
             );
+        } else {
+            ensure!(!cold_pending, "unsettled quota archive");
+            stats.requests += 1;
         }
-        previous = Some(entry);
-        count = count
-            .checked_add(1)
-            .context("quota_usage_watermark_overflow")?;
+        let archived = row.get::<_, Option<i64>>(2)?.is_some();
+        cold_pending = archived && entry.pending;
+        if archived {
+            stats.archived += 1;
+        } else {
+            stats.hot_bytes += row.get_ref(0)?.as_str()?.len() as u64;
+        }
+        if let Some(prev) = previous.replace(entry) {
+            accept(prev)?;
+        }
+        count += 1;
         if count.is_multiple_of(256) {
             crate::infra::startup::advance("quota_validation", 256);
         }
     }
-    // The unique watermark index and positive bounded values make count == w
-    // equivalent to continuous coverage of every watermark in [1,w].
+    ensure!(!cold_pending, "unsettled quota archive");
+    if let Some(prev) = previous {
+        accept(prev)?;
+    }
+    if cold {
+        let unique: u64 = c.query_row(
+            "SELECT count(*) FROM (SELECT request_id FROM quota_usage_entries GROUP BY request_id)",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(unique == stats.requests, "quota_attribution_changed");
+    }
+    // The unique watermark index plus the count and bounds covers [1, w].
     ensure!(count == ledger.watermark, "quota_usage_missing_revisions");
+    if modern {
+        let (bytes,invalid):(u64,bool)=c.query_row("SELECT coalesce(sum(length(data)),0),
+            coalesce(max(members!=(SELECT count(*) FROM quota_usage_entries WHERE archive_id=b.id)),0)
+            FROM quota_archive_blocks b",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        stats.archived_bytes = bytes;
+        ensure!(
+            !invalid && storage(c)? == stats,
+            "quota storage accounting mismatch"
+        );
+    }
     Ok(())
+}
+
+pub(super) fn validate(connection: &Connection) -> anyhow::Result<()> {
+    walk(connection, |_| Ok(()))
 }
 
 pub(super) fn load(connection: &Connection) -> anyhow::Result<QuotaUsageLedger> {
@@ -425,121 +499,103 @@ pub(super) fn load(connection: &Connection) -> anyhow::Result<QuotaUsageLedger> 
         return Ok(QuotaUsageLedger::default());
     }
     let mut ledger = metadata(connection)?;
-    let mut statement = connection.prepare(
-        "SELECT payload_json,payload_sha256,request_id,usage_revision,watermark,source_ref,source_epoch,
-         bucket_id,share_id,user_email,started_at_ms FROM quota_usage_entries ORDER BY watermark")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, i64>(6)?,
-            row.get::<_, String>(7)?,
-            row.get::<_, String>(8)?,
-            row.get::<_, String>(9)?,
-            row.get::<_, i64>(10)?,
-        ))
+    walk(connection, |entry| {
+        ledger.insert_persisted(entry).map_err(anyhow::Error::msg)
     })?;
-    for row in rows {
-        let (
-            payload,
-            digest,
-            request,
-            revision,
-            watermark,
-            source,
-            epoch,
-            bucket,
-            share,
-            user,
-            started,
-        ) = row?;
-        ensure!(
-            sha256_hex(payload.as_bytes()) == digest,
-            "quota usage payload digest mismatch"
-        );
-        let entry: QuotaUsageEntry = serde_json::from_str(&payload)?;
-        ensure!(
-            entry.request_id == request
-                && to_sql_u64(entry.usage_revision)? == revision
-                && to_sql_u64(entry.watermark)? == watermark
-                && entry.attribution.source_ref == source
-                && to_sql_u64(entry.attribution.source_epoch)? == epoch
-                && entry.attribution.bucket_id == bucket
-                && entry.share_id == share
-                && entry.user_email == user
-                && entry.attribution.started_at_ms == started,
-            "quota normalized columns disagree with immutable payload"
-        );
-        ledger.insert_persisted(entry).map_err(anyhow::Error::msg)?;
-    }
     ledger.validate().map_err(anyhow::Error::msg)?;
-    let maximum = ledger
-        .entries
-        .values()
-        .flat_map(|records| records.values())
-        .flat_map(|versions| versions.iter())
-        .map(|entry| entry.watermark)
-        .max()
-        .unwrap_or(0);
-    ensure!(
-        maximum == ledger.watermark,
-        "quota usage watermark has missing revisions"
-    );
+    ledger.measure_uncompressed().map_err(anyhow::Error::msg)?;
     Ok(ledger)
 }
 
+// The original bytes and revision are immutable. Advancing the separately
+// verified high-water mark also works for a late update to a cold record.
+fn advance_revision(
+    tx: &Transaction<'_>,
+    entry: &QuotaUsageEntry,
+    digest: &str,
+) -> anyhow::Result<()> {
+    if let Some(revision) = entry.through_revision {
+        ensure!(tx.execute("UPDATE quota_usage_entries SET through_revision=?1,through_sha256=?2
+            WHERE watermark=?3 AND payload_sha256=?4 AND coalesce(through_revision,usage_revision)<=?1",
+            params![revision,reader::progress_digest(digest,revision),entry.watermark,digest])?==1,"quota usage revision rollback");
+    }
+    Ok(())
+}
+
 fn insert(transaction: &Transaction<'_>, entry: &QuotaUsageEntry) -> anyhow::Result<()> {
-    let payload = serde_json::to_string(entry)?;
+    let mut immutable = entry.clone();
+    immutable.through_revision = None;
+    let payload = serde_json::to_string(&immutable)?;
     // A revision is immutable, including its watermark. Never silently replace
     // a conflicting row during restore/compaction.
-    let existing: Option<String> = transaction.query_row(
-        "SELECT payload_sha256 FROM quota_usage_entries WHERE request_id=?1 AND usage_revision=?2",
-        params![entry.request_id, to_sql_u64(entry.usage_revision)?], |row| row.get(0)).optional()?;
+    let existing: Option<(String,Option<u64>,Option<String>)> = transaction.query_row(
+        "SELECT payload_sha256,through_revision,through_sha256 FROM quota_usage_entries WHERE request_id=?1 AND usage_revision=?2",
+        params![entry.request_id, to_sql_u64(entry.usage_revision)?], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?;
     let digest = sha256_hex(payload.as_bytes());
-    if let Some(existing) = existing {
+    if let Some((existing, through, progress)) = existing {
         ensure!(
             existing == digest,
             "quota usage immutable revision conflict"
         );
-        return Ok(());
+        ensure!(
+            through.map(|v| reader::progress_digest(&digest, v)) == progress,
+            "quota revision alias mismatch"
+        );
+        ensure!(
+            through <= entry.through_revision,
+            "quota usage revision rollback"
+        );
+        if through == entry.through_revision {
+            return Ok(());
+        }
+        return advance_revision(transaction, entry, &digest);
     }
+    let first: bool = transaction.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM quota_usage_entries WHERE request_id=?)",
+        [&entry.request_id],
+        |r| r.get(0),
+    )?;
     transaction.execute(
         "INSERT INTO quota_usage_entries(request_id,usage_revision,watermark,source_ref,source_epoch,bucket_id,
          share_id,user_email,started_at_ms,payload_json,payload_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![entry.request_id, to_sql_u64(entry.usage_revision)?, to_sql_u64(entry.watermark)?,
             entry.attribution.source_ref, to_sql_u64(entry.attribution.source_epoch)?, entry.attribution.bucket_id,
             entry.share_id, entry.user_email, entry.attribution.started_at_ms, payload, digest])?;
-    Ok(())
+    ensure!(
+        transaction.execute(
+            "UPDATE quota_storage SET requests=requests+?1,hot_bytes=hot_bytes+?2 WHERE id=1",
+            params![first, payload.len()]
+        )? == 1,
+        "quota storage missing"
+    );
+    advance_revision(transaction, entry, &digest)
 }
 
 pub(super) fn upsert_log(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> {
     let mut ledger = metadata(transaction)?;
-    let previous: Option<(String, String)> = transaction.query_row(
-        "SELECT payload_json,payload_sha256 FROM quota_usage_entries WHERE request_id=?1 ORDER BY usage_revision DESC LIMIT 1",
-        [&log.request_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-    if let Some((payload, digest)) = previous {
-        ensure!(
-            sha256_hex(payload.as_bytes()) == digest,
-            "quota usage payload digest mismatch"
-        );
-        ledger
-            .insert_persisted(serde_json::from_str(&payload)?)
-            .map_err(anyhow::Error::msg)?;
+    let previous = latest(transaction, &log.request_id, true)?;
+    let old = previous.as_ref().map(QuotaUsageEntry::latest_revision);
+    if let Some(entry) = previous {
+        ledger.insert_persisted(entry).map_err(anyhow::Error::msg)?;
     }
-    if ledger.record(log).map_err(anyhow::Error::msg)? {
-        let entry = ledger
-            .entries
-            .values()
-            .flat_map(|records| records.values())
-            .filter_map(|versions| versions.last())
-            .find(|entry| entry.watermark == ledger.watermark)
-            .context("new quota usage revision missing")?;
-        insert(transaction, entry)?;
-        save_metadata(transaction, &ledger)?;
+    let appended = ledger.record(log).map_err(anyhow::Error::msg)?;
+    if let Some(entry) = ledger
+        .entries
+        .values()
+        .flat_map(|r| r.values())
+        .find_map(|versions| versions.last())
+    {
+        if appended {
+            insert(transaction, entry)?;
+            save_metadata(transaction, &ledger)?;
+        } else if old.is_some_and(|rev| entry.latest_revision() > rev) {
+            let digest: String = transaction.query_row(
+                "SELECT payload_sha256 FROM quota_usage_entries WHERE watermark=?",
+                [entry.watermark],
+                |r| r.get(0),
+            )?;
+            advance_revision(transaction, entry, &digest)?;
+        }
     }
     Ok(())
 }
@@ -575,7 +631,7 @@ mod tests {
         },
     };
 
-    fn log() -> UsageLog {
+    pub(super) fn log() -> UsageLog {
         let mut log = UsageLog::new(
             AppKind::Codex,
             "p".into(),
@@ -594,6 +650,7 @@ mod tests {
         log.user_email = Some("u@example.com".into());
         log.started_at_ms = 4_123;
         log.created_at_ms = 4_123;
+        log.completed_at_ms = 4_124;
         log.quota_attribution = Some(QuotaAttribution {
             source_ref: "opaque".into(),
             source_epoch: 1,
@@ -738,3 +795,6 @@ mod tests {
         assert!(load(&connection).is_err());
     }
 }
+
+#[cfg(test)]
+mod archive_tests;

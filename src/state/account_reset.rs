@@ -247,7 +247,6 @@ struct PreviewCycleFacts {
     negotiated: bool,
     has_source: bool,
     has_cycle: bool,
-    capacity_limited: bool,
     complete: bool,
     expired: bool,
     fresh: bool,
@@ -263,8 +262,6 @@ fn preview_account_reset_status(facts: PreviewCycleFacts) -> (Option<&'static st
         Some("ACCOUNT_RESET_UNSUPPORTED")
     } else if !facts.has_cycle {
         Some("ACCOUNT_RESET_NOT_READY")
-    } else if facts.capacity_limited {
-        Some("QUOTA_LEDGER_CAPACITY_LIMIT")
     } else if !facts.complete {
         Some("QUOTA_HISTORY_INCOMPLETE")
     } else if facts.expired {
@@ -667,7 +664,6 @@ impl ServerStateInner {
             negotiated,
             has_source: source.is_some(),
             has_cycle: cycle.is_some(),
-            capacity_limited: usage.quota_ledger.capacity_limited(),
             complete,
             expired,
             fresh,
@@ -676,7 +672,7 @@ impl ServerStateInner {
         // enforce a finite limit. A valid cycle can have incomplete history.
         let (cycle_reason, cycle_status) = preview_account_reset_status(PreviewCycleFacts {
             negotiated, has_source: source.is_some(), has_cycle: cycle.is_some(),
-            capacity_limited: false, complete: cycle.is_some(), expired, fresh,
+            complete: cycle.is_some(), expired, fresh,
         });
         let integrity_error = usage.quota_ledger.integrity_error.is_some();
         let mut recovery = state.usage_recovery.diagnostics(&share_id);
@@ -730,6 +726,8 @@ impl ServerStateInner {
         } else {
             policies
         };
+        let low_disk = fs2::available_space(&state.config_dir).is_ok_and(|n| n < 256 * 1024 * 1024);
+        let health = usage.quota_ledger.health(now, low_disk).map_err(anyhow::Error::msg)?;
         let rows: Vec<_> = policies.into_iter().map(|(email, policy)| {
             let email = email.trim().to_ascii_lowercase();
             let current = share.user_grants.get(&email);
@@ -750,7 +748,9 @@ impl ServerStateInner {
             Ok(json!({ "email": email, "currentTokens": current.and_then(|grant| current_grant_tokens(grant, now)),
                 "expectedTokens": effective, "tokenLimit": policy.token_limit,
                 "wouldExceed": effective.zip(policy.token_limit).map(|(used, limit)| used >= limit),
-                "reason": if locked { Some("market_contract_read_only") } else if row_blocked { Some("QUOTA_LEDGER_UNAVAILABLE") } else { reason } }))
+                "reason": if locked { Some("market_contract_read_only") } else if row_blocked { Some("QUOTA_LEDGER_UNAVAILABLE") }
+                    else if reason.is_none() && health.capacity_limited && policy.changes_account_token_limit(current) { Some("QUOTA_LEDGER_CAPACITY_LIMIT") }
+                    else { reason } }))
         }).collect::<anyhow::Result<_>>()?;
         let coverage = source.and_then(|s| usage.quota_ledger.coverage_from_ms.get(&s.source_ref));
         let pending = cycle.map(|c| usage.quota_ledger.recovery_required.values().filter(|a|
@@ -762,13 +762,11 @@ impl ServerStateInner {
                 "pendingRequests":pending,"ledgerError":ledger_error,"boundaryNeedsReconcile":reconcile,
                 "cycleSyncStatus":cycle_status,"cycleReason":cycle_reason,"recovery":recovery,
                 "supportsCounterReview":supports_counter_review,
-                "capacityLimited":usage.quota_ledger.capacity_limited(), "readAtMs":now},
+                "capacityLimited":health.capacity_limited, "readAtMs":now},
                 "shareId":share_id,"configRevision":share.config_revision,"accountQuotaCycle":cycle,
             "accountResetCapability":capability,
             "usageWatermark":usage.quota_ledger.watermark,"complete":complete,"rows":rows,
-            "ledgerHealth":{"revisionCount":usage.quota_ledger.watermark,"capacityWarning":usage.quota_ledger.capacity_warning(),
-                "admissionLimit":crate::domain::usage::quota_ledger::QUOTA_USAGE_ADMISSION_LIMIT,
-                "retentionPolicy":crate::domain::usage::quota_ledger::QUOTA_USAGE_RETENTION_POLICY},
+            "ledgerHealth":health,
             "defaultTokenPeriod":if reason.is_none(){"accountReset"}else{"lifetime"}}),
         )
         }).await
@@ -1246,7 +1244,6 @@ mod tests {
             negotiated: true,
             has_source: true,
             has_cycle: true,
-            capacity_limited: false,
             complete: true,
             expired: false,
             fresh: true,

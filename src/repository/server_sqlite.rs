@@ -31,7 +31,7 @@ pub(crate) mod openai_tasks;
 pub(crate) use history::persist_router_delivery;
 pub(crate) mod market_termination;
 mod payload;
-mod quota;
+pub(crate) mod quota;
 mod schema;
 pub(crate) mod value_quota;
 mod wal;
@@ -47,7 +47,7 @@ pub(crate) use wal::RuntimeWal;
 pub(crate) const DATABASE_FILE_NAME: &str = "server-store.sqlite3";
 pub(crate) const MARKER_FILE_NAME: &str = "server-store-migration.json";
 pub(crate) const ACTIVATION_REQUEST_FILE_NAME: &str = "server-store-activation-request.json";
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1417,6 +1417,7 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
     // Restore validation is read-only, including pre-archive backups.
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mut reader = archive::Reader::verifying();
+    let mut quota_reader = quota::Reader::default();
     // Walk each immutable block once even when physical insertion order is
     // unrelated to creation time. Old backups have no archive column.
     let sql = if version >= 13 {
@@ -1444,7 +1445,7 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
                 "Usage archive identity mismatch"
             );
         }
-        quota::validate_usage_log(connection, &log)?;
+        quota::validate_usage_log(&mut quota_reader, connection, &log, version >= 14)?;
         recovery.max_export_sequence = recovery.max_export_sequence.max(log.router_export_sequence);
         recovery.attributed |= log.quota_attribution.is_some();
         recovery.pending |= log.needs_restart_recovery();

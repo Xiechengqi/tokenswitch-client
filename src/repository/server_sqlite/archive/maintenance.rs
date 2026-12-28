@@ -78,7 +78,7 @@ impl Policy {
     }
 }
 
-fn eligible(log: &UsageLog, now: i64) -> bool {
+pub(in crate::repository::server_sqlite) fn eligible(log: &UsageLog, now: i64) -> bool {
     // Do not freeze an open or ambiguous stream, unfinished media task,
     // or a revision whose receipt could still race its uploader.
     let floor = now.saturating_sub(MIN_AGE).max(0) as u128;
@@ -124,7 +124,10 @@ fn eligible(log: &UsageLog, now: i64) -> bool {
     true
 }
 
-fn unpinned(c: &Connection, id: &str) -> anyhow::Result<bool> {
+pub(in crate::repository::server_sqlite) fn unpinned(
+    c: &Connection,
+    id: &str,
+) -> anyhow::Result<bool> {
     Ok(c.prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM market_settlement_requests WHERE request_id=?1 AND final_state!='final')
          AND NOT EXISTS(SELECT 1 FROM value_async_tasks WHERE request_id=?1 AND status='pending')
          AND NOT EXISTS(SELECT 1 FROM value_quota_attempts WHERE request_id=?1

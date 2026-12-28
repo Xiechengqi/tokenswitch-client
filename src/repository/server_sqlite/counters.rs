@@ -62,7 +62,7 @@ pub(super) fn enqueue(
     Ok(receipt)
 }
 
-fn get(conn: &Connection, id: &str) -> anyhow::Result<Option<Receipt>> {
+pub(super) fn get(conn: &Connection, id: &str) -> anyhow::Result<Option<Receipt>> {
     let k = key(id);
     let raw: Option<String> = conn
         .query_row("SELECT value FROM meta WHERE key=?1", [&k], |r| r.get(0))
@@ -203,20 +203,13 @@ fn verified_record(
         "unresolved quota entry"
     );
     if log.quota_attribution.is_some() {
-        quota::validate_usage_log(&tx, &log)?;
-        let row: (i64, i64, String, String) = tx.query_row(
-            "SELECT usage_revision,watermark,payload_json,payload_sha256
-             FROM quota_usage_entries WHERE request_id=?1 ORDER BY usage_revision DESC LIMIT 1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        let entry: crate::domain::usage::quota_ledger::QuotaUsageEntry =
-            serde_json::from_str(&row.2)?;
+        let entry = quota::latest(&tx, id, true)?.context("quota evidence missing")?;
+        let mut view = ledger.metadata();
+        view.insert_persisted(entry.clone())
+            .map_err(anyhow::Error::msg)?;
+        view.validate_log(&log).map_err(anyhow::Error::msg)?;
         ensure!(
-            row.0 == to_sql_u64(log.usage_revision)?
-                && row.1 <= to_sql_u64(ledger.watermark)?
-                && row.1 == to_sql_u64(entry.watermark)?
-                && row.3 == sha256_hex(row.2.as_bytes())
+            entry.watermark <= ledger.watermark
                 && entry.request_id == id
                 && entry.parent_request_id == log.parent_request_id
                 && entry.count_request == log.is_user_inference()
@@ -226,7 +219,7 @@ fn verified_record(
                     .as_ref()
                     .is_some_and(|u| u.eq_ignore_ascii_case(&entry.user_email))
                 && log.quota_attribution.as_ref() == Some(&entry.attribution)
-                && entry.usage_revision == log.usage_revision
+                && entry.latest_revision() == log.usage_revision
                 && entry.tokens == log.quota_tokens()
                 && !entry.pending,
             "inconsistent exact evidence"

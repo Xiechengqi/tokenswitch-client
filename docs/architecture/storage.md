@@ -92,7 +92,7 @@
 
 计量口径与字段语义见 [`usage-accounting.md`](usage-accounting.md)；Share 维度的用量重基线见 [`../share/user-usage-rebase.md`](../share/user-usage-rebase.md)。
 
-账号周期另在UsageStore中保留精简毫秒ledger/revisions，不受32天详情裁剪；与详情同次journal/SQL提交。v1精简账策略为retainAllExactRevisions，25万告警/100万限制新有限账号配额准入，不自动删账。ShareStore保存周期事件、公共游标、兑换回执与人工基线。详见[账号周期恢复与回退](../share/account-reset.md)。
+账号周期的毫秒级账项与详情在同一事务中提交，独立于详情保留期限。`losslessExactArchive` 策略保留全部已有水位和原始证据。新写入只为配额状态变化、恢复状态变化或版本跳跃增加水位。ShareStore 保存周期事件、公共游标、兑换回执与人工基线。详见[账号周期恢复与回退](../share/account-reset.md)。
 
 SQLite schema v3 另增 USD 等值 snapshots／coverage／attempts／revisions／adjustments／daily checkpoints，与 usage revision 同事务更新；不对金额 TEXT 做浮点聚合，不随详情清理归零。终态有界压缩保留最高修订及去重身份，未知用量不压缩；百万 attempt／4 GiB 仅告警而非删账限额。托管恢复覆盖前写独立 fence，Router 水位领先则冻结，不能删标记消除真实使用量。具体限制见 [value-quotas.md](../share/value-quotas.md)。
 
@@ -148,6 +148,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 - v11 `evidence_based_value_settlement` 给 `value_quota_attempts` 增加 `settlement_version/evidence_due_ms`，并新增 `value_quota_legacy_credits`、`value_quota_receipt_corrections`，用于基于证据的额度结算与回执更正；
 - v12 `value_quota_tool_charges` 按 request/attempt 保存软限额的原窗口、额度、计量与实扣上限，以及工具估价、独立回执和缺失部分。主账本与检查点的 `usage_picos` 仍表示实扣；
 - v13 在 `usage_records` 增加可空的 `archive_id`。未归档时 `payload_json` 是原文，已归档时它只包含 SQL 所需的字段，`payload_sha256` 始终对应原文。读取明细、额度证据及导出必须经过仓储层。压缩块 `usage_archive_blocks` 和按块分组的 Provider 小时统计 `usage_archive_hourly` 与原记录共享事务、WAL 和备份。
+- v14 在 `quota_usage_entries` 增加 `archive_id`、`through_revision` 和 `through_sha256`，将连续等价观察的最高版本与原文摘要绑定。`quota_archive_blocks` 保存压缩原文，`quota_storage` 保存请求数、归档条数及在线和归档字节数。首次升级扫描旧表、建立索引和计数，已有水位一律保留。后续写入在同一事务增量更新计数，启动和备份验证时重算核对。
 - `legacy_blobs` 保存原始加密 JSON/JSONL 字节，供一个发布窗口内精确 DB→legacy 回滚；`accounts.key` **不进入 SQLite**，回滚仍必须同时持有数据目录根密钥。
 
 #### 自动整理用量历史
@@ -159,6 +160,10 @@ Client 启动约 90 秒后开始整理已提交的 SQLite 库，独立于自动�
 压缩在写事务外进行。Client 验证 Zstd 回读一致后，以 IMMEDIATE 事务重新检查每条原文摘要和结算条件，保留原 rowid、请求 ID、修订号与导出序号，原子替换为查询字段，并同时写入压缩块和统计。失败则整批回滚。迟到的有效修订在同一事务内恢复所属块、移除对应统计，再走原有更新流程。旧修订仍被拒绝。每个读取器只缓存一个块。普通 Share 额度查询读取块中的逐笔 Token 数和请求标志，先验证块、原文、请求身份和查询字段的摘要。启动和还原时还会从原文重算两项数值。补充用量只累计 Token，健康探测不计入额度。
 
 新建库采用增量回收模式，空闲页达到 64 页后每次最多回收 32 页。原有 `auto_vacuum=NONE` 库让后续写入复用空闲页，文件可能不缩小。升级过程不会强制全库重写。以上策略不删除原始用量、精确账项和修订。数据库和备份仍随永久证据增长，应监测实际余量。调试日志 `Usage archive maintenance` 包含归档条数、压缩前后字节与回收页数，压缩字节不含必要的查询字段和索引。
+
+账号周期用量账本有独立的后台任务。启动约 120 秒后开始，每批检查最多 256 条，压缩前连同长度前缀合计最多 128 KiB。按开始时间和水位推进，积压时约 2 秒一批，空闲时约 5 分钟检查一次。默认只压缩开始超过 7 天、早于已知当前周期且已结算的请求。缺少周期证据、周期争议、兑换结果未定、未完成或待恢复请求、待同步计量和待发布计数均受保护。压缩和回读在写事务外完成，在 IMMEDIATE 事务内重新检查结算与原文摘要，再原子更新块、定位键和计数。迟到的等价观察可推进原条目的最高版本，改变用量的更正追加在线修订，旧水位仍可查。
+
+在线修订数等于累计水位减去归档条数。在线字节只计未归档的原始 JSON，归档字节只计压缩块。原请求索引、摘要和水位保留，数据库文件、WAL 与备份仍会增长。升级前须备份并为迁移和 WAL 留出空间。旧版程序不能读取 v14 库。如需回退，保留升级后账本并核对新增结算，使用匹配版本的升级前备份，防止遗漏新增用量。
 
 所有时间写入 SQLite 时使用 Unix 毫秒并限制在 signed 64-bit 范围。所有 generation
 必须非负且不会在导入时重编号。数据库开启 `foreign_keys=ON`、`trusted_schema=OFF`、

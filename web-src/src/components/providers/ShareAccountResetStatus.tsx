@@ -12,9 +12,10 @@ import {
   effectiveAccountResetCapability,
   formatAccountResetTime,
   isKnownAccountResetReason,
+  quotaLedgerDisplay,
 } from "@/lib/share-account-reset";
 import { cn } from "@/lib/utils";
-import { ShareValueInfo } from "./ShareValueReadiness";
+import { DetailPopover } from "@/server/providers/bundles/DetailPopover";
 
 const DOT: Record<string, string> = {
   ready: "bg-success",
@@ -49,6 +50,10 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
   const shownCycle = preview?.accountQuotaCycle ?? cycle;
   const diagnostics = preview?.diagnostics;
   const recovery = diagnostics?.recovery;
+  const health = loadFailed ? undefined : preview?.ledgerHealth;
+  const ledger = quotaLedgerDisplay(health, diagnostics?.capacityLimited);
+  const format = (n: number) => n.toLocaleString(i18n.language, { maximumFractionDigits: 1 });
+  const mib = (bytes: number) => format(bytes / 1048576);
   const capability = preview?.accountResetCapability;
   const state = effectiveAccountResetCapability(capability && diagnostics?.cycleSyncStatus
     ? { ...capability, syncStatus: diagnostics.cycleSyncStatus, reason: diagnostics.cycleReason }
@@ -66,7 +71,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
   const manualOnly = recovery?.count === 1 && ["store", "integrity", "provenance"].includes(cause ?? "");
   const historyGap = !diagnostics?.ledgerError && capability?.reason === "QUOTA_HISTORY_INCOMPLETE"
     && !diagnostics?.pendingRequests && diagnostics?.coverageFromMs == null;
-  const reasonKey = legacyLedger ? undefined : accountResetReasonKey(state?.reason);
+  const reasonKey = legacyLedger || (ledger?.level === "limited" && state?.reason === "QUOTA_LEDGER_CAPACITY_LIMIT") ? undefined : accountResetReasonKey(state?.reason);
   const rawReason = state?.reason && !isKnownAccountResetReason(state.reason) ? state.reason : undefined;
   const observed = diagnostics ? diagnostics.lastObservedAtMs : shownCycle?.observedAtMs;
   const ended = accountCycleEnded(shownCycle);
@@ -77,7 +82,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
       <span className="font-medium text-foreground">{label}</span>
       <span>· {cycleLabel()}</span>
       {reasonKey ? <span>· {t(reasonKey)}</span> : null}
-      <ShareValueInfo label={t(p + "details")}>
+      <DetailPopover label={t(p + "details")} contentClassName="z-[140]">
         {shownCycle ? <>
           <p>{t(accountResetBucketKey(shownCycle.bucketId))}</p>
           <p>{t(p + "basisLine", { basis: t(accountResetBasisKey(shownCycle.basis)) })}</p>
@@ -88,7 +93,19 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
         {causeKnown && !manualOnly && <p>{t(p + "cause." + cause)}</p>}
         {recovery?.firstAtMs != null && <p>{t(p + "checkDetails", { time: time(recovery.firstAtMs), attempts: recovery.attempts ?? 0 })}</p>}
         {recovery?.nextRetryAtMs != null && <p>{t(p + "nextCheck", { time: time(recovery.nextRetryAtMs) })}</p>}
-      </ShareValueInfo>
+        {ledger && health && <div className="space-y-1 border-t border-input pt-2 tabular-nums">
+          <p>{t(p + "ledgerOnline", { count: format(health.revisionCount), limit: format(health.admissionLimit) })}</p>
+          {health.requestCount != null && health.archivedRevisions != null && <p>{t(p + "ledgerRequests", {
+            requests: format(health.requestCount), archived: format(health.archivedRevisions),
+          })}</p>}
+          {health.hotBytes != null && health.hotByteLimit != null && health.archivedBytes != null && <p>{t(p + "ledgerStorage", {
+            used: mib(health.hotBytes), limit: mib(health.hotByteLimit), archived: mib(health.archivedBytes),
+          })}</p>}
+          {health.revisionsLast24h != null && <p>{t(p + "ledgerGrowth", { count: format(health.revisionsLast24h) })}</p>}
+          {ledger.level === "normal" && ledger.days != null && <p>{t(p + "ledgerEta", { days: ledger.days })}</p>}
+          <p className="text-muted-foreground">{t(p + "ledgerScope")}</p>
+        </div>}
+      </DetailPopover>
       {loadFailed && onRetry ? <button type="button" onClick={onRetry}
         className="rounded px-1 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
         {t(p + "retry")}
@@ -121,9 +138,17 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
     )}
     {allowReview && preview && diagnostics?.supportsCounterReview && !loadFailed && !isTenantWindow() &&
       <CounterReview key={`${preview.shareId}:${preview.configRevision}`} preview={preview} onApplied={onRetry} />}
-    {preview?.ledgerHealth?.capacityWarning ? <p className="text-warning" role="status">
-      {t(p + "capacityWarning", { count: preview.ledgerHealth.revisionCount, limit: preview.ledgerHealth.admissionLimit })}
-    </p> : null}
+    {ledger && ledger.level !== "normal" && <p role="status" className={cn(
+      "leading-5 tabular-nums", ledger.level === "notice" ? "text-foreground"
+        : ledger.level === "warning" ? "text-amber-800 dark:text-amber-300" : "text-destructive",
+    )}>
+      {ledger.level !== "limited" && <strong>{t(p + (ledger.level === "notice" ? "ledgerNotice"
+        : ledger.level === "warning" ? "ledgerWarning" : "ledgerCritical"))} · </strong>}
+      {ledger.level === "limited" ? t(p + "reason.ledgerCapacityLimit") :
+        t(p + "capacityWarning", { percent: format(ledger.percent) })}
+      {ledger.level !== "limited" && ledger.days != null && <> · {t(p + "ledgerEta", { days: ledger.days })}</>}
+      {health?.lowDiskSpace && <> · {t(p + "ledgerDisk")}</>}
+    </p>}
   </div>;
 }
 

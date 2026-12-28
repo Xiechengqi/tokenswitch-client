@@ -419,6 +419,22 @@ pub struct ShareUserPolicy {
     pub daily_quota: bool,
 }
 
+impl ShareUserPolicy {
+    // Dollar-equivalent grants have their own durable metering and gates.
+    pub(crate) fn requires_account_token_capacity(&self) -> bool {
+        self.token_period == ShareTokenPeriod::AccountReset && self.token_limit.is_some()
+    }
+
+    pub(crate) fn changes_account_token_limit(&self, current: Option<&ShareUserGrant>) -> bool {
+        self.requires_account_token_capacity()
+            && current.is_none_or(|grant| {
+                !grant.active
+                    || !grant.policy.requires_account_token_capacity()
+                    || grant.policy.token_limit != self.token_limit
+            })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareUserUsageBucket {

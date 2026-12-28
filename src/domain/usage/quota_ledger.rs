@@ -9,11 +9,8 @@ use serde::{Deserialize, Serialize};
 use super::store::{UsageLog, UsageRecordKind};
 use crate::domain::sharing::quota_cycle::AccountQuotaCycle;
 
-/// v1 retains all exact revisions, including closed cycles. Report-detail
-/// retention is unrelated. Existing in-flight settlements must never be lost.
-pub const QUOTA_USAGE_RETENTION_POLICY: &str = "retainAllExactRevisions";
-pub const QUOTA_USAGE_WARN_REVISIONS: u64 = 250_000;
-pub const QUOTA_USAGE_ADMISSION_LIMIT: u64 = 1_000_000;
+pub(crate) mod capacity;
+pub const QUOTA_USAGE_RETENTION_POLICY: &str = "losslessExactArchive";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +30,10 @@ pub struct QuotaUsageEntry {
     pub user_email: String,
     pub attribution: QuotaAttribution,
     pub usage_revision: u64,
+    /// Last contiguous observation of the same quota state. The immutable
+    /// evidence keeps its original revision and watermark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_revision: Option<u64>,
     pub watermark: u64,
     pub tokens: u64,
     pub count_request: bool,
@@ -40,7 +41,14 @@ pub struct QuotaUsageEntry {
     pub pending: bool,
 }
 
+impl QuotaUsageEntry {
+    pub(crate) fn latest_revision(&self) -> u64 {
+        self.through_revision.unwrap_or(self.usage_revision)
+    }
+}
+
 pub(crate) trait QuotaHistory: std::fmt::Debug + Send + Sync {
+    fn recent(&self, start: i64, now: i64, watermark: u64) -> Result<u64, &'static str>;
     fn visit_window(
         &self,
         cycle: &AccountQuotaCycle,
@@ -77,6 +85,8 @@ pub struct QuotaUsageLedger {
     pub integrity_error: Option<String>,
     #[serde(skip)]
     pub(crate) history: Option<Arc<dyn QuotaHistory>>,
+    #[serde(skip)]
+    pub(crate) storage: capacity::Storage,
 }
 
 impl Default for QuotaUsageLedger {
@@ -90,6 +100,7 @@ impl Default for QuotaUsageLedger {
             recovery_required: BTreeMap::new(),
             integrity_error: None,
             history: None,
+            storage: Default::default(),
         }
     }
 }
@@ -101,12 +112,6 @@ fn scope_key(source: &str, epoch: u64, bucket: &str, share: &str, user: &str) ->
 }
 
 impl QuotaUsageLedger {
-    pub fn capacity_warning(&self) -> bool {
-        self.watermark >= QUOTA_USAGE_WARN_REVISIONS
-    }
-    pub fn capacity_limited(&self) -> bool {
-        self.watermark >= QUOTA_USAGE_ADMISSION_LIMIT
-    }
     pub fn validate_metadata(&self) -> Result<(), &'static str> {
         if self.schema_version != 1 {
             return Err("unsupported_quota_usage_schema");
@@ -167,6 +172,9 @@ impl QuotaUsageLedger {
                 let mut previous: Option<&QuotaUsageEntry> = None;
                 for entry in versions {
                     if entry.request_id != *id
+                        || entry
+                            .through_revision
+                            .is_some_and(|r| r <= entry.usage_revision)
                         || entry.watermark == 0
                         || entry.watermark > self.watermark
                         || entry.attribution.source_epoch == 0
@@ -185,7 +193,7 @@ impl QuotaUsageLedger {
                         return Err("quota_usage_integrity_error");
                     }
                     if let Some(prior) = previous {
-                        if prior.usage_revision >= entry.usage_revision
+                        if prior.latest_revision() >= entry.usage_revision
                             || prior.watermark >= entry.watermark
                             || prior.attribution != entry.attribution
                             || prior.parent_request_id != entry.parent_request_id
@@ -247,6 +255,7 @@ impl QuotaUsageLedger {
             recovery_required: self.recovery_required.clone(),
             integrity_error: self.integrity_error.clone(),
             history: None,
+            storage: Default::default(),
         }
     }
 
@@ -330,8 +339,9 @@ impl QuotaUsageLedger {
             if previous.count_request != (log.record_kind == UsageRecordKind::UserInference) {
                 return Err("quota_attribution_changed");
             }
-            if previous.usage_revision == log.usage_revision
-                && previous.tokens != log.quota_tokens()
+            if (previous.usage_revision..=previous.latest_revision()).contains(&log.usage_revision)
+                && (previous.tokens != log.quota_tokens()
+                    || previous.pending != (log.usage_state == super::store::UsageState::Pending))
             {
                 return Err("quota_revision_conflict");
             }
@@ -367,32 +377,48 @@ impl QuotaUsageLedger {
             .or_default();
         if versions
             .last()
-            .is_some_and(|previous| previous.usage_revision >= log.usage_revision)
+            .is_some_and(|previous| previous.latest_revision() >= log.usage_revision)
         {
             return Ok(false);
         }
+        // Never elide a recovery transition, even if it happens to cost zero.
+        let recovering = self.recovery_required.contains_key(&log.request_id);
         if log.failure_kind.as_deref() == Some("server_restarted") {
             self.recovery_required
                 .insert(log.request_id.clone(), attribution.clone());
         } else if log.usage_state == super::store::UsageState::Observed {
             self.recovery_required.remove(&log.request_id);
         }
+        let pending = log.usage_state == super::store::UsageState::Pending;
+        if let Some(previous) = versions.last_mut() {
+            if previous.latest_revision().checked_add(1) == Some(log.usage_revision)
+                && previous.tokens == log.quota_tokens()
+                && previous.pending == pending
+                && recovering == self.recovery_required.contains_key(&log.request_id)
+            {
+                previous.through_revision = Some(log.usage_revision);
+                return Ok(false);
+            }
+        }
         self.watermark = self
             .watermark
             .checked_add(1)
             .ok_or("quota_usage_watermark_overflow")?;
-        versions.push(QuotaUsageEntry {
+        let entry = QuotaUsageEntry {
             request_id: log.request_id.clone(),
             parent_request_id: log.parent_request_id.clone(),
             share_id: share.clone(),
             user_email: user.to_ascii_lowercase(),
             attribution: attribution.clone(),
             usage_revision: log.usage_revision,
+            through_revision: None,
             watermark: self.watermark,
             tokens: log.quota_tokens(),
             count_request: log.record_kind == UsageRecordKind::UserInference,
-            pending: log.usage_state == super::store::UsageState::Pending,
-        });
+            pending,
+        };
+        self.storage.hot_bytes = self.storage.hot_bytes.saturating_add(entry.payload_size()?);
+        versions.push(entry);
         Ok(true)
     }
 
@@ -555,22 +581,20 @@ mod tests {
 
     #[test]
     fn quota_capacity_thresholds_warn_then_restrict_but_never_evict_settlements() {
+        let limit = capacity::Limits::current().revisions;
         let mut ledger = QuotaUsageLedger {
-            watermark: QUOTA_USAGE_WARN_REVISIONS - 1,
+            watermark: limit - 1,
             ..Default::default()
         };
-        assert!(!ledger.capacity_warning());
-        ledger.watermark += 1;
-        assert!(ledger.capacity_warning());
         assert!(!ledger.capacity_limited());
-        ledger.watermark = QUOTA_USAGE_ADMISSION_LIMIT;
+        ledger.watermark = limit;
         assert!(ledger.capacity_limited());
         ledger
             .record(&log("still-settle-inflight", 4_123, 10))
             .unwrap();
-        assert_eq!(ledger.watermark, QUOTA_USAGE_ADMISSION_LIMIT + 1);
+        assert_eq!(ledger.watermark, limit + 1);
         assert_eq!(ledger.entries.values().next().unwrap().len(), 1);
-        assert_eq!(QUOTA_USAGE_RETENTION_POLICY, "retainAllExactRevisions");
+        assert_eq!(QUOTA_USAGE_RETENTION_POLICY, "losslessExactArchive");
     }
     #[test]
     fn revisions_deduplicate_and_baseline_watermark_remains_rebuildable() {

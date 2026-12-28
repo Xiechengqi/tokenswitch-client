@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AccountQuotaCycle, AccountResetCapability } from "@/lib/api/share";
-import { accountResetSelectable, effectiveAccountResetCapability } from "./share-account-reset";
+import { accountResetSelectable, effectiveAccountResetCapability, quotaLedgerDisplay } from "./share-account-reset";
 
 const capability = (syncStatus: AccountResetCapability["syncStatus"], reason?: string | null) =>
   ({ support: "supported", syncStatus, reason, minimumContractVersion: 8 }) as AccountResetCapability;
@@ -30,5 +30,20 @@ describe("account reset period choice", () => {
       .toEqual({ syncStatus: "ready", reason: undefined });
     expect(effectiveAccountResetCapability(capability("ready"), cycle(null), 1_000))
       .toEqual({ syncStatus: "ready", reason: undefined });
+  });
+});
+
+describe("account ledger presentation", () => {
+  const old = { revisionCount: 465490, admissionLimit: 1000000, capacityWarning: true, retentionPolicy: "retainAllExactRevisions" };
+  it("does not label a 46% legacy ledger as nearly full", () => {
+    expect(quotaLedgerDisplay(old)?.level).toBe("normal");
+    expect(quotaLedgerDisplay(old, true)?.level).toBe("limited");
+    expect(quotaLedgerDisplay(undefined)).toBeUndefined();
+  });
+  it("shows a recent forecast, online byte pressure and the Client's restriction", () => {
+    expect(quotaLedgerDisplay({ ...old, estimatedDaysRemaining: 3.96, level: "warning" }))
+      .toEqual({ level: "warning", percent: 46.5, days: 4 });
+    expect(quotaLedgerDisplay({ ...old, hotBytes: 95, hotByteLimit: 100 })?.level).toBe("critical");
+    expect(quotaLedgerDisplay({ ...old, capacityLimited: true })?.level).toBe("limited");
   });
 });

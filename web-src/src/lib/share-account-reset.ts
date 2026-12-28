@@ -124,3 +124,21 @@ export function formatAccountResetTime(ms: number | null | undefined, language: 
     return date.toLocaleString();
   }
 }
+
+type Health = NonNullable<import("./api/share").AccountResetPreview["ledgerHealth"]>;
+
+/** A legacy Client warns at 25%. With no throughput information only the
+ * observed fill ratio is meaningful. Never infer a time from a row count. */
+export function quotaLedgerDisplay(health: Health | undefined, limited?: boolean) {
+  if (!health || health.admissionLimit <= 0) return undefined;
+  const ratio = Math.max(health.revisionCount / health.admissionLimit,
+    health.hotByteLimit ? (health.hotBytes ?? 0) / health.hotByteLimit : 0);
+  const level = limited || health.capacityLimited || ratio >= 1 ? "limited"
+    : health.level ?? (ratio >= .95 ? "critical" : ratio >= .85 ? "warning" : ratio >= .7 ? "notice" : "normal");
+  const days = health.estimatedDaysRemaining;
+  return {
+    level,
+    percent: Math.floor(ratio * 1000) / 10,
+    days: days != null && days > 0 && Number.isFinite(days) ? Math.ceil(days) : undefined,
+  };
+}

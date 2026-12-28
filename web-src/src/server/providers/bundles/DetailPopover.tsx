@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { cn } from "@/lib/utils";
 import { Info } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 
 /** Hover previews never take focus. Clicking pins the content for touch, selection and copying. */
-export function DetailPopover({ label, children }: { label: string; children: ReactNode }) {
+export function DetailPopover({ label, children, contentClassName }: { label: string; children: ReactNode; contentClassName?: string }) {
   const [mode, setMode] = useState<"closed" | "preview" | "pinned">("closed");
   const timer = useRef<number>();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -67,7 +68,7 @@ export function DetailPopover({ label, children }: { label: string; children: Re
         side={beside ? "left" : "bottom"}
         align={beside ? "center" : "end"}
         collisionPadding={6}
-        className="w-[25rem] max-w-[calc(100vw-12px)] max-h-[min(26rem,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain p-3 text-xs leading-relaxed [overflow-wrap:anywhere]"
+        className={cn("w-[25rem] max-w-[calc(100vw-12px)] max-h-[min(26rem,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain p-3 text-xs leading-relaxed [overflow-wrap:anywhere]", contentClassName)}
         onPointerEnter={cancel}
         onPointerLeave={leave}
         onOpenAutoFocus={(event) => event.preventDefault()}

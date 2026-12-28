@@ -9,6 +9,7 @@ use serde_json::value::RawValue;
 use std::io::Write;
 
 mod maintenance;
+pub(super) use maintenance::{eligible, unpinned};
 pub(crate) use maintenance::{maintain, Cursor};
 
 const MAX_BYTES: usize = 128 * 1024;

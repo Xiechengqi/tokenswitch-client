@@ -17,6 +17,7 @@
 | 自动资源管理 | Client 按 CPU、物理内存和 cgroup 计算上限。压力升高时收紧准入和缓存。旧变量 `TOKENSWITCH_RESOURCE_PROFILE` 已失效。详见 [资源预算与验证](alpine-128.md) |
 | 手动上限 | `TOKENSWITCH_MEMORY_LIMIT_MB` 指定容量计算上限（MiB），`TOKENSWITCH_MAX_WORKERS` 限制 Tokio 工作线程数，`TOKENSWITCH_MAX_INFLIGHT` 限制在途推理。均可留空，填写时必须为正整数，重启生效。只能进一步收紧。限制进程 RSS 仍需系统级内存控制 |
 | SQLite 热历史 | `TOKENSWITCH_HISTORY_HOT_DAYS` 设置保留未压缩详情的目标天数，1 至 32，默认 7。`TOKENSWITCH_HISTORY_HOT_ROWS` 和 `TOKENSWITCH_HISTORY_HOT_MB` 分别限制条数和原始 JSON 的总 MiB，只可收紧自动计算值。留空、零或无效值采用默认策略。修改后重启生效。达到任一条件即可归档，受保护记录可以超过目标。详见[存储](../architecture/storage.md) |
+| 账号周期用量账本 | 同一 Client 的 Share 共用在线容量。`TOKENSWITCH_QUOTA_LEDGER_MAX_HOT_REVISIONS` 控制在线修订数（1 至 1,000,000,000，默认 5,000,000）。`TOKENSWITCH_QUOTA_LEDGER_MAX_HOT_MB` 控制在线原文总量（1 至 1,048,576 MiB，默认 4096）。达到任一上限时暂停有账号周期 Token 上限的用户发起新请求。`TOKENSWITCH_QUOTA_LEDGER_HOT_DAYS` 控制允许压缩已结束周期的最小请求年龄（1 至 365 天，默认 7）。留空、零或越界采用默认值。修改后重启生效。详见[账本与告警](../share/account-reset.md) |
 | 日志级别 | `--log-level` / `TOKENSWITCH_CLIENT_LOG`，默认 `info` |
 
 ## 2. 日志与审计

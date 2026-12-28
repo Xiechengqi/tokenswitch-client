@@ -493,6 +493,30 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         installed == archive_checksum,
         "Server SQLite v13 migration checksum mismatch"
     );
+    let quota_sql = include_str!("quota_archive_schema.sql");
+    let quota_checksum = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(quota_sql.as_bytes()))
+    );
+    if version < 14 {
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(quota_sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations VALUES(14,'quota_archive',0,?1)",
+            [&quota_checksum],
+        )?;
+        tx.pragma_update(None, "user_version", 14)?;
+        tx.commit()?;
+    }
+    let installed: String = connection.query_row(
+        "SELECT checksum FROM schema_migrations WHERE version=14",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        installed == quota_checksum,
+        "Server SQLite v14 migration checksum mismatch"
+    );
     install_statistics_index(connection)?;
     connection.execute(
         &format!("CREATE INDEX IF NOT EXISTS {START_EXCEPTIONS}"),
@@ -544,7 +568,21 @@ pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Resul
 }
 
 #[cfg(test)]
+pub(super) fn remove_quota_archive_for_legacy_fixture(c: &Connection) {
+    c.execute_batch(
+        "DROP INDEX quota_hot_started; DROP INDEX quota_archive_members;
+        ALTER TABLE quota_usage_entries DROP COLUMN through_sha256;
+        ALTER TABLE quota_usage_entries DROP COLUMN through_revision;
+        ALTER TABLE quota_usage_entries DROP COLUMN archive_id;
+        DROP TABLE quota_archive_blocks; DROP TABLE quota_storage;
+        DELETE FROM schema_migrations WHERE version=14; PRAGMA user_version=13;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 pub(super) fn remove_archive_for_legacy_fixture(c: &Connection) {
+    remove_quota_archive_for_legacy_fixture(c);
     c.execute_batch(
         "DROP TABLE usage_archive_hourly; DROP INDEX usage_block_members;
         DROP INDEX usage_hot_created; DROP INDEX usage_hot_stats;

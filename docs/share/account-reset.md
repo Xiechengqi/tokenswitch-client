@@ -40,7 +40,24 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 
 人工目标 T 的生效值为 `max(0,T+U(currentWatermark)-U(watermarkAtEdit))`。修正边界后两次 U 都重算，晚补录仍计入。新周期不继承旧基线，切出/切回同周期不丢合法基线。导入不信任外部只读投影/baseline，只保留本地合法账本和本地已有 baseline。单用户/整 Share 批量提交检查 config CAS 和打开时冻结的 cycle/revision，任一失败整批不改，409 要求重新预览。
 
-保留策略显式为 retainAllExactRevisions：保留全部精简 revisions，含已结束周期，不随32天详情淘汰，不自动聚合/删除。250,000 revisions 告警；1,000,000 停止新的有限 accountReset 准入，在途仍结算。阈值是代码常量，不是运行配置；preview ledgerHealth/两端编辑器展示告警。归档/分区需另行实施。
+### 账本容量与保留策略
+
+`losslessExactArchive` 保留历史水位。新写入的同一请求仅在修订号相邻，且来源、开始时间、用户、父请求、请求计数、累计 Token、pending 及待恢复状态均不变时，推进最高观察版本。版本跳跃或状态改变会生成新水位。重复、乱序及冲突观察仍按身份和版本校验。原有账目不做追溯合并。SQLite v14 可无损压缩已结束的周期，精确查询、人工基线、迟到更正、重启、导出与备份共用相同的读取校验。详见[存储和回退](../architecture/storage.md)。
+
+Client 所有 Share 共用在线容量，默认 500 万条修订或 4096 MiB 原始 JSON，先到者生效。可通过[环境变量](../guide/configuration.md)调整。触限后拒绝新增、重新启用或改变账号周期的有限 Token 上限，暂停这些用户的新请求。在途结算、撤权、保留原上限的其他设置、取消上限、普通周期与美元等值配额不受此容量限制。归档使两项占用都降至上限以下后自动解除。磁盘可用空间低于 256 MiB 单独告警。
+
+Client 和 Router 的编辑器默认在周期详情中展示在线修订数、请求总数、归档数、在线与压缩字节和近 24 小时内开始的请求对应的在线修订数。按该修订数和在线平均大小估算先到达上限的剩余天数，忽略未来归档，零样本时不预测。按使用率和预测时间中更严重的一项提示。旧 Client 缺少预测数据时只按占用比例判断。
+
+| 级别 | 在线行数或字节占比 | 预计剩余天数 |
+| --- | --- | --- |
+| 提醒 | ≥70% | ≤14 |
+| 警告 | ≥85% | ≤7 |
+| 紧急 | ≥95% | ≤3 |
+| 受限 | ≥100% | 只按实际占用限制 |
+
+可在有足够临时空间的本机运行 `cargo test --locked --lib quota_capacity_five_million -- --ignored --nocapture`。该测试构造 250 万请求、500 万修订，检查 v13 迁移、完整校验、窗口查询、缓存、归档释放容量及迟到结算。数据为合成样本，实际耗时受硬件、构建模式、索引分布和磁盘影响。
+
+2026-12-28 的本地复测使用 Linux 内存盘、未优化的 Rust 测试构建和顺序请求 ID。迁移 500 万条耗时 47.4 秒，逐条校验精简账耗时 149.2 秒。首次查询包含 1,000 个请求的窗口耗时 35.4 毫秒。归档首批 256 条后，累计水位保持 500 万，在线条数回落并解除限制。随后一笔迟到更正成功提交。此用例没有模拟生产磁盘、并发写入、整库冷归档或完整服务启动。
 
 缺来源、只有秒级/分钟rollup的历史不按当前绑定倒填，不伪造毫秒。建立 coverage 后即按记录起点计量。有限配额初始化/历史不足、持久化失败或容量受限返回503；真实耗尽沿用原超额码。已有完整 stale 周期继续按已确认边界计量，普通周期不受新容量阈值影响。
 
@@ -141,7 +158,7 @@ Router reader v2..v16（账号周期最低 v8），拼车市场最低 v5，站�
 
 过期周期只改变展示状态，不放宽执行：准入仍要求完整历史生成的 `usageQuota`，历史不完整时有限额度照旧返回503。
 
-预览接口 `preview_share_account_reset` 用同一口径（`preview_account_reset_status`）：周期终点已过时不是 `ready`，即使最后观测仍在5分钟内；状态为 `stale`，原因依次取容量限制 `QUOTA_LEDGER_CAPACITY_LIMIT`、历史不完整 `QUOTA_HISTORY_INCOMPLETE`、否则 `cycle_expired`。
+预览接口 `preview_share_account_reset` 与周期投影采用同一口径。过期周期显示 `stale`，历史不完整时保留 `QUOTA_HISTORY_INCOMPLETE`，历史完整但已过期时显示 `cycle_expired`。容量通过 `ledgerHealth` 独立报告，预览及提交只在受影响的用户策略变更上返回 `QUOTA_LEDGER_CAPACITY_LIMIT`。
 
 `supportedUserTokenPeriods` 在 Router 已协商 v8 时追加 `accountReset`，条件为任一：Share 已有启用中的 accountReset 用户（周期 stale 时仍可编辑这些用户，不被 Router 以周期不受支持拒绝）；或任一投影为 `ready`，或为历史完整的 `stale`（reason 为空）。`initializing` 与 `cycle_expired` 不新增该选项；新切换到 accountReset 的用户仍须通过 `validate_account_reset_configuration` 的来源、周期 CAS 与完整历史校验。
 
@@ -161,7 +178,7 @@ Server invoke `preview_share_account_reset`、HTTP账号周期preview与控制 `
 
 ## 存储、锁和恢复手册
 
-JSON usage schema2兼容读schema1；journal仍版本1，归属随原record提交，snapshot含精简ledger。SQLite v1→v2追加独立migration/checksum，不改旧迁移；SQL已提交/旧marker幂等补齐，禁止重新导入旧JSON；高版本拒绝。replace详情不删精简账，shadow/activate/rollback export验证水位、metadata SHA256和规范化列。
+JSON usage schema2兼容读schema1；journal仍版本1，归属随原record提交，snapshot含精简ledger。旧版严格读取器无法识别已写入等价观察版本的 `throughRevision`，使用 JSON 快照的环境同样需要在升级前备份。SQLite v1→v2追加独立migration/checksum，不改旧迁移；SQL已提交/旧marker幂等补齐，禁止重新导入旧JSON；高版本拒绝。replace详情不删精简账，shadow/activate/rollback export验证水位、metadata SHA256和规范化列。
 
 quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.gate → shares persistence gate`，存储锁仍按config→providers→accounts→usage→shares。外层reference/provider/lifecycle遵守各域顺序，不反向申请。backup/reload统一前缀 `backup_operations → reference_mutations → provider_commits → workspace → quota → config/accounts/usage/shares/ui persistence gates`，冻结writer/checkpoint后取一致截面，不能只复制未checkpoint主库。外部HTTP/等待/Router通知不持存储锁。
 
@@ -190,7 +207,7 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 | C08 | delayed_event_is_idempotent_and_old_event_does_not_roll_back；quota_repeated_quarantined_correction_does_not_grow_history |
 | C09 | unknown_end_is_open_and_does_not_repeat_resets_offline |
 | C10 | 当前无recurring adapter，不开放连续外推；C09锁定保守行为，普通calendarMonth/ThirtyDays独立回归 |
-| C11 | 精简账详情裁剪/rollback、容量阈值不淘汰结算测试；retainAllExactRevisions |
+| C11 | 精简账详情裁剪、修订合并、回滚、容量阈值、无损归档和备份重开测试，见 `quota/archive_tests.rs` |
 | C12 | missing_history_or_different_identity_never_becomes_free_quota；秒级Router历史不进权威账 |
 | C13 | C03及baseline watermark/revision测试；修正后两次U重算 |
 | C14 | quota_old_cycle_and_mixed_batch_fail_atomically_and_reset_preserves_pause_and_total；409映射 |
@@ -234,7 +251,7 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 | R14 | 双端动态quota不dirty、市场只读和六种普通周期回归 |
 | R15 | fixed origin无auth、10秒/1MiB/100条/10页、非法cursor/循环/未来事件/URL不执行 |
 
-证据分层为纯域/来源fixture、JSON/SQLite恢复、fake HTTP采集、Router内存SQLite同步、静态UI测试。没有浏览器自动化或真实厂商操作；完整双进程长时间断网混沌演练未作为已完成证据，关键旧流/丢包重放/回退用确定性测试覆盖。
+证据分层为纯域/来源fixture、JSON/SQLite恢复、fake HTTP采集、Router内存SQLite同步、静态UI测试。Router 双入口有独立的本地浏览器用例，真实厂商操作另行验收；完整双进程长时间断网混沌演练未作为已完成证据，关键旧流/丢包重放/回退用确定性测试覆盖。
 
 ## 整体review与验证
 
@@ -262,7 +279,7 @@ quota跨域gate为 `workspace → share_quota_mutations → usage_persistence.ga
 
 完整静态日志保存在下述临时证据目录的`static-checks.log`。脚本内的real-harness测试为隔离fixture/mock服务回归，不是供应商真实验收。
 
-已知保守边界为上述供应商门槛、无无限recurrence、unknown回执、恢复reconcile工具、精确quota ACK、长期归档及大规模性能优化。本期不部署、不读真实账号、不消费真实券；提交推送按用户另行授权执行。不得将条件/不支持供应商或尚未运行的检查标为真实通过。
+已知保守边界为上述供应商门槛、无无限recurrence、unknown回执、恢复reconcile工具、精确quota ACK、归档索引长期增长及大规模性能优化。本期不部署、不读真实账号、不消费真实券；提交推送按用户另行授权执行。不得将条件/不支持供应商或尚未运行的检查标为真实通过。
 
 ## 发布门禁与交付边界
 

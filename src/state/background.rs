@@ -67,7 +67,77 @@ fn spawn_usage_retention(state: ServerState) {
     });
 }
 
+// Quota evidence has a separate retention policy from report details. Each
+// pass compresses at most one page, without holding the foreground Usage gate.
+fn spawn_quota_retention(state: ServerState) {
+    use crate::repository::server_sqlite::quota;
+    tokio::spawn(async move {
+        let mut cursor = quota::Cursor::default();
+        let mut wait = 120;
+        let mut refresh = false;
+        loop {
+            sleep(Duration::from_secs(wait)).await;
+            if state.is_shutting_down() {
+                return;
+            }
+            wait = 60;
+            let permit = crate::infra::resources::background().await;
+            let worker = state.clone();
+            let job = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let Ok(_backup) = worker.backup_operations.try_lock() else {
+                    return (cursor, None);
+                };
+                if worker.usage_persistence.gate.try_lock().is_err() || worker.is_shutting_down() {
+                    return (cursor, None);
+                }
+                let pins = match worker.shares.try_read() {
+                    Ok(shares) => quota::Pins::from_shares(&shares),
+                    Err(_) => return (cursor, None),
+                };
+                let outcome = quota::maintain(&worker.config_dir, &pins, &mut cursor);
+                (cursor, Some(outcome))
+            })
+            .await;
+            match job {
+                Ok((next, outcome)) => {
+                    cursor = next;
+                    match outcome {
+                        Some(Ok(report)) => {
+                            wait = if report.more { 2 } else { 300 };
+                            if report.archived > 0 {
+                                refresh = true;
+                                tracing::debug!(
+                                    archived = report.archived,
+                                    saved_bytes = report.saved_bytes,
+                                    "quota archive maintenance"
+                                );
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(%error,"quota archive maintenance deferred")
+                        }
+                        None => {}
+                    }
+                }
+                Err(error) => {
+                    cursor = quota::Cursor::default();
+                    refresh = true;
+                    tracing::warn!(%error,"quota archive worker failed");
+                }
+            }
+            if refresh {
+                match state.refresh_quota_storage().await {
+                    Ok(()) => refresh = false,
+                    Err(error) => tracing::warn!(%error,"quota capacity refresh deferred"),
+                }
+            }
+        }
+    });
+}
+
 pub fn spawn_periodic_backups(state: ServerState) {
+    spawn_quota_retention(state.clone());
     spawn_usage_retention(state.clone());
     tokio::spawn(async move {
         loop {

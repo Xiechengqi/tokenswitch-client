@@ -1105,6 +1105,10 @@ impl UsageStore {
         );
         store.schema_version = USAGE_SCHEMA_VERSION;
         store.quota_ledger.validate().map_err(anyhow::Error::msg)?;
+        store
+            .quota_ledger
+            .measure_uncompressed()
+            .map_err(anyhow::Error::msg)?;
         store.provider_health = provider_health;
         let journal = load_usage_journal(config_dir)?;
         let loaded_rollups = load_usage_rollups(config_dir)?;

@@ -3498,6 +3498,21 @@ impl ShareStore {
             })
         });
         candidate.apply_settings_patch(share_id, patch)?;
+        // Recheck at commit. Capacity can change after preview. Keep unrelated
+        // edits, revocations, and switching away from a finite limit possible.
+        if usage.quota_ledger.capacity_limited()
+            && candidate.get(share_id).is_some_and(|next| {
+                next.user_grants.iter().any(|(email, g)| {
+                    g.active
+                        && g.policy
+                            .changes_account_token_limit(original.user_grants.get(email))
+                })
+            })
+        {
+            return Err(SharePatchError::Invalid(
+                "QUOTA_LEDGER_CAPACITY_LIMIT".into(),
+            ));
+        }
         // Newly created grants need the Server-owned source projection before
         // rebuilding their account window. Never trust client-supplied copies.
         if let Some(source_ref) = candidate.quota_cycle_sources.get(share_id).cloned() {
@@ -7744,6 +7759,64 @@ mod tests {
                 capability.reason = reason.map(str::to_string);
             }
         }
+    }
+
+    #[test]
+    fn quota_capacity_restricts_only_new_or_changed_account_token_limits() {
+        let (mut store, mut usage, source, _) = account_quota_fixture();
+        usage.quota_ledger.storage.hot_bytes =
+            crate::domain::usage::quota_ledger::capacity::Limits::current().bytes;
+        let email = "a@example.com";
+        let grant = &store.get("quota-share").unwrap().user_grants[email];
+        let mut policy = grant.policy.clone();
+        assert!(policy.requires_account_token_capacity());
+        assert!(policy.changes_account_token_limit(None));
+        assert!(!policy.changes_account_token_limit(Some(grant)));
+        let mut usd = policy.clone();
+        usd.token_limit = None;
+        usd.value_quota = Some(
+            serde_json::from_value(json!({"limitUsdMicros":"1000000","tariffPolicyId":"usd"}))
+                .unwrap(),
+        );
+        assert!(!usd.requires_account_token_capacity());
+        assert!(!usd.changes_account_token_limit(None));
+
+        let patch = |store: &mut ShareStore, policy: &ShareUserPolicy| {
+            let grant = &store.get("quota-share").unwrap().user_grants[email];
+            let edits = serde_json::from_value(
+                json!({"a@example.com":{"expectedRevision":grant.revision,"policy":policy}}),
+            )
+            .unwrap();
+            store.apply_settings_patch_with_usage(
+                "quota-share",
+                ShareSettingsPatch {
+                    user_grant_edits: Some(edits),
+                    expected_account_cycle: store
+                        .quota_cycle_ledger
+                        .source(&source)
+                        .unwrap()
+                        .cycle
+                        .clone(),
+                    ..Default::default()
+                },
+                &usage,
+                2_001,
+            )
+        };
+        policy.parallel_limit = Some(3);
+        patch(&mut store, &policy).unwrap();
+        let revision = store.get("quota-share").unwrap().config_revision;
+        policy.token_limit = Some(200);
+        assert!(matches!(patch(&mut store, &policy),
+            Err(SharePatchError::Invalid(reason)) if reason == "QUOTA_LEDGER_CAPACITY_LIMIT"));
+        assert_eq!(store.get("quota-share").unwrap().config_revision, revision);
+        policy.token_limit = None;
+        patch(&mut store, &policy).unwrap();
+        policy.token_limit = Some(100);
+        assert!(patch(&mut store, &policy).is_err());
+        policy.token_period = ShareTokenPeriod::Lifetime;
+        assert!(!policy.requires_account_token_capacity());
+        patch(&mut store, &policy).unwrap();
     }
 
     #[test]

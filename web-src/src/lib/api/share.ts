@@ -59,7 +59,14 @@ export type AccountResetPreview = {
       firstAtMs?: number | null; lastAtMs?: number | null; nextRetryAtMs?: number | null; attempts?: number;
     };
   };
-  ledgerHealth?: { revisionCount: number; capacityWarning: boolean; admissionLimit: number; retentionPolicy: string };
+  ledgerHealth?: {
+    revisionCount: number; capacityWarning: boolean; admissionLimit: number; retentionPolicy: string;
+    level?: "normal" | "notice" | "warning" | "critical" | "limited";
+    totalRevisions?: number; archivedRevisions?: number; requestCount?: number;
+    hotBytes?: number; archivedBytes?: number; hotByteLimit?: number;
+    revisionsLast24h?: number; estimatedDaysRemaining?: number | null;
+    capacityLimited?: boolean; lowDiskSpace?: boolean;
+  };
   shareId: string; configRevision: number; accountQuotaCycle?: AccountQuotaCycle;
   accountResetCapability: AccountResetCapability; complete: boolean; usageWatermark: number;
   defaultTokenPeriod: ShareTokenPeriod;

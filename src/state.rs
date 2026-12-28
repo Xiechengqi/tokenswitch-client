@@ -14566,6 +14566,25 @@ impl ServerStateInner {
         result
     }
 
+    // Archival changes online capacity without changing the logical watermark.
+    // Publish under the same gate as foreground commits. Read the current
+    // authority again so a concurrent append or restore cannot regress it.
+    async fn refresh_quota_storage(&self) -> anyhow::Result<()> {
+        let _backup = self.backup_operations.lock().await;
+        let _commit = self.usage_persistence.gate.lock().await;
+        let config_dir = self.config_dir.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            crate::repository::server_sqlite::runtime_quota(&config_dir)
+        })
+        .await??;
+        let mut usage = self.usage.write().await;
+        if usage.quota_ledger.history.is_some() && usage.quota_ledger.watermark == current.watermark
+        {
+            usage.quota_ledger.storage = current.storage;
+        }
+        Ok(())
+    }
+
     pub async fn save_usage(&self) -> anyhow::Result<()> {
         let _commit = self.usage_persistence.gate.lock().await;
         let snapshot = self.usage.read().await.clone();
@@ -23006,7 +23025,7 @@ impl ServerStateInner {
                 .and_then(|share| {
                     user_email.and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
                 })
-                .is_some_and(|grant| grant.policy.token_limit.is_some())
+                .is_some_and(|grant| grant.policy.requires_account_token_capacity())
             {
                 tracing::warn!(
                     "exact quota ledger capacity limit reached; preserve history and restrict new finite admissions"
@@ -38459,6 +38478,136 @@ mod tests {
                 .await
                 .unwrap()
                 .dispatch
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_capacity_reports_only_affected_edits_and_limits_finite_token_admission() {
+        use crate::domain::sharing::{
+            quota_cycle::{QuotaSourceFence, QuotaTimeBasis, QuotaWindowObservation},
+            router_contract::{ShareTokenPeriod, ShareUserGrant, ShareUserPolicy},
+        };
+        let state = test_state();
+        configure_registered_test_router(&state, "http://127.0.0.1:9", "capacity-test").await;
+        state
+            .record_router_quota_capability(
+                &state.config_snapshot().await,
+                client::RouterShareCapabilities {
+                    share_contract_version: 8,
+                    capabilities: vec!["accountResetV1".into()],
+                },
+            )
+            .await;
+        let now = now_ms_i64();
+        let id = "quota-capacity";
+        let user = "current@example.com";
+        let finite = ShareUserPolicy {
+            token_period: ShareTokenPeriod::AccountReset,
+            token_limit: Some(100),
+            ..Default::default()
+        };
+        let (revision, source) = state
+            .mutate_shares_immediate(|store| {
+                let mut input = router_sync_share_input(id, "provider");
+                input.user_grants.insert(
+                    user.into(),
+                    ShareUserGrant {
+                        email: user.into(),
+                        role: "shareto".into(),
+                        active: true,
+                        policy: finite.clone(),
+                        ..Default::default()
+                    },
+                );
+                let share = store.upsert(input).unwrap();
+                let fence = QuotaSourceFence::default();
+                let source = store
+                    .quota_cycle_ledger
+                    .register_source(
+                        "verified".into(),
+                        "codex_oauth".into(),
+                        "shared_weekly".into(),
+                        fence.clone(),
+                    )
+                    .unwrap();
+                store
+                    .quota_cycle_ledger
+                    .observe(
+                        &source,
+                        &fence,
+                        &QuotaWindowObservation {
+                            bucket_id: "shared_weekly".into(),
+                            starts_at_ms: Some(now - 10_000),
+                            ends_at_ms: now + 60_000,
+                            duration_ms: None,
+                            observed_at_ms: now,
+                            basis: QuotaTimeBasis::UpstreamWindow,
+                        },
+                    )
+                    .unwrap();
+                store.quota_cycle_sources.insert(id.into(), source.clone());
+                (share.config_revision, source)
+            })
+            .await
+            .unwrap();
+        {
+            let mut usage = state.usage.write().await;
+            usage.quota_ledger.begin_collection(&source, now - 10_000);
+            usage.quota_ledger.storage.hot_bytes =
+                crate::domain::usage::quota_ledger::capacity::Limits::current().bytes;
+        }
+        let unlimited = ShareUserPolicy {
+            token_limit: None,
+            ..finite.clone()
+        };
+        let usd = ShareUserPolicy {
+            value_quota: Some(
+                serde_json::from_value(
+                    json!({"limitUsdMicros":"1000000","tariffPolicyId":"api-equivalent-v1"}),
+                )
+                .unwrap(),
+            ),
+            ..unlimited.clone()
+        };
+        let draft = BTreeMap::from([
+            (user.into(), finite.clone()),
+            ("new@example.com".into(), finite.clone()),
+            (
+                "daily@example.com".into(),
+                ShareUserPolicy {
+                    token_period: ShareTokenPeriod::Day,
+                    ..finite
+                },
+            ),
+            ("usd@example.com".into(), usd),
+            ("unlimited@example.com".into(), unlimited),
+        ]);
+        let result = state
+            .read_share_account_reset(id, revision, Some(draft))
+            .await
+            .unwrap();
+        assert_eq!(result["accountResetCapability"]["syncStatus"], "ready");
+        assert_eq!(result["ledgerHealth"]["level"], "limited");
+        assert_eq!(result["ledgerHealth"]["revisionsLast24h"], 0);
+        assert_eq!(result["diagnostics"]["capacityLimited"], true);
+        let rows = result["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for row in rows {
+            if row["email"] == "new@example.com" {
+                assert_eq!(row["reason"], "QUOTA_LEDGER_CAPACITY_LIMIT");
+            } else {
+                assert!(row["reason"].is_null(), "{row}");
+            }
+        }
+        let error = state
+            .validate_and_acquire_share_invocation(id, AppKind::Codex, Some(user), now)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.message.contains("QUOTA_LEDGER_CAPACITY_LIMIT"),
+            "{}",
+            error.message
         );
     }
 
