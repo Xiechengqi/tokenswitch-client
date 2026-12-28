@@ -30,7 +30,8 @@ const modeButton = (mode: string) =>
     el.textContent?.includes(t("probe_" + mode)),
   )!;
 const choose = (mode: string) => act(async () => modeButton(mode).click());
-const render = (opts: { id?: string; dirty?: boolean; fixedModel?: string; revision?: number } = {}) =>
+const render = (opts: { id?: string; dirty?: boolean; fixedModel?: string; revision?: number;
+  websocket?: boolean; upstream?: boolean } = {}) =>
   act(async () => {
     if (!container) {
       Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -57,7 +58,8 @@ const render = (opts: { id?: string; dirty?: boolean; fixedModel?: string; revis
         onChange={change}
         values={{
           codexServiceTier: "standard",
-          codexWebsocketEnabled: true,
+          codexWebsocketEnabled: opts.websocket ?? true,
+          codexUpstreamWebsocketEnabled: opts.upstream ?? false,
           codexChatImageMode: "auto",
           codexImagesApiEnabled: true,
         }}
@@ -83,6 +85,24 @@ afterEach(async () => {
   vi.useRealTimers();
   fetchSpy.mockReset();
   change.mockReset();
+});
+
+it("keeps the end-to-end connection subordinate to Responses WebSocket", async () => {
+  const toggle = () =>
+    container.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexUpstreamWebsocketEnabled"]')!;
+  await render();
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  expect(toggle().disabled).toBe(false);
+  await act(async () => toggle().click());
+  expect(change.mock.calls).toEqual([["codexUpstreamWebsocketEnabled", true]]);
+  change.mockReset();
+  await render({ websocket: false, upstream: true });
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  expect(toggle().disabled).toBe(true);
+  await act(async () => toggle().click());
+  expect(change).not.toHaveBeenCalled();
+  await render({ upstream: true });
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
 });
 
 it.each(["images", "images-bridge", "chat"])(

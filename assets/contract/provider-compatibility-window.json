@@ -25,7 +25,7 @@
     },
     {
       "path": "src/domain/providers/model.rs",
-      "sha256": "fe4e0922e9c8f788d37888b5a3538b40074ada92541a7d5e4705eb8cd825dddd"
+      "sha256": "7ec74859c9132d828a1bd2ba2277ae5aafd840257ac42622042175d7ac05ac9a"
     },
     {
       "path": "src/domain/providers/model_routing.rs",
@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/runtime.rs",
-      "sha256": "dbe1971673cacb831b55531d78233c4d0ee97093cf21bcdc13b2ae1f567aacaa"
+      "sha256": "70c74a9505afa6c09a51988bd1736ff3f0e1cdd0fb18bdffa545ee2927f5a2b6"
     },
     {
       "path": "src/domain/providers/store.rs",

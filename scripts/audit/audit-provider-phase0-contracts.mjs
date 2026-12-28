@@ -264,6 +264,7 @@ function buildFieldConsumption(inventory) {
     persistedField("provider.meta.codexImageGenerationEnabled", "runtime"),
     persistedField("provider.meta.codexImageToolStripPolicy", "runtime"),
     persistedField("provider.meta.codexWebsocketEnabled", "runtime"),
+    persistedField("provider.meta.codexUpstreamWebsocketEnabled", "runtime"),
     persistedField("provider.meta.codexResponsesKeepaliveIntervalMs", "runtime"),
     persistedField("provider.meta.codexRoutingHintEnabled", "runtime"),
     persistedField("provider.meta.traeToolSimulationEnabled", "runtime"),

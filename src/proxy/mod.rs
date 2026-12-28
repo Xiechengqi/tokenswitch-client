@@ -38,10 +38,7 @@ mod downstream_keepalive;
 mod execution;
 mod forwarder;
 #[cfg(test)]
-pub(crate) use forwarder::{
-    codex_ws_turn::ENABLED as WS_TURN_ENABLED,
-    tests::{market_turn_fixture, signed_turn_fixture},
-};
+pub(crate) use forwarder::tests::{market_turn_fixture, signed_turn_fixture};
 mod gemini_grounding;
 mod gemini_response_identity;
 mod gemini_semantics;

@@ -272,10 +272,19 @@ Chat 的用户消息可携带 `input_audio.data` 和 `input_audio.format`（wav 
 ChatGPT OAuth 在 `store:false` 下依赖产出父响应的上游连接。三种入口分别处理有效的 `previous_response_id`。
 
 - **原生 WebSocket** 每轮照常检查绑定、权限、额度和模型。仅当当前连接或相同池键的空闲连接仍存活、未超龄，且父 ID 精确匹配其最近一次成功的 `response.completed` 时，才原样发送父 ID 和增量输入。两轮实际发送的模型必须一致。上游回报的模型名只用于审计，日期别名和其他回报名均不影响续链或计费。Share、用户、Provider、runtime、账号实例、凭据代次和 workspace 也必须一致。此路径无需启用工具缓存，既不拼接工具快照，也不新建连接或回退 HTTP。新一轮写入会使旧父 ID 失效。失败、未完成、取消、中断及无法确认历史的 steer 后继轮均不提供新父 ID。客户端自发的 `generate:false` 预热成功完成后，也可用该父 ID 发送空数组或用户增量。预热不回退 HTTP 生成。图片私有预热恢复优先，未接管时按原生规则判定。私有保存和改写历史的 Chat 桥接仍需通过各自的私有恢复检查。
-- **Router WebSocket 转发的 POST** 默认关闭上游 WS 桥接。关闭时即使已有工具快照，带父 ID 的请求仍返回 HTTP 409，无父 ID 时沿用原 HTTP 流程。
+- **Router WebSocket 转发的 POST** 由供应商开关“端到端长连接”决定是否桥接上游 WS，默认关闭。关闭时即使已有工具快照，带父 ID 的请求仍返回 HTTP 409，无父 ID 时沿用原 HTTP 流程。
 - **普通 HTTP POST** 保留工具快照兼容。启用 Share 续传缓存后，在最终清洗前展开快照并移除父 ID。快照不含用户问题、助手消息或推理，不能还原完整对话。需要完整上下文的客户端应每轮发送完整历史。官方 Codex CLI 走 HTTP 时即如此，不受影响。
 
-设置 `TOKENSWITCH_CODEX_WS_TURN_BRIDGE=1` 可试用 Router 单轮桥接（默认 `0`，真实上游 `live_pending`）。仅匹配已绑定 Share 的 `oauth.openai_codex`、已开启供应商 WebSocket、带 `x-tokenswitch-responses-websocket: 1` 的签名 `POST /v1/responses`。Token Market、compact 和普通请求沿用原路径。没有可用会话键时，完整请求继续走 HTTP，带父 ID 返回 409。
+OpenAI OAuth 供应商的功能开关中有两项与此相关：
+
+| 开关 | 字段 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| Responses WebSocket | `codexWebsocketEnabled` | 开 | 是否接受 WebSocket 请求。关闭时，原生 WS 和 Router 转来的 WS 轮次均返回 426 |
+| 端到端长连接 | `codexUpstreamWebsocketEnabled` | 关 | 经 Router 的 WS 会话在 Client 与 OpenAI 之间是否也复用同一条 WebSocket。关闭时这一段走 HTTP |
+
+“端到端长连接”从属于前者。前者关闭时它不生效，已保存的值保留。保存后从下一轮请求起生效，无需重启。开启会改变绑定指纹，按该绑定批准的工具授权需要重新确认，关回后恢复原指纹。真实上游状态为 `live_pending`。
+
+桥接仅匹配已绑定 Share 的 `oauth.openai_codex`、上述两项均开启、带 `x-tokenswitch-responses-websocket: 1` 的签名 `POST /v1/responses`。Token Market、compact 和普通请求沿用原路径。没有可用会话键时，完整请求继续走 HTTP，带父 ID 返回 409。
 
 每个 POST 对应一个 `response.create`，使用该轮 Router 请求号重新准入、计量和结算。上游按原生规则从空闲池选取连接，同会话并发使用独立连接。逐轮状态通过帧内 `client_metadata` 传递。此路径不做 HTTP 自动上下文压缩。只有能独立执行的请求在可能写出前才允许桥内 HTTP 回退。上游以 404、405 或 426 拒绝 WebSocket 握手时同样改走 HTTP。
 

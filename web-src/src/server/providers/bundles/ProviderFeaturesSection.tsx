@@ -79,6 +79,7 @@ export function ProviderFeaturesSection({
   const primary = codex?.driverOptions ?? options[0];
   const codexImages = !!primary && (primary.codexImagesApiEnabled ?? primary.codexImageGenerationEnabled ?? true);
   const codexWebsocket = options.some((o) => o.codexWebsocketEnabled !== false);
+  const codexUpstreamWebsocket = options.some((o) => o.codexUpstreamWebsocketEnabled === true);
   const chatMode = primary?.codexChatImageMode ?? (!primary || primary.codexImageGenerationEnabled === false
     ? "disabled" : primary.codexChatImageAutoInject === false ? "explicit" : "auto");
   const serviceTier = options.find((o) => o.codexServiceTier)?.codexServiceTier ??
@@ -86,6 +87,7 @@ export function ProviderFeaturesSection({
   const enabledFeatureCount = [
     codexImages,
     codexWebsocket,
+    codexWebsocket && codexUpstreamWebsocket,
     chatMode !== "disabled",
     serviceTier !== "standard",
     ...(["traeToolSimulationEnabled", "grokImageGenerationEnabled", "grokImageEditEnabled",
@@ -155,6 +157,7 @@ export function ProviderFeaturesSection({
                   codexServiceTier: serviceTier,
                   codexImagesApiEnabled: codexImages,
                   codexWebsocketEnabled: codexWebsocket,
+                  codexUpstreamWebsocketEnabled: codexUpstreamWebsocket,
                   codexChatImageMode: chatMode,
                   codexImageResponsesModel:
                     primary?.codexImageResponsesModel ?? "",

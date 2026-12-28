@@ -161,6 +161,7 @@ pub enum DriverOptionField {
     CodexResponsesKeepaliveIntervalMs,
     CodexRoutingHintEnabled,
     CodexWebsocketEnabled,
+    CodexUpstreamWebsocketEnabled,
     TraeToolSimulationEnabled,
 }
 
@@ -183,6 +184,7 @@ impl DriverOptionField {
             Self::CodexResponsesKeepaliveIntervalMs => "codexResponsesKeepaliveIntervalMs",
             Self::CodexRoutingHintEnabled => "codexRoutingHintEnabled",
             Self::CodexWebsocketEnabled => "codexWebsocketEnabled",
+            Self::CodexUpstreamWebsocketEnabled => "codexUpstreamWebsocketEnabled",
             Self::TraeToolSimulationEnabled => "traeToolSimulationEnabled",
         }
     }

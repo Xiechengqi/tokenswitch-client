@@ -486,6 +486,19 @@ describe("Provider Bundle drafts", () => {
     ).toBe(true);
   });
 
+  it("leaves the end-to-end connection unset until chosen and round-trips it", () => {
+    const written = (draft: Parameters<typeof toProviderBundleWriteDraft>[0]) =>
+      toProviderBundleWriteDraft(draft).surfaces.map((s) => s.driverOptions?.codexUpstreamWebsocketEnabled);
+    expect(written(createProviderBundleDraft(familyById("family.openai_oauth")!))).toEqual([undefined, undefined]);
+    for (const value of [undefined, true, false]) {
+      const saved = openAiOAuthBundle(false);
+      for (const surface of Object.values(saved.surfaces)) {
+        if (surface) surface.provider.meta = { ...surface.provider.meta, codexUpstreamWebsocketEnabled: value };
+      }
+      expect(written(editProviderBundleDraft(saved))).toEqual([value, value]);
+    }
+  });
+
   it.each([
     ["missing", undefined, undefined],
     ["enabled", true, true],

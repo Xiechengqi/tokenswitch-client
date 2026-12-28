@@ -126,6 +126,7 @@ export interface BundleSurfaceEditorDraft {
     grokImageEditEnabled?: boolean;
     grokVideoGenerationEnabled?: boolean;
     codexWebsocketEnabled?: boolean;
+    codexUpstreamWebsocketEnabled?: boolean;
     codexResponsesKeepaliveIntervalMs?: number;
     codexRoutingHintEnabled?: boolean;
     traeToolSimulationEnabled?: boolean;
@@ -674,6 +675,10 @@ function surfaceFromResource(
         booleanOption(runtimeOptions.codexWebsocketEnabled) ??
         configuredMeta.codexWebsocketEnabled ??
         codexDefaultOn,
+      // Absent means off. Never materialize it here (see codexDefaultOn).
+      codexUpstreamWebsocketEnabled:
+        booleanOption(runtimeOptions.codexUpstreamWebsocketEnabled) ??
+        configuredMeta.codexUpstreamWebsocketEnabled,
       codexResponsesKeepaliveIntervalMs:
         numberOption(runtimeOptions.codexResponsesKeepaliveIntervalMs) ??
         configuredMeta.codexResponsesKeepaliveIntervalMs,
@@ -1154,6 +1159,9 @@ function typedDriverOptions(surface: BundleSurfaceEditorDraft) {
       : undefined,
     codexWebsocketEnabled: fields.has("codexWebsocketEnabled")
       ? surface.driverOptions.codexWebsocketEnabled
+      : undefined,
+    codexUpstreamWebsocketEnabled: fields.has("codexUpstreamWebsocketEnabled")
+      ? surface.driverOptions.codexUpstreamWebsocketEnabled
       : undefined,
     codexResponsesKeepaliveIntervalMs: fields.has(
       "codexResponsesKeepaliveIntervalMs",

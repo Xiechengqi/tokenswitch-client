@@ -558,6 +558,7 @@ export interface ProviderBundleSurfaceWriteDraft {
     grokImageEditEnabled?: boolean;
     grokVideoGenerationEnabled?: boolean;
     codexWebsocketEnabled?: boolean;
+    codexUpstreamWebsocketEnabled?: boolean;
     codexResponsesKeepaliveIntervalMs?: number;
     codexRoutingHintEnabled?: boolean;
     traeToolSimulationEnabled?: boolean;

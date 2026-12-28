@@ -138,6 +138,7 @@ export type ProviderDriverOptionField =
   | "grokImageEditEnabled"
   | "grokVideoGenerationEnabled"
   | "codexWebsocketEnabled"
+  | "codexUpstreamWebsocketEnabled"
   | "codexResponsesKeepaliveIntervalMs"
   | "codexRoutingHintEnabled"
   | "traeToolSimulationEnabled";

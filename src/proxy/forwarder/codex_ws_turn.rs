@@ -2,20 +2,15 @@
 use super::*;
 use tokio::sync::mpsc;
 
-#[cfg(test)]
-tokio::task_local! { pub(crate) static ENABLED: bool; }
-
-fn enabled() -> bool {
-    #[cfg(test)]
-    if let Ok(enabled) = ENABLED.try_with(|v| *v) {
-        return enabled;
-    }
-    std::env::var("TOKENSWITCH_CODEX_WS_TURN_BRIDGE").is_ok_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on" | "enabled"
-        )
-    })
+/// Off unless the Provider opts in. The Responses WebSocket switch only decides
+/// whether socket turns are accepted, so it stays a separate precondition.
+fn enabled(execution: &ProviderExecution) -> bool {
+    codex_websocket_enabled(&execution.runtime_stored_view())
+        && execution
+            .plan
+            .driver_options
+            .get(crate::domain::providers::runtime::CODEX_UPSTREAM_WEBSOCKET_OPTION)
+            == Some(&Value::Bool(true))
 }
 
 pub(super) fn eligible(
@@ -30,9 +25,8 @@ pub(super) fn eligible(
             .is_some_and(|v| v == "1")
         && context.share_id.is_some()
         && execution.driver_is("oauth.openai_codex")
-        && codex_websocket_enabled(&execution.runtime_stored_view())
+        && enabled(execution)
         && !crate::state::token_market::active()
-        && enabled()
         && codex_scoped_cache_key(execution, context, context.session_id.as_deref()).is_some()
 }
 

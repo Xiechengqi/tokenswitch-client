@@ -874,7 +874,9 @@
     "waitingForAuth": "Waiting for authorization...",
     "waitingForManualCallback": "Complete authorization, then submit the callback URL from the browser address bar",
     "websocket": "Responses WebSocket",
-    "websocketDescription": "Clients that support this transport can prefer and reuse a WebSocket connection; other requests remain HTTP. When disabled, clients are asked to use POST /v1/responses streaming instead.",
+    "websocketDescription": "Controls whether WebSocket requests are accepted. When disabled, clients are asked to use POST /v1/responses streaming instead. Whether sessions through the Router also keep a connection to OpenAI is set by End-to-end connection below.",
+    "upstreamWebsocket": "End-to-end connection",
+    "upstreamWebsocketDescription": "WebSocket sessions through the Router also keep one connection open between the Client and OpenAI and continue on it turn by turn. When off, that leg uses HTTP. Experimental, off by default.",
     "workspace": "ChatGPT Workspace",
     "workspaceDescription": "Only workspaces verified through OpenAI identity claims or authenticated account discovery can be selected."
   },

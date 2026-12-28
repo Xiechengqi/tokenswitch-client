@@ -4,7 +4,6 @@ async fn codex_ws_turn_signed_immediate_continuation() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["codex_ws_turn_signed_immediate_continuation", "--nocapture"])
             .env("TOKENSWITCH_TEST_TURN_SLOT", "1")
-            .env("TOKENSWITCH_CODEX_WS_TURN_BRIDGE", "true")
             .env("TOKENSWITCH_MAX_INFLIGHT", "1")
             .output()
             .unwrap();
@@ -240,10 +239,7 @@ async fn codex_ws_turn_signed_market_http() {
         email,
     )
     .await;
-    let response = crate::proxy::WS_TURN_ENABLED
-        .scope(true, app_router(state).oneshot(request))
-        .await
-        .unwrap();
+    let response = app_router(state).oneshot(request).await.unwrap();
     let status = response.status();
     let data = axum::body::to_bytes(response.into_body(), 65536)
         .await

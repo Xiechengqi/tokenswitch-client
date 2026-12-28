@@ -1,4 +1,51 @@
 impl CodexR6Fixture {
+    async fn bridged(name: &str, behavior: CodexR6Behavior) -> Self {
+        let mut f = Self::with_behavior(name, behavior).await;
+        f.save_switches(None, Some(true)).await;
+        f
+    }
+
+    /// Save the Provider switches as the editor does and use the plan rebuilt
+    /// from them. Only the loopback socket address has to be carried over.
+    async fn save_switches(&mut self, websocket: Option<bool>, upstream: Option<bool>) {
+        let id = self.execution.stored.provider.id.clone();
+        let target = id.clone();
+        self.state
+            .try_mutate_providers_immediate(move |providers| {
+                let stored = providers
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.app == AppKind::Codex && p.provider.id == target)
+                    .unwrap();
+                let meta = stored.provider.meta.get_or_insert_default();
+                meta.codex_websocket_enabled = websocket;
+                meta.codex_upstream_websocket_enabled = upstream;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut providers = self.state.providers.read().await.clone();
+        let mut plan = providers
+            .runtime_plan(AppKind::Codex, &id)
+            .unwrap()
+            .as_ref()
+            .clone();
+        let url = "testCodexWebsocketUrl";
+        plan.driver_options
+            .insert(url.into(), self.execution.plan.driver_options[url].clone());
+        plan.endpoint = self.execution.plan.endpoint.clone();
+        Arc::make_mut(&mut providers.runtime_index).insert_plan_for_test(plan);
+        let stored = providers
+            .providers
+            .iter()
+            .find(|p| p.app == AppKind::Codex && p.provider.id == id)
+            .unwrap()
+            .clone();
+        self.execution = ProviderExecution::from_store(&providers, stored).unwrap();
+        self.state.replace_provider_store_for_test(providers).await;
+    }
+
     async fn post_key(&self) -> String {
         let context = UsageLogContext {
             share_id: Some(self.share_id.clone()),
@@ -47,17 +94,7 @@ impl CodexR6Fixture {
         assert!(plan.endpoint.starts_with("http://127.0.0.1:"));
         value.as_object_mut().unwrap().remove("type");
         value["stream"] = json!(true);
-        codex_ws_turn::ENABLED
-            .scope(
-                true,
-                forward_codex_responses(
-                    self.state.clone(),
-                    h,
-                    Bytes::from(value.to_string()),
-                    None,
-                ),
-            )
-            .await
+        forward_codex_responses(self.state.clone(), h, Bytes::from(value.to_string()), None).await
     }
 
     fn assert_idle(&self) {
@@ -106,7 +143,7 @@ fn idle_count(key: &str) -> usize {
 }
 
 pub(crate) async fn signed_turn_fixture() -> (ServerState, String, impl Fn()) {
-    let f = CodexR6Fixture::new("post-signed").await;
+    let f = CodexR6Fixture::bridged("post-signed", CodexR6Behavior::Complete).await;
     let key = f.post_key().await;
     (f.state.clone(), f.share_id.clone(), move || {
         f.assert_idle();
@@ -138,7 +175,7 @@ pub(crate) async fn signed_turn_fixture() -> (ServerState, String, impl Fn()) {
 
 #[tokio::test]
 async fn codex_ws_turn_dead_socket_and_full_history() {
-    let f = CodexR6Fixture::with_behavior("post-dead", CodexR6Behavior::CloseAfterComplete).await;
+    let f = CodexR6Fixture::bridged("post-dead", CodexR6Behavior::CloseAfterComplete).await;
     let key = f.post_key().await;
     let first = post_events(
         f.post(f.post_headers("req_post_a"), native_create())
@@ -181,7 +218,7 @@ async fn codex_ws_turn_dead_socket_and_full_history() {
 
 #[tokio::test]
 async fn codex_ws_turn_fallback_one_usage() {
-    let f = CodexR6Fixture::with_behavior("post-fallback", CodexR6Behavior::Fallback).await;
+    let f = CodexR6Fixture::bridged("post-fallback", CodexR6Behavior::Fallback).await;
     let events = post_events(
         f.post(f.post_headers("req_post_fallback"), native_create())
             .await
@@ -197,7 +234,7 @@ async fn codex_ws_turn_fallback_one_usage() {
 
 #[tokio::test]
 async fn codex_ws_turn_cancel_concurrent() {
-    let f = CodexR6Fixture::with_behavior("post-cancel", CodexR6Behavior::HoldTurn).await;
+    let f = CodexR6Fixture::bridged("post-cancel", CodexR6Behavior::HoldTurn).await;
     let key = f.post_key().await;
     let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -248,7 +285,7 @@ async fn codex_ws_turn_cancel_concurrent() {
 
 #[tokio::test]
 async fn codex_ws_turn_large_slow() {
-    let f = CodexR6Fixture::with_behavior("post-large", CodexR6Behavior::LargeTurn).await;
+    let f = CodexR6Fixture::bridged("post-large", CodexR6Behavior::LargeTurn).await;
     f.post_key().await;
     let response = f
         .post(f.post_headers("req_post_large"), native_create())
@@ -264,7 +301,7 @@ async fn codex_ws_turn_large_slow() {
 
 #[tokio::test]
 async fn codex_ws_turn_handshake_rejection() {
-    let f = CodexR6Fixture::with_behavior("post-reject", CodexR6Behavior::RejectTurn(429)).await;
+    let f = CodexR6Fixture::bridged("post-reject", CodexR6Behavior::RejectTurn(429)).await;
     let response = f
         .post(f.post_headers("req_post_reject"), native_create())
         .await
@@ -285,7 +322,7 @@ async fn codex_ws_turn_handshake_rejection() {
 
 #[tokio::test]
 async fn codex_ws_turn_exclusions_and_no_session() {
-    let f = CodexR6Fixture::new("post-off").await;
+    let mut f = CodexR6Fixture::bridged("post-off", CodexR6Behavior::Complete).await;
     for (i, route) in [
         ProxyRoute::CodexResponses,
         ProxyRoute::CodexResponses,
@@ -299,7 +336,9 @@ async fn codex_ws_turn_exclusions_and_no_session() {
         let mut h = f.post_headers(&format!("req_post_off_{i}"));
         let mut state = f.state.clone();
         match i {
+            0 => f.save_switches(None, None).await,
             1 => {
+                f.save_switches(None, Some(true)).await;
                 h.remove("x-tokenswitch-responses-websocket");
             }
             2 => {
@@ -312,9 +351,7 @@ async fn codex_ws_turn_exclusions_and_no_session() {
             _ => {}
         }
         let body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":true}"#);
-        let result = codex_ws_turn::ENABLED
-            .scope(i != 0, forward(state, route, None, h, body))
-            .await;
+        let result = forward(state, route, None, h, body).await;
         let _ = collect_response_body(result.unwrap()).await;
         assert_eq!(f.observations.lock().unwrap().len(), i + 1);
     }
@@ -337,7 +374,7 @@ async fn codex_ws_turn_exclusions_and_no_session() {
 
 #[tokio::test]
 async fn codex_ws_turn_parent_scope() {
-    let f = CodexR6Fixture::new("post-scope").await;
+    let f = CodexR6Fixture::bridged("post-scope", CodexR6Behavior::Complete).await;
     let other = "post-scope-other";
     install_bound_test_share(
         &f.state,
@@ -394,7 +431,7 @@ async fn codex_ws_turn_parent_scope() {
 #[tokio::test]
 async fn codex_ws_turn_rate_limit_before_and_after_output() {
     for after_text in [false, true] {
-        let f = CodexR6Fixture::with_behavior(
+        let f = CodexR6Fixture::bridged(
             if after_text {
                 "post-late"
             } else {
@@ -429,7 +466,7 @@ async fn codex_ws_turn_rate_limit_before_and_after_output() {
 }
 
 pub(crate) async fn market_turn_fixture() -> (ServerState, String, impl Fn()) {
-    let mut f = CodexR6Fixture::with_behavior("post-market", CodexR6Behavior::Market).await;
+    let mut f = CodexR6Fixture::bridged("post-market", CodexR6Behavior::Market).await;
     // Token Market admits only creatable profiles, not the legacy fixture one.
     Arc::make_mut(&mut f.execution.plan).profile_id =
         crate::domain::providers::registry::ProfileId::parse("codex.openai_oauth").unwrap();
@@ -445,7 +482,7 @@ pub(crate) async fn market_turn_fixture() -> (ServerState, String, impl Fn()) {
 #[tokio::test]
 async fn codex_ws_turn_unauthorized_after_local_refresh() {
     let name = "post-auth";
-    let f = CodexR6Fixture::with_behavior(name, CodexR6Behavior::RejectTurn(401)).await;
+    let f = CodexR6Fixture::bridged(name, CodexR6Behavior::RejectTurn(401)).await;
     let token = signed_openai_access_token("post-auth-workspace").await;
     let refresh = spawn_test_codex_refresh_endpoint(token).await;
     configure_codex_refresh_test_account(&f.state, name, refresh.url.clone()).await;
@@ -521,8 +558,7 @@ async fn codex_ws_turn_first_failure_keeps_code_in_stream() {
         }),
     ];
     for (code, events) in cases {
-        let f =
-            CodexR6Fixture::with_behavior(&format!("post-code-{code}"), script(0, events)).await;
+        let f = CodexR6Fixture::bridged(&format!("post-code-{code}"), script(0, events)).await;
         let events = post_events(
             f.post(f.post_headers("req_post_code"), native_create())
                 .await
@@ -540,7 +576,7 @@ async fn codex_ws_turn_first_failure_keeps_code_in_stream() {
 
 #[tokio::test]
 async fn codex_ws_turn_wrapped_rejection_keeps_http_status() {
-    let f = CodexR6Fixture::with_behavior(
+    let f = CodexR6Fixture::bridged(
         "post-wrapped",
         script(0, |_| vec![(0, script_error("invalid_prompt"))]),
     )
@@ -573,7 +609,7 @@ async fn codex_ws_turn_lifecycle_releases_headers() {
         ]
     }
     let run = |handshake: u16| async move {
-        let mut f = CodexR6Fixture::with_behavior(
+        let mut f = CodexR6Fixture::bridged(
             &format!("post-release-{handshake}"),
             script(handshake, events),
         )
@@ -610,7 +646,7 @@ async fn codex_ws_turn_released_turn_still_times_out() {
         vec![script_created(id), (60_000, codex_r6_completed(id))]
     }
     let run = |handshake: u16| async move {
-        let mut f = CodexR6Fixture::with_behavior(
+        let mut f = CodexR6Fixture::bridged(
             &format!("post-deadline-{handshake}"),
             script(handshake, events),
         )
@@ -649,7 +685,7 @@ async fn codex_ws_turn_released_failure_is_never_replayed() {
         ]
     }
     for handshake in [0, 503] {
-        let f = CodexR6Fixture::with_behavior(
+        let f = CodexR6Fixture::bridged(
             &format!("post-late-capacity-{handshake}"),
             script(handshake, events),
         )
@@ -672,7 +708,7 @@ async fn codex_ws_turn_released_failure_is_never_replayed() {
 #[tokio::test]
 async fn codex_ws_turn_canceled_terminal_ends_stream() {
     for kind in ["response.canceled", "response.cancelled"] {
-        let f = CodexR6Fixture::with_behavior(
+        let f = CodexR6Fixture::bridged(
             &format!("post-{kind}"),
             if kind == "response.canceled" {
                 script(0, |id| {
@@ -715,7 +751,7 @@ async fn codex_ws_turn_canceled_terminal_ends_stream() {
 
 #[tokio::test]
 async fn codex_ws_turn_fallback_failure_hides_handshake_response() {
-    let f = CodexR6Fixture::with_behavior(
+    let f = CodexR6Fixture::bridged(
         "post-upgrade-required",
         script(426, |id| {
             vec![
@@ -732,4 +768,62 @@ async fn codex_ws_turn_fallback_failure_hides_handshake_response() {
     assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(f.observations.lock().unwrap()[0].transport, "http");
     f.assert_one_failure(Some(429)).await;
+}
+
+#[tokio::test]
+async fn codex_ws_turn_follows_provider_switches_without_restart() {
+    let mut f = CodexR6Fixture::with_behavior("post-switch", CodexR6Behavior::Complete).await;
+    let approval = |f: &CodexR6Fixture| {
+        crate::domain::sharing::capability_intent::binding_fingerprint(&f.execution.plan)
+    };
+    f.save_switches(None, None).await;
+    let unset = approval(&f);
+    let transports = |f: &CodexR6Fixture| -> Vec<&'static str> {
+        let seen = f.observations.lock().unwrap();
+        seen.iter().map(|o| o.transport).collect()
+    };
+    let mut child = native_create();
+    child["previous_response_id"] = json!("resp_unknown");
+
+    let mut expected = Vec::new();
+    for (i, (upstream, transport)) in [
+        (None, "http"),
+        (Some(true), "ws"),
+        (Some(false), "http"),
+        (Some(true), "ws"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.save_switches(None, upstream).await;
+        assert_eq!(approval(&f) == unset, transport == "http");
+        let key = f.post_key().await;
+        let first = f
+            .post(f.post_headers(&format!("req_switch_{i}")), native_create())
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let _ = collect_response_body(first).await;
+        expected.push(transport);
+        assert_eq!(transports(&f), expected);
+        // Neither path may forward a parent it cannot prove.
+        let error = f
+            .post(f.post_headers(&format!("req_parent_{i}")), child.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), "previous_response_not_found");
+        assert_eq!(transports(&f), expected);
+        assert_eq!(idle_count(&key), usize::from(transport == "ws"));
+        f.assert_idle();
+    }
+
+    // The accepting switch still wins over a saved upstream switch.
+    f.save_switches(Some(false), Some(true)).await;
+    let error = f
+        .post(f.post_headers("req_switch_refused"), native_create())
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(transports(&f), expected);
+    f.assert_idle();
 }

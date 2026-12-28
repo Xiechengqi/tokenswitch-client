@@ -264,6 +264,8 @@ pub struct ProviderDriverOptionsWriteDraft {
     pub grok_video_generation_enabled: Option<bool>,
     #[serde(default)]
     pub codex_websocket_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_upstream_websocket_enabled: Option<bool>,
     #[serde(default)]
     pub codex_responses_keepalive_interval_ms: Option<u64>,
     #[serde(default)]
@@ -510,6 +512,9 @@ impl ProviderBundleWriteDraft {
             grok_image_edit_enabled: surface.driver_options.grok_image_edit_enabled,
             grok_video_generation_enabled: surface.driver_options.grok_video_generation_enabled,
             codex_websocket_enabled: surface.driver_options.codex_websocket_enabled,
+            codex_upstream_websocket_enabled: surface
+                .driver_options
+                .codex_upstream_websocket_enabled,
             codex_responses_keepalive_interval_ms: surface
                 .driver_options
                 .codex_responses_keepalive_interval_ms,
@@ -953,6 +958,9 @@ impl ProviderDriverOptionsWriteDraft {
         }
         if self.codex_websocket_enabled.is_some() {
             fields.insert("codexWebsocketEnabled");
+        }
+        if self.codex_upstream_websocket_enabled.is_some() {
+            fields.insert("codexUpstreamWebsocketEnabled");
         }
         if self.codex_responses_keepalive_interval_ms.is_some() {
             fields.insert("codexResponsesKeepaliveIntervalMs");
@@ -1732,6 +1740,7 @@ mod tests {
                 Some(super::super::model::CodexImageTransport::Images);
             surface.driver_options.codex_responses_keepalive_interval_ms = Some(22_000);
             surface.driver_options.codex_routing_hint_enabled = Some(false);
+            surface.driver_options.codex_upstream_websocket_enabled = Some(true);
         }
 
         assert!(draft.validate().is_ok());
@@ -1749,6 +1758,18 @@ mod tests {
             );
             assert_eq!(meta.codex_responses_keepalive_interval_ms, Some(22_000));
             assert_eq!(meta.codex_routing_hint_enabled, Some(false));
+            assert_eq!(meta.codex_upstream_websocket_enabled, Some(true));
+            let saved = serde_json::to_value(&meta).unwrap();
+            assert_eq!(saved["codexUpstreamWebsocketEnabled"], json!(true));
+            let mut older = saved.clone();
+            older
+                .as_object_mut()
+                .unwrap()
+                .remove("codexUpstreamWebsocketEnabled");
+            for (raw, expected) in [(saved, Some(true)), (older, None)] {
+                let meta: ProviderMeta = serde_json::from_value(raw).unwrap();
+                assert_eq!(meta.codex_upstream_websocket_enabled, expected);
+            }
         }
     }
 

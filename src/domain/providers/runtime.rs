@@ -26,6 +26,7 @@ pub const MIN_PROVIDER_TIMEOUT_SECONDS: u64 = 1;
 pub const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS: u64 = 3_600;
 pub const MAX_PROVIDER_FIRST_BYTE_TIMEOUT_SECONDS: u64 = 600;
 pub const MAX_PROVIDER_IDLE_TIMEOUT_SECONDS: u64 = 3_600;
+pub(crate) const CODEX_UPSTREAM_WEBSOCKET_OPTION: &str = "codexUpstreamWebsocketEnabled";
 pub const PROVIDER_MODEL_PROBE_PROMPT: &str = "ping";
 pub const PROVIDER_MODEL_PROBE_PAYLOAD_REVISION: u32 = 2;
 // Instructions already belong to the revision-2 wire schema. Version only the
@@ -1345,6 +1346,14 @@ fn runtime_driver_options(
         (
             "codexWebsocketEnabled",
             meta.codex_websocket_enabled.map(|value| json!(value)),
+        ),
+        (
+            // Off is the absent default, so switching back off also restores
+            // the fingerprint that existing Share approvals were bound to.
+            CODEX_UPSTREAM_WEBSOCKET_OPTION,
+            meta.codex_upstream_websocket_enabled
+                .filter(|enabled| *enabled)
+                .map(|value| json!(value)),
         ),
         (
             "codexResponsesKeepaliveIntervalMs",

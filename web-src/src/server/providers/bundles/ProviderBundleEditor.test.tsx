@@ -316,7 +316,18 @@ describe("Provider editor disclosures", () => {
       await changeChat("disabled");
       const websocket = content.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexWebsocketEnabled"]')!;
       expect(websocket.getAttribute("aria-checked")).toBe(String(!singleApp));
-      if (!singleApp) await act(async () => websocket.click());
+      const upstream = content.querySelector<HTMLButtonElement>('[role="switch"][id$="-codexUpstreamWebsocketEnabled"]')!;
+      expect(upstream.getAttribute("aria-checked")).toBe("false");
+      expect(upstream.disabled).toBe(singleApp);
+      if (!singleApp) {
+        await act(async () => upstream.click());
+        expect(upstream.getAttribute("aria-checked")).toBe("true");
+        await act(async () => websocket.click());
+        expect(upstream.disabled).toBe(true);
+        await act(async () => websocket.click());
+        expect(upstream.getAttribute("aria-checked")).toBe("true");
+        await act(async () => websocket.click());
+      }
       expect(websocket.getAttribute("aria-checked")).toBe("false");
       await act(async () => features.click());
       expect(features.textContent).toContain(i18n.t("providerBundle.featuresAllOff"));

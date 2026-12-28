@@ -56,6 +56,7 @@ export interface ProviderMeta {
   grokImageEditEnabled?: boolean;
   grokVideoGenerationEnabled?: boolean;
   codexWebsocketEnabled?: boolean;
+  codexUpstreamWebsocketEnabled?: boolean;
   codexResponsesKeepaliveIntervalMs?: number;
   codexRoutingHintEnabled?: boolean;
   traeToolSimulationEnabled?: boolean;

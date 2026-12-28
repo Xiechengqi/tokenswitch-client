@@ -15,6 +15,7 @@ export interface CodexFeatureOptionValues {
   codexImageResponsesModel?: string;
   codexImageTransport?: "responses" | "images";
   codexWebsocketEnabled: boolean;
+  codexUpstreamWebsocketEnabled: boolean;
 }
 
 export type CodexFeatureOptionKey = keyof CodexFeatureOptionValues;
@@ -117,6 +118,14 @@ export function CodexFeatureOptions({
             description={t("codexOauth.websocketDescription")}
             checked={values.codexWebsocketEnabled}
             onCheckedChange={(enabled) => onChange("codexWebsocketEnabled", enabled)}
+          />
+          <FeatureToggleRow
+            id={idPrefix + "-codexUpstreamWebsocketEnabled"}
+            label={t("codexOauth.upstreamWebsocket")}
+            description={t("codexOauth.upstreamWebsocketDescription")}
+            checked={values.codexWebsocketEnabled && values.codexUpstreamWebsocketEnabled}
+            disabled={!values.codexWebsocketEnabled}
+            onCheckedChange={(enabled) => onChange("codexUpstreamWebsocketEnabled", enabled)}
           />
         </FeatureToggleList>
         <section

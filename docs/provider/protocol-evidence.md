@@ -6,7 +6,7 @@
 
 只读核对 Codex CLI `codex-rs/core/src/client.rs` 的 `get_incremental_items` 与 `prewarm_websocket`。客户端按请求属性和历史前缀计算增量，能在自发的 `generate:false` 预热完成后用父 ID 发送空增量或新用户输入。Server 比较两轮实际发送的模型，回报模型仅按 CX-N10 做审计，日期别名和不同回报名均不阻断续链。图片私有恢复优先。Server 不主动创建预热，原有 `ws_prewarm` 证据门槛不变。
 
-Server 独立实现[三种续传入口](codex-oauth.md#previous-response-续传)。原生 WS 仅允许最近成功且历史一致的响应，Router WS 转 POST 默认拒绝父 ID，显式启用 `TOKENSWITCH_CODEX_WS_TURN_BRIDGE` 后复用原生连接池与父响应校验，不做 HTTP 自动压缩，普通 HTTP 保留工具快照。验证仅使用本机回环假上游，真实状态为 `live_pending`。外部仓库不参与构建、测试或运行。
+Server 独立实现[三种续传入口](codex-oauth.md#previous-response-续传)。原生 WS 仅允许最近成功且历史一致的响应，Router WS 转 POST 默认拒绝父 ID，供应商开启 `codexUpstreamWebsocketEnabled`（“端到端长连接”，默认关）后复用原生连接池与父响应校验，不做 HTTP 自动压缩，普通 HTTP 保留工具快照。验证仅使用本机回环假上游，真实状态为 `live_pending`。外部仓库不参与构建、测试或运行。
 
 Router 仍逐轮签名 POST 并消费 SSE。Server 的 `codex_responses_client_headers` 白名单排除了签名、请求号和入口上限。`websocket_cache_key` 按有效握手头计算并跳过诊断头。单轮桥接还剔除客户端请求号、turn state 和 turn metadata 头，避免复用时携带首轮值。CLI 的帧内 `client_metadata` 继续随每轮发送。回环测试覆盖连续归还、并发、断开、首事件前失败与单次计量。真实上游 `live_pending`。
 

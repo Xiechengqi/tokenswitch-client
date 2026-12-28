@@ -370,6 +370,8 @@ pub struct ProviderMeta {
     #[serde(default)]
     pub codex_websocket_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_upstream_websocket_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trae_tool_simulation_enabled: Option<bool>,
     #[serde(default)]
     pub codex_responses_keepalive_interval_ms: Option<u64>,
