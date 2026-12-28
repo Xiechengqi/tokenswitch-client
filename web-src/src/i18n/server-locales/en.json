@@ -2026,6 +2026,22 @@
     }
   },
   "share": {
+    "marketSale": {
+      "sell": "List on the market",
+      "listed": "On sale · {{label}}",
+      "daily": "Daily quota sold ${{sold}} / ${{total}}",
+      "whole": "Whole Share available for rent",
+      "rented": "Whole Share rented",
+      "dailyPaused": "Daily sales paused",
+      "tokenPaused": "Metered sales paused",
+      "tokenUnavailable": "Metered sales not taking orders right now",
+      "discount": "Metered {{off}}% off",
+      "listPrice": "Metered at list price",
+      "premium": "Metered {{percent}}% above list",
+      "interruption_one": "{{count}} paying buyer is using this Share. Deleting it refunds them for the interruption.",
+      "interruption": "{{count}} paying buyers are using this Share. Deleting it refunds them for the interruption.",
+      "offSale": "This Share is listed on the market. Once it is deleted, nobody can buy it."
+    },
     "grantMedia": {
       "fallback": "Estimated from the frozen quote for missing receipts {{amount}}",
       "billing": {

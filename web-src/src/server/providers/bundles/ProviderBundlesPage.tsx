@@ -39,6 +39,7 @@ import { familyById, isArchivedFamily } from "@/server/providerRegistry";
 import { familyLabel } from "./familyCatalog";
 import { resolveBundleIcon } from "./bundleIcon";
 import { moveVisibleBundle } from "./bundleFilters";
+import { marketInterruption } from "@/components/share/MarketSale";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import type { ProviderBundleView } from "@/lib/api/providers";
@@ -527,6 +528,7 @@ export function ProviderBundlesPage({
           defaultValue: "确定删除 {{name}}？此操作无法撤销。",
           name: deleting?.bundle.name ?? "",
         })}
+        highlight={marketInterruption(deleting?.share?.marketSale, t)}
         confirmText={deletePending ? t("common.loading") : t("common.delete")}
         variant="destructive"
         confirmDisabled={deletePending}

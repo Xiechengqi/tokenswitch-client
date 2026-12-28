@@ -769,6 +769,9 @@ async fn web_invoke_dispatch(
                     if let Some(rental) = state.whole_rental(&share.id).await {
                         value["wholeRental"] = rental;
                     }
+                    if let Some(sale) = state.market_sale(&config, &share.id).await {
+                        value["marketSale"] = sale;
+                    }
                     value
                 } else {
                     web_share_json(&config, share)?

@@ -1265,6 +1265,7 @@ pub struct ServerStateInner {
     router_quota_capability: RwLock<Option<CachedRouterShareCapabilities>>,
     /// What the Router last answered about Shares rented out as a whole.
     whole_rentals: RwLock<std::collections::HashMap<String, Value>>,
+    market_sales: RwLock<Option<token_market::MarketSales>>,
     /// Serializes USD watermark projection syncs (heartbeat and push).
     value_watermark_sync: tokio::sync::Mutex<()>,
     /// Signalled after a USD settlement changes a projection; the push loop
@@ -8192,6 +8193,7 @@ impl ServerStateInner {
             installation_heartbeat_wakeup: Notify::new(),
             router_quota_capability: RwLock::new(None),
             whole_rentals: RwLock::new(std::collections::HashMap::new()),
+            market_sales: RwLock::new(None),
             value_watermark_sync: tokio::sync::Mutex::new(()),
             value_watermark_dirty: tokio::sync::Notify::new(),
         }))

@@ -5,10 +5,12 @@ import i18n from "@/i18n";
 import { SubscriptionQuotaView } from "@/components/SubscriptionQuotaFooter";
 import type { SubscriptionQuota } from "@/types/subscription";
 import type { ProviderBundleView } from "@/lib/api/providers";
+import { marketInterruption } from "@/components/share/MarketSale";
+import type { ShareRecord } from "@/lib/api/share";
+import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 
-it("renders only positively verified agent marks and no candidate list", async () => {
-  await i18n.changeLanguage("en");
+function renderCard(share?: ShareRecord) {
   const apps = ["claude", "codex"];
   const bundle = {
     id: "test",
@@ -34,6 +36,7 @@ it("renders only positively verified agent marks and no candidate list", async (
     <QueryClientProvider client={new QueryClient()}>
       <ProviderBundleCard
         bundle={bundle}
+        share={share}
         accounts={[]}
         onEdit={noop}
         onDuplicate={noop}
@@ -47,6 +50,12 @@ it("renders only positively verified agent marks and no candidate list", async (
   );
   const div = document.createElement("div");
   div.innerHTML = html;
+  return div;
+}
+
+it("renders only positively verified agent marks and no candidate list", async () => {
+  await i18n.changeLanguage("en");
+  const div = renderCard();
   const logos = div.querySelector('[aria-label="' + i18n.t("providerBundle.cardClients") + '"]')!;
   // Claude Code, CodeBuddy and WorkBuddy. Codex 0.177.3 and Grok are fixture-only.
   expect(logos.querySelectorAll("button")).toHaveLength(3);
@@ -85,4 +94,61 @@ it("uses measured utilization, omits redundant percent counts and localizes the 
   expect(html).toContain('aria-valuenow="22"');
   expect(html).toContain("10天");
   expect(html).not.toContain("22/100");
+});
+
+const dailyUrl = "https://router.example/share-market/?view=selling&focus=s";
+const tokenUrl = "https://router.example/token-market/?view=selling&share=s";
+const unlisted = { status: "unlisted", canList: false };
+function saleCard(daily: object, token: object = unlisted, affectedBuyers = 0) {
+  return normalizeShareRecord({
+    id: "s", status: "active",
+    userGrants: { buyer: { role: "shareto", manager: "routerShareMarket" } },
+    marketSale: { daily, token, affectedBuyers, dailyUrl, tokenUrl },
+  })!;
+}
+
+it("links each market to its seller page, with localized discounts and interruption counts", async () => {
+  const share = saleCard(
+    { status: "active", whole: false, soldDailyUsd: 45, totalDailyUsd: 120 },
+    { status: "active", canList: false, coefficientPpm: 100_000 },
+    2,
+  );
+  await i18n.changeLanguage("zh");
+  const card = renderCard(share);
+  expect(card.textContent).toContain("市场在售：按天已卖 $45 / $120 · 按量 1 折");
+  expect(card.textContent).not.toContain("个车位");
+  expect(Array.from(card.querySelectorAll("a"), (a) => a.href)).toEqual(expect.arrayContaining([dailyUrl, tokenUrl]));
+  expect(marketInterruption(share.marketSale, i18n.getFixedT("zh"))).toContain("有 2 位付费买家正在使用");
+  expect(marketInterruption(share.marketSale, i18n.getFixedT("en"))).toMatch(/^2 paying buyers are/);
+  expect(marketInterruption(saleCard({ status: "paused", canList: false }).marketSale, i18n.getFixedT("en"))).toContain("nobody can buy it");
+  for (const [locale, discount] of [["en", "90% off"], ["zh-TW", "1 折"], ["ja", "90%オフ"]]) {
+    await i18n.changeLanguage(locale);
+    expect(renderCard(share).textContent).toContain(discount);
+  }
+});
+
+it("handles pauses and whole rentals without presenting nominal quota as sales", async () => {
+  await i18n.changeLanguage("zh");
+  const paused = renderCard(saleCard(unlisted, { status: "paused", canList: false }));
+  expect(paused.querySelector('a[href*="/token-market/"]')?.textContent).toBe("按量已暂停");
+  expect(paused.textContent).not.toContain("拿去市场卖");
+  const waiting = renderCard(saleCard(unlisted, { status: "unavailable", canList: false }));
+  expect(waiting.querySelector('a[href*="/token-market/"]')?.textContent).toBe("按量暂未接单");
+  const whole = renderCard(saleCard({ status: "active", whole: true, soldDailyUsd: 10, totalDailyUsd: 10 }));
+  expect(whole.textContent).toContain("已整租");
+  expect(whole.textContent).not.toContain("$10");
+});
+
+it("offers pricing only for eligible Shares and keeps the seat count on older Routers", async () => {
+  await i18n.changeLanguage("zh");
+  const eligible = renderCard(saleCard({ ...unlisted, canList: true }));
+  const mine = (sale: ShareRecord) => renderCard({ ...sale, userGrants: {} }).textContent;
+  expect(mine(saleCard({ ...unlisted, canList: true }))).toContain("仅自己使用");
+  expect(mine(saleCard({ status: "paused", canList: false }))).not.toContain("仅自己使用");
+  expect(eligible.querySelector('a[href*="/share-market/"]')?.textContent).toBe("拿去市场卖");
+  const blocked = saleCard(unlisted);
+  expect(renderCard(blocked).textContent).not.toContain("拿去市场卖");
+  expect(marketInterruption(blocked.marketSale, i18n.getFixedT("zh"))).toBeUndefined();
+  expect(renderCard({ ...blocked, marketSale: undefined }).textContent).toContain("已出租 1 个车位");
+  expect(normalizeShareRecord({ id: "s", marketSale: {} })?.marketSale).toBeUndefined();
 });

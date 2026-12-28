@@ -1135,9 +1135,15 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
     tokio::spawn(async move {
         let mut shutdown = statements.subscribe_shutdown();
         let mut passes = 0_u32;
+        let mut minute = tokio::time::interval(Duration::from_secs(60));
+        minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        minute.tick().await;
         while !statements.is_shutting_down() {
+            if passes.is_multiple_of(5) || statements.market_sales_unsettled().await {
+                statements.refresh_market_sales().await;
+            }
             tokio::select! {
-                _=sleep(Duration::from_secs(60))=>{},
+                _=minute.tick()=>{},
                 _=shutdown.changed()=>break,
             }
             if let Err(error) = statements.send_daily_statements().await {

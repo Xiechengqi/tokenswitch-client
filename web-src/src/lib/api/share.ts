@@ -232,6 +232,7 @@ export interface ShareRecord {
   routerSync?: ShareRouterSync;
   /** Present while the Share is rented out as a whole. */
   wholeRental?: ShareWholeRental;
+  marketSale?: ShareMarketSale;
   allowPersonalCredits: boolean;
   autoConsumeBankedReset: boolean;
   bankedResetExpiryLeadMinutes: number;
@@ -240,6 +241,31 @@ export interface ShareRecord {
   capabilityConsent?: CapabilityConsent;
   grokMediaPolicy?: GrokMediaPolicy;
   userGrants: ShareUserGrantMap;
+}
+
+interface MarketListing {
+  status: "unlisted" | "active" | "paused";
+  canList: boolean;
+  blockedReason?: string | null;
+}
+
+export interface ShareMarketSale {
+  daily: MarketListing & {
+    whole?: boolean;
+    totalDailyUsd?: number;
+    soldDailyUsd?: number;
+    minDailyUsd?: number;
+    rateMilli?: number;
+    startingPriceCents?: number;
+  };
+  /** `unavailable`: on sale, but offline, out of quota or outside its hours. */
+  token: Omit<MarketListing, "status"> & {
+    status: MarketListing["status"] | "unavailable";
+    coefficientPpm?: number | null;
+  };
+  affectedBuyers: number;
+  dailyUrl: string;
+  tokenUrl: string;
 }
 
 /** What the seller used of a rented account today, as the Router counts it. */

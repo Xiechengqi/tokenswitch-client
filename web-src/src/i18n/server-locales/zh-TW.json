@@ -2021,6 +2021,21 @@
     }
   },
   "share": {
+    "marketSale": {
+      "sell": "到市場上架",
+      "listed": "市場販售中：{{label}}",
+      "daily": "按日已售 ${{sold}} / ${{total}}",
+      "whole": "按日整租待租",
+      "rented": "按日已整租",
+      "dailyPaused": "按日已暫停",
+      "tokenPaused": "按量已暫停",
+      "tokenUnavailable": "按量暫未接單",
+      "discount": "按量 {{rate}} 折",
+      "listPrice": "按量原價",
+      "premium": "按量溢價 {{percent}}%",
+      "interruption": "有 {{count}} 位付費買家正在使用，刪除後會依中斷時間退款給他們。",
+      "offSale": "這個分享已在市場上架，刪除後買家就買不到了。"
+    },
     "grantMedia": {
       "fallback": "缺少回執的部分按開單價估算 {{amount}}",
       "billing": {

@@ -1668,6 +1668,38 @@ async fn check_client_tunnel_subdomain_available_request(
         .context("decode router subdomain availability response")
 }
 
+pub(crate) async fn get_market_sales(
+    http: &reqwest::Client,
+    config: &ServerConfig,
+) -> anyhow::Result<std::collections::HashMap<String, serde_json::Value>> {
+    #[derive(Deserialize)]
+    struct Response {
+        items: std::collections::HashMap<String, serde_json::Value>,
+    }
+    let base = config
+        .router_api_base()
+        .context("missing Router URL")?
+        .trim_end_matches('/');
+    let identity = config
+        .registered_router_identity()
+        .context("unregistered Client")?;
+    let query = signed_request(
+        identity,
+        "get_installation_market_sales",
+        serde_json::json!({}),
+    )?;
+    Ok(http
+        .get(format!("{base}/v1/installations/market-sales"))
+        .query(&query)
+        .timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Response>()
+        .await?
+        .items)
+}
+
 pub async fn get_client_tunnel(
     http: &reqwest::Client,
     config: &ServerConfig,

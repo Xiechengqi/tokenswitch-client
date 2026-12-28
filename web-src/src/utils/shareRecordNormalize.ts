@@ -17,6 +17,7 @@ import {
   type ShareRouterSync,
   type ShareRouterSyncStatus,
   type ShareWholeRental,
+  type ShareMarketSale,
 } from "@/lib/api/share";
 import {
   normalizeShareLimitValue,
@@ -402,6 +403,22 @@ function normalizeGrokMediaPolicy(value: unknown): GrokMediaPolicy | undefined {
   return { imageGenerationEnabled, imageEditEnabled, videoGenerationEnabled };
 }
 
+function normalizeMarketSale(raw: unknown): ShareMarketSale | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const sale = raw as ShareMarketSale;
+  const { daily, token, affectedBuyers, dailyUrl, tokenUrl } = sale;
+  if (
+    !["active", "paused", "unlisted"].includes(daily?.status) ||
+    !["active", "paused", "unavailable", "unlisted"].includes(token?.status) ||
+    ![dailyUrl, tokenUrl].every((url) => typeof url === "string" && /^https?:\/\//i.test(url)) ||
+    !Number.isSafeInteger(affectedBuyers) || affectedBuyers < 0
+  ) return undefined;
+  if (daily.status === "active" &&
+    (!Number.isSafeInteger(daily.soldDailyUsd) || !Number.isSafeInteger(daily.totalDailyUsd))) return undefined;
+  if (token.status === "active" && !Number.isSafeInteger(token.coefficientPpm)) return undefined;
+  return sale;
+}
+
 function normalizeWholeRental(raw: unknown): ShareWholeRental | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const record = raw as RawRecord;
@@ -511,6 +528,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
       readString(record, "routerLastSyncError", "router_last_sync_error") ?? null,
     routerSync: normalizeShareRouterSync(record.routerSync ?? record.router_sync),
     wholeRental: normalizeWholeRental(record.wholeRental),
+    marketSale: normalizeMarketSale(record.marketSale),
     allowPersonalCredits:
       readBool(record, "allowPersonalCredits", "allow_personal_credits") ?? false,
     autoConsumeBankedReset:

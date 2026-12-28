@@ -671,7 +671,133 @@ fn allowed(p: &crate::domain::sharing::router_contract::ShareAppProvider, model:
     }
 }
 
+const SHARE_MARKET: (&str, &str) = ("/share-market/", "focus");
+const TOKEN_MARKET: (&str, &str) = ("/token-market/", "share");
+
+/// A seller page: its path, and the parameter that opens one Share there.
+fn selling_url(config: &ServerConfig, (path, share): (&str, &str), id: &str) -> Option<String> {
+    let base = config
+        .router
+        .url
+        .as_deref()
+        .or_else(|| config.router_api_base())?;
+    let mut url = url::Url::parse(base).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .append_pair("view", "selling")
+        .append_pair(share, id);
+    Some(url.into())
+}
+
+/// Two polls: one unanswered read does not make the line flicker.
+const MARKET_SALES_KEEP: std::time::Duration = std::time::Duration::from_secs(660);
+
+#[derive(Debug)]
+pub(super) struct MarketSales {
+    base: String,
+    installation: String,
+    owner: Option<String>,
+    at: std::time::Instant,
+    items: std::collections::HashMap<String, serde_json::Value>,
+}
+
+impl MarketSales {
+    async fn fetch(state: &ServerStateInner) -> anyhow::Result<Option<Self>> {
+        let config = state.config_snapshot().await;
+        if config.workspace.is_some() || state.market_workspace.management_locked() {
+            return Ok(None);
+        }
+        let (Some(base), Some(identity)) = (
+            config.router_api_base(),
+            config.registered_router_identity(),
+        ) else {
+            return Ok(None);
+        };
+        let (base, installation) = (base.to_owned(), identity.installation_id.clone());
+        let items = super::client::get_market_sales(&state.http_client().await, &config).await?;
+        Ok(Some(Self {
+            base,
+            installation,
+            owner: config.owner.email,
+            at: std::time::Instant::now(),
+            items,
+        }))
+    }
+
+    fn sale(&self, config: &ServerConfig, id: &str) -> Option<serde_json::Value> {
+        if config.workspace.is_some()
+            || config.router_api_base()? != self.base
+            || config.registered_router_identity()?.installation_id != self.installation
+            || config.owner.email != self.owner
+            || self.at.elapsed() > MARKET_SALES_KEEP
+        {
+            return None;
+        }
+        let mut sale = self.items.get(id)?.clone();
+        let fields = sale.as_object_mut()?;
+        fields.insert(
+            "dailyUrl".into(),
+            selling_url(config, SHARE_MARKET, id)?.into(),
+        );
+        fields.insert(
+            "tokenUrl".into(),
+            selling_url(config, TOKEN_MARKET, id)?.into(),
+        );
+        Some(sale)
+    }
+}
+
 impl ServerStateInner {
+    pub(super) async fn refresh_market_sales(&self) {
+        match MarketSales::fetch(self).await {
+            Ok(fresh) => *self.market_sales.write().await = fresh,
+            // A refusal, such as an older Router's 404, restores the old card.
+            // Anything else keeps the last answer until it expires.
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status)
+                    .is_some_and(|status| status.is_client_error()) =>
+            {
+                *self.market_sales.write().await = None;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A Share that was offline a moment ago is worth asking about again sooner.
+    pub(super) async fn market_sales_unsettled(&self) -> bool {
+        self.market_sales
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|sales| {
+                sales
+                    .items
+                    .values()
+                    .any(|sale| sale["token"]["status"] == "unavailable")
+            })
+    }
+
+    pub(crate) async fn market_sale(
+        &self,
+        config: &ServerConfig,
+        id: &str,
+    ) -> Option<serde_json::Value> {
+        if self.market_workspace.management_locked() {
+            return None;
+        }
+        self.market_sales.read().await.as_ref()?.sale(config, id)
+    }
+
     pub(crate) async fn market_identity(&self) -> Option<(String, String)> {
         identity(&self.config_snapshot().await)
     }
@@ -685,24 +811,11 @@ impl ServerStateInner {
         };
         let supported = self.token_market_version().await >= LISTING;
         let mut view = json!({"email":email,"supported":supported});
-        let Some(base) = config.router_api_base().filter(|_| supported) else {
-            return view;
-        };
-        if let Some(id) = id {
-            if let Ok(mut url) = url::Url::parse(config.router.url.as_deref().unwrap_or(base)) {
-                if matches!(url.scheme(), "http" | "https")
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                {
-                    url.set_path("/token-market/");
-                    url.set_query(None);
-                    url.set_fragment(None);
-                    url.query_pairs_mut()
-                        .append_pair("view", "selling")
-                        .append_pair("share", id);
-                    view["scheduleUrl"] = json!(url.as_str());
-                }
-            }
+        if let Some(url) = id
+            .filter(|_| supported)
+            .and_then(|id| selling_url(&config, TOKEN_MARKET, id))
+        {
+            view["scheduleUrl"] = json!(url);
         }
         view
     }
@@ -973,6 +1086,66 @@ impl ServerStateInner {
 #[cfg(test)]
 mod market_contract_tests {
     use super::*;
+    #[tokio::test]
+    async fn sale_cache_is_owner_only_and_a_missing_endpoint_clears_it() {
+        use crate::state::tests::{configure_registered_test_router, test_state};
+        use axum::{extract::Query, routing::get, Json, Router};
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = test_state();
+        configure_registered_test_router(&state, &base, "mine").await;
+        let config = state.config_snapshot().await;
+        let key = config.registered_router_identity().unwrap().clone();
+        let app = Router::new().route("/v1/installations/market-sales", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            assert_eq!(q["installationId"], "mine");
+            assert_eq!(q["signature"], crate::clients::router::client::sign_payload(
+                &key, "get_installation_market_sales", &json!({}), q["timestampMs"].parse().unwrap(), &q["nonce"]
+            ).unwrap());
+            Json(json!({"items":{"s&1":{"daily":{"status":"paused"},"token":{"status":"unavailable"},"affectedBuyers":2}}}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(!state.market_sales_unsettled().await);
+        state.refresh_market_sales().await;
+        assert!(state.market_sales_unsettled().await);
+        let sale = state.market_sale(&config, "s&1").await.unwrap();
+        assert_eq!(
+            sale["dailyUrl"],
+            format!("{base}/share-market/?view=selling&focus=s%261")
+        );
+        assert_eq!(
+            sale["tokenUrl"],
+            format!("{base}/token-market/?view=selling&share=s%261")
+        );
+        assert_eq!(sale["affectedBuyers"], 2);
+        assert!(state.market_sale(&config, "other").await.is_none());
+        let mut changed = config.clone();
+        changed.router.identity.as_mut().unwrap().installation_id = "other".into();
+        assert!(state.market_sale(&changed, "s&1").await.is_none());
+        let mut tenant = config.clone();
+        tenant.workspace = Some(crate::market_lease::Grant {
+            tenant_email: "renter@example.org".into(),
+            lease_id: "l".into(),
+            alias: "rent".into(),
+            buyer_id: None,
+            expires_at: i64::MAX,
+        });
+        assert!(state.market_sale(&tenant, "s&1").await.is_none());
+        let mut down = config.clone();
+        down.router.api_base = Some("http://127.0.0.1:1".into());
+        state.replace_config(down).await.unwrap();
+        state.refresh_market_sales().await;
+        assert!(state.market_sale(&config, "s&1").await.is_some());
+        let mut old = config.clone();
+        old.router.api_base = Some(format!("{base}/old"));
+        state.replace_config(old).await.unwrap();
+        state.refresh_market_sales().await;
+        assert!(state.market_sale(&config, "s&1").await.is_none());
+        server.abort();
+    }
+
     #[test]
     fn market_deadline_is_exclusive_and_does_not_move_with_the_clock() {
         assert_eq!(time_rejection(1000, 3000, 2999, 1999), None);

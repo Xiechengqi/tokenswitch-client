@@ -2026,6 +2026,21 @@
     }
   },
   "share": {
+    "marketSale": {
+      "sell": "拿去市场卖",
+      "listed": "市场在售：{{label}}",
+      "daily": "按天已卖 ${{sold}} / ${{total}}",
+      "whole": "按天整租待租",
+      "rented": "按天已整租",
+      "dailyPaused": "按天已暂停",
+      "tokenPaused": "按量已暂停",
+      "tokenUnavailable": "按量暂未接单",
+      "discount": "按量 {{rate}} 折",
+      "listPrice": "按量原价",
+      "premium": "按量溢价 {{percent}}%",
+      "interruption": "有 {{count}} 位付费买家正在使用，删除后会按中断时间给他们退款。",
+      "offSale": "这个分享挂在市场上，删除后买家就买不到了。"
+    },
     "grantMedia": {
       "fallback": "缺少回执的部分按开单价估算 {{amount}}",
       "billing": {

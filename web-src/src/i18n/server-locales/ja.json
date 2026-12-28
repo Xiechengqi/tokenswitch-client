@@ -2021,6 +2021,21 @@
     }
   },
   "share": {
+    "marketSale": {
+      "sell": "マーケットに出品",
+      "listed": "販売中 · {{label}}",
+      "daily": "1日分の販売済み枠 ${{sold}} / ${{total}}",
+      "whole": "貸し切り受付中",
+      "rented": "貸し切り中",
+      "dailyPaused": "日額販売は一時停止中",
+      "tokenPaused": "従量販売は一時停止中",
+      "tokenUnavailable": "従量販売は現在受付できません",
+      "discount": "従量制 {{off}}%オフ",
+      "listPrice": "従量制 定価",
+      "premium": "従量制 定価より {{percent}}%増",
+      "interruption": "有料の購入者 {{count}} 人が利用しています。削除すると、中断時間に応じて返金されます。",
+      "offSale": "この共有はマーケットに出品中です。削除すると、購入できなくなります。"
+    },
     "grantMedia": {
       "fallback": "未取得の利用明細に対する開始時の見積額 {{amount}}",
       "billing": {

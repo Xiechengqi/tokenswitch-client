@@ -31,6 +31,7 @@ import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
+import { MarketSaleLine } from "@/components/share/MarketSale";
 import { WholeRentalNote } from "./WholeRentalNote";
 import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
 import { getProviderSharePhase } from "@/utils/shareUtils";
@@ -155,6 +156,17 @@ export function ProviderBundleCard({
     (grant) => (grant.role === "shareto" || grant.role?.startsWith("token_market")) && grant.active !== false,
   );
   const seats = authorized.filter(g => g.manager === "routerShareMarket").length;
+  const sale = share?.marketSale;
+  const listed = !!sale && [sale.daily, sale.token].some(({ status }) => status !== "unlisted");
+  // What is on the market is not "only me"; the sale line below says who else.
+  const accessNote = [
+    share?.freeAccess
+      ? t("share.freeAccess.public")
+      : authorized.length
+        ? t("providerEdit.grants", { count: authorized.length })
+        : !listed && t("bundleActions.onlyMe"),
+    seats > 0 && !share?.wholeRental && !sale && t("bundleActions.seats", { count: seats }),
+  ].filter(Boolean).join(" · ");
   const canPrepare = !share || share.status === "paused";
   const syncing = share?.routerSync?.status === "pending";
   const disabled = sharePending || shareActionDisabled;
@@ -279,16 +291,12 @@ export function ProviderBundleCard({
                 {compactModelSummary}
               </p>
             ) : null}
-            {share && (!share.routerSync || share.routerSync.status === "synced") && (
+            {share && accessNote && (!share.routerSync || share.routerSync.status === "synced") && (
               <p className="text-xs text-muted-foreground">
-                {share.freeAccess
-                  ? t("share.freeAccess.public")
-                  : authorized.length
-                    ? t("providerEdit.grants", { count: authorized.length })
-                    : t("bundleActions.onlyMe")}
-                {seats > 0 && !share.wholeRental && " · " + t("bundleActions.seats", { count: seats })}
+                {accessNote}
               </p>
             )}
+            {sale ? <MarketSaleLine sale={sale} /> : null}
             {share?.wholeRental ? <WholeRentalNote rental={share.wholeRental} /> : null}
             <AgentLogos coverage={bundleClientCoverage(bundle, accounts)} onOpen={onClients} />
           </div>
