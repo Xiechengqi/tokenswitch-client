@@ -104,10 +104,7 @@ fn window(grant: &ShareUserGrant, now: i64) -> anyhow::Result<ledger::Window> {
         );
         return Ok(ledger::Window {
             account: Some(cycle.clone()),
-            id: format!(
-                "account:{}:{}:{}:{}",
-                cycle.source_ref, cycle.source_epoch, cycle.bucket_id, cycle.cycle_id
-            ),
+            id: cycle.value_window_id(),
             starts_at_ms: cycle.starts_at_ms,
             ends_at_ms: cycle.ends_at_ms,
             metered_from_ms: binding.value_metered_from_ms,

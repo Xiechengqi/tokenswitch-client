@@ -631,6 +631,53 @@ impl UsageLog {
         Ok(hex::encode(Sha256::digest(data)))
     }
 
+    /// Reconstruct only the empty HTTP stream opening. Verifying its digest
+    /// binds the exact failed candidate to this route, owner and attempt, while
+    /// allowing subsequently observed usage to replace an empty opening.
+    pub(crate) fn stream_opening_digest(&self) -> anyhow::Result<String> {
+        anyhow::ensure!(
+            self.is_user_inference()
+                && self.is_streaming
+                && self.status_code == 200
+                && self.attempt_count == 1
+                && !self.usage_estimated
+                && self.parent_request_id.is_none()
+                && self.provider_id != "pending-route"
+                && self.provider_id != "unresolved-route"
+                && self.quota_attribution.is_some()
+                && self.share_id.is_some()
+                && self.user_email.is_some()
+                && self.request_kind == RequestKind::Text
+                && self
+                    .image_summary
+                    .as_ref()
+                    .is_none_or(|s| s.status == "unused")
+                && self.prior_generation_tokens.is_none()
+                && self.value_generation_usage.is_none(),
+            "not a single metered text stream"
+        );
+        let mut opening = self.clone();
+        opening.usage_state = UsageState::Pending;
+        opening.stream_status = Some("pending".into());
+        opening.reported_model = None;
+        opening.reported_model_mismatch = None;
+        opening.reported_model_conflict = None;
+        opening.reported_service_tier = None;
+        opening.reported_service_tier_conflict = None;
+        opening.raw_input_tokens = None;
+        opening.input_tokens = None;
+        opening.output_tokens = None;
+        opening.cache_read_tokens = None;
+        opening.cache_creation_tokens = None;
+        opening.cache_creation_details = None;
+        opening.total_tokens = None;
+        opening.credit_usage = None;
+        opening.value_streamed_text_bytes = None;
+        opening.value_resources = None;
+        opening.image_count = None;
+        opening.metering_digest()
+    }
+
     fn same_metering_owner(&self, other: &Self) -> bool {
         self.share_id == other.share_id
             && self.user_email == other.user_email

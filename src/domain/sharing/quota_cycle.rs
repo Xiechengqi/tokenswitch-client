@@ -121,6 +121,15 @@ pub struct AccountQuotaBaseline {
 }
 
 impl AccountQuotaCycle {
+    /// Persisted USD admission key. A retroactive boundary can change the
+    /// cycle containing a request without changing its source or bucket.
+    pub(crate) fn value_window_id(&self) -> String {
+        format!(
+            "account:{}:{}:{}:{}",
+            self.source_ref, self.source_epoch, self.bucket_id, self.cycle_id
+        )
+    }
+
     pub fn contains(&self, started_at_ms: i64) -> bool {
         started_at_ms >= self.starts_at_ms && self.ends_at_ms.is_none_or(|end| started_at_ms < end)
     }

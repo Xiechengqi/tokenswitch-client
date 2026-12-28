@@ -675,7 +675,7 @@ impl ServerStateInner {
             complete: cycle.is_some(), expired, fresh,
         });
         let integrity_error = usage.quota_ledger.integrity_error.is_some();
-        let mut recovery = state.usage_recovery.diagnostics(&share_id);
+        let mut recovery = state.usage_recovery.share_diagnostics(share, usage);
         if integrity_error {
             recovery = json!({"status":"needsReview","cause":"integrity","count":1});
         }

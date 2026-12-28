@@ -33,6 +33,13 @@ pub fn run_config_command(cli: &Cli, command: ConfigCommand) -> anyhow::Result<(
             println!("{}", validation_report(&snapshot));
             Ok(())
         }
+        ConfigCommand::RepairShareUsage { request_ref, apply } => {
+            let dir = cli.resolved_config_dir()?;
+            let _lock = crate::infra::storage::acquire_data_directory_lock(&dir)?;
+            let result = crate::state::repair_share_usage(&dir, &request_ref, apply.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
         ConfigCommand::MigrateProviders { apply } => migrate_providers(cli, apply),
         ConfigCommand::MigrateProviderStore {
             apply,

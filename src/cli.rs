@@ -124,6 +124,15 @@ pub enum ConfigCommand {
     Print,
     /// Parse and validate local JSON stores.
     Validate,
+    /// Verify a stopped Client's single failed Share stream opening. Preview
+    /// rolls back settlement. Pass the resulting fingerprint to commit it.
+    RepairShareUsage {
+        /// Opaque request_ reference from the Client quota incident log.
+        #[arg(long)]
+        request_ref: String,
+        #[arg(long, value_name = "PREVIEW_FINGERPRINT")]
+        apply: Option<String>,
+    },
     /// Preview or explicitly apply legacy Provider storage migrations.
     MigrateProviders {
         /// Apply the migration. Without this flag the command is read-only.

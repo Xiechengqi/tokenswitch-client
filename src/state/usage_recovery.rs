@@ -2,6 +2,7 @@
 //! result. Successful writes to unrelated requests never clear an incident.
 use super::*;
 use crate::domain::sharing::router_contract::{ShareTokenPeriod, ShareUserGrant};
+use crate::domain::sharing::shares::Share;
 use crate::repository::server_sqlite::{self as sqlite, counters::Receipt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,14 @@ struct Problem {
     tokens: Option<u64>,
     metering_digest: Option<String>,
     attribution: Option<crate::domain::usage::quota_ledger::QuotaAttribution>,
+    // Never persist a second Usage payload or emit it in diagnostics. A live
+    // stream may still need its route while the database contains admission only.
+    #[serde(skip)]
+    opening: Option<Arc<UsageLog>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opening_policy_digest: Option<String>,
+    #[serde(skip)]
+    check_reason: Option<&'static str>,
     first: i64,
     last: i64,
     attempts: u32,
@@ -49,6 +58,9 @@ impl Problem {
             tokens: None,
             metering_digest: None,
             attribution: None,
+            opening: None,
+            opening_policy_digest: None,
+            check_reason: None,
             first: now,
             last: now,
             attempts: 0,
@@ -76,6 +88,89 @@ impl Problem {
                     .is_none_or(|owner| u.eq_ignore_ascii_case(owner))
             })
     }
+    fn same_request(&self, log: &UsageLog) -> bool {
+        self.request.as_ref() == Some(&log.request_id)
+            && self.share == log.share_id
+            && self.user == log.user_email.as_ref().map(|u| u.to_ascii_lowercase())
+            && self.started == i64::try_from(log.started_at_ms).ok()
+            && self.attribution == log.quota_attribution
+    }
+
+    fn matches_admission(&self, saved: &UsageLog, route: &UsageLog) -> bool {
+        saved.provider_id == "pending-route"
+            && saved.failure_kind.as_deref() == Some("quota_admission")
+            && saved.usage_state == UsageState::Pending
+            && saved.completed_at_ms == 0
+            && saved.quota_tokens() == 0
+            && saved.share_counter_tokens.is_none()
+            && saved.is_user_inference()
+            && saved.data_source == route.data_source
+            && saved.app == route.app
+            && saved.attempt_count == route.attempt_count
+            && saved.usage_revision.checked_add(1) == Some(route.usage_revision)
+            && self.same_request(saved)
+            && self.same_request(route)
+    }
+
+    // Profile and tier policy affect how SSE evidence is interpreted. They
+    // are not part of the legacy accounting digest, so bind them separately.
+    fn opening_policy(log: &UsageLog) -> anyhow::Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &log.profile_id,
+            &log.service_tier_decision,
+            &log.client_service_tier,
+            &log.requested_model,
+            &log.session_id,
+            &log.data_source,
+        ))?)))
+    }
+
+    fn is_route_incident(&self) -> bool {
+        self.kind == Fault::Write
+            && self.tokens == Some(0)
+            && self.revision == Some(2)
+            && self.attribution.is_some()
+            && self.metering_digest.is_some()
+    }
+
+    fn terminal_matches(&self, log: &UsageLog) -> anyhow::Result<bool> {
+        if !self.same_request(log) || self.revision.is_none_or(|v| v > log.usage_revision) {
+            return Ok(false);
+        }
+        if self.tokens == Some(log.quota_tokens())
+            && self.metering_digest.as_deref() == Some(log.metering_digest()?.as_str())
+        {
+            return Ok(true);
+        }
+        // A later revision may supersede only a proved, empty stream opening.
+        // Ordinary zero-token errors, conflicting terminals and legacy issues
+        // without that proof retain the exact-match rule.
+        Ok(self.kind == Fault::Write
+            && self.opening_policy_digest.as_deref() == Some(Self::opening_policy(log)?.as_str())
+            && self.tokens == Some(0)
+            && self.revision.is_some_and(|v| log.usage_revision > v)
+            && log.served_by_upstream()
+            && log.stream_status.as_deref() == Some("completed")
+            && log.usage_state == UsageState::Observed
+            && log.quota_tokens() > 0
+            && log.share_counter_tokens == Some(log.quota_tokens())
+            && !log.reported_model_mismatch.unwrap_or(false)
+            && !log.reported_model_conflict.unwrap_or(false)
+            && !log.reported_service_tier_conflict.unwrap_or(false)
+            && self.metering_digest.as_deref() == Some(log.stream_opening_digest()?.as_str()))
+    }
+    fn blocks(&self, grant: Option<&ShareUserGrant>, market: bool) -> bool {
+        match self.kind {
+            Fault::Market => market,
+            Fault::Conversion => false,
+            Fault::Projection => {
+                grant.is_some_and(|g| g.policy.token_period == ShareTokenPeriod::AccountReset)
+            }
+            Fault::Counters | Fault::Store => true,
+            _ => self.same_window(grant),
+        }
+    }
+
     fn same_window(&self, grant: Option<&ShareUserGrant>) -> bool {
         let Some(at) = self.started else { return true };
         let Some(grant) = grant else { return true };
@@ -95,6 +190,58 @@ impl Problem {
     }
 }
 
+/// Offline only. The CLI holds the data-directory lock. Never let a request
+/// reference select anything except one digest-checked durable write incident.
+pub(crate) fn repair_share_usage(
+    dir: &Path,
+    request_ref: &str,
+    apply: Option<&str>,
+) -> anyhow::Result<Value> {
+    use crate::logging::opaque_ref;
+    anyhow::ensure!(
+        request_ref
+            .strip_prefix("request_")
+            .is_some_and(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit())),
+        "invalid request reference"
+    );
+    let mut target = None;
+    let issues = sqlite::counters::stored_issues(dir)?;
+    anyhow::ensure!(
+        issues.len() <= 256,
+        "too many incidents for single-request review"
+    );
+    for (key, payload) in issues {
+        let issue: Problem = serde_json::from_str(&payload)?;
+        anyhow::ensure!(issue.key() == key, "usage recovery identity mismatch");
+        let Some(id) = issue.request.as_deref() else {
+            continue;
+        };
+        if opaque_ref("request", id) != request_ref {
+            continue;
+        }
+        anyhow::ensure!(
+            target.is_none() && issue.is_route_incident() && issue.opening_policy_digest.is_none(),
+            "not a unique failed route opening"
+        );
+        target = Some((key, payload, issue));
+    }
+    let Some((key, payload, issue)) = target else {
+        return sqlite::usage_repair::receipt(dir, request_ref, apply);
+    };
+    let id = issue.request.as_deref().context("missing request")?;
+    sqlite::usage_repair::review(dir, id, &key, &payload, apply, |saved, candidate| {
+        anyhow::ensure!(
+            issue.same_request(saved)
+                && issue.same_request(candidate)
+                && saved.usage_revision > 2
+                && issue.metering_digest.as_deref()
+                    == Some(candidate.stream_opening_digest()?.as_str()),
+            "route does not match the failed opening digest"
+        );
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 struct Registry {
     generation: u64,
@@ -105,6 +252,7 @@ struct Registry {
 pub(super) struct UsageRecovery {
     registry: Mutex<Registry>,
     running: AsyncMutex<()>,
+    pub(super) wakeup: Notify,
 }
 
 impl std::fmt::Debug for UsageRecovery {
@@ -180,7 +328,25 @@ impl UsageRecovery {
             revision=?issue.revision, candidate_tokens=?issue.tokens, "quota recovery required");
         registry.active.insert(key, issue);
     }
-    fn finish(&self, key: &str, generation: u64, ok: bool) {
+    /// The normal timer may already have backed off, or exhausted all retries
+    /// during a long stream. A new terminal warrants one immediate recheck.
+    /// Keep the incident active until the durable evidence passes verification.
+    pub(super) fn stream_completed(&self, log: &UsageLog) {
+        let mut registry = self.registry();
+        let Registry { generation, active } = &mut *registry;
+        for issue in active.values_mut() {
+            if issue.opening.is_some() && issue.same_request(log) {
+                *generation += 1;
+                issue.generation = *generation;
+                issue.opening = None;
+                issue.next = Some(now_ms_i64());
+                issue.check_reason = None;
+                self.wakeup.notify_one();
+            }
+        }
+    }
+
+    fn finish(&self, key: &str, generation: u64, failure: Option<&'static str>) {
         let mut registry = self.registry();
         let Some(issue) = registry
             .active
@@ -189,10 +355,11 @@ impl UsageRecovery {
         else {
             return;
         };
-        if ok {
-            tracing::info!(fault=?issue.kind, attempts=issue.attempts+1,"verified quota recovery");
+        if failure.is_none() {
+            tracing::info!(fault=?issue.kind, attempts=issue.attempts.saturating_add(1),"verified quota recovery");
             registry.active.remove(key);
         } else {
+            issue.check_reason = failure;
             issue.attempts = issue.attempts.saturating_add(1);
             issue.last = now_ms_i64();
             issue.next = match issue.attempts {
@@ -203,6 +370,22 @@ impl UsageRecovery {
             };
         }
     }
+    fn restore_opening(&self, saved: &mut UsageLog, provider_id: &str) {
+        if saved.provider_id != "pending-route" {
+            return;
+        }
+        let registry = self.registry();
+        let mut candidates = registry.active.values().filter_map(|p| {
+            let route = p.opening.as_ref()?;
+            p.matches_admission(saved, route).then_some(route)
+        });
+        if let (Some(route), None) = (candidates.next(), candidates.next()) {
+            if route.provider_id == provider_id {
+                saved.clone_from(route);
+            }
+        }
+    }
+
     pub(super) fn has_issues(&self, share: &str) -> bool {
         self.registry()
             .active
@@ -223,17 +406,10 @@ impl UsageRecovery {
         grant: Option<&ShareUserGrant>,
         market: bool,
     ) -> bool {
-        self.registry().active.values().any(|p| {
-            p.matches(share, user)
-                && match p.kind {
-                    Fault::Market => market,
-                    Fault::Conversion => false,
-                    Fault::Projection => grant
-                        .is_some_and(|g| g.policy.token_period == ShareTokenPeriod::AccountReset),
-                    Fault::Counters | Fault::Store => true,
-                    _ => p.same_window(grant),
-                }
-        })
+        self.registry()
+            .active
+            .values()
+            .any(|p| p.matches(share, user) && p.blocks(grant, market))
     }
     pub(super) fn settings_blocked(&self, share: &str, user: Option<&str>) -> bool {
         self.registry().active.values().any(|p| {
@@ -287,13 +463,21 @@ impl UsageRecovery {
         Ok(())
     }
 
-    pub(super) fn diagnostics(&self, share: &str) -> Value {
-        let registry = self.registry();
-        let issues: Vec<_> = registry
+    fn issues(&self, share: &str) -> Vec<Problem> {
+        self.registry()
             .active
             .values()
             .filter(|p| p.matches(share, None) && p.kind != Fault::Market)
-            .collect();
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn diagnostics(&self, share: &str) -> Value {
+        Self::summary(&self.issues(share))
+    }
+
+    fn summary(issues: &[Problem]) -> Value {
         let status = if issues.is_empty() {
             "healthy"
         } else if issues.iter().any(|p| p.next.is_none()) {
@@ -301,12 +485,85 @@ impl UsageRecovery {
         } else {
             "recovering"
         };
-        serde_json::json!({"status":status,"count":issues.len(),"firstAtMs":issues.iter().map(|i|i.first).min(),"lastAtMs":issues.iter().map(|i|i.last).max(),
-            "nextRetryAtMs":issues.iter().filter_map(|i|i.next).min(),"attempts":issues.iter().map(|i|i.attempts).max().unwrap_or(0),"cause":issues.first().map(|i|i.kind)})
+        // Never associate one request's cause with another request's timing.
+        let single = if let [p] = issues { Some(p) } else { None };
+        serde_json::json!({
+            "status":status, "count":issues.len(),
+            "firstAtMs":issues.iter().map(|i|i.first).min(),
+            "lastAtMs":issues.iter().map(|i|i.last).max(),
+            "nextRetryAtMs":issues.iter().filter_map(|i|i.next).min(),
+            "attempts":issues.iter().map(|i|u64::from(i.attempts)).sum::<u64>(),
+            "cause":single.map(|i|i.kind), "checkReason":single.and_then(|i| i.check_reason),
+            "requestRef":single.and_then(|i|i.request.as_deref()).map(|id|crate::logging::opaque_ref("request",id))
+        })
+    }
+
+    pub(super) fn share_diagnostics(&self, share: &Share, usage: &UsageStore) -> Value {
+        let issues = self.issues(&share.id);
+        let mut report = Self::summary(&issues);
+        if issues.is_empty() {
+            return report;
+        }
+        let mut affected = 0;
+        let mut owner = false;
+        for (email, grant) in &share.user_grants {
+            let limited = share.token_limit.is_some()
+                || grant.policy.token_limit.is_some()
+                || grant.policy.value_quota.is_some();
+            if grant.active
+                && limited
+                && issues
+                    .iter()
+                    .any(|p| p.matches(&share.id, Some(email)) && p.blocks(Some(grant), false))
+            {
+                affected += 1;
+                owner |= share
+                    .owner_email
+                    .as_deref()
+                    .map_or(grant.role == "owner", |id| id.eq_ignore_ascii_case(email));
+            }
+        }
+        report["blockedUserCount"] = Value::from(affected);
+        report["ownerBlocked"] = Value::from(owner);
+        if let [issue] = issues.as_slice() {
+            // A hint to preview only. The offline transaction still verifies
+            // the route, cycle, tariff, scope and receipts before any change.
+            if owner
+                && issue.is_route_incident()
+                && issue.opening_policy_digest.is_none()
+                && issue.check_reason == Some("valueEvidence")
+                && issue
+                    .request
+                    .as_deref()
+                    .and_then(|id| usage.find_request(id).ok().flatten())
+                    .is_some_and(|log| {
+                        issue.same_request(&log)
+                            && sqlite::usage_repair::legacy_receipt(&log).is_ok()
+                    })
+            {
+                report["offlinePreview"] = Value::Bool(true);
+            }
+        }
+        report
     }
 }
 
 impl ServerStateInner {
+    /// Restore the failed route only for its HTTP stream, before parsing
+    /// response evidence. Delivery ACKs and unrelated updates use durable data.
+    pub(crate) async fn update_stream_usage_log_if(
+        &self,
+        request_id: &str,
+        provider_id: &str,
+        update: impl FnOnce(&mut UsageLog) -> bool,
+    ) -> anyhow::Result<bool> {
+        self.update_usage_log_if(request_id, |log| {
+            self.usage_recovery.restore_opening(log, provider_id);
+            update(log)
+        })
+        .await
+    }
+
     pub(super) fn mark_market_recovery(&self, request: Option<&str>, share: Option<&str>) {
         self.usage_recovery
             .report(Problem::new(Fault::Market, share, None, request));
@@ -369,6 +626,23 @@ impl ServerStateInner {
             .ok()
             .flatten();
         tracing::warn!(stage, request_ref=%crate::logging::opaque_ref("request",&log.request_id), saved_revision=?previous.as_ref().map(|r|r.usage_revision), saved_tokens=?previous.as_ref().map(UsageLog::quota_tokens), candidate_revision=log.usage_revision,candidate_tokens=log.quota_tokens(),"usage write did not commit");
+        if kind == Fault::Write
+            && stage == "commit"
+            && log.usage_state == UsageState::Pending
+            && log.outcome == UsageOutcome::Pending
+            && log.completed_at_ms == 0
+            && log.quota_tokens() == 0
+            && log.share_counter_tokens.is_none()
+            && previous
+                .as_ref()
+                .is_some_and(|saved| issue.matches_admission(saved, log))
+            && log
+                .stream_opening_digest()
+                .is_ok_and(|d| Some(d) == issue.metering_digest)
+        {
+            issue.opening_policy_digest = Problem::opening_policy(log).ok();
+            issue.opening = Some(Arc::new(log.clone()));
+        }
         self.record_usage_problem(issue).await;
     }
 
@@ -472,12 +746,7 @@ impl ServerStateInner {
                     );
                     if issue.kind != Fault::Conversion {
                         anyhow::ensure!(
-                            issue.started == i64::try_from(log.started_at_ms).ok()
-                                && log.quota_attribution == issue.attribution
-                                && issue.revision.is_some_and(|v| log.usage_revision >= v)
-                                && issue.tokens == Some(log.quota_tokens())
-                                && issue.metering_digest.as_deref()
-                                    == Some(log.metering_digest()?.as_str()),
+                            issue.terminal_matches(&log)?,
                             "conflicting usage still requires review"
                         );
                     }
@@ -509,12 +778,16 @@ impl ServerStateInner {
             .map(|(k, p)| (k.clone(), p.clone()))
             .collect();
         for (key, p) in due {
-            let result = self.verify_problem(&p).await;
-            if let Err(error) = &result {
+            let failure = self.verify_problem(&p).await.err().map(|error| {
                 tracing::warn!(fault=?p.kind,%error,"quota check deferred");
-            }
-            self.usage_recovery
-                .finish(&key, p.generation, result.is_ok());
+                match error.to_string().as_str() {
+                    "USD evidence pending" => "valueEvidence",
+                    "conflicting usage still requires review" => "usageConflict",
+                    "no observed terminal usage" => "terminalPending",
+                    _ => "verification",
+                }
+            });
+            self.usage_recovery.finish(&key, p.generation, failure);
         }
     }
 }
@@ -532,21 +805,21 @@ mod tests {
         recovery.report(p.clone());
         let generation = recovery.registry().active[&key].generation;
         recovery.report(p.clone());
-        recovery.finish(&key, generation, true);
+        recovery.finish(&key, generation, None);
         assert!(recovery.has_issues("one"));
         let generation = recovery.registry().active[&key].generation;
         let fresh = UsageRecovery::default();
         fresh.report(p);
         recovery.replace_from(fresh, true);
-        recovery.finish(&key, generation, true);
+        recovery.finish(&key, generation, None);
         assert!(recovery.has_issues("one"));
         let generation = recovery.registry().active[&key].generation;
         for _ in 0..7 {
-            recovery.finish(&key, generation, false);
+            recovery.finish(&key, generation, Some("verification"));
         }
         assert_eq!(recovery.diagnostics("one")["status"], "needsReview");
         assert!(recovery.diagnostics("one")["nextRetryAtMs"].is_null());
-        recovery.finish(&key, generation, true);
+        recovery.finish(&key, generation, None);
         assert!(!recovery.has_issues("one"));
     }
 
