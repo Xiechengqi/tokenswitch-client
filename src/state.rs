@@ -32884,9 +32884,18 @@ mod tests {
         state.enable_ollama_cloud_post_commit_refresh_for_test();
 
         install_ollama_bundle(&state, "ollama-post-commit", "post-commit-key").await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while mock.me_requests.load(AtomicOrdering::SeqCst) < 1
-                || mock.usage_requests.load(AtomicOrdering::SeqCst) < 1
+        let cache_key = {
+            let providers = state.providers.read().await;
+            let key = ProviderKey::new(AppKind::Claude, "ollama-post-commit").unwrap();
+            ollama_cloud_target_from_store(&providers, &key)
+                .unwrap()
+                .cache_key
+        };
+        // The mock counts a request before its answer reaches the cache.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state
+                .fresh_ollama_cloud_sections(&cache_key, now_ms_i64())
+                .is_none()
             {
                 sleep(Duration::from_millis(10)).await;
             }
