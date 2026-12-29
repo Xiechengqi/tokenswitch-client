@@ -125,6 +125,11 @@ async fn codex_ws_turn_signed_immediate_continuation() {
 
 #[tokio::test]
 async fn codex_ws_turn_signed_market_http() {
+    signed_market_history(false).await;
+    signed_market_history(true).await;
+}
+
+async fn signed_market_history(rejected: bool) {
     use crate::clients::router::ingress::{
         MarketAdmission, TokenMarketContext, SIGNATURE_VERSION_V2,
     };
@@ -220,7 +225,13 @@ async fn codex_ws_turn_signed_market_http() {
         grant_revision,
         expires_at_ms: now + 30000,
     };
-    let body = json!({"input":[{"role":"user","content":"hello"}],"stream":true,"model":"gpt-5.4","store":false,"prompt_cache_key":market.buyer_scope});
+    let mut body = json!({"input":[{"role":"user","content":"hello"}],"stream":true,"model":"gpt-5.4","store":false,"prompt_cache_key":market.buyer_scope});
+    if rejected {
+        body["input"].as_array_mut().unwrap().insert(
+            0,
+            json!({"type":"reasoning","encrypted_content":"A1","summary":[]}),
+        );
+    }
     let request = Request::builder()
         .method("POST")
         .uri("/v1/responses")
@@ -244,7 +255,15 @@ async fn codex_ws_turn_signed_market_http() {
     let data = axum::body::to_bytes(response.into_body(), 65536)
         .await
         .unwrap();
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&data));
+    if rejected {
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap()["error"]["code"],
+            "invalid_encrypted_content"
+        );
+    } else {
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&data));
+    }
     check();
 }
 

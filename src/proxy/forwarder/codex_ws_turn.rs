@@ -75,6 +75,7 @@ struct Post {
     retained: StdMutex<codex_session::Retained>,
     budget: RequestMemoryBudget,
     committed: AtomicBool,
+    removed: AtomicUsize,
     error: StdMutex<Option<ProxyError>>,
     response: StdMutex<Option<Response>>,
 }
@@ -93,6 +94,9 @@ pub(super) fn active() -> bool {
 }
 pub(super) fn budget() -> Option<RequestMemoryBudget> {
     POST.try_with(|p| p.budget.clone()).ok()
+}
+pub(super) fn removed(count: usize) {
+    let _ = POST.try_with(|p| p.removed.store(count, Ordering::Relaxed));
 }
 pub(super) fn before_output() -> bool {
     POST.try_with(|p| !p.committed.load(Ordering::Acquire))
@@ -321,6 +325,7 @@ pub(super) async fn forward(
         retained: StdMutex::new(retained),
         budget,
         committed: AtomicBool::new(false),
+        removed: AtomicUsize::new(0),
         error: StdMutex::new(None),
         response: StdMutex::new(None),
     });
@@ -434,6 +439,12 @@ pub(super) async fn forward(
         }
     };
     let mut response = Response::new(Body::from_stream(stream));
+    let count = post.removed.load(Ordering::Relaxed);
+    if count > 0 {
+        response
+            .headers_mut()
+            .insert("x-tokenswitch-removed-reasoning", HeaderValue::from(count));
+    }
     response.extensions_mut().insert(transfer);
     apply_openai_responses_streaming_headers(&mut response);
     Ok(response)

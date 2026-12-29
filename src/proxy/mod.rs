@@ -726,6 +726,9 @@ impl ProxyError {
     }
 
     pub fn error_code(&self) -> &'static str {
+        if self.message == forwarder::sealed_reasoning::MESSAGE {
+            return forwarder::sealed_reasoning::HISTORY;
+        }
         if let Some(signal) = policy::Signal::from_error(self) {
             return signal.reason();
         }
@@ -910,7 +913,8 @@ impl ProxyError {
         {
             return "invalid_request_error";
         }
-        if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
+        if message == forwarder::sealed_reasoning::MESSAGE
+            || message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
             || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)
         {
             return "invalid_request_error";

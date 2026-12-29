@@ -4,6 +4,7 @@ type ScriptedEvents = fn(&str) -> Vec<(u64, Value)>;
 #[derive(Clone, Copy)]
 enum CodexR6Behavior {
     Complete,
+    Sealed(SealedWire),
     ToolComplete,
     ReportModel(&'static str),
     ClientPrewarm,
@@ -240,6 +241,7 @@ impl CodexR6Fixture {
                 if matches!(
                     behavior,
                     CodexR6Behavior::Fallback
+                        | CodexR6Behavior::Sealed(SealedWire::Fallback)
                         | CodexR6Behavior::HostedSearch { fallback: true }
                         | CodexR6Behavior::Window(CodexWindowReply {
                             wire: CodexWindowWire::Fallback,
@@ -259,6 +261,7 @@ impl CodexR6Fixture {
                             _ => continue,
                         };
                         let body: Value = serde_json::from_slice(&payload).unwrap();
+                        let denied = sealed_fixture_rejects(behavior,&body);
                         let index = {
                             let mut observations = observed.lock().unwrap();
                             observations.push(CodexR6Observation {
@@ -267,6 +270,11 @@ impl CodexR6Fixture {
                             observations.len()
                         };
                         let id = format!("resp_r6_{connection}_{index}");
+                        if denied {
+                            let event=json!({"type":"error","status":400,"error":sealed_fixture_error()});
+                            if socket.send(AxumWsMessage::Text(event.to_string())).await.is_err(){return;}
+                            continue;
+                        }
                         if let CodexR6Behavior::Script { events, .. } = behavior {
                             for (delay, event) in events(&id) {
                                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -342,12 +350,16 @@ impl CodexR6Fixture {
             let call = http_calls.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
                 let body: Value = serde_json::from_slice(&body).unwrap();
+                let denied = sealed_fixture_rejects(behavior, &body);
                 observed.lock().unwrap().push(CodexR6Observation {
                     connection: 0,
                     transport: "http",
                     headers,
                     body,
                 });
+                if denied {
+                    return sealed_fixture_http(behavior);
+                }
                 if matches!(behavior, CodexR6Behavior::UnauthorizedOnce) && call == 1 {
                     return (
                         StatusCode::UNAUTHORIZED,
@@ -405,7 +417,10 @@ impl CodexR6Fixture {
         let app = axum::Router::new().fallback_service(route);
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = forwarder_test_state(name);
-        let hosted = matches!(behavior, CodexR6Behavior::HostedSearch { .. });
+        let hosted = matches!(
+            behavior,
+            CodexR6Behavior::HostedSearch { .. } | CodexR6Behavior::Sealed(SealedWire::Metered)
+        );
         let committed = hosted || matches!(behavior, CodexR6Behavior::Market);
         if committed {
             crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();

@@ -290,6 +290,7 @@ impl IntoResponse for InferenceApiError {
         // OpenAI clients and our request audit default to retrying a 429
         // without this header, even when the JSON says retryable=false.
         if self.surface == InferenceSurface::Anthropic
+            || self.code == "conversation_history_unreadable"
             || (self.surface == InferenceSurface::OpenAi
                 && self.status == StatusCode::TOO_MANY_REQUESTS
                 && !self.retryable)

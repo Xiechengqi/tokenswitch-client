@@ -78,6 +78,7 @@ pub enum ValueUsageEditAction {
 
 mod upstream_errors;
 pub use upstream_errors::classify_upstream_error;
+pub(crate) use upstream_errors::contains_usage;
 
 /// Text metering follows the authoritative runtime binding, independently of
 /// credentials or subscription type. The shared ledger accepts authoritative

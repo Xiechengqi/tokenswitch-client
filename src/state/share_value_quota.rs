@@ -629,13 +629,14 @@ impl ValueAttemptGuard {
         let attempt_id = std::mem::take(&mut self.attempt_id);
         let state = self.state.clone();
         drop(self);
-        state
+        let settled = state
             .settle_value_attempt_outcome(&request_id, &attempt_id, outcome)
             .await;
-        matches!(
-            outcome,
-            ledger::AttemptOutcome::NotSent | ledger::AttemptOutcome::UpstreamError
-        )
+        settled
+            && matches!(
+                outcome,
+                ledger::AttemptOutcome::NotSent | ledger::AttemptOutcome::UpstreamError
+            )
     }
 }
 impl Drop for ValueAttemptGuard {
@@ -2249,7 +2250,7 @@ impl ServerStateInner {
         request_id: &str,
         attempt_id: &str,
         outcome: ledger::AttemptOutcome,
-    ) {
+    ) -> bool {
         let config_dir = self.config_dir.clone();
         let (request, attempt) = (request_id.to_owned(), attempt_id.to_owned());
         let result = tokio::task::spawn_blocking(move || {
@@ -2268,12 +2269,17 @@ impl ServerStateInner {
                         self.mark_market_recovery(Some(request_id), Some(&share));
                     }
                 }
+                true
             }
-            Ok(Ok(false)) => {}
+            Ok(Ok(false)) => false,
             Ok(Err(error)) => {
-                tracing::warn!(%error, %request_id, "USD attempt outcome settlement failed; the sweeper will retry")
+                tracing::warn!(%error, %request_id, "USD attempt outcome settlement failed; the sweeper will retry");
+                false
             }
-            Err(error) => tracing::warn!(%error, "USD attempt outcome task panicked"),
+            Err(error) => {
+                tracing::warn!(%error, "USD attempt outcome task panicked");
+                false
+            }
         }
     }
     /// Periodic/startup recovery for attempts left pending (see

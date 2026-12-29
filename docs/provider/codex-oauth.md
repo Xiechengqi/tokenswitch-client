@@ -126,6 +126,14 @@ Codex CLI 0.177.3 将 `shell_command` 解析为 `unified_exec`。CLI 根据本�
 - `gpt-6.2-sol` 冷启动输入模态为文本和图片。有效期内的绑定账号 manifest 可逐字段覆盖，包括明确声明的音频。缓存到期后使用冷启动值。
 - 上游错误码 `subscription_sharing_usage_limit_exceeded` 对应账号用量窗口。上游 HTTP 400 或 429 都按 429 处理，用重置时间计算 `Retry-After` 并冷却绑定账号。SSE 已输出正文时保留已发内容，发送失败终态并记录 429。其他 Share 绑定同一账号时同样受到冷却。
 
+## 换账号后继续对话
+
+ChatGPT 登录和 OpenAI API Key 都支持这项处理。通过 HTTP 或 WebSocket 发送 Responses 请求时，如果当前账号明确拒绝旧推理记录，且还没有输出或用量，Client 先按零用量结清，再去掉带 `encrypted_content` 的 `reasoning` 项，用同一账号重试一次。消息、工具调用、结果、模型和 `prompt_cache_key` 都保留。Token 市场订单不重试。
+
+成功后，Client 按 Share 和账号在内存中记住这些记录的 SHA-256 摘要。下一次直接跳过相同记录，响应头 `X-TokenSwitch-Removed-Reasoning` 表示跳过的条数。每组最多 4096 条，总共最多 65536 条。优先清除最久没用的记录。闲置满 24 小时后失效，重启后清空。
+
+压缩历史（`compaction`）始终保留。如果去掉推理后仍打不开压缩历史或其他加密记录，Client 返回 HTTP 400 和 `conversation_history_unreadable`，请新开一段对话。
+
 ## 账号中心选择
 
 `accounts.json` 持久化 `activeCodexOauthAccountId`。`GET /api/accounts` 的 `codexOauth` 字段和 Web 兼容命令 `auth_get_status` 的 `codex_oauth` 字段都返回以下状态：

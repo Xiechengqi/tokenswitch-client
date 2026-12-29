@@ -18,6 +18,7 @@ mod openai_ws;
 use openai_ws::Submission;
 mod openai_steering;
 mod openai_streams;
+pub(super) mod sealed_reasoning;
 use super::execution::transport::ResponsesClient;
 use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -975,6 +976,7 @@ struct ForwardAttemptContext {
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
+    history: sealed_reasoning::History,
     codex_ingress_limit: Option<usize>,
     grok_session_id: Option<String>,
     grok_reasoning_recovery_attempted: bool,
@@ -1014,6 +1016,7 @@ impl Default for ForwardAttemptContext {
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
+            history: Default::default(),
             codex_ingress_limit: None,
             grok_session_id: None,
             grok_reasoning_recovery_attempted: false,
@@ -1111,7 +1114,7 @@ impl ForwardAttemptContext {
         recovery_stage: RecoveryStage,
         delay_source: DelaySource,
     ) -> Option<Self> {
-        if crate::state::token_market::active() {
+        if crate::state::token_market::active() || self.history.retried() {
             return None;
         }
         if self
@@ -3760,6 +3763,12 @@ async fn forward_with_attempt_inner(
                 ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
             )
             && codex_responses_lite_requested(&headers, &adapter_request.body);
+        // A sealed retry holds the final wire body, including its cache key.
+        let sealed_body = if attempt_context.history.retried() {
+            attempt_context.codex_body_override.take()
+        } else {
+            None
+        };
         if execution.driver_is("oauth.openai_codex") {
             if let Some(body) = attempt_context.codex_body_override.clone() {
                 adapter_request.body = body;
@@ -4691,6 +4700,26 @@ async fn forward_with_attempt_inner(
         } else {
             None
         };
+        let sealed_responses = sealed_reasoning::eligible(&execution)
+            && matches!(
+                route,
+                ProxyRoute::CodexResponses
+                    | ProxyRoute::CodexChatCompletions
+                    | ProxyRoute::ClaudeMessages
+            )
+            && url
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|path| path.trim_end_matches('/').ends_with("/responses"));
+        if let Some(body) = sealed_body {
+            adapter_request.body = body;
+        } else if sealed_responses {
+            attempt_context.history.filter_bytes(
+                &execution,
+                &request_context,
+                &mut adapter_request.body,
+            )?;
+        }
         if let Some(reservation) = normalized_body_memory.take() {
             reservation
                 .resize(
@@ -5107,6 +5136,7 @@ async fn forward_with_attempt_inner(
         {
             guard.mark_upstream_status(status.as_u16());
         }
+        let wire_status_code = status;
         let mut status_code = status.as_u16();
         let mut response_headers = upstream.headers().clone();
         strip_hop_by_hop_response_headers(&mut response_headers);
@@ -5508,6 +5538,7 @@ async fn forward_with_attempt_inner(
             .flatten()
             .or_else(|| {
                 (status.as_u16() == 529).then(|| SemanticFailure {
+                    sealed_rejection: false,
                     account_reset_at_ms: None,
                     retry_after_ms: None,
                     origin: FailureOrigin::Provider,
@@ -5748,6 +5779,7 @@ async fn forward_with_attempt_inner(
                 response.extensions_mut().insert(signal);
             }
             copy_safe_upstream_response_headers(&response_headers, &mut response);
+            attempt_context.history.annotate(&mut response);
             return Ok(super::value_metering::response(
                 response,
                 value_attempt_guard,
@@ -5776,6 +5808,10 @@ async fn forward_with_attempt_inner(
             && status.is_success()
             && buffered_upstream_body.is_none()
             && (bridged || responses_body_requests_image_generation(route, &adapter_request.body))
+            && !(sealed_responses
+                && attempt_context
+                    .history
+                    .needs_preflight(&adapter_request.body))
         {
             let request_id = log_usage(
                 &state,
@@ -5900,6 +5936,28 @@ async fn forward_with_attempt_inner(
                 Err(mut failure) => {
                     if let Some(error) = &failure.semantic_failure {
                         state.observe_openai_terminal(&stored, Some(&error.code));
+                    }
+                    if sealed_responses
+                        && wire_status_code == StatusCode::OK
+                        && !failure.saw_business_output
+                        && !failure.usage.has_observation()
+                        && failure
+                            .semantic_failure
+                            .as_ref()
+                            .is_some_and(|f| f.sealed_rejection)
+                    {
+                        if let Some(next) = attempt_context
+                            .retry_sealed_http(
+                                &execution,
+                                &mut request_context,
+                                &adapter_request.body,
+                                &mut value_attempt_guard,
+                            )
+                            .await?
+                        {
+                            attempt_context = next;
+                            continue 'attempt;
+                        }
                     }
                     if !failure.saw_business_output
                         && failure.semantic_failure.as_ref().is_some_and(|failure| {
@@ -6215,6 +6273,7 @@ async fn forward_with_attempt_inner(
             let inspect_responses_semantics = status.is_success()
                 && upstream_format == UpstreamFormat::OpenAiResponses
                 && (normalize_responses_transport
+                    || sealed_responses
                     || responses_semantic_inspection_required(
                         response_semantics::semantic_guard_enabled(),
                         codex_overflow_compact_eligible(route, &execution, &attempt_context),
@@ -6871,6 +6930,24 @@ async fn forward_with_attempt_inner(
                             _ => None,
                         } {
                             state.observe_openai_terminal(&stored, Some(&failure.code));
+                            if sealed_responses
+                                && wire_status_code == StatusCode::OK
+                                && !pending_chunk_saw_business_output
+                                && failure.sealed_rejection
+                            {
+                                if let Some(next) = attempt_context
+                                    .retry_sealed_http(
+                                        &execution,
+                                        &mut request_context,
+                                        &adapter_request.body,
+                                        &mut value_attempt_guard,
+                                    )
+                                    .await?
+                                {
+                                    attempt_context = next;
+                                    continue 'attempt;
+                                }
+                            }
                             if !pending_chunk_saw_business_output
                                 && super::overflow_compact::is_context_length_failure(
                                     &failure.code,
@@ -7176,6 +7253,7 @@ async fn forward_with_attempt_inner(
                 };
             let stream_state = Box::new(StreamForwardState {
                 inner,
+                history: attempt_context.history.clone(),
                 openai_drain: inspect_responses_semantics
                     && !responses_image_transport
                     && (public_responses || execution.driver_is("oauth.openai_codex"))
@@ -8185,6 +8263,7 @@ async fn forward_with_attempt_inner(
             }
             copy_safe_upstream_response_headers(&response_headers, &mut response);
             openai_mode.annotate(&mut response);
+            attempt_context.history.annotate(&mut response);
             if upstream_format == UpstreamFormat::OpenAiResponses
                 && matches!(
                     route,
@@ -8373,6 +8452,23 @@ async fn forward_with_attempt_inner(
             &decoded.body,
             &mut request_context,
         );
+        if sealed_responses
+            && policy_signal.is_none()
+            && sealed_reasoning::http_rejection(wire_status_code, &decoded.body)
+        {
+            if let Some(next) = attempt_context
+                .retry_sealed_http(
+                    &execution,
+                    &mut request_context,
+                    &adapter_request.body,
+                    &mut value_attempt_guard,
+                )
+                .await?
+            {
+                attempt_context = next;
+                continue 'attempt;
+            }
+        }
         if !status.is_success() && policy_signal.is_none() {
             state.observe_openai_api(
                 &execution.plan,
@@ -8595,7 +8691,7 @@ async fn forward_with_attempt_inner(
             request_context.stream_status = Some("provider_failed".into());
         }
         let semantic_observation = if status.is_success()
-            && response_semantics::semantic_guard_enabled()
+            && (response_semantics::semantic_guard_enabled() || sealed_responses)
             && semantic_upstream_format == UpstreamFormat::OpenAiResponses
         {
             let observation = match response_semantics::classify_json_document_with_timing(
@@ -8618,6 +8714,23 @@ async fn forward_with_attempt_inner(
             if let SemanticObservation::Failure(failure)
             | SemanticObservation::ErrorFrame(failure) = &observation
             {
+                if sealed_responses
+                    && wire_status_code == StatusCode::OK
+                    && failure.sealed_rejection
+                {
+                    if let Some(next) = attempt_context
+                        .retry_sealed_http(
+                            &execution,
+                            &mut request_context,
+                            &adapter_request.body,
+                            &mut value_attempt_guard,
+                        )
+                        .await?
+                    {
+                        attempt_context = next;
+                        continue 'attempt;
+                    }
+                }
                 policy_signal = super::policy::Signal::failure(&failure.code);
                 state.observe_openai_terminal(&stored, Some(&failure.code));
                 if super::overflow_compact::is_context_length_failure(
@@ -9027,6 +9140,14 @@ async fn forward_with_attempt_inner(
             )
             .await;
         }
+        if status.is_success()
+            && (matches!(
+                semantic_observation,
+                Some(SemanticObservation::SuccessTerminal)
+            ) || codex_aggregate_terminal == Some("completed"))
+        {
+            attempt_context.history.success();
+        }
         match anthropic_json_observation {
             _ if policy_signal.is_some() => {}
             Some(AnthropicJsonObservation::Error(error)) => {
@@ -9114,6 +9235,7 @@ async fn forward_with_attempt_inner(
         }
         copy_safe_upstream_response_headers(&response_headers, &mut response);
         openai_mode.annotate(&mut response);
+        attempt_context.history.annotate(&mut response);
         if let Some(trigger) = image_test_trigger {
             response
                 .headers_mut()
@@ -15442,7 +15564,14 @@ impl ResponsesWebsocketUsageTurn {
         if self.request_context.share_id.is_none() {
             return Ok(());
         }
-        if self.generation_count > 0 {
+        // A rejected create has already settled at zero. An interrupted usage
+        // revision here would overwrite that evidence on the original attempt.
+        let rejected =
+            self.request_context.failure_kind.as_deref() == Some("upstream_declared_rejection");
+        if rejected {
+            self.request_context.failure_kind = None;
+        }
+        if self.generation_count > 0 && !rejected {
             let raw = self
                 .accumulator
                 .take()
@@ -15538,6 +15667,18 @@ impl ResponsesWebsocketUsageTurn {
             )
             .await
             .map_err(value_quota_proxy_error)?;
+        // start() already wrote this pending turn. A second pending revision
+        // after admission would be partial evidence, blocking a proven zero.
+        if self.generation_count == 1
+            && self.sent_model.as_deref() == Some(model.as_str())
+            && matches!(
+                self.stored.provider_type,
+                ProviderType::CodexOAuth | ProviderType::Codex
+            )
+        {
+            super::value_metering::mark_sent(&self.value_attempt);
+            return Ok(());
+        }
         self.sent_model = Some(model);
         if self.generation_count > 1 {
             self.usage = TokenUsage::default();
@@ -16176,6 +16317,7 @@ async fn bridge_responses_websocket_inner(
     let mut lifecycle_release_at: Option<tokio::time::Instant> = None;
     let mut semantic_provider_outcome_recorded = false;
     let mut active_response_body = None;
+    let mut active_create = sealed_reasoning::Frame::default();
     let mut active_response_intent = None;
     let mut active_grok_reasoning_replay: Option<grok_provider::ReplayStreamWrite> = None;
     let mut active_grok_quality_observer: Option<Box<super::grok::GrokQualityObserver>> = None;
@@ -16223,6 +16365,7 @@ async fn bridge_responses_websocket_inner(
                     _ = async { if let Some(at)=lifecycle_release_at { tokio::time::sleep_until(at).await; } },
                         if lifecycle_release_at.is_some() && !pending_lifecycle_messages.is_empty() =>
                     {
+                        active_attempt.mark_downstream_committed();
                         for pending in std::mem::take(&mut pending_lifecycle_messages) {
                             match send_responses_websocket_message(
                                 &mut downstream,
@@ -16898,7 +17041,14 @@ async fn bridge_responses_websocket_inner(
                             } else {
                                 None
                             };
-                            let mut effective_response_body = responses_websocket_http_body(&message)?;
+                            let (mut effective_response_body, create) = split_response_create(&message)?;
+                            let mut history = sealed_reasoning::History::default();
+                            if history.filter_frame(&execution, &request_context, &mut effective_response_body) {
+                                message = codex_update_tool_frame(message, |wire| {
+                                    wire["input"] = effective_response_body["input"].clone();
+                                    true
+                                })?;
+                            }
                             if matches!(mode,ResponsesWebsocketMode::OpenAiKey{..}){
                                 if let Err(error)=openai_key::validate_target(&effective_response_body,true,&execution.stored){
                                     if let Some(timing)=timing_slot.get(){timing.finish(TimingResult::Failed);}
@@ -17160,7 +17310,8 @@ async fn bridge_responses_websocket_inner(
                                 turn.bridge_summary=bridge_summary;
                                 turn.chat_bridge=chat_bridge;
                             }
-                            active_attempt = ForwardAttemptContext { timing: timing_slot.clone(), ..Default::default() };
+                            active_create = create;
+                            active_attempt = ForwardAttemptContext { history, timing: timing_slot.clone(), ..Default::default() };
                             let Some((request_memory, raw_memory)) = incoming_turn_memory.take() else {
                                 let error = ProxyError::bad_gateway(
                                     "responses websocket turn memory was not initialized",
@@ -18320,7 +18471,29 @@ async fn bridge_responses_websocket_inner(
                                 _ => None,
                             }
                         };
-                        if codex_ws_turn::before_output() {
+                        let mut sealed_retry = None;
+                        if response_in_flight && !emitted_business_event && !created_seen && !codex_interrupt.requested()
+                            && steer.is_none() && waiting_parent.is_none() && sealed_reasoning::eligible(&execution)
+                            && matches!(&semantic_observation, Some(SemanticObservation::Failure(f) | SemanticObservation::ErrorFrame(f)) if f.sealed_rejection)
+                            && pending_lifecycle_messages.iter().all(|message|
+                                websocket_message_payload(message).is_some_and(sealed_reasoning::safe_prelude))
+                        {
+                            if let (Some(turn), Some(body)) = (active_usage_turn.as_mut(), active_response_body.as_ref()) {
+                                match active_attempt.retry_sealed_turn(&execution, turn, body.clone()).await {
+                                    Ok(Some(body)) => sealed_retry = Some(active_create.encode(body)),
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        pending_lifecycle_messages.clear();
+                                        let frame = websocket_proxy_error_body(&error);
+                                        return terminate_responses_websocket_with_error(
+                                            &mut downstream, &mut output_patcher, mode, state, &execution,
+                                            &mut pending_lifecycle_messages, error, None, frame, None, &mut active_usage_turn,
+                                        ).await;
+                                    }
+                                }
+                            }
+                        }
+                        if sealed_retry.is_none() && codex_ws_turn::before_output() {
                             if let Some(SemanticObservation::Failure(failure) | SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
                                 if let Some(error) = codex_ws_turn::failure(state, &execution, active_usage_turn.as_ref(), failure, &message).await {
                                     finish_active_websocket_usage(&mut active_usage_turn, error.status.as_u16(), "failed", Some(failure.display_message())).await;
@@ -18417,7 +18590,7 @@ async fn bridge_responses_websocket_inner(
                                 }
                             }
                         }
-                        if matches!(mode, ResponsesWebsocketMode::Grok)
+                        if sealed_retry.is_some() || matches!(mode, ResponsesWebsocketMode::Grok)
                             && !emitted_business_event
                             && !active_grok_reasoning_recovery_attempted
                             && active_response_started_at.is_some_and(|started| {
@@ -18435,7 +18608,8 @@ async fn bridge_responses_websocket_inner(
                                 DelaySource::Immediate,
                             )
                         {
-                            let Some(retry_message) = active_grok_reasoning_retry_message.take() else {
+                            let sealed = sealed_retry.is_some();
+                            let Some(retry_message) = sealed_retry.or_else(||active_grok_reasoning_retry_message.take()) else {
                                 return Err(ProxyError::bad_gateway(
                                     "Grok reasoning recovery request was not retained",
                                 ));
@@ -18475,22 +18649,33 @@ async fn bridge_responses_websocket_inner(
                             if let Some(reservation) = active_semantic_prelude_memory.as_ref() {
                                 let _ = reservation.resize(0);
                             }
-                            output_patcher.begin_response(
-                                None,
-                                Some(transforms::responses_tool_context(&retry_body)),
-                            );
+                            if sealed {
+                                lifecycle_release_at = None;
+                                codex_interrupt.begin_response();
+                                output_patcher.clear_output_items();
+                            } else {
+                                output_patcher.begin_response(
+                                    None,
+                                    Some(transforms::responses_tool_context(&retry_body)),
+                                );
+                                response_repeat_tracker = Some(ResponsesRepeatTracker::default());
+                                active_grok_quality_observer =
+                                    Some(Box::new(super::grok::GrokQualityObserver::new(true)));
+                                active_grok_reasoning_recovery_attempted = true;
+                                record_forward_retry(
+                                    ProxyRoute::CodexResponses,
+                                    "body",
+                                    "grok_reasoning_rejected",
+                                );
+                                if let Some(turn) = active_usage_turn.as_mut() {
+                                    turn.record_retry("body", "grok_reasoning_rejected");
+                                }
+                            }
                             active_response_body = Some(retry_body);
-                            response_repeat_tracker = Some(ResponsesRepeatTracker::default());
-                            active_grok_quality_observer =
-                                Some(Box::new(super::grok::GrokQualityObserver::new(true)));
-                            active_grok_reasoning_recovery_attempted = true;
-                            record_forward_retry(
-                                ProxyRoute::CodexResponses,
-                                "body",
-                                "grok_reasoning_rejected",
-                            );
-                            if let Some(turn) = active_usage_turn.as_mut() {
-                                turn.record_retry("body", "grok_reasoning_rejected");
+                            if sealed && !sealed_reasoning::connected(&mut downstream).await {
+                                finish_active_websocket_usage(&mut active_usage_turn, 499, "client_cancelled", None).await;
+                                entry.take();
+                                break;
                             }
                             let _account_read_guard =
                                 lock_responses_websocket_turn_accounts(state, &execution, mode).await?;
@@ -18909,6 +19094,9 @@ async fn bridge_responses_websocket_inner(
                                 active_grok_reasoning_replay = None;
                             }
                             let settlement = Instant::now();
+                            if matches!(usage_terminal, SemanticTerminal::Success) {
+                                active_attempt.history.success();
+                            }
                             finish_active_websocket_terminal(&mut active_usage_turn, &usage_terminal).await;
                             if codex_ws_turn::active() {
                                 codex_ws_turn::duration("settlement", settlement);
@@ -19951,6 +20139,12 @@ fn run_codex_websocket_http_fallback<'a>(
 
         loop {
             output_patcher.reset_delivered_response();
+            if attempt_context.history.retried() && !sealed_reasoning::connected(downstream).await {
+                finish_active_websocket_usage(active_usage_turn, 499, "client_cancelled", None)
+                    .await;
+                return Ok(CodexHttpFallbackOutcome::DownstreamClosed);
+            }
+            let mut sent_body = Bytes::new();
             let timing = attempt_context
                 .request_memory()
                 .and_then(RequestMemoryBudget::timing)
@@ -19990,7 +20184,13 @@ fn run_codex_websocket_http_fallback<'a>(
                     .map(|t| (&t.request_context, t.auto_image_patch.as_ref())),
             )
             .await
-            .and_then(|target| {
+            .and_then(|mut target| {
+                if sealed_reasoning::eligible(execution) {
+                    if let Some(body) = attempt_context.codex_body_override.take() {
+                        target.body = body;
+                    }
+                    sent_body = target.body.clone();
+                }
                 let memory = attempt_context
                     .request_memory()
                     .map(|budget| {
@@ -20001,7 +20201,6 @@ fn run_codex_websocket_http_fallback<'a>(
                     .transpose()?;
                 let body_len = target.body.len();
                 let effective_effort = target.grok_effective_effort.clone();
-                let mut target = target;
                 let generation_facts = target.codex_generation_facts.take();
                 if let Some(turn) = active_usage_turn.as_mut() {
                     turn.codex_hosted_image_scope = target.codex_hosted_image_scope.take();
@@ -20431,6 +20630,30 @@ fn run_codex_websocket_http_fallback<'a>(
                         .await;
                     }
                 };
+                if !sent_body.is_empty() && sealed_reasoning::http_rejection(status, &body) {
+                    match attempt_context
+                        .retry_sealed_fallback(execution, active_usage_turn, &sent_body)
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            return terminate_codex_http_fallback_with_error(
+                                downstream,
+                                state,
+                                execution,
+                                output_patcher,
+                                source,
+                                Vec::new(),
+                                error,
+                                sealed_reasoning::HISTORY,
+                                None,
+                                active_usage_turn,
+                            )
+                            .await
+                        }
+                    }
+                }
                 let status = if execution.driver_is("oauth.openai_codex") {
                     codex::effective_http_status(status, &body)
                 } else {
@@ -20439,6 +20662,7 @@ fn run_codex_websocket_http_fallback<'a>(
                 let capacity_failure = openai_capacity_shed_failure_from_bytes(&body)
                     .or_else(|| {
                         (status.as_u16() == 529).then(|| SemanticFailure {
+                            sealed_rejection: false,
                             account_reset_at_ms: None,
                             retry_after_ms: None,
                             origin: FailureOrigin::Provider,
@@ -20677,6 +20901,9 @@ fn run_codex_websocket_http_fallback<'a>(
                             .await;
                         }
                     }
+                    if matches!(terminal, SemanticTerminal::Success) {
+                        attempt_context.history.success();
+                    }
                     finish_active_websocket_terminal(active_usage_turn, &terminal).await;
                     crate::metrics::record_codex_websocket_fallback(source, "success");
                     return Ok(CodexHttpFallbackOutcome::Completed);
@@ -20699,6 +20926,36 @@ fn run_codex_websocket_http_fallback<'a>(
                     mut failure,
                     replay_payloads,
                 }) => {
+                    if status == StatusCode::OK
+                        && !sent_body.is_empty()
+                        && failure.sealed_rejection
+                        && replay_payloads
+                            .iter()
+                            .all(|p| sealed_reasoning::safe_prelude(p.as_bytes()))
+                    {
+                        match attempt_context
+                            .retry_sealed_fallback(execution, active_usage_turn, &sent_body)
+                            .await
+                        {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(error) => {
+                                return terminate_codex_http_fallback_with_error(
+                                    downstream,
+                                    state,
+                                    execution,
+                                    output_patcher,
+                                    source,
+                                    Vec::new(),
+                                    error,
+                                    sealed_reasoning::HISTORY,
+                                    None,
+                                    active_usage_turn,
+                                )
+                                .await
+                            }
+                        }
+                    }
                     failure.retry_after_ms =
                         super::response_semantics::retry_after_ms_from_headers(&response_headers)
                             .or(failure.retry_after_ms);
@@ -21139,14 +21396,15 @@ async fn terminate_codex_http_fallback_with_error(
         Some(error.client_message().to_string()),
     )
     .await;
-    let error_body =
-        if error.retry_after_seconds().is_some() && error.status == StatusCode::TOO_MANY_REQUESTS {
-            websocket_proxy_error_body(&error).into()
-        } else if error_code == "upstream_closed_before_terminal" {
-            WebsocketErrorFrame::MissingTerminal
-        } else {
-            websocket_stream_error_body(error.client_message(), error_code).into()
-        };
+    let error_body = if error_code == sealed_reasoning::HISTORY
+        || (error.retry_after_seconds().is_some() && error.status == StatusCode::TOO_MANY_REQUESTS)
+    {
+        websocket_proxy_error_body(&error).into()
+    } else if error_code == "upstream_closed_before_terminal" {
+        WebsocketErrorFrame::MissingTerminal
+    } else {
+        websocket_stream_error_body(error.client_message(), error_code).into()
+    };
     let mut pending_messages = replay_payloads
         .into_iter()
         .map(TungsteniteMessage::Text)
@@ -21569,6 +21827,15 @@ fn axum_grok_bare_responses_websocket_body(message: &AxumWsMessage) -> Option<Va
 }
 
 fn responses_websocket_http_body(message: &TungsteniteMessage) -> Result<Value, ProxyError> {
+    split_response_create(message).map(|(body, _)| body)
+}
+fn split_response_create(
+    message: &TungsteniteMessage,
+) -> Result<(Value, sealed_reasoning::Frame), ProxyError> {
+    let mut frame = sealed_reasoning::Frame {
+        binary: matches!(message, TungsteniteMessage::Binary(_)),
+        outer: None,
+    };
     let bytes = match message {
         TungsteniteMessage::Text(text) => text.as_bytes(),
         TungsteniteMessage::Binary(bytes) => bytes.as_slice(),
@@ -21587,11 +21854,13 @@ fn responses_websocket_http_body(message: &TungsteniteMessage) -> Result<Value, 
         ));
     }
     if value.get("response").is_some() {
-        return value
+        let body = value
             .get_mut("response")
-            .filter(|response| response.is_object())
+            .filter(|v| v.is_object())
             .map(Value::take)
-            .ok_or_else(|| ProxyError::bad_request("response.create.response must be an object"));
+            .ok_or_else(|| ProxyError::bad_request("response.create.response must be an object"))?;
+        frame.outer = Some(value);
+        return Ok((body, frame));
     }
     let Some(object) = value.as_object_mut() else {
         return Err(ProxyError::bad_request(
@@ -21599,7 +21868,7 @@ fn responses_websocket_http_body(message: &TungsteniteMessage) -> Result<Value, 
         ));
     };
     object.remove("type");
-    Ok(value)
+    Ok((value, frame))
 }
 
 fn websocket_message_payload(message: &TungsteniteMessage) -> Option<&[u8]> {
@@ -22417,8 +22686,14 @@ async fn relay_codex_http_fallback_payloads(
 ) -> Result<(Option<CodexHttpRelayOutcome>, bool), CodexHttpRelayFailure> {
     let mut semantic_activity = false;
     if !*committed_business_event {
+        let sealed = active_usage_turn.as_ref().is_some_and(|t| {
+            matches!(
+                t.stored.provider_type,
+                ProviderType::CodexOAuth | ProviderType::Codex
+            )
+        }) && !crate::state::token_market::active();
         if let Some((failure_index, failure)) =
-            codex_http_fallback_batch_provider_failure(&payloads)
+            codex_http_fallback_batch_provider_failure(&payloads, sealed)
                 .map_err(CodexHttpRelayFailure::Upstream)?
         {
             crate::metrics::record_proxy_semantic_guard(
@@ -22538,8 +22813,10 @@ async fn relay_codex_http_fallback_payloads(
 
 fn codex_http_fallback_batch_provider_failure(
     payloads: &[String],
+    sealed: bool,
 ) -> Result<Option<(usize, SemanticFailure)>, ProxyError> {
-    if !response_semantics::semantic_guard_enabled() {
+    let guard = response_semantics::semantic_guard_enabled();
+    if !guard && !sealed {
         return Ok(None);
     }
     let mut committed = false;
@@ -22549,7 +22826,14 @@ fn codex_http_fallback_batch_provider_failure(
         })?;
         let observation = response_semantics::classify_value(&value);
         match &observation {
-            observation if !committed && provider_stream_failure(observation).is_some() => {
+            SemanticObservation::Failure(f) | SemanticObservation::ErrorFrame(f)
+                if sealed && !committed && f.sealed_rejection =>
+            {
+                return Ok(Some((index, f.clone())))
+            }
+            observation
+                if guard && !committed && provider_stream_failure(observation).is_some() =>
+            {
                 return Ok(Some((
                     index,
                     provider_stream_failure(observation)
@@ -23983,6 +24267,11 @@ fn websocket_proxy_error_body(error: &ProxyError) -> String {
     if let Some(details) = error.error_details() {
         value["status"] = json!(error.status.as_u16());
         value["error"]["details"] = details;
+    }
+    if error.error_code() == sealed_reasoning::HISTORY {
+        value["status"] = json!(400);
+        value["error"]["retryable"] = json!(false);
+        value["headers"] = json!({"x-should-retry":"false"});
     }
     if error.error_code() == "previous_response_not_found" {
         value["status"] = json!(409);
@@ -36489,6 +36778,7 @@ fn record_openai_key_terminal(
 }
 
 struct StreamForwardState {
+    history: sealed_reasoning::History,
     openai_drain: bool,
     openai_attempt: Option<crate::state::ValueAttemptGuard>,
     inner: BoxStream<'static, Result<Bytes, StreamReadError>>,
@@ -37350,6 +37640,11 @@ impl StreamForwardState {
                 })
             })
             .unwrap_or("completed");
+        if stream_status == "completed"
+            && matches!(semantic_terminal, Some(SemanticTerminal::Success))
+        {
+            self.history.success();
+        }
         if let Some(timing) = self.terminal_detector.timing() {
             timing.observe_terminal(match stream_status {
                 "completed" => TimingResult::Complete,
@@ -39106,6 +39401,7 @@ pub(crate) mod tests {
     include!("forwarder/codex_tool_result_error_tests.rs");
     include!("forwarder/codex_r4_tests.rs");
     include!("forwarder/codex_r6_tests.rs");
+    include!("forwarder/sealed_reasoning_tests.rs");
     include!("forwarder/codex_native_tests.rs");
     include!("forwarder/codex_ws_turn_tests.rs");
     include!("forwarder/openai_key_tests.rs");
@@ -57566,6 +57862,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[test]
     fn semantic_prelude_prioritizes_provider_failure_in_same_batch() {
         let failure = SemanticFailure {
+            sealed_rejection: false,
             account_reset_at_ms: None,
             retry_after_ms: None,
             origin: FailureOrigin::Provider,
@@ -57585,6 +57882,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             Some(SemanticObservation::Failure(failure.clone()))
         );
         let shed = SemanticFailure {
+            sealed_rejection: false,
             account_reset_at_ms: None,
             retry_after_ms: None,
             origin: FailureOrigin::Provider,
@@ -57617,7 +57915,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             .to_string(),
         ];
 
-        assert!(codex_http_fallback_batch_provider_failure(&payloads)
+        assert!(codex_http_fallback_batch_provider_failure(&payloads, false)
             .unwrap()
             .is_none());
     }
@@ -57640,7 +57938,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             .to_string(),
         ];
 
-        assert!(codex_http_fallback_batch_provider_failure(&payloads)
+        assert!(codex_http_fallback_batch_provider_failure(&payloads, false)
             .unwrap()
             .is_none());
     }

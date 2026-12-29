@@ -304,6 +304,9 @@ impl FailureOrigin {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SemanticFailure {
+    // Keep proof from the wire envelope: code/type fallbacks and display
+    // strings alone lose status, output, and usage evidence.
+    pub(super) sealed_rejection: bool,
     pub(super) origin: FailureOrigin,
     pub(super) code: String,
     pub(super) message: String,
@@ -863,7 +866,9 @@ fn failure_from_value(value: &Value, response: &Value, status: Option<&str>) -> 
         } else {
             (None, None)
         };
+    let sealed_rejection = super::forwarder::sealed_reasoning::rejection(value);
     SemanticFailure {
+        sealed_rejection,
         origin,
         code,
         message,
@@ -973,7 +978,7 @@ pub(super) fn retry_after_ms_from_value(value: &Value) -> Option<u64> {
     None
 }
 
-fn nested_non_null_error(value: &Value) -> Option<&Value> {
+pub(super) fn nested_non_null_error(value: &Value) -> Option<&Value> {
     value
         .get("error")
         .filter(|error| error_value_is_substantive(error))
@@ -1047,6 +1052,7 @@ pub(super) struct ResponsesSseInspector {
     transport: ResponsesTransportDecoder,
     rejected: bool,
     saw_business: bool,
+    prior_generation: bool,
     terminal: Option<SemanticTerminal>,
     pending_error: Option<SemanticFailure>,
     terminal_from_error_frame: bool,
@@ -1096,6 +1102,7 @@ impl Default for ResponsesSseInspector {
             ),
             rejected: false,
             saw_business: false,
+            prior_generation: false,
             terminal: None,
             pending_error: None,
             terminal_from_error_frame: false,
@@ -1335,6 +1342,19 @@ impl ResponsesSseInspector {
                     }
                     self.observe_repeat(&value)?;
                     let mut observation = classify_value(&value);
+                    if let SemanticObservation::Failure(error)
+                    | SemanticObservation::ErrorFrame(error) = &mut observation
+                    {
+                        error.sealed_rejection &= !self.prior_generation && !self.saw_business;
+                    } else if !self.saw_business
+                        && matches!(
+                            observation,
+                            SemanticObservation::Lifecycle | SemanticObservation::Metadata
+                        )
+                    {
+                        self.prior_generation |=
+                            !super::forwarder::sealed_reasoning::no_generation(&value);
+                    }
                     // SSE may supply the event name without a payload type.
                     // The decoder already rejects conflicting explicit names.
                     // Do not clone the metadata document or change its wire.

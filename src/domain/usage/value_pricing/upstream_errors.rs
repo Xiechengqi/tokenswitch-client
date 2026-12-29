@@ -73,7 +73,7 @@ pub fn classify_upstream_error(
     )
 }
 
-fn contains_usage(value: &Value) -> bool {
+pub(crate) fn contains_usage(value: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().any(|(key, value)| {
             (matches!(

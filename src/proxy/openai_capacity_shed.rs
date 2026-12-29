@@ -741,6 +741,7 @@ data: {"type":"error","error":{"code":"server_is_overloaded","message":"overload
     #[test]
     fn synthesizes_response_failed_with_retryable_code() {
         let failure = SemanticFailure {
+            sealed_rejection: false,
             account_reset_at_ms: None,
             retry_after_ms: None,
             origin: crate::proxy::response_semantics::FailureOrigin::Provider,
@@ -776,6 +777,7 @@ data: {"type":"error","error":{"code":"server_is_overloaded","message":"overload
     #[test]
     fn synthesizes_response_failed_without_rewriting_rate_limit() {
         let failure = SemanticFailure {
+            sealed_rejection: false,
             account_reset_at_ms: None,
             retry_after_ms: None,
             origin: crate::proxy::response_semantics::FailureOrigin::Provider,

@@ -3955,6 +3955,20 @@ pub(crate) fn settle_attempt_outcome(
     let mut conn = open_database(&database_path(config_dir), false)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let settled = settle_attempt_outcome_in_tx(&tx, request_id, attempt_id, outcome)?;
+    // A prior usage observation can turn a rejection into an unknown outcome.
+    // An unpriced Token admission may only have a fact, with no monetary row.
+    let settled = if matches!(
+        outcome,
+        AttemptOutcome::UpstreamError | AttemptOutcome::NotSent
+    ) {
+        match read_attempt_row(&tx, request_id, attempt_id)? {
+            Some(row) => settled && row.8 == "observed" && row.5 == "0" && row.7 == "0",
+            None => evidence::read_fact(&tx, request_id, attempt_id)?
+                .is_some_and(|fact| fact.outcome == ObservedOutcome::Free),
+        }
+    } else {
+        settled
+    };
     tx.commit()?;
     Ok(settled)
 }
