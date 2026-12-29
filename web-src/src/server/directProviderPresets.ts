@@ -841,13 +841,13 @@ export const serverProviderPresets: Readonly<
     "notes": "",
     "settingsConfig": {
       "auth": {},
-      "config": "model_provider = \"custom\"\nmodel = \"gpt-5.4\"\nmodel_reasoning_effort = \"high\"\ndisable_response_storage = true\n\n[model_providers.custom]\nname = \"openrouter\"\nbase_url = \"https://openrouter.ai/api/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true",
+      "config": "model_provider = \"custom\"\nmodel = \"openai/gpt-5.4\"\nmodel_reasoning_effort = \"high\"\ndisable_response_storage = true\n\n[model_providers.custom]\nname = \"openrouter\"\nbase_url = \"https://openrouter.ai/api/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true",
       "modelMapping": {
         "mode": "single",
-        "upstreamModel": "gpt-5.4"
+        "upstreamModel": "openai/gpt-5.4"
       },
       "env": {
-        "OPENAI_MODEL": "gpt-5.4"
+        "OPENAI_MODEL": "openai/gpt-5.4"
       }
     },
     "category": "aggregator",

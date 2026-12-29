@@ -112,9 +112,19 @@ impl SseTestEnding {
 async fn timing_protocol_fixture_with_ending(
     ending: SseTestEnding,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    protocol_fixture(ending, None).await
+}
+
+async fn protocol_fixture(
+    ending: SseTestEnding,
+    capture: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let app = axum::Router::new().fallback(axum::routing::post(move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+        if let Some(tx) = &capture {
+            tx.send(body.clone()).unwrap();
+        }
         let calls = observed.clone();
         async move {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -159,10 +169,22 @@ async fn install_static_timing_provider(
     profile: &str,
     endpoint: &str,
 ) -> String {
+    let mapping = json!({"mode":if kind == ProviderType::Gemini { "passthrough" } else { "single" },"upstreamModel":"fixture-model"});
+    install_static_provider_with_mapping(state, kind, app, profile, endpoint, mapping).await
+}
+
+async fn install_static_provider_with_mapping(
+    state: &ServerState,
+    kind: ProviderType,
+    app: AppKind,
+    profile: &str,
+    endpoint: &str,
+    mapping: Value,
+) -> String {
     let mut stored = stored_provider(
         app,
         kind,
-        json!({"apiKey":"synthetic-key","env":{"ANTHROPIC_AUTH_TOKEN":"synthetic-key","ANTHROPIC_API_KEY":"synthetic-key","OPENAI_API_KEY":"synthetic-key","GEMINI_API_KEY":"synthetic-key"},"modelMapping":{"mode":if kind == ProviderType::Gemini { "passthrough" } else { "single" },"upstreamModel":"fixture-model"},"testRuntimeEndpoint":endpoint}),
+        json!({"apiKey":"synthetic-key","env":{"ANTHROPIC_AUTH_TOKEN":"synthetic-key","ANTHROPIC_API_KEY":"synthetic-key","OPENAI_API_KEY":"synthetic-key","GEMINI_API_KEY":"synthetic-key"},"modelMapping":mapping,"testRuntimeEndpoint":endpoint}),
         None,
     );
     stored.resource.profile_id =

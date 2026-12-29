@@ -24,7 +24,7 @@
 | [GitHub Copilot](copilot.md) | Experimental / fixture_verified | GitHub Copilot 席位与原生端点桥。 |
 | [DeepSeek](deepseek.md) | API Key 可用，DeepSeek Official 已归档 | DeepSeek API Key 继续可用，网页账号因封控风险停止接入。 |
 | [AWS Bedrock](aws-bedrock.md) | Experimental / planned contract | Bedrock Converse 双凭据反代。 |
-| [OpenRouter](openrouter.md) | Stable | OpenRouter Messages/Responses 双协议反代。 |
+| [OpenRouter](openrouter.md) | Stable | 按请求选模型，自动补全 OpenRouter 模型名。 |
 | [NVIDIA](nvidia.md) | Stable | NVIDIA OpenAI-compatible Chat 反代。 |
 | [Zhipu GLM](zhipu.md) | Experimental / fixture_verified | Zhipu GLM Coding Plan。 |
 | [Alibaba Bailian](bailian.md) | Experimental / fixture_verified | Alibaba Bailian Coding Plan。 |

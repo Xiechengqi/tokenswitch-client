@@ -66,7 +66,7 @@ describe("Server Provider profile drafts", () => {
         expect(
           readUpstreamModel(first.settingsConfig),
           profile.profileId,
-        ).toBe(profile.defaultUpstreamModel);
+        ).toBe(profile.profileId === "codex.openrouter" ? "openai/gpt-5.4" : profile.defaultUpstreamModel);
       }
       expect(
         serializedSecrets(first.settingsConfig),

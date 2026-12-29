@@ -79,7 +79,7 @@ fn configured_models(settings: &Value) -> Vec<String> {
     models
 }
 
-fn ends_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn ends_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len()
         && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
 }
@@ -95,7 +95,7 @@ fn split_one_m_suffix(id: &str) -> (&str, bool) {
     (id, false)
 }
 
-fn strip_trailing_date(id: &str) -> &str {
+pub(super) fn strip_trailing_date(id: &str) -> &str {
     let Some(last_dash) = id.rfind('-') else {
         return id;
     };
@@ -107,7 +107,7 @@ fn strip_trailing_date(id: &str) -> &str {
     }
 }
 
-fn dashes_to_dot_in_last_version(id: &str) -> Option<String> {
+pub(super) fn dashes_to_dot_in_last_version(id: &str) -> Option<String> {
     let last_dash = id.rfind('-')?;
     let last_segment = &id[last_dash + 1..];
     if last_segment.is_empty() || !last_segment.bytes().all(|byte| byte.is_ascii_digit()) {

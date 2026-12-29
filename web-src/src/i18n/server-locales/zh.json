@@ -1534,6 +1534,7 @@
     "probeUse": "使用 {{model}} 测试",
     "policyUnavailable": "绑定的供应商不可用，请重新加载策略以核对当前绑定。",
     "requestFilter": "请求模型筛选",
+    "openRouterHint": "全部透传。自动补全模型名，保留所选型号和版本。",
     "filter_off": "未配置模型时全部透传",
     "filter_allowlist": "白名单",
     "filter_denylist": "黑名单",

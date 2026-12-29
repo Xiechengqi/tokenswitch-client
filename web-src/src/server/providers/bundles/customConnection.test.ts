@@ -93,13 +93,23 @@ describe("Custom shared connection", () => {
     }
   });
 
-  it("keeps OpenRouter, Bedrock, Kimi and official Claude creation defaults", () => {
+  it("keeps saved OpenRouter fixed models on edit and copy", () => {
+    const draft = createProviderBundleDraft(familyById("family.openrouter")!);
+    for (const item of draft.surfaces) {
+      item.modelPolicy = "single";
+      item.upstreamModel = item.app === "codex" ? "gpt-5.4" : "anthropic/claude-sonnet-4.6";
+    }
+    const view = savedView(draft);
+    for (const read of [editProviderBundleDraft, duplicateProviderBundleDraft]) {
+      const write = toProviderBundleWriteDraft(read(view));
+      expect(write.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel])).toEqual([
+        ["claude", "single", "anthropic/claude-sonnet-4.6"], ["codex", "single", "gpt-5.4"],
+      ]);
+    }
+  });
+
+  it("keeps Bedrock, Kimi and official Claude creation defaults", () => {
     const write = (id: string) => toProviderBundleWriteDraft(createProviderBundleDraft(familyById("family." + id)!));
-    const openrouter = write("openrouter");
-    expect(openrouter.modelPolicyScope).toBe("per_app");
-    expect(openrouter.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel])).toEqual([
-      ["claude", "single", "anthropic/claude-sonnet-4.6"], ["codex", "single", "gpt-5.4"],
-    ]);
     for (const [id, model] of [
       ["aws_bedrock_api_key", "global.anthropic.claude-opus-4-8"],
       ["aws_bedrock_aksk", "global.anthropic.claude-opus-4-8"],

@@ -80,8 +80,10 @@ it("omits model overrides for single and native passthrough only on the matching
   expect(configuration(info, snippet("claude"), { bundle: other }).steps[0].content).toContain("ANTHROPIC_MODEL='demo'");
 });
 
-it("never recommends the automatic probe model of a new Copilot or Kiro service", () => {
+it("never recommends automatic Copilot, Kiro or OpenRouter probe models", () => {
   for (const [app, familyId, probe] of [
+    ["claude", "family.openrouter", "anthropic/claude-haiku-4.5"],
+    ["codex", "family.openrouter", "openai/gpt-5.6-luna"],
     ["claude", "family.kiro_oauth", "claude-haiku-4.5"],
     ["claude", "family.github_copilot", "claude-haiku-4.5"],
     ["codex", "family.github_copilot", "gpt-5-mini"],

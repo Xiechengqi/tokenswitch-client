@@ -41,7 +41,8 @@ pub(crate) use forwarder::codex_session;
 pub(crate) use forwarder::codex_ws_turn::Transfer as WsTransfer;
 #[cfg(test)]
 pub(crate) use forwarder::tests::{
-    interrupt_turn_fixture, loopback_turn_fixture, market_turn_fixture, signed_turn_fixture,
+    interrupt_turn_fixture, loopback_turn_fixture, market_turn_fixture, openrouter_probe_fixture,
+    signed_turn_fixture,
 };
 mod gemini_grounding;
 mod gemini_response_identity;
@@ -72,6 +73,7 @@ mod openai_client_video;
 pub(crate) mod openai_estimate;
 mod openai_media_input;
 pub(crate) mod opencode_zen;
+mod openrouter_model_map;
 mod outbound_identity;
 pub(crate) mod outbound_request;
 mod overflow_compact;
