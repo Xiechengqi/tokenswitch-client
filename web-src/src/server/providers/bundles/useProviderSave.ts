@@ -36,6 +36,7 @@ import {
 } from "./bundleSave";
 import { bundleCredentialConflict, isBundleRefreshConflict } from "./bundleErrors";
 import { firstBundleValidationIssue } from "./bundleValidation";
+import { bundleShareImpacts } from "./bundleMarketImpact";
 
 import type { useProviderDraft } from "./useProviderDraft";
 
@@ -108,12 +109,16 @@ export function useProviderSave({
   useEffect(() => {
     setLocalShareError(null);
   }, [shareDraft]);
-  const [saveConfirmation, setSaveConfirmation] = useState<BundleSaveConfirmation | null>(null);
+  type ReviewedSave = BundleSaveConfirmation & {
+    shareDraft: typeof shareDraft;
+    prepared: ReturnType<typeof prepareBundleShare>;
+  };
+  const [saveConfirmation, setSaveConfirmation] = useState<ReviewedSave | null>(null);
   const [shareAccessError, setShareAccessError] = useState<string | null>(null);
   const [subdomainError, setSubdomainError] = useState<string | null>(null);
   useEffect(() => setSubdomainError(null), [shareDraft.subdomain, shareDraft.baseline]);
 
-  const submit = async (confirmation?: BundleSaveConfirmation) => {
+  const submit = async (confirmation?: ReviewedSave) => {
     if (savingRef.current || mergingPolicies) return;
     setPublishError(undefined);
     setSaveError(null);
@@ -134,8 +139,11 @@ export function useProviderSave({
     // Share still owns its slug, quotas and grants, and must be validated.
     const effectiveShare =
       !shareDraft.enabled && !shareDraft.baseline ? createBundleShareDraft() : shareDraft;
+    // A preset such as "1 hour" must save the exact time shown in the dialog.
+    if (confirmation?.shareDraft !== shareDraft) confirmation = undefined;
+    let prepared;
     try {
-      prepareBundleShare(effectiveShare);
+      prepared = confirmation?.prepared ?? prepareBundleShare(effectiveShare);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setSaveConfirmation(null);
@@ -168,9 +176,10 @@ export function useProviderSave({
             kind: "saved" as const,
             bundle: await applyBundleProviderSave(draft, confirmation),
           }
-        : await prepareBundleProviderSave(draft, savedBundle, existingShare);
+        : await prepareBundleProviderSave(draft, savedBundle, existingShare,
+            bundleShareImpacts(existingShare, effectiveShare.enabled, prepared));
       if (result.kind === "confirm") {
-        setSaveConfirmation(result.confirmation);
+        setSaveConfirmation({ ...result.confirmation, shareDraft, prepared });
         return;
       }
       const saved = result.bundle;
@@ -184,6 +193,7 @@ export function useProviderSave({
         providerRevision: saved.revision,
         session,
         attempt: shareSaveAttempt,
+        prepared,
       });
       if (effectiveShare.enabled && !savedShare) throw new Error(t("connection.unavailable"));
       const savedShareDraft = savedShare ? createBundleShareDraft(savedShare) : shareDraft;

@@ -1,5 +1,7 @@
 import type { ShareRecord } from "@/lib/api/share";
 import type { CoreProviderApp } from "@/server/providerRegistry";
+import { PERMANENT_EXPIRES_AT } from "@/utils/shareUtils";
+import type { prepareBundleShare } from "./bundleShare";
 import {
   effectiveSurfacePolicy,
   normalizeRequestFilter,
@@ -12,9 +14,31 @@ import { serviceScope, sharedCarrier } from "./customConnection";
 export type SoldShare = Pick<ShareRecord, "app" | "marketSale" | "wholeRental">;
 
 export type BundleMarketImpact =
+  | { kind: "limit"; limit: number; used: number }
+  | { kind: "expiry"; at: string }
   | { kind: "fixed"; app: CoreProviderApp; before?: string; after: string }
   | { kind: "filter" | "disabled"; app: CoreProviderApp }
   | { kind: "upstream" | "metered" };
+
+// Only the standalone Share editor owns these settings. Embedded review is model-only.
+export function bundleShareImpacts(
+  share: Pick<ShareRecord, "marketSale" | "tokensUsed" | "status"> | undefined,
+  enabled: boolean,
+  { baseline, tokenLimit, expiry }: Pick<ReturnType<typeof prepareBundleShare>, "baseline" | "tokenLimit" | "expiry">,
+): BundleMarketImpact[] {
+  const impacts: BundleMarketImpact[] = [];
+  if (!enabled || !baseline || !share?.marketSale?.affectedBuyers) return impacts;
+  // Saving an expired or exhausted Share cannot turn it back on.
+  if (share.status !== "active" && share.status !== "paused") return impacts;
+  if (tokenLimit > 0 && (!baseline.tokenLimit || tokenLimit < Number(baseline.tokenLimit))) {
+    impacts.push({ kind: "limit", limit: tokenLimit, used: share.tokensUsed });
+  }
+  if (expiry !== PERMANENT_EXPIRES_AT &&
+      (baseline.expiry === "permanent" || Date.parse(expiry) < Date.parse(baseline.expiresAt!))) {
+    impacts.push({ kind: "expiry", at: expiry });
+  }
+  return impacts;
+}
 
 function blocksMore(previous?: DraftRequestModelFilter, current?: DraftRequestModelFilter) {
   const before = normalizeRequestFilter(previous);

@@ -1398,6 +1398,11 @@
     "rebindConfirm": "確認並儲存",
     "rebindShares": "關聯分享：{{count}} 個。儲存後，新請求將使用新設定。",
     "marketEdit": {
+      "used": "已用 {{used}}",
+      "stopNow": "Token 總上限改為 {{limit}}，已用了 {{used}}。儲存後所有人都會立刻無法使用，包括你自己。",
+      "remaining": "Token 總上限改為 {{limit}}，已用了 {{used}}，還剩 {{left}}。用完後所有人都會無法使用，包括你自己。",
+      "expiry": "分享會在 {{date}} 到期。到時所有人都會無法使用，包括你自己。",
+      "resume": "停用後你可能要按中斷時間退款。要恢復服務，請先調整上限或到期時間，再到 Client 重新開啟分享。",
       "buyers": "有 {{count}} 位付費買家正在使用",
       "pause": "會暫停按量出售",
       "choice": "自選模型",

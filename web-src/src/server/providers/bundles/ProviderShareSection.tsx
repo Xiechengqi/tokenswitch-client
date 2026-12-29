@@ -419,6 +419,11 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                             value: formatShareTokens(tokenLimitValue, i18n.language),
                           })
                         : t("provider.share.tokenLimitHint")}
+                  {existingShare && (
+                    <span className="block text-muted-foreground">
+                      {t("providerBundle.marketEdit.used", { used: formatShareTokens(existingShare.tokensUsed, i18n.language) })}
+                    </span>
+                  )}
                 </p>
               </div>
               <div className="space-y-2">

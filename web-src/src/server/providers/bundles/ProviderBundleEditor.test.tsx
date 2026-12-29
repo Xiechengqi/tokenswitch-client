@@ -11,6 +11,7 @@ import * as runtime from "@/lib/runtime";
 import { HttpResponseError } from "@/lib/runtime";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
+import { formatShareTokens } from "@/utils/shareUtils";
 import { visitSection } from "./editorTestUtils";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
@@ -316,6 +317,79 @@ describe("Provider editor disclosures", () => {
     const en = i18n.getFixedT("en");
     expect(en("providerBundle.marketEdit.buyers", { count: 1 })).toMatch(/^1 paying buyer is/);
     expect(en("providerBundle.marketEdit.buyers", { count: 2 })).toMatch(/^2 paying buyers are/);
+  });
+
+  const totalLimit = (container: Element) => container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+  const tokens = (value: number) => formatShareTokens(value, i18n.language);
+
+  it("shows saved usage without paying buyers and saves without a warning", async () => {
+    const view = editorFixture();
+    try {
+      const bundle = listedBundle(false, 0);
+      mocks.shares![0].tokensUsed = 810_703;
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-share");
+      expect(view.container.querySelector("#bundle-share-token-limit-note")?.textContent)
+        .toContain(i18n.t("providerBundle.marketEdit.used", { used: tokens(810_703) }));
+      await act(async () => inputValue(totalLimit(view.container), "800000"));
+      await act(async () => saveButton().click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+    } finally { await view.close(); }
+  });
+
+  it("treats equality as an immediate stop, keeps the cancelled draft and writes only the Share", async () => {
+    const view = editorFixture();
+    try {
+      const bundle = listedBundle();
+      mocks.shares![0].tokensUsed = 810_703;
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(totalLimit(view.container), "810703"));
+      await act(async () => saveButton().click());
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.stopNow", {
+        limit: tokens(810_703), used: tokens(810_703),
+      }));
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.resume"));
+      expectNoWrites();
+      await act(async () => control("provider.unsavedChanges.keepEditing", dialog).click());
+      expect(totalLimit(view.container).value).toBe("810703");
+      expectNoWrites();
+      await act(async () => saveButton().click());
+      await act(async () => control("providerBundle.marketEdit.save").click());
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(mocks.applyBundleRebind).not.toHaveBeenCalled();
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+      expect(mocks.shareSave).toHaveBeenCalledWith(expect.objectContaining({ tokenLimit: 810_703 }));
+    } finally { await view.close(); }
+  });
+
+  it("combines a model change and remaining tokens in one confirmation before either write", async () => {
+    const view = editorFixture();
+    try {
+      const bundle = listedBundle();
+      mocks.shares![0].tokensUsed = 810_703;
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await selectTab(control("providerBundle.modelSingle"));
+      await act(async () => inputValue(view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!, "large"));
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(totalLimit(view.container), "1000000"));
+      await act(async () => saveButton().click());
+      const dialogs = document.querySelectorAll('[role="dialog"]');
+      expect(dialogs).toHaveLength(1);
+      expect(dialogs[0].textContent).toContain(i18n.t("providerBundle.marketEdit.choice") + " → large");
+      expect(dialogs[0].textContent).toContain(i18n.t("providerBundle.marketEdit.remaining", {
+        limit: tokens(1_000_000), used: tokens(810_703), left: tokens(189_297),
+      }));
+      expect(dialogs[0].textContent).toContain(i18n.t("providerBundle.marketEdit.daily"));
+      expect(dialogs[0].textContent).toContain(i18n.t("providerBundle.marketEdit.resume"));
+      expectNoWrites();
+      await act(async () => control("providerBundle.marketEdit.save").click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+    } finally { await view.close(); }
   });
 
   it("keeps the model draft on cancel and writes once only after buyer confirmation", async () => {
