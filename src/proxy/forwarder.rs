@@ -2451,7 +2451,8 @@ pub async fn forward_codex_alpha_search(
             status.as_u16(),
             &decoded.body,
             &mut request_context,
-        );
+        )
+        .await;
         if let Some(limit) = maybe_mark_upstream_rate_limited(
             &state,
             &context.execution,
@@ -2837,7 +2838,8 @@ async fn summarize_codex_overflow(
         status,
         &body,
         &mut summary_context,
-    );
+    )
+    .await;
     if let Some(reason) = summary_context.failure_kind.as_deref() {
         if let Err(error) = state
             .update_usage_log(&summary_id, |log| {
@@ -5107,6 +5109,7 @@ async fn forward_with_attempt_inner(
                 adapter_request.upstream_stream_requested,
                 observation,
                 compact,
+                value_attempt_guard.as_ref(),
             )
             .await
             .unwrap_or_else(|error| {
@@ -5240,6 +5243,11 @@ async fn forward_with_attempt_inner(
                 if let Some(next_attempt) =
                     attempt_context.after_grok_reasoning_recovery(&execution)
                 {
+                    if let Some(guard) = &value_attempt_guard {
+                        guard
+                            .release_empty_http_error(status.as_u16(), &decoded.body)
+                            .await;
+                    }
                     attempt_context = next_attempt;
                     drop(account_in_flight_guard);
                     drop(share_invocation_guard);
@@ -5287,7 +5295,8 @@ async fn forward_with_attempt_inner(
                 status.as_u16(),
                 &original_decoded.body,
                 &mut request_context,
-            );
+            )
+            .await;
             if codex::effective_http_status(status, &original_decoded.body)
                 != StatusCode::TOO_MANY_REQUESTS
                 && codex::catalog_rejection(&original_decoded.body).is_none()
@@ -5533,7 +5542,8 @@ async fn forward_with_attempt_inner(
                 status.as_u16(),
                 &decoded.body,
                 &mut request_context,
-            );
+            )
+            .await;
             let capacity_failure = (status == StatusCode::TOO_MANY_REQUESTS
                 || status.is_server_error())
             .then(|| openai_capacity_shed_failure_from_bytes(&decoded.body))
@@ -5605,7 +5615,8 @@ async fn forward_with_attempt_inner(
                 status.as_u16(),
                 &decoded.body,
                 &mut request_context,
-            );
+            )
+            .await;
             if super::overflow_compact::is_context_length_exceeded_body(&decoded.body) {
                 if let Some(next_attempt) = next_codex_overflow_attempt(
                     &state,
@@ -5692,7 +5703,8 @@ async fn forward_with_attempt_inner(
                 status.as_u16(),
                 &decoded.body,
                 &mut request_context,
-            );
+            )
+            .await;
             // Classify once. The ingress middleware exports only this local
             // extension, never a header supplied by the provider.
             let claude_limit = if let Some(scope) = claude::handle_rate_limit(
@@ -7287,6 +7299,7 @@ async fn forward_with_attempt_inner(
                 started,
                 first_token_ms: None,
                 received_any_chunk: false,
+                delivered_text_bytes: 0,
                 usage,
                 codex_completed_output_patcher: CodexCompletedOutputPatcher::new(
                     &stored,
@@ -8458,7 +8471,8 @@ async fn forward_with_attempt_inner(
             status.as_u16(),
             &decoded.body,
             &mut request_context,
-        );
+        )
+        .await;
         if sealed_responses
             && policy_signal.is_none()
             && sealed_reasoning::http_rejection(wire_status_code, &decoded.body)
@@ -11275,6 +11289,11 @@ async fn forward_grok_media_with_execution_inner(
             return Err(error);
         }
     };
+    if let Some(guard) = &value_attempt {
+        guard
+            .release_empty_http_error(status_code, &decoded.body)
+            .await;
+    }
     let policy_signal = super::policy::Signal::http_error(status, &decoded.body).or_else(|| {
         (status == StatusCode::FORBIDDEN
             && super::grok::is_content_refusal(&response_headers, &decoded.body))
@@ -12791,7 +12810,8 @@ async fn forward_codex_images_request(
             status.as_u16(),
             &decoded.body,
             &mut request_context,
-        );
+        )
+        .await;
         state.observe_openai_api(
             &execution.plan,
             final_model.as_deref(),
@@ -25988,6 +26008,7 @@ async fn send_codebuddy_generation(
         if !raw_usage.buddy_replay_unsafe() && !error.uncertain_generation {
             if let Some(guard) = value_attempt_guard {
                 guard.mark_upstream_status(status.as_u16());
+                guard.release_empty_http_error(status.as_u16(), &body).await;
             }
         }
         return Err(CodeBuddyForwardAttemptError::Upstream(error));
@@ -27356,6 +27377,9 @@ async fn send_trae_generation(
             })
         })?
         .map_err(|error| TraeForwardAttemptError::Proxy(error.into_proxy_error()))?;
+        if let Some(guard) = value_attempt {
+            guard.release_empty_http_error(status.as_u16(), &body).await;
+        }
         return Err(TraeForwardAttemptError::Upstream(
             super::trae::TraeUpstreamError::from_status_body(status.as_u16(), &body),
         ));
@@ -28880,6 +28904,9 @@ async fn send_qoder_generation(
             })
             .transpose()
             .map_err(|error| QoderForwardAttemptError::Proxy(error.into_proxy_error()))?;
+        if let Some(guard) = value_attempt {
+            guard.release_empty_http_error(status.as_u16(), &body).await;
+        }
         return Err(QoderForwardAttemptError::Upstream(
             super::qoder::QoderUpstreamError::from_response(
                 status.as_u16(),
@@ -30697,12 +30724,21 @@ async fn forward_claude_deepseek_metered(
 
         if !status.is_success() {
             let response_headers = upstream.headers().clone();
+            let mut upstream = upstream;
+            let body = if status_code == 429
+                || (metering.attempt.is_some() && matches!(status_code, 400..=499 | 529))
+            {
+                crate::infra::http::read_response_body_limited(&mut upstream, 1024 * 1024)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if let (Some(guard), Some(body)) = (metering.attempt.as_ref(), body.as_ref()) {
+                guard.release_empty_http_error(status_code, body).await;
+            }
             if status_code == 429 {
-                let mut upstream = upstream;
-                let body =
-                    crate::infra::http::read_response_body_limited(&mut upstream, 1024 * 1024)
-                        .await
-                        .unwrap_or_default();
+                let body = body.unwrap_or_default();
                 maybe_mark_upstream_rate_limited(
                     &state,
                     &execution,
@@ -31973,6 +32009,9 @@ async fn forward_claude_kiro_inner_metered(
     };
     let bytes = decoded.body;
     if !status.is_success() {
+        if let Some(guard) = value_attempt.as_ref() {
+            guard.release_empty_http_error(status_code, &bytes).await;
+        }
         if let Some(timing) = timing.get() {
             timing.observe_terminal(TimingResult::Failed);
         }
@@ -32933,7 +32972,7 @@ pub(super) fn value_quota_proxy_error(error: anyhow::Error) -> ProxyError {
                     None => "value_quota_exhausted: API-equivalent usage limit reached".into(),
                 },
             },
-            ValueQuotaRejectionKind::Busy => ProxyError::value_quota_busy(),
+            ValueQuotaRejectionKind::Busy => ProxyError::value_quota_busy_for(rejection.busy),
             ValueQuotaRejectionKind::AuthorizationRevoked => ProxyError {
                 status: StatusCode::FORBIDDEN,
                 message: "Share authorization was revoked".into(),
@@ -36821,6 +36860,7 @@ struct StreamForwardState {
     started: Instant,
     first_token_ms: Option<u128>,
     received_any_chunk: bool,
+    delivered_text_bytes: u64,
     usage: StreamUsageAccumulator,
     codex_completed_output_patcher: CodexCompletedOutputPatcher,
     codex_pending_function_call_patcher: CodexPendingFunctionCallPatcher,
@@ -37198,6 +37238,9 @@ impl StreamForwardState {
     }
 
     fn deliver_chunk(&mut self, chunk: Bytes) -> Bytes {
+        if !chunk.is_empty() {
+            self.delivered_text_bytes = self.usage.streamed_text_bytes();
+        }
         if self.stored.provider_type == ProviderType::CodexOAuth
             && self.route == ProxyRoute::CodexResponses
         {
@@ -38757,6 +38800,9 @@ impl StreamForwardState {
         let id = self.request_id.clone();
         let duration = self.started.elapsed().as_millis();
         let first = self.first_token_ms;
+        // Upstream parsing can precede a failed transform, or continue after
+        // disconnect to collect a receipt. Count only text handed downstream.
+        let delivered = self.delivered_text_bytes;
         // Check retained parser and usage memory while both still belong to this stream.
         let drain = if terminal == "client_cancelled" {
             openai_drain::Receipt::take(self)
@@ -38785,6 +38831,9 @@ impl StreamForwardState {
                         model
                     };
                     let mut usage = usage.finish_with_status();
+                    if terminal != "completed" {
+                        usage.streamed_text_bytes = delivered;
+                    }
                     if let Some(sent) = sent {
                         attach_reported_model(
                             &mut usage.response_model,

@@ -25,9 +25,8 @@ fn interrupted_attempt_keeps_only_received_tokens_through_expiry_and_late_revisi
             ..admission.clone()
         }
     )
-    .unwrap_err()
-    .downcast_ref::<ValueQuotaRejection>()
-    .is_some());
+    .is_ok());
+    assert!(settle_outcome_in_tx(&tx, "next", "1", AttemptOutcome::NotSent, true).unwrap());
     // Cross the durable deadline without depending on wall-clock sleeps.
     tx.execute(
         "UPDATE value_quota_attempts SET evidence_due_ms=0 WHERE request_id='interrupted'",
@@ -68,7 +67,7 @@ fn interrupted_attempt_keeps_only_received_tokens_through_expiry_and_late_revisi
     assert!(admit_in_tx(
         &tx,
         &Admission {
-            request_id: "next",
+            request_id: "after-receipt",
             ..admission
         }
     )

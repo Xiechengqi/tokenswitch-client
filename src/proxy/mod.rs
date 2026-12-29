@@ -482,15 +482,25 @@ impl ProxyError {
             .starts_with(Self::REQUEST_MEMORY_EXHAUSTED_PREFIX)
     }
 
-    /// Concurrency cap or in-flight USD reservations: retry shortly.
     pub(crate) fn value_quota_busy() -> Self {
-        Self {
-            status: axum::http::StatusCode::TOO_MANY_REQUESTS,
-            message: format!(
-                "{}2]value_quota_busy: USD-equivalent quota is busy with in-flight requests; retry shortly",
-                Self::RETRY_AFTER_PREFIX
-            ),
-        }
+        Self::rate_limited("value_quota_busy: USD-equivalent quota is busy with in-flight requests; retry shortly / 额度暂时被占用，请稍后再试",2)
+    }
+
+    fn value_quota_busy_for(
+        reason: Option<crate::domain::usage::value_pricing::ValueQuotaBusy>,
+    ) -> Self {
+        use crate::domain::usage::value_pricing::{ValueQuotaBusy as Reason, PICOS_PER_USD};
+        let (seconds,message)=match reason {
+            Some(Reason::Running(n)) if n>0 => (10,format!("You already have {n} requests running, which is your limit. Try again when one finishes. / 你已有 {n} 个请求在跑，到上限了。等一个结束后再试")),
+            Some(Reason::Reserved(left,s)) if left>0 => {
+                let cents=left/(PICOS_PER_USD/100);
+                let left=if cents==0 {"<$0.01".into()} else {format!("${}.{:02}",cents/100,cents%100)};
+                (s,format!("{left} of your quota is left, but running or just-ended requests are holding it. Try again in {s}s. / 额度还剩 {left}，暂时被正在跑或刚结束的请求占着。{s} 秒后再试"))
+            }
+            Some(Reason::Unmetered(s)) => (s,format!("Several recent requests were stopped before their usage arrived. Try again in {s}s. / 最近有多个请求中途停止，用量还没确认。{s} 秒后再试")),
+            _=>return Self::value_quota_busy(),
+        };
+        Self::rate_limited(format!("value_quota_busy: {message}"), seconds)
     }
 
     /// Transient SQLite contention on the quota ledger.

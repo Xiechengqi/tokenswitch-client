@@ -382,7 +382,7 @@ pub(super) async fn execute(
     let headers_wait = forward_timing
         .as_ref()
         .map(|timing| timing.wait(WaitKind::Headers));
-    let response = request_builder
+    let mut response = request_builder
         .timeout(execution.request_timeout())
         .send()
         .await
@@ -394,6 +394,18 @@ pub(super) async fn execute(
     let status = response.status();
     if let Some(attempt) = value_attempt {
         attempt.mark_upstream_status(status.as_u16());
+        if matches!(status.as_u16(), 400..=499 | 529) && !attempt.proves_no_usage() {
+            let limit = profile.response_body_limit_bytes.min(128 * 1024);
+            if let Ok(_hold) = reserve(budget, RequestMemoryComponent::TransportPending, limit) {
+                if let Ok(bytes) =
+                    crate::infra::http::read_response_body_limited(&mut response, limit).await
+                {
+                    attempt
+                        .release_empty_http_error(status.as_u16(), &bytes)
+                        .await;
+                }
+            }
+        }
     }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         state

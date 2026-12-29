@@ -79,7 +79,7 @@ pub enum ValueUsageEditAction {
 
 mod upstream_errors;
 pub use upstream_errors::classify_upstream_error;
-pub(crate) use upstream_errors::contains_usage;
+pub(crate) use upstream_errors::{contains_usage, empty_http_error};
 
 /// Text metering follows the authoritative runtime binding, independently of
 /// credentials or subscription type. The shared ledger accepts authoritative
@@ -491,15 +491,30 @@ pub enum ValueQuotaRejectionKind {
     Blocked,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueQuotaBusy {
+    Running(i64),
+    /// Remaining picoUSD before subtracting holds, and the retry delay in seconds.
+    Reserved(i128, u64),
+    Unmetered(u64),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueQuotaRejection {
     pub kind: ValueQuotaRejectionKind,
     pub resets_at_ms: Option<i64>,
+    pub busy: Option<ValueQuotaBusy>,
 }
 impl ValueQuotaRejection {
     pub fn new(kind: ValueQuotaRejectionKind) -> Self {
         Self {
             kind,
             resets_at_ms: None,
+            busy: None,
+        }
+    }
+    pub fn busy(reason: ValueQuotaBusy) -> Self {
+        Self {
+            busy: Some(reason),
+            ..Self::new(ValueQuotaRejectionKind::Busy)
         }
     }
     pub fn code(&self) -> &'static str {
@@ -1762,11 +1777,8 @@ mod tests {
     }
     #[test]
     fn value_quota_rejections_keep_stable_codes() {
-        let error = anyhow::Error::new(ValueQuotaRejection {
-            kind: ValueQuotaRejectionKind::Busy,
-            resets_at_ms: None,
-        })
-        .context("admission");
+        let error = anyhow::Error::new(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy))
+            .context("admission");
         assert_eq!(
             error.downcast_ref::<ValueQuotaRejection>().unwrap().code(),
             "VALUE_QUOTA_BUSY"

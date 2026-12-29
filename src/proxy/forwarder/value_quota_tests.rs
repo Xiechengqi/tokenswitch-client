@@ -666,7 +666,7 @@ async fn value_quota_deepseek_cached_recovery_admits_each_real_generation() {
         )
         .unwrap();
     assert_eq!(estimates, 2);
-    let blocked = forward_for_test_surface(
+    let next = forward_for_test_surface(
         state.clone(),
         ProxyRoute::ClaudeMessages,
         provider_id,
@@ -675,13 +675,16 @@ async fn value_quota_deepseek_cached_recovery_admits_each_real_generation() {
         deepseek_forwarder_request(false),
     )
     .await
-    .unwrap_err();
-    assert_eq!(blocked.error_code(), "value_quota_busy");
+    .unwrap();
+    assert_eq!(next.status(), StatusCode::OK);
+    axum::body::to_bytes(next.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     assert_eq!(
         observations
             .completion_requests
             .load(std::sync::atomic::Ordering::SeqCst),
-        3
+        4
     );
     // Expire just the fixture's receipts and run the normal ledger sweep.
     assert_eq!(
@@ -690,7 +693,7 @@ async fn value_quota_deepseek_cached_recovery_admits_each_real_generation() {
             [],
         )
         .unwrap(),
-        3
+        4
     );
     ledger::sweep_stale_attempts(&state.config_dir, 0).unwrap();
     let released: i64 = db
@@ -701,7 +704,7 @@ async fn value_quota_deepseek_cached_recovery_admits_each_real_generation() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(released, 3);
+    assert_eq!(released, 4);
     server.abort();
 }
 
@@ -741,4 +744,26 @@ fn value_quota_deterministic_policy_errors_are_client_errors_with_stable_nonretr
         assert_eq!(price.error_code(), "price_unavailable");
         assert!(!price.retryable());
     }
+}
+
+#[test]
+fn quota_busy_keeps_its_wire_contract_and_explains_the_wait() {
+    use crate::domain::usage::value_pricing::{ValueQuotaBusy as Reason, ValueQuotaRejection};
+    for (reason,seconds,message) in [
+        (Reason::Running(4),10,"You already have 4 requests running, which is your limit. Try again when one finishes. / 你已有 4 个请求在跑，到上限了。等一个结束后再试"),
+        (Reason::Reserved(4_019_999_999_999,7),7,"$4.01 of your quota is left, but running or just-ended requests are holding it. Try again in 7s. / 额度还剩 $4.01，暂时被正在跑或刚结束的请求占着。7 秒后再试"),
+        (Reason::Reserved(1,2),2,"<$0.01 of your quota is left, but running or just-ended requests are holding it. Try again in 2s. / 额度还剩 <$0.01，暂时被正在跑或刚结束的请求占着。2 秒后再试"),
+        (Reason::Unmetered(60),60,"Several recent requests were stopped before their usage arrived. Try again in 60s. / 最近有多个请求中途停止，用量还没确认。60 秒后再试"),
+    ] {
+        let error=value_quota_proxy_error(ValueQuotaRejection::busy(reason).into());
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.error_code(),"value_quota_busy");
+        assert_eq!(error.error_type(),"quota_error");
+        assert!(error.retryable());
+        assert_eq!(error.retry_after_seconds(),Some(seconds));
+        assert_eq!(error.client_message(),format!("value_quota_busy: {message}"));
+    }
+    let fallback = ProxyError::value_quota_busy();
+    assert!(fallback.client_message().contains("额度"));
+    assert!(!fallback.client_message().contains("$0"));
 }

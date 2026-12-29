@@ -595,6 +595,23 @@ impl ValueAttemptGuard {
             self.mark_upstream_error();
         }
     }
+    /// Unlike authentication or first-party rejection, this is not a
+    /// no-execution signal. Keep the guard armed for ordinary log settlement.
+    pub(crate) async fn release_empty_http_error(&self, status: u16, body: &[u8]) {
+        if self.enforced
+            && status != 401
+            && self.outcome() == ledger::AttemptOutcome::Unknown
+            && crate::domain::usage::value_pricing::empty_http_error(status, body)
+        {
+            self.state
+                .settle_value_attempt_outcome(
+                    &self.request_id,
+                    &self.attempt_id,
+                    ledger::AttemptOutcome::ReleaseHold,
+                )
+                .await;
+        }
+    }
     pub(crate) fn mark_response_failure(&self, reason: &str) {
         match reason {
             "upstream_declared_rejection" => self.mark_upstream_error(),
@@ -2948,6 +2965,7 @@ impl ServerStateInner {
                 return Err(ValueQuotaRejection {
                     kind: ValueQuotaRejectionKind::Exhausted,
                     resets_at_ms: view.window_ends_at_ms,
+                    busy: None,
                 }
                 .into());
             }

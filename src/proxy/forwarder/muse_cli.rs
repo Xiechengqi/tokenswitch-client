@@ -180,7 +180,7 @@ pub(crate) async fn forward(
                     account: account.clone(),
                     model: String::new(),
                 }
-                .http_failure(reply)
+                .http_failure(reply, attempt.as_ref())
                 .await;
                 failure = Some(error);
                 usage = crate::domain::usage::store::usage_from_json(&receipt);

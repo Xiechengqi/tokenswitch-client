@@ -399,12 +399,20 @@ impl Bridge {
         codex::record_quota_response_headers(state, execution, attempt.response.headers());
         guard.mark_upstream_status(status.as_u16());
         if !status.is_success() {
-            if status == StatusCode::FORBIDDEN {
-                if let Ok(Ok(Some(bytes))) =
-                    tokio::time::timeout(execution.request_timeout(), attempt.response.chunk())
-                        .await
+            if matches!(status.as_u16(), 400..=499 | 529) && !guard.proves_no_usage() {
+                if let Ok(Ok((bytes, _hold))) = tokio::time::timeout(
+                    execution.request_timeout(),
+                    read_response_body_limited_with_memory(
+                        &mut attempt.response,
+                        128 * 1024,
+                        memory,
+                    ),
+                )
+                .await
                 {
-                    if hosted::access_denied(status, &bytes) {
+                    if hosted::access_denied(status, &bytes)
+                        && value_pricing::empty_http_error(status.as_u16(), &bytes)
+                    {
                         hosted::record(
                             state,
                             Some(self.scope.clone()),
@@ -412,6 +420,10 @@ impl Bridge {
                         )
                         .await;
                         guard.mark_upstream_error();
+                    } else {
+                        guard
+                            .release_empty_http_error(status.as_u16(), &bytes)
+                            .await;
                     }
                 }
             }

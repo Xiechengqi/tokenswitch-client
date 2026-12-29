@@ -228,7 +228,9 @@ pub(super) fn outcome(
                         ObservedOutcome::Free
                     }
                     AttemptOutcome::NoOutput => ObservedOutcome::NoOutput,
-                    AttemptOutcome::Unknown => ObservedOutcome::Unknown,
+                    AttemptOutcome::Unknown | AttemptOutcome::ReleaseHold => {
+                        ObservedOutcome::Unknown
+                    }
                 }
             };
             write_fact(tx, request, attempt, &fact)?;

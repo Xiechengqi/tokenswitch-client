@@ -289,17 +289,22 @@ pub(in crate::proxy) async fn send(
     }
     if status != StatusCode::OK {
         let retry_after = retry_after(response.headers());
-        if matches!(
+        let denial = matches!(
             status,
             StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
-        ) {
-            let error = tokio::time::timeout_at(
+        );
+        let error = if denial || (attempt.is_some() && matches!(status.as_u16(), 400..=499 | 529)) {
+            tokio::time::timeout_at(
                 deadline,
-                read_denial_response(&mut response, memory.as_ref()),
+                read_denial_response(&mut response, memory.as_ref(), attempt),
             )
             .await
             .ok()
-            .flatten();
+            .flatten()
+        } else {
+            None
+        };
+        if denial {
             if status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(limited(
                     error.as_ref().map_or("", |e| &e.message),
@@ -352,8 +357,9 @@ pub(in crate::proxy) async fn send(
 async fn read_denial_response(
     response: &mut reqwest::Response,
     memory: Option<&RequestMemoryBudget>,
+    attempt: Option<&ValueAttemptGuard>,
 ) -> Option<ConnectError> {
-    if !response
+    let json = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -362,8 +368,8 @@ async fn read_denial_response(
         .is_some_and(|mime| {
             mime.eq_ignore_ascii_case("application/json")
                 || mime.eq_ignore_ascii_case("application/connect+json")
-        })
-    {
+        });
+    if !json && attempt.is_none() {
         return None;
     }
     let _reservation = reserve(
@@ -375,6 +381,14 @@ async fn read_denial_response(
     let body = crate::infra::http::read_response_body_limited(response, MAX_CONNECT_ERROR_BYTES)
         .await
         .ok()?;
+    if let Some(guard) = attempt {
+        guard
+            .release_empty_http_error(response.status().as_u16(), &body)
+            .await;
+    }
+    if !json {
+        return None;
+    }
     // Unary Connect errors can appear directly or under an error field.
     serde_json::from_slice::<ConnectError>(&body)
         .ok()

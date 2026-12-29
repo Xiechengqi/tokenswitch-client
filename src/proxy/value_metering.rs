@@ -15,7 +15,7 @@ use crate::{
 
 /// Invoke only after the complete upstream error body has been read and
 /// decoded, before delivering any business output or settling a retry.
-pub(crate) fn buffered_error(
+pub(crate) async fn buffered_error(
     attempt: Option<&ValueAttemptGuard>,
     execution: &ProviderExecution,
     endpoint: &str,
@@ -36,6 +36,11 @@ pub(crate) fn buffered_error(
             attempt.mark_response_failure(reason);
         }
         context.failure_kind = Some(reason.into());
+    } else if let Some(attempt) = attempt.filter(|_| {
+        !execution.driver_is("oauth.muse_responses") && !execution.driver_is("special.muse_web")
+    }) {
+        // Muse sees the original error before its public envelope is built.
+        attempt.release_empty_http_error(status, body).await;
     }
 }
 

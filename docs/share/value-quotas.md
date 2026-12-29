@@ -30,16 +30,18 @@ Server-owned `valueMetering` 保存 `quotaPolicyEpoch/valueMeteredFromMs/effecti
 
 ## 3. 准入、并发与结算
 
-这是**请求级软上限**：宁可小幅、有界超额，也绝不误锁用户。
+额度是**请求级软上限**。已用达到额度就拒绝新请求，已放行的请求可以跑完。临近用完时，最多有并发上限那么多个请求一起超额。超出部分由分享方承担，买家不用补付。
 
 `state/share_value_quota.rs` 统一编排；generic forwarder 在真实模型／tier 和最终 payload 确定后、发网前调用准入。准入在 usage 读锁及 shares 提交 gate 内重新验证最新权限与策略，完成 SQLite 事实 / 风险提交后释放，再发网上游；SQLite 工作在 blocking 线程池执行；解析并校验过的价目快照按 (router, installation, revision) 进程级缓存（revision 即内容哈希，内容不可变），准入和结算共用。
 
 `repository/server_sqlite/value_quota.rs` 在 IMMEDIATE 事务内：
 
-1. 读取当前窗口跨 epoch 的已结算 `spent` 与在途 `pending`。`spent >= limit` → `VALUE_QUOTA_EXHAUSTED`；`spent < limit` 但 `spent + pending >= limit`（仅在途预占占满）→ `VALUE_QUOTA_BUSY`（可重试，避免把暂时状态当成到期锁死）。
-2. 普通授权在 Token 和 USD 模式下都使用可选的 `parallelLimit`。两端编辑器的有限输入留空保存为 10，勾选「无限制」时省略字段。API 缺省表示无限制，现有空值和有限值原样生效。USD 账本按本 scope 窗口内的 `pending` attempt 检查有限上限，超出返回 `VALUE_QUOTA_BUSY`。市场托管 USD 车位规则见 §12。
-3. 有界预占 `risk = min(available, price(inputEstimate 新输入 + outputCeiling 输出))`，按估算输入选择适用的上下文档位和请求 tier。`inputEstimate` 以请求体字节／3 为基础，识别出的内嵌 base64 图片移除载荷字节、每张按 6,000 Token 估算；其他文件按解码体积估算，schema／metadata／工具参数等不作媒体解释。6,000 是预占启发式，不是所有模型图片输入的硬上界；最终按真实用量结算。`outputCeiling` 取 Anthropic `max_tokens`、OpenAI `max_tokens/max_completion_tokens/max_output_tokens`、Gemini `generationConfig.maxOutputTokens`，夹到 [1,128000]，缺省 32000。估算与预占写入 `meta` 的 `value_attempt:*`；每条仅保存当前模型需要的精确别名族，schema9 增加维护索引。
+1. 读取当前窗口跨 epoch 的已用金额和预占。已用达到额度返回 `VALUE_QUOTA_EXHAUSTED`，剩余额度被预占完返回 `VALUE_QUOTA_BUSY`。
+2. 普通授权的 Token 和 USD 模式共用可选的 `parallelLimit`。编辑器留空保存为 10，选「无限制」时省略字段。API 缺省表示无限制。USD 只数当前授权和窗口内仍在跑的请求（`pending` 且 `evidence_due_ms` 为空），包括未完成的异步媒体任务。市场授权见 §12。
+3. 同一买家、授权和模型在最近 24 小时有至少 3 笔正常结算的正额请求时，文字预占取最近 10 笔的最高金额，至少按缓存读取全部输入和 4,000 个输出 Token 估算。样本不足或没有缓存读价时，按新输入和最多 4,000 个输出 Token 估算。文字预占不超过按新输入和声明输出上限算出的金额。图片、搜索等按次费用仍全额预占，合计最多占用可用额度。
 4. attempt 身份为 (requestId, attemptId=attempt 序号)；冲突检查不含 policy epoch，策略编辑后的重试不冲突。
+
+原始输入估算和输出上限仍写入 `value_attempt:*`。输入按文本字节数除以 3 向上取整，内嵌图片每张估 6,000 Token，其他文件按解码体积估算。输出上限取请求声明值，范围为 1 至 128,000，缺省 32,000。
 
 文本计量允许图片／文档理解输入和客户端工具；schema、工具参数与签名等调用方数据不解释为资源。声明的供应商工具、音频等资源另经 `resource_request_plan` 生成计划与价格校验；v13 操作权限始终独立执行，不能因文本分类而绕过禁用的生成能力。具体能力与计量覆盖见 [独立扩展能力](extended-capabilities.md)。
 
@@ -47,7 +49,11 @@ Server-owned `valueMetering` 保存 `quotaPolicyEpoch/valueMeteredFromMs/effecti
 
 ### 结果分类结算
 
-SQLite v11 为新准入尝试写入 `settlement_version=2`。表中的完整回执规则仍适用。中断、未取得用量的 5xx、缺少模型证据、推测的 Token 与媒体数量统一进入回执等待期。可核实的维度进入额度，费率按冻结价目计算，缺失的输入不会触发长上下文加价。剩余预占和并发名额最多保留 60 秒后到期。下一次同用户准入会先处理过期行，后台每 15 秒处理到期批次。仍在运行的异步媒体任务沿用任务本身的有效期。到期后保留未核实标记，按原尝试收到完整回执时可以向上或向下修订，并记录金额变化。旧版尝试默认保留当时的账目。
+SQLite v11 起，新请求按 `settlement_version=2` 结算。请求结束就还名额。未发出的请求、无用量的认证拒绝和官方明确拒绝沿用原规则。完整收到 4xx 或 529，确认没有输出和用量时，中转和自定义域名也立即释放预占，暂记 $0。只有官方标准拒绝记作 `upstream_declared_rejection`。
+
+取消、超时、断流、其他 5xx、模型不符或回执不完整时，先按冻结价目计入已证实用量，剩余预占保留 60 秒。下一次准入会清理到期预占，后台每 15 秒也会清理。迟到的完整回执可以调高或调低原记录，不重复计费。
+
+有限并发下，已发出内容但用量未确认的请求按结束时间计数。最近 60 秒达到名额的 3 倍，或最近 10 分钟达到 10 倍，暂停新请求，直到两项都低于上限。没发出内容的失败不计，收到完整回执后移出计数。
 
 个人美元授权启用 OpenAI OAuth 托管工具计费后，SQLite v12 分别保存本单计量和额度实扣。可用余额大于零即可开单。结算按已准入的窗口分配可扣余额，超出部分由分享方承担。迟到回执也只按实际扣额更正用户余额。托管工具在 60 秒等待期后按冻结价目估算缺失部分。工具规格和金额示例见[媒体生成与工具](extended-capabilities.md)。
 
@@ -76,7 +82,7 @@ SQLite v11 为新准入尝试写入 `settlement_version=2`。表中的完整回�
 - HTTP 200 流在任何业务输出之前出现上游错误：Anthropic `error` 事件、语义／协议错误（`semantic_protocol_error`）、首事件读取失败、Responses 语义失败帧（overflow／capacity 重试）、Claude body-stage 重试。这些 attempt 标记为上游错误（`mark_upstream_error`），无用量日志时按 $0 结算；若随后有真实用量日志，按其用量计价。
 其它发网后重试（首字节超时、发网后的发送错误、按状态码的重试等）独立准入，先处理旧 attempt 的证据及风险，再按剩余额度判断新生成。
 
-完整的遗留尝试清扫（`state/background.rs`）在启动及之后每 5 分钟运行。对开始时间早于 max(进程启动时刻, now − (最长 Provider 请求超时 + 5 分钟)) 仍为 pending（含旧 `unavailable`）的 attempt，按尝试冻结的规则读取持久化用量日志，未结束的流视为中断。没有回执时，v1 按原预占结算，v2 释放剩余风险并保留已证实金额。候选在只读事务中选出，优先处理已到回执期限的尝试，再处理陈旧的 `pending` 和旧 `unavailable`，每次最多 400 条；随后以每批 25 条的短 IMMEDIATE 写事务结算。每条 attempt 在自己的 savepoint 中结算，失败（如检查点损坏）只回滚该条并阻断该 (scope, window)，其余照常提交。准入并发只统计**本 scope 当前窗口**的 `pending` 行；旧 Token shadow 遗留的 `unavailable` 行不计入并发、无预占，不会阻挡任何用户。
+完整的遗留尝试清扫（`state/background.rs`）在启动及之后每 5 分钟运行。对开始时间早于 max(进程启动时刻, now − (最长 Provider 请求超时 + 5 分钟)) 仍为 pending（含旧 `unavailable`）的 attempt，按尝试冻结的规则读取持久化用量日志，未结束的流视为中断。没有回执时，v1 按原预占结算，v2 释放剩余风险并保留已证实金额。候选在只读事务中选出，优先处理已到回执期限的尝试，再处理陈旧的 `pending` 和旧 `unavailable`，每次最多 400 条；随后以每批 25 条的短 IMMEDIATE 写事务结算。每条 attempt 在自己的 savepoint 中结算，失败（如检查点损坏）只回滚该条并阻断该 (scope, window)，其余照常提交。准入并发只统计**本 scope 当前窗口**仍在跑的请求。旧 Token shadow 遗留的 `unavailable` 行不计入并发、无预占，不会阻挡任何用户。
 
 原生 Gemini 的模型在 URL 中：额度与日志使用该真实路径模型。Gemini 金额模式仅允许 `generateContent`／`streamGenerateContent`。
 
@@ -130,7 +136,7 @@ Server Web 管理 invoke：`preview_share_value_quota`、`get_share_value_quota_
 | 条件 | HTTP | code | 可重试 |
 | --- | --- | --- | --- |
 | 已结算用量达到额度 | 403 | `value_quota_exhausted`，消息含 `resets at <RFC3339>`（lifetime 无重置），错误 details 带 `resetsAt` | 否 |
-| 并发上限或在途预占占满 | 429 | `value_quota_busy`，`Retry-After: 2` | 是 |
+| 名额满、剩余额度被预占或近期多次中断且用量未确认 | 429 | `value_quota_busy`，中英文提示原因。等在跑的请求时 `Retry-After` 为 10 秒，等预占释放或中断计数回落时为 2 至 60 秒 | 是 |
 | 私有 Share 授权已撤销 | 403 | `tokenswitch_forbidden` | 否 |
 | 缺价策略／市场席位确定的模型、tier、资源缺价 | 400 | `price_unavailable` | 否 |
 | 资源策略不覆盖请求类型 | 400 | `resource_policy_required` | 否 |
@@ -210,11 +216,11 @@ Router 托管授权（`manager=routerShareMarket`）的 managed upsert 可携带
 - 同一 entitlement 之后的 upsert（trial → paid、计费暂停 revoke 后恢复、App 范围升级、完整性修复重发）沿用原 binding（计量起点与 epoch 不变），只刷新 `pricingRevision`；只有金额、`tokenPeriod` 或 anchor 变化时才生成新的 `quotaPolicyEpoch`。sevenDays／thirtyDays 在付费 upsert 时重新物化 anchor，窗口随之从付费开始重算；自然周期中试用期用量计入同一窗口，与 Token 模式一致。不同 entitlement（即使同一 email）一律新建 binding。
 - 新建或策略变化需要与普通 USD 策略相同的门槛（Router v10＋`usdEquivalentQuotaV1`、SQLite authority 已提交、已启用绑定全部通过文本计量运行面、已激活价目）。不满足时 managed 操作失败（`VALUE_QUOTA_UNSUPPORTED_PROVIDER_SURFACE`／`VALUE_QUOTA_ROUTER_UPGRADE_OR_COMMITTED_STORAGE_REQUIRED`／`VALUE_QUOTA_SNAPSHOT_UNAVAILABLE`），Router 拉取路径与 `/_ctl/apply_share_settings` 都经由同一 ShareStore 提交（`prepare_value_bindings_with_context`），因此活动的托管 USD 授权不会无 binding 落盘。已绑定授权的后台重新准备失败只记 warn，不中止整个 ShareStore。
 
-托管授权复用 `admit_share_value_text`、状态行与水位同步。托管 USD 车位的有效并发为 min(`parallelLimit`, 4)，缺省为 4。用量校准（`edit_share_value_quota_usage`、`/_ctl/edit_value_usage`）对托管授权返回 400 `quota_target_invalid`；普通预览中的托管用户行仍为 `invalid_policy`（只读）。
+托管授权复用 `admit_share_value_text`、状态行与水位同步。按日额度和美元试用沿用约定的并发档位，普通托管 USD 车位最多 4 个。名额、文字预占和回执等待都按 §3 处理。用量校准（`edit_share_value_quota_usage`、`/_ctl/edit_value_usage`）对托管授权返回 400 `quota_target_invalid`；普通预览中的托管用户行仍为 `invalid_policy`（只读）。
 
 能力声明：预览 `checks[]` 末尾固定包含 `{"code":"market_seat_quota","ready":true}` 和 `{"code":"market_trial_value","ready":true}`，分别表示本构建支持 USD 席位和一次性 USD 试用。它们始终 ready，不影响 `capabilityReady`／`reasonCode`；Router 缺失相应声明时禁止 USD 席位／新的正金额 USD 试用。Server Web 只列出失败的检查，因此这两项不显示；托管授权行与普通 USD 授权一样显示美元额度与周期，但不可校准。
 
-一次性试用在周期 admission 的同一事务内附加合同／scope 预算检查，在途预占一并扣除；试用索引保留跨合同金额，且每次终态结算原子保存最高试用金额，保证“先保守结算、后真实下修”及崩溃／压缩也不重新开放免费预算。正常周期 meter 仍按最新真实金额；动态 `trialValueUsedPicos` 使用最高值镜像，与 Token 共用 `usageRevision`。缺持久化 Market request receipt 或更换 entitlement 的竞态拒绝发网。
+一次性试用同时检查周期、合同和试用总额，仍在跑和刚结束的请求都可能占用金额。试用总额被占满时，提示显示试用剩余。试用索引保留跨合同金额，且每次终态结算原子保存最高试用金额，保证“先保守结算、后真实下修”及崩溃／压缩也不重新开放免费预算。正常周期 meter 仍按最新真实金额；动态 `trialValueUsedPicos` 使用最高值镜像，与 Token 共用 `usageRevision`。缺持久化 Market request receipt 或更换 entitlement 的竞态拒绝发网。
 
 Router 的“本期 API 等值／实际折扣”是 Router 保留日志与窗口末端目录价格的展示估算，不是该账本的权威额度，不改变任何钱包和 Provider 结算。标称折扣按 30 天满额折算，Token／lifetime／免费席位不推算。
 

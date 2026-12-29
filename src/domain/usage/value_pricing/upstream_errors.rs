@@ -95,6 +95,68 @@ pub(crate) fn contains_usage(value: &Value) -> bool {
     }
 }
 
+/// Only for releasing a reservation. This says nothing about the provider's
+/// identity, free execution, or whether an automatic replay is safe.
+pub(crate) fn empty_http_error(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400..=499 | 529) {
+        return false;
+    }
+    let body = body.trim_ascii();
+    if body.is_empty() {
+        return true;
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(doc) if doc.is_object() => !error_has_evidence(&doc),
+        // Some relays send only the HTTP reason phrase. Never infer an
+        // empty response from broken JSON, a stream fragment or opaque data.
+        _ => http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .is_some_and(|reason| body.eq_ignore_ascii_case(reason.as_bytes())),
+    }
+}
+
+fn error_has_evidence(doc: &Value) -> bool {
+    fn output(value: &Value) -> bool {
+        match value {
+            Value::Array(values) => values.iter().any(output),
+            Value::Object(map) => map.iter().any(|(key, v)| {
+                (!v.is_null()
+                    && matches!(
+                        key.as_str(),
+                        "output"
+                            | "output_text"
+                            | "choices"
+                            | "content"
+                            | "candidates"
+                            | "text"
+                            | "delta"
+                            | "results"
+                            | "result"
+                            | "tool_calls"
+                            | "images"
+                            | "audio"
+                            | "video"
+                            | "data"
+                            | "credit"
+                            | "credits"
+                            | "inputTokens"
+                            | "outputTokens"
+                            | "totalTokens"
+                            | "cache_read_tokens"
+                            | "cache_creation_input_tokens"
+                            | "cache_read_input_tokens"
+                    ))
+                    || (key == "status"
+                        && matches!(v.as_str(), Some("completed" | "incomplete" | "in_progress")))
+                    || output(v)
+            }),
+            _ => false,
+        }
+    }
+    contains_usage(doc) || output(doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +223,28 @@ mod tests {
             ),
             Some("upstream_declared_rejection")
         );
+    }
+}
+
+#[test]
+fn releasing_a_hold_requires_a_complete_empty_error_without_nested_output_or_usage() {
+    for status in [400, 403, 404, 409, 429, 499, 529] {
+        assert!(empty_http_error(status, br#"{"error":"rejected"}"#));
+        assert!(empty_http_error(status, b""));
+    }
+    for status in [200, 302, 500, 503, 504] {
+        assert!(!empty_http_error(status, br#"{"error":"busy"}"#));
+    }
+    for body in [
+        r#"{"error":{"message":"busy"}"#,
+        r#"{"error":{"usage":{"input_tokens":0}}}"#,
+        r#"{"response":{"output":[{"text":"generated"}]}}"#,
+        r#"{"error":{"data":{"candidates":[{}]}}}"#,
+        r#"{"output_text":"already sent"}"#,
+        r#"{"credit":0.25}"#,
+        r#"{"response":{"usageMetadata":{"totalTokenCount":12}}}"#,
+        "data: {\"error\":\"partial\"}\n\n",
+    ] {
+        assert!(!empty_http_error(429, body.as_bytes()), "{body}");
     }
 }

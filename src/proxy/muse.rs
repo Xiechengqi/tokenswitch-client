@@ -271,9 +271,13 @@ impl ModelObservation {
     pub(super) async fn http_failure(
         &self,
         response: &mut reqwest::Response,
+        attempt: Option<&crate::state::ValueAttemptGuard>,
     ) -> (MuseError, Value, Option<FailureEvidence>) {
         let status = response.status().as_u16();
         let body = crate::infra::http::read_response_body_limited(response, 128 * 1024).await;
+        if let (Some(guard), Ok(bytes)) = (attempt, &body) {
+            guard.release_empty_http_error(status, bytes).await;
+        }
         let parsed = match body {
             Ok(bytes) if bytes.is_empty() => Some(json!({})),
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
@@ -421,12 +425,13 @@ pub(super) async fn normalize_response(
     streaming: bool,
     observation: ModelObservation,
     compact: bool,
+    attempt: Option<&crate::state::ValueAttemptGuard>,
 ) -> Result<reqwest::Response, ProxyError> {
     if !compact {
-        return decode(response, scope, streaming, observation).await;
+        return decode(response, scope, streaming, observation, attempt).await;
     }
     let model = observation.model.clone();
-    let reply = decode(response, scope.clone(), false, observation).await?;
+    let reply = decode(response, scope.clone(), false, observation, attempt).await?;
     scope.summary_response(reply, &model, streaming).await
 }
 
@@ -658,9 +663,10 @@ async fn decode(
     scope: MuseScope,
     streaming: bool,
     observation: ModelObservation,
+    attempt: Option<&crate::state::ValueAttemptGuard>,
 ) -> Result<reqwest::Response, ProxyError> {
     if !response.status().is_success() {
-        let (error, usage, evidence) = observation.http_failure(&mut response).await;
+        let (error, usage, evidence) = observation.http_failure(&mut response, attempt).await;
         let mut reply = rejected(&error, &usage);
         if let Some(evidence) = evidence {
             reply.extensions_mut().insert(evidence);

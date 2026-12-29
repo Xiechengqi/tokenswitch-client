@@ -3,7 +3,7 @@
 //! transaction; an upstream request must never start before this commit.
 //!
 //! This is a request-level SOFT cap: each attempt reserves a bounded risk
-//! (input estimate + declared output ceiling), and every admitted attempt is
+//! (estimated text and full planned resources), and every admitted attempt is
 //! settled by an outcome class (exact, free, interrupted, unknown). Failures
 //! are scoped to one (scope, window) and cleared by an owner reconcile.
 use super::*;
@@ -21,6 +21,7 @@ pub(crate) mod daily;
 pub(crate) mod evidence;
 pub(crate) mod legacy_credit;
 mod reprice;
+mod reservation;
 mod resource_tasks;
 pub(crate) mod retention;
 mod tariff;
@@ -146,7 +147,7 @@ pub(crate) struct Admission<'a> {
     pub estimate: RiskEstimate,
     pub resource_plan: Option<crate::domain::usage::value_pricing::ResourcePlan>,
     pub attribution: Option<crate::domain::usage::quota_ledger::QuotaAttribution>,
-    /// Effective user limit for this grant, counted over this scope's pending attempts.
+    /// Effective user limit for this grant, counted over this scope's running attempts.
     pub parallel_limit: Option<u32>,
 }
 /// Result of a successful admission. `reserved_picos` is the bounded risk.
@@ -226,13 +227,15 @@ fn trial_available_in_tx(
     tx: &Transaction<'_>,
     scope: &Scope,
     trial: &MarketTrialBudget,
-) -> anyhow::Result<i128> {
+    budget: &mut reservation::Budget,
+) -> anyhow::Result<()> {
+    let (mut scope_holds, mut holds) = (Vec::new(), Vec::new());
     let mut scope_spent = 0i128;
     let mut scope_pending = 0i128;
     let mut spent = 0i128;
     let mut pending = 0i128;
     let pattern = format!("{}*", trial_attempt_prefix(scope, trial)?);
-    let mut query = tx.prepare("SELECT m.value,a.scope,a.usage_picos,a.pending_risk_picos,a.metering_status
+    let mut query = tx.prepare("SELECT m.value,a.scope,a.usage_picos,a.pending_risk_picos,a.metering_status,a.evidence_due_ms
         FROM meta m LEFT JOIN value_quota_attempts a
           ON a.request_id=json_extract(m.value,'$.requestId') AND a.attempt_id=json_extract(m.value,'$.attemptId')
         WHERE m.key GLOB ?1")?;
@@ -243,10 +246,11 @@ fn trial_available_in_tx(
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, Option<i64>>(5)?,
         ))
     })?;
     for row in rows {
-        let (raw, stored_scope, used, risk, state) = row?;
+        let (raw, stored_scope, used, risk, state, due) = row?;
         let marker: MarketTrialAttempt = serde_json::from_str(&raw)?;
         let attempt_scope: Scope =
             serde_json::from_str(&stored_scope.context("VALUE_QUOTA_TRIAL_ATTEMPT_MISSING")?)?;
@@ -265,6 +269,12 @@ fn trial_available_in_tx(
             marker.settled_floor_picos.as_deref().unwrap_or("0"),
         )?);
         let risk = unsigned_decimal(&risk)?;
+        if let Some(due) = due.filter(|_| risk > 0) {
+            scope_holds.push((due, risk));
+            if marker.entitlement_id == trial.entitlement_id {
+                holds.push((due, risk));
+            }
+        }
         scope_spent = scope_spent
             .checked_add(used)
             .context("value quota arithmetic overflow")?;
@@ -280,17 +290,18 @@ fn trial_available_in_tx(
                 .context("value quota arithmetic overflow")?;
         }
     }
-    let mut remaining = i128::MAX;
-    for (limit, spent, pending) in [
+    for (limit, spent, pending, deadlines) in [
         (
             &trial.limit_micros,
             spent.max(unsigned_decimal(&trial.used_picos)?),
             pending,
+            holds,
         ),
         (
             &trial.allowance_micros,
             scope_spent.max(unsigned_decimal(&trial.scope_used_picos)?),
             scope_pending,
+            scope_holds,
         ),
     ] {
         let limit = unsigned_decimal(limit)?
@@ -299,17 +310,9 @@ fn trial_available_in_tx(
         if spent >= limit {
             return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Exhausted).into());
         }
-        remaining = remaining.min(
-            limit
-                .checked_sub(spent)
-                .and_then(|v| v.checked_sub(pending))
-                .context("value quota arithmetic overflow")?,
-        );
+        budget.include(limit - spent, pending, deadlines)?;
     }
-    if remaining <= 0 {
-        return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
-    }
-    Ok(remaining)
+    Ok(())
 }
 #[derive(Debug, Clone)]
 pub(crate) enum ReviewedWindow {
@@ -1991,7 +1994,7 @@ fn admit_with_allowance_in_tx(
             let owns_slot:bool=tx.query_row("SELECT EXISTS(
                 SELECT 1 FROM value_quota_attempts a JOIN value_quota_tool_charges t USING(request_id,attempt_id)
                 WHERE a.request_id=?1 AND a.attempt_id=?2 AND a.scope=?3 AND a.window_id=?4
-                AND a.policy_epoch=?5 AND a.quota_enforced=1 AND a.metering_status='pending'
+                AND a.policy_epoch=?5 AND a.quota_enforced=1 AND a.metering_status='pending' AND a.evidence_due_ms IS NULL
                 AND a.pricing_revision=?6 AND a.started_at_ms=?7 AND t.evidence_json IS NULL
                 AND t.limit_picos=?8 AND a.unpriced_reason IS NULL)",
                 params![a.request_id,parent.to_string(),key,a.window.id,a.policy_epoch,a.pricing_revision,a.started_at_ms,limit.to_string()],
@@ -2002,57 +2005,29 @@ fn admit_with_allowance_in_tx(
             return Err(ValueQuotaRejection {
                 kind: ValueQuotaRejectionKind::Exhausted,
                 resets_at_ms: a.window.ends_at_ms,
+                busy: None,
             }
             .into());
         }
-        // Settled usage is below the limit; only in-flight reservations fill
-        // it. That is temporary, so answer "busy" (retryable), never a
-        // lock-out until the window resets.
-        let mut available = limit
-            .checked_sub(spent)
-            .and_then(|v| v.checked_sub(pending))
-            .context("value quota arithmetic overflow")?;
-        if bridge_parent.is_some() {
-            available = available.max(0);
-        } else if available <= 0 {
-            return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
-        }
-        if let Some(trial) = trial {
-            available = available.min(trial_available_in_tx(tx, a.scope, trial)?);
-        }
-        if let Some(limit) = a.parallel_limit.filter(|_| bridge_parent.is_none()) {
-            let in_flight: i64 = if a.window.account.is_some() {
-                tx.query_row(
-                    "SELECT count(*) FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
-                     WHERE f.scope=?1 AND f.account_key=?4 AND f.account_started_at_ms>=?2
-                     AND (?3 IS NULL OR f.account_started_at_ms<?3) AND a.metering_status='pending'",
-                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms, a.window.account_key()?],
-                    |r| r.get(0),
-                )?
-            } else {
-                tx.query_row(
-                    "SELECT count(*) FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending'
-                     AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)",
-                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms],
-                    |r| r.get(0),
-                )?
-            };
-            if u64::try_from(in_flight)? >= u64::from(limit) {
-                return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
-            }
-        }
-        // Bounded reservation: price(input estimate + output ceiling) at the
-        // context tier implied by the estimate, never more than remains. An
-        // A wholly unpriced attempt reserves nothing; known dimensions still reserve value.
+        let available = if bridge_parent.is_some() {
+            limit.saturating_sub(spent).saturating_sub(pending).max(0)
+        } else {
+            reservation::available_in_tx(tx, a, &key, limit - spent, pending, trial)?
+        };
+        // Bound the combined hold by available funds. Unpriced dimensions reserve nothing.
         match model {
             Some(model) => {
                 let text = if a.resource_plan.as_ref().is_none_or(|plan| plan.text_tokens)
                     && model.supported_tiers().next().is_some()
                 {
-                    model
-                        .price_or_highest_tier(a.effective_tier, &a.estimate.tokens())
-                        .map(|price| price.usage_picos)
-                        .unwrap_or(available)
+                    if evidence_only {
+                        reservation::text(tx, a, &key, model, available)?
+                    } else {
+                        model
+                            .price_or_highest_tier(a.effective_tier, &a.estimate.tokens())
+                            .map(|price| price.usage_picos)
+                            .unwrap_or(available)
+                    }
                 } else {
                     0
                 };
@@ -2915,7 +2890,7 @@ fn settle_log_in_tx(
     if force_terminal {
         usage_revision = usage_revision.max(u64::try_from(old_revision)?);
     }
-    settle_in_tx(
+    let changed = settle_in_tx(
         tx,
         &Observation {
             resources: if matches!(outcome, ObservedOutcome::Free | ObservedOutcome::NoOutput)
@@ -2951,7 +2926,15 @@ fn settle_log_in_tx(
             outcome,
             synthetic: force_terminal,
         },
-    )
+    )?;
+    if outcome.terminal()
+        && log.is_streaming
+        && log.value_streamed_text_bytes.unwrap_or(0) > 0
+        && (log.stream_status.as_deref() != Some("upstream_error") || log.first_token_ms.is_some())
+    {
+        reservation::record_output(tx, &scope.key()?, &log.request_id, &attempt)?;
+    }
+    Ok(changed)
 }
 fn resource_usage_for_log(
     log: &crate::domain::usage::store::UsageLog,
@@ -3261,7 +3244,7 @@ fn write_settlement(
     Ok(())
 }
 /// Keep the unconfirmed part of an interrupted request in the existing admission
-/// risk/concurrency budget for one minute. Only attributable quantities enter usage.
+/// risk budget for one minute. Only attributable quantities enter usage.
 const EVIDENCE_GRACE_MS: i64 = 60_000;
 
 #[allow(clippy::too_many_arguments)]
@@ -3351,7 +3334,9 @@ fn settle_in_tx(tx: &Transaction<'_>, o: &Observation<'_>) -> anyhow::Result<boo
         && incomplete
         && old.6.is_some()
         && ((matches!(old.8.as_str(), "observed" | "conservative") && !was_unconfirmed)
-            || (o.outcome == ObservedOutcome::InProgress && was_unconfirmed))
+            || (o.outcome == ObservedOutcome::InProgress && was_unconfirmed)
+            // A later empty error log must not reintroduce a hosted tool estimate.
+            || (was_unconfirmed && old.8=="conservative" && old.5=="0" && !observed_usage(o)))
     {
         return Ok(false);
     }
@@ -3835,6 +3820,8 @@ pub(crate) enum AttemptOutcome {
     UpstreamError,
     /// First-party server failure before any output.
     NoOutput,
+    /// Release a clean HTTP error's hold, retaining an unknown outcome.
+    ReleaseHold,
     /// Sent without a confirmed upstream outcome.
     Unknown,
 }
@@ -3859,7 +3846,8 @@ fn settle_outcome_in_tx(
     // A pending usage-log revision does not discharge the lifetime guard.
     // On body cancellation/EOF, close it now instead of holding capacity until
     // the sweeper. Existing partial evidence cannot become a synthetic zero.
-    let outcome = if only_unobserved && (old.4 != 0 || old.6.is_some()) {
+    let release_hold = outcome == AttemptOutcome::ReleaseHold;
+    let outcome = if release_hold || (only_unobserved && (old.4 != 0 || old.6.is_some())) {
         AttemptOutcome::Unknown
     } else {
         outcome
@@ -3879,7 +3867,25 @@ fn settle_outcome_in_tx(
         if only_unobserved && old.6.as_deref() == Some(&digest) {
             return Ok(false);
         }
-        if due.is_some() && !only_unobserved {
+        if release_hold && old.5 == "0" && due.is_none() {
+            // Keep the same synthetic unknown record. Unlike a free rejection
+            // this is correctable, and cannot authorize a replay.
+            tx.execute("UPDATE value_quota_attempts SET evidence_due_ms=?3 WHERE request_id=?1 AND attempt_id=?2",
+                params![request_id,attempt_id,now_ms().saturating_add(EVIDENCE_GRACE_MS)])?;
+            write_settlement(
+                tx,
+                request_id,
+                attempt_id,
+                &old,
+                old.4,
+                &digest,
+                &json,
+                0,
+                "conservative",
+                0,
+                unpriced_marker(&old.3).as_deref(),
+            )?;
+        } else if due.is_some() && !only_unobserved {
             let previous:String=tx.query_row("SELECT observation_json FROM value_quota_revisions WHERE request_id=?1 AND attempt_id=?2 AND usage_revision=?3",
                 params![request_id,attempt_id,old.4],|r|r.get(0))?;
             settle_unconfirmed(
@@ -3918,7 +3924,9 @@ fn settle_outcome_in_tx(
             no_output_picos(&old.3, &old.2, meta.as_ref(), floor),
             "conservative",
         ),
-        AttemptOutcome::Unknown => (reserved.max(floor), "conservative"),
+        AttemptOutcome::Unknown | AttemptOutcome::ReleaseHold => {
+            (reserved.max(floor), "conservative")
+        }
     };
     let observed = old.4 != 0 || has_estimate(meta.as_ref());
     let unpriced = match (outcome, unpriced_marker(&old.3)) {
@@ -3929,7 +3937,9 @@ fn settle_outcome_in_tx(
         (AttemptOutcome::Unknown | AttemptOutcome::NoOutput, _) if amount == 0 && !observed => {
             Some(crate::domain::usage::value_pricing::USAGE_UNOBSERVED.to_owned())
         }
-        (AttemptOutcome::Unknown | AttemptOutcome::NoOutput, _) => None,
+        (AttemptOutcome::Unknown | AttemptOutcome::NoOutput | AttemptOutcome::ReleaseHold, _) => {
+            None
+        }
     };
     let observation_json = serde_json::json!({"requestId":request_id,"attemptId":attempt_id,
         "usageRevision":old.4,"outcome":outcome,"amountPicos":amount.to_string()})
@@ -4740,6 +4750,7 @@ mod tests {
     include!("value_quota/conversion_tests.rs");
     include!("value_quota/unpriced_tests.rs");
     include!("value_quota/retention_tests.rs");
+    include!("value_quota/reservation_tests.rs");
     include!("value_quota/evidence_settlement_tests.rs");
     use crate::domain::usage::value_pricing::*;
     #[test]
@@ -5793,6 +5804,7 @@ mod tests {
                 Some(&ValueQuotaRejection {
                     kind: ValueQuotaRejectionKind::Exhausted,
                     resets_at_ms: window.ends_at_ms,
+                    busy: None,
                 })
             );
         }

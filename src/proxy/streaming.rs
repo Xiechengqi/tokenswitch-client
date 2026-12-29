@@ -530,6 +530,9 @@ impl StreamUsageAccumulator {
     pub fn mark_parse_error(&mut self) {
         self.parse_error = true;
     }
+    pub(super) fn streamed_text_bytes(&self) -> u64 {
+        self.streamed_text_bytes
+    }
     pub fn snapshot(&self) -> StreamUsageResult {
         let mut observed = self.reported_snapshot();
         observed.usage = observed.usage.with_derived_total();
