@@ -1,12 +1,18 @@
 # Protocol evidence policy
 
+## 2026-12-28 · Router 签名的 Responses 会话
+
+本地对照 `CLIProxyAPI@3fd0027d` 的单会话控制和 `codex2api@c5f0b276` 的物理连接定位。实现保留现有逐轮 HTTP 签名和 SSE 返回，新增可选的连接代次、轮号和控制目标。未协商时保持旧 V2 向量。详见[签名会话和中断](codex-oauth.md#签名会话和中断)。
+
+离线合同由 `codex_ws_turn_signed_immediate_continuation`、`codex_ws_turn_signed_control_path_verifies_target_and_body`、`codex_ws_turn_signed_interrupt_both_orders`、`codex_ws_turn_controls_are_never_json_events`、`codex_ws_turn_offered_tool_then_image_then_private_save`、`websocket_boundary_tracks_interleaved_and_coalesced_late_fragments` 和 Router 的 `responses_paired_loopback` 覆盖。跨仓用例只使用回环地址、临时身份和模拟 ChatGPT。它核对原连接上的新增输入、工具结果、握手数和独立结算。线上账号可用性、延迟收益和真实预热仍为 `live_pending`。本地 `generate:false` 不发送给订阅后端。
+
 ## 2026-12-28 · Codex OAuth 同连接续链
 
 一次性只读核对 `codex2api@c5f0b276` 的 `proxy/wsrelay/manager.go`（`bindResponseConn`、`acquirePreferredConnection`）与 `proxy/wsrelay/continuation.go`。成功响应绑定物理连接，取用时复核身份、模型和连接可用性。`proxy/translator.go` 的 `preservePreviousResponseID` 保留原父 ID 并避免对增量输入修补工具配对。`CLIProxyAPI@3fd0027da` 的 `internal/runtime/executor/codex_websockets_duplex.go` 展示同连接父响应、模型约束及父响应不可用时请求完整历史的处理。
 
 只读核对 Codex CLI `codex-rs/core/src/client.rs` 的 `get_incremental_items` 与 `prewarm_websocket`。客户端按请求属性和历史前缀计算增量，能在自发的 `generate:false` 预热完成后用父 ID 发送空增量或新用户输入。Server 比较两轮实际发送的模型，回报模型仅按 CX-N10 做审计，日期别名和不同回报名均不阻断续链。图片私有恢复优先。Server 不主动创建预热，原有 `ws_prewarm` 证据门槛不变。
 
-Server 独立实现[三种续传入口](codex-oauth.md#previous-response-续传)。原生 WS 仅允许最近成功且历史一致的响应，Router WS 转 POST 默认拒绝父 ID，供应商开启 `codexUpstreamWebsocketEnabled`（“端到端长连接”，默认关）后复用原生连接池与父响应校验，不做 HTTP 自动压缩，普通 HTTP 保留工具快照。验证仅使用本机回环假上游，真实状态为 `live_pending`。外部仓库不参与构建、测试或运行。
+Server 独立实现[三种续传入口](codex-oauth.md#previous-response-续传)。原生 WS 仅允许最近成功且历史一致的响应，Router WS 转 POST 默认拒绝父 ID，供应商开启 `codexUpstreamWebsocketEnabled`（“复用到 OpenAI 的 WebSocket”，默认关）后复用原生连接池与父响应校验，不做 HTTP 自动压缩，普通 HTTP 保留工具快照。验证仅使用本机回环假上游，真实状态为 `live_pending`。外部仓库不参与构建、测试或运行。
 
 Router 仍逐轮签名 POST 并消费 SSE。Server 的 `codex_responses_client_headers` 白名单排除了签名、请求号和入口上限。`websocket_cache_key` 按有效握手头计算并跳过诊断头。单轮桥接还剔除客户端请求号、turn state 和 turn metadata 头，避免复用时携带首轮值。CLI 的帧内 `client_metadata` 继续随每轮发送。回环测试覆盖连续归还、并发、断开、首事件前失败与单次计量。真实上游 `live_pending`。
 

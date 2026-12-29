@@ -3,6 +3,7 @@ mod claude_request_gzip;
 mod codex_chat_bridge;
 mod codex_continuation;
 mod codex_native;
+pub(crate) mod codex_session;
 pub(crate) mod codex_ws_turn;
 mod devin;
 mod grok_inline;
@@ -50,7 +51,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::{
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+#[cfg(test)]
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
 
 use crate::domain::accounts::capability_evidence::AccountCapabilityObservationState as ImageObservation;
 use crate::domain::accounts::claude_subscription::{
@@ -363,6 +366,8 @@ impl Drop for ImageTransportMetrics {
     }
 }
 
+use crate::infra::http::websocket_boundary;
+#[cfg(test)]
 type RawResponsesUpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const RESPONSES_WEBSOCKET_WRITE_CHUNK_BYTES: usize = 32 * 1024;
@@ -404,6 +409,8 @@ struct ResponsesUpstreamWebSocket {
     pool_memory: Option<crate::infra::resident_memory::ResidentMemoryReservation>,
     // Accounted in size_of::<Self>() for active and idle ownership alike.
     message_limit: Option<usize>,
+    boundary: Option<websocket_boundary::Boundary>,
+    capacity: Option<codex_session::Capacity>,
     native_binding: Option<codex_native::Binding>,
     native_parent: Option<codex_native::Parent>,
     completed_response_ids: super::codex_negotiation::CompletedResponseIds,
@@ -415,15 +422,17 @@ enum ResponsesWebSocketTrySendError {
 }
 
 impl ResponsesUpstreamWebSocket {
-    fn new(socket: RawResponsesUpstreamWebSocket) -> Result<Self, ProxyError> {
+    fn new<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        socket: WebSocketStream<S>,
+    ) -> Result<Self, ProxyError> {
         Self::with_parent(
             socket,
             crate::infra::resident_memory::process_resident_memory(),
         )
     }
 
-    fn with_parent(
-        socket: RawResponsesUpstreamWebSocket,
+    fn with_parent<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        socket: WebSocketStream<S>,
         parent: crate::infra::resident_memory::ResidentMemoryBudget,
     ) -> Result<Self, ProxyError> {
         // Charge wrapper and bounded channel slots. Tungstenite/TLS/runtime
@@ -540,6 +549,8 @@ impl ResponsesUpstreamWebSocket {
             _memory: socket_memory,
             pool_memory: None,
             message_limit: None,
+            boundary: None,
+            capacity: None,
             native_binding: None,
             native_parent: None,
             completed_response_ids: Default::default(),
@@ -603,7 +614,27 @@ impl ResponsesUpstreamWebSocket {
     }
 
     async fn next(&mut self) -> Option<ResponsesWebSocketReadMessage> {
-        self.reads.recv().await
+        let message = self.reads.recv().await?;
+        self.dequeue(&message);
+        Some(message)
+    }
+
+    fn dequeue(&self, message: &ResponsesWebSocketReadMessage) {
+        if let Some(boundary) = &self.boundary {
+            if matches!(
+                &message.result,
+                Ok(TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_))
+            ) {
+                boundary.consumed();
+            }
+        }
+    }
+
+    fn clean(&self) -> bool {
+        self.boundary
+            .as_ref()
+            .is_none_or(websocket_boundary::Boundary::clear)
+            && self.writes.capacity() == RESPONSES_WEBSOCKET_WRITE_QUEUE_CAPACITY
     }
 
     fn set_request_memory(&self, budget: Option<RequestMemoryBudget>) {
@@ -763,6 +794,7 @@ impl ResponsesWebSocketPool {
 
     fn release(&mut self, key: String, entry: CachedResponsesWebSocket) {
         self.release_with_policy(key, entry, ResponsesWebSocketPoolPolicy::current());
+        codex_native::schedule_cleanup();
     }
 
     fn release_with_policy(
@@ -810,6 +842,7 @@ impl ResponsesWebSocketPool {
                 .saturating_sub(before.saturating_sub(entries.len()));
         }
         self.entries.retain(|_, entries| !entries.is_empty());
+        while self.total > policy.max_connections && self.evict_oldest() {}
     }
 
     fn known_continuation_mismatch(&mut self, key: &str, response_id: &str) -> bool {
@@ -829,22 +862,24 @@ impl ResponsesWebSocketPool {
     }
 
     fn evict_oldest(&mut self) -> bool {
-        let oldest_key = self
+        self.evict_matching(|_| true)
+    }
+    fn evict_matching(&mut self, matches: impl Fn(&CachedResponsesWebSocket) -> bool) -> bool {
+        let Some((key, index)) = self
             .entries
             .iter()
-            .filter_map(|(key, entries)| entries.front().map(|entry| (key, entry.last_used_at)))
-            .min_by_key(|(_, last_used_at)| *last_used_at)
-            .map(|(key, _)| key.clone());
-        let Some(key) = oldest_key else {
+            .flat_map(|(key, entries)| entries.iter().enumerate().map(move |(i, e)| (key, i, e)))
+            .filter(|(_, _, e)| matches(e))
+            .min_by_key(|(_, _, e)| (e.socket.native_parent.is_some(), e.last_used_at))
+            .map(|(key, i, _)| (key.clone(), i))
+        else {
             return false;
         };
-        if let Some(entries) = self.entries.get_mut(&key) {
-            if entries.pop_front().is_some() {
-                self.total = self.total.saturating_sub(1);
-            }
-            if entries.is_empty() {
-                self.entries.remove(&key);
-            }
+        let entries = self.entries.get_mut(&key).expect("selected entry");
+        entries.remove(index);
+        self.total -= 1;
+        if entries.is_empty() {
+            self.entries.remove(&key);
         }
         true
     }
@@ -864,11 +899,7 @@ fn responses_downstream_connections() -> &'static AtomicUsize {
 
 fn acquire_responses_downstream_connection(
 ) -> Result<ResponsesDownstreamConnectionGuard, ProxyError> {
-    let limit = std::env::var("TOKENSWITCH_CODEX_WS_MAX_CONNECTIONS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_CODEX_WEBSOCKET_MAX_CONNECTIONS)
-        .clamp(1, 4096);
+    let limit = websocket_connection_limit();
     let active = responses_downstream_connections();
     let mut current = active.load(Ordering::Acquire);
     loop {
@@ -888,6 +919,14 @@ fn acquire_responses_downstream_connection(
             Err(actual) => current = actual,
         }
     }
+}
+
+fn websocket_connection_limit() -> usize {
+    std::env::var("TOKENSWITCH_CODEX_WS_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CODEX_WEBSOCKET_MAX_CONNECTIONS)
+        .clamp(1, 4096)
 }
 
 impl Drop for ResponsesDownstreamConnectionGuard {
@@ -3217,6 +3256,21 @@ async fn forward_with_attempt_inner(
         if route == ProxyRoute::ClaudeCountTokens && execution.driver_is("oauth.openai_codex") {
             return super::openai_estimate::response(body, &execution.plan.model_policy, true)
                 .await;
+        }
+        if route == ProxyRoute::CodexResponses
+            && execution.driver_is("oauth.openai_codex")
+            && headers
+                .get("x-tokenswitch-responses-websocket")
+                .is_some_and(|v| v == "1")
+        {
+            if !codex_ws_turn::enabled(&execution) {
+                codex_ws_turn::record("upstream_disabled");
+            } else if request_context.session_id.is_none() {
+                request_context.session_id = codex_session::identity().map(|id| id.scope);
+                if request_context.session_id.is_none() {
+                    codex_ws_turn::record("no_session");
+                }
+            }
         }
         if codex_ws_turn::eligible(route, &headers, &execution, &request_context) {
             audit_forward_attempt(
@@ -16020,22 +16074,25 @@ fn scoped_responses_websocket_pool_key(
     headers: &[(String, String)],
     request_context: Option<&UsageLogContext>,
 ) -> String {
-    super::codex_negotiation::websocket_cache_key(
-        &[
-            state.process_instance_id.as_str(),
-            execution.stored.provider.id.as_str(),
-            execution.plan.runtime_fingerprint.as_str(),
-            session_id,
-            ws_url,
-            request_context
-                .and_then(|context| context.share_id.as_deref())
-                .unwrap_or(""),
-            request_context
-                .and_then(|context| context.user_email.as_deref())
-                .unwrap_or(""),
-        ],
-        headers,
-    )
+    // The prompt cache seed is deliberately independent of transport ownership.
+    let owner = codex_session::identity();
+    let mut scope = vec![
+        state.process_instance_id.as_str(),
+        execution.stored.provider.id.as_str(),
+        execution.plan.runtime_fingerprint.as_str(),
+        session_id,
+        ws_url,
+        request_context
+            .and_then(|context| context.share_id.as_deref())
+            .unwrap_or(""),
+        request_context
+            .and_then(|context| context.user_email.as_deref())
+            .unwrap_or(""),
+    ];
+    if let Some(owner) = &owner {
+        scope.push(owner.scope.as_str());
+    }
+    super::codex_negotiation::websocket_cache_key(&scope, headers)
 }
 
 fn bridge_responses_websocket(
@@ -16110,7 +16167,8 @@ async fn bridge_responses_websocket_inner(
     let mut steered_connection = false;
     let mut native_turn = None;
     let mut allow_steer = false;
-    let mut cooldown = openai_ws::Cooldown::default();
+    let retained = codex_ws_turn::take_retained();
+    let mut cooldown = retained.cooldown;
     let mut submission = Submission::NotSent;
     let mut emitted_business_event = false;
     let mut pending_lifecycle_messages = Vec::new();
@@ -16127,7 +16185,9 @@ async fn bridge_responses_websocket_inner(
     let mut active_response_started_at: Option<Instant> = None;
     let mut active_usage_turn: Option<ResponsesWebsocketUsageTurn> = None;
     let mut bridge_events = VecDeque::<ResponsesWebSocketReadMessage>::new();
-    let mut image_socket = codex_image_save::Socket::new(image_peer);
+    let mut image_socket = retained
+        .image
+        .unwrap_or_else(|| codex_image_save::Socket::new(image_peer));
     let mut capability_session_operations = std::collections::BTreeSet::new();
     let mut capability_session_invalid_control = None;
     let mut session_hosted_tools = false;
@@ -16856,7 +16916,12 @@ async fn bridge_responses_websocket_inner(
                                 && !original_response_body.as_ref().is_some_and(super::codex_hosted_images::has_image_tool)
                                 && codex_chat_images(&execution.plan) == CodexChatImageMode::Auto
                                 && codex_image_tool_strip_policy(&execution.stored) != CodexImageToolStripPolicy::Always;
-                            let auto_image_eligible = image_policy_enabled && !intent.parent_present;
+                            // Only a fresh user delta may start a new private image step.
+                            // Tool replies and private handoffs have their own recovery path.
+                            let fresh_delta = image_policy_enabled && native_id.is_some()
+                                && codex_ws_turn::identity().is_some()
+                                && codex_chat_bridge::fresh_delta(&effective_response_body);
+                            let auto_image_eligible = image_policy_enabled && (!intent.parent_present || fresh_delta);
                             let mut auto_image_patch = None;
                             let mut chat_bridge = None;
                             let mut bridge_summary=None;
@@ -16887,7 +16952,7 @@ async fn bridge_responses_websocket_inner(
                                     true
                                 })?;
                             }
-                            let auto_image_eligible=auto_image_eligible && !save.continuation;
+                            let auto_image_eligible = auto_image_eligible && !save.continuation;
                             if auto_image_eligible && !super::codex_hosted_images::requested(&effective_response_body) {
                                 let mut context = request_context.clone();
                                 // The per-turn quota context is initialized only after finalizing
@@ -16896,10 +16961,14 @@ async fn bridge_responses_websocket_inner(
                                 if let Some(policy) = policy_metadata.clone() {
                                     apply_codex_policy_metadata(&mut context, policy);
                                 }
-                                let native = if lite {Err("missing_evidence")}else{super::codex_hosted_images::auto_inject(
-                                    state, &execution, &accounts, &context,
-                                    &mut effective_response_body, CodexImageOperation::HostedWebSocket,
-                                ).await};
+                                let native = if lite || fresh_delta {
+                                    Err("missing_evidence")
+                                } else {
+                                    super::codex_hosted_images::auto_inject(
+                                        state, &execution, &accounts, &context,
+                                        &mut effective_response_body, CodexImageOperation::HostedWebSocket,
+                                    ).await
+                                };
                                 let protocol=if lite{"lite"}else{"responses"};
                                 match native {
                                     Ok((_,patch))=>{
@@ -16909,7 +16978,17 @@ async fn bridge_responses_websocket_inner(
                                     Err("missing_evidence"|"incompatible_reasoning")=>{
                                         // Keep the original body as fallback origin. A private
                                         // function is not a billable declaration for this turn.
-                                        let mut wire=effective_response_body.clone();
+                                        let mut wire = effective_response_body.clone();
+                                        // Billing supplies a ceiling for inherited tools. Only
+                                        // caller-specified limits opt out of a private offer.
+                                        // Keep the cap on the actual frame and metering input.
+                                        if fresh_delta && original_response_body.as_ref()
+                                            .is_some_and(|v| v.get("max_tool_calls").is_none())
+                                        {
+                                            if let Some(object) = wire.as_object_mut() {
+                                                object.remove("max_tool_calls");
+                                            }
+                                        }
                                         match codex_chat_bridge::offer(state,&execution,&context,&mut wire,protocol,"ws",false).await {
                                             Ok((mut bridge,summary))=>{
                                                 if let (Some(candidate),Some(original),Some((memory,_)),Some(binding))=
@@ -16949,7 +17028,6 @@ async fn bridge_responses_websocket_inner(
                             }
                             native_turn = if mode == ResponsesWebsocketMode::Codex
                                 && !private_resume && !save.changed && !save.continuation
-                                && chat_bridge.is_none()
                             {
                                 codex_native::Turn::new(
                                     codex_native::binding(&execution, &accounts, &request_context, &headers),
@@ -16965,6 +17043,11 @@ async fn bridge_responses_websocket_inner(
                                     continue;
                                 };
                                 entry_was_cached = cached;
+                                if !codex_native::ready(entry.as_mut().expect("selected")).await {
+                                    entry.take();
+                                    codex_native::reject(state, &mut downstream, timing_slot.get()).await?;
+                                    continue;
+                                }
                             }
                             let requested_response_body = original_response_body
                                 .as_ref()
@@ -17178,6 +17261,14 @@ async fn bridge_responses_websocket_inner(
                                     refresh_target_before_connect = false;
                                 }
                                 (entry, entry_was_cached) = acquire_cached_responses_websocket(&pool_key);
+                            }
+                            if mode == ResponsesWebsocketMode::Codex && native_id.is_none() {
+                                if let Some(cached) = entry.as_mut() {
+                                    if !codex_native::ready(cached).await {
+                                        entry.take();
+                                        entry_was_cached = false;
+                                    }
+                                }
                             }
                             {
                                 let body = active_response_body.as_ref().expect("create has body");
@@ -17409,7 +17500,7 @@ async fn bridge_responses_websocket_inner(
                                 }
                                 if mode == ResponsesWebsocketMode::Codex {
                                     let socket = entry.as_mut().expect("connected before send");
-                                    if native_id.is_some() && !codex_native::live(socket) {
+                                    if (native_id.is_some() && !codex_native::live(socket)) || !socket.socket.clean() {
                                         drop(accounts);
                                         finish_active_websocket_usage(
                                             &mut active_usage_turn, 409, "failed",
@@ -17454,6 +17545,7 @@ async fn bridge_responses_websocket_inner(
                             // A failed socket write can still have reached the upstream.
                             if starts_response && !matches!(mode, ResponsesWebsocketMode::Grok) {
                                 if codex_ws_turn::active() {
+                                    codex_ws_turn::transport(entry_was_cached, native_id.is_some());
                                     codex_ws_turn::record(if native_id.is_some() { "native_continuation" } else { "full_request" });
                                 }
                                 submission = Submission::PossiblySent;
@@ -17613,6 +17705,9 @@ async fn bridge_responses_websocket_inner(
                             return Err(error);
                         }
                         if starts_response {
+                            if codex_ws_turn::active() {
+                                codex_ws_turn::record("create_written");
+                            }
                             submission = Submission::Committed;
                             upstream_read_deadline = first_byte_timeout
                                 .map(|timeout| tokio::time::Instant::now() + timeout);
@@ -18044,6 +18139,11 @@ async fn bridge_responses_websocket_inner(
                                             }
                                         }
                                     };
+                                    // Merely offering an image function does not alter history.
+                                    // Any private output or synthesis permanently disqualifies this parent.
+                                    if !bridge.history_unchanged() || events.len() != 1 {
+                                        native_turn = None;
+                                    }
                                     if events.is_empty(){continue}
                                     if events.len()>1{
                                         image_socket.complete(&events);
@@ -18266,7 +18366,9 @@ async fn bridge_responses_websocket_inner(
                                 }
                             } else if response_in_flight {
                                 if let Some(id) = codex_websocket_response_id(&message) {
-                                    if codex_interrupt.observe_response_id(entry.as_ref().expect("active connection").created_at, &id).is_err() {
+                                    let active = entry.as_ref().expect("active connection");
+                                    if (codex_ws_turn::active() && active.socket.completed_response_ids.contains(&id))
+                                        || codex_interrupt.observe_response_id(active.created_at, &id).is_err() {
                                         let _failed_entry = entry.take();
                                         let error = ProxyError::bad_gateway("upstream response identity changed during a turn");
                                         let body = websocket_stream_error_body(error.client_message(), "upstream_protocol_error");
@@ -18720,13 +18822,21 @@ async fn bridge_responses_websocket_inner(
                                     (entry.as_mut(), codex_interrupt.response_id())
                                 {
                                     terminal_response_ids.remember(entry.created_at, id);
-                                    if matches!(semantic_terminal, Some(SemanticTerminal::Success)) {
+                                    if matches!(semantic_terminal, Some(SemanticTerminal::Success))
+                                        || (semantic_observation.is_none()
+                                            && websocket_message_json_type(&message).as_deref() == Some("response.completed"))
+                                    {
                                         entry.socket.completed_response_ids.remember(id);
                                         if !codex_interrupt.requested() && steer.is_none() {
                                             entry.socket.native_parent = native_turn.take()
                                                 .and_then(|turn| turn.completed(&message, id));
                                         }
                                     }
+                                }
+                                if codex_ws_turn::active() {
+                                    codex_ws_turn::record("terminal");
+                                    let ready = entry.as_ref().is_some_and(|e| e.socket.native_parent.is_some());
+                                    codex_ws_turn::record(if ready { "parent_ready" } else { "parent_ineligible" });
                                 }
                                 codex_interrupt.finish_generation();
                         }
@@ -18797,7 +18907,14 @@ async fn bridge_responses_websocket_inner(
                             } else {
                                 active_grok_reasoning_replay = None;
                             }
+                            let settlement = Instant::now();
                             finish_active_websocket_terminal(&mut active_usage_turn, &usage_terminal).await;
+                            if codex_ws_turn::active() {
+                                codex_ws_turn::duration("settlement", settlement);
+                                if completed_success {
+                                    codex_ws_turn::record("completed");
+                                }
+                            }
                             active_grok_quality_observer = None;
                             active_grok_reasoning_retry_message = None;
                             active_grok_reasoning_retry_memory = None;
@@ -18917,6 +19034,9 @@ async fn bridge_responses_websocket_inner(
                             if let Some(timing) = active_attempt.request_memory().and_then(RequestMemoryBudget::timing) {
                                 timing.finish_delivery(true);
                             }
+                            if let Some(ref mut socket) = entry {
+                                socket.last_used_at = Instant::now();
+                            }
                             release_responses_websocket_turn_memory(
                                 entry.as_ref(),
                                 &mut active_attempt,
@@ -18940,6 +19060,7 @@ async fn bridge_responses_websocket_inner(
         && !session_hosted_tools
         && !steered_connection
     {
+        codex_session::retain(image_socket, cooldown);
         if let (Some(pool_key), Some(entry)) = (pool_key, entry.take()) {
             responses_websocket_pool()
                 .lock()
@@ -19406,7 +19527,33 @@ async fn connect_responses_websocket(
                     .and_then(|v| v.to_str().ok()),
             );
         }
-        let connect = crate::infra::http::connect_websocket(request);
+        let capacity = if codex_ws_turn::active() {
+            Some(
+                codex_session::Capacity::acquire(execution, request_context).map_err(|error| {
+                    ResponsesWebsocketConnectFailure {
+                        error,
+                        fallback_source: Some("socket_capacity"),
+                    }
+                })?,
+            )
+        } else {
+            None
+        };
+        if capacity.is_some() {
+            codex_ws_turn::record("handshake");
+        }
+        let boundary = capacity
+            .as_ref()
+            .map(|_| websocket_boundary::Boundary::default());
+        let connect = async {
+            if let Some(observer) = boundary.clone() {
+                let (stream, response) = websocket_boundary::connect(request, observer).await?;
+                Ok::<_, TungsteniteError>((ResponsesUpstreamWebSocket::new(stream), response))
+            } else {
+                let (stream, response) = crate::infra::http::connect_websocket(request).await?;
+                Ok((ResponsesUpstreamWebSocket::new(stream), response))
+            }
+        };
         let connect_result = match tokio::time::timeout(connect_timeout, connect).await {
             Ok(result) => result,
             Err(_) => {
@@ -19446,12 +19593,12 @@ async fn connect_responses_websocket(
                 return Ok(CachedResponsesWebSocket {
                     socket: {
                         let mut socket =
-                            ResponsesUpstreamWebSocket::new(upstream).map_err(|error| {
-                                ResponsesWebsocketConnectFailure {
-                                    error,
-                                    fallback_source: None,
-                                }
+                            upstream.map_err(|error| ResponsesWebsocketConnectFailure {
+                                error,
+                                fallback_source: None,
                             })?;
+                        socket.boundary = boundary;
+                        socket.capacity = capacity;
                         if !matches!(mode, ResponsesWebsocketMode::Grok) {
                             socket.message_limit = openai_ws::advertised_limit(handshake.headers());
                         }
@@ -19726,7 +19873,7 @@ fn run_codex_websocket_http_fallback<'a>(
 > {
     Box::pin(async move {
         if codex_ws_turn::active() {
-            codex_ws_turn::record("http_fallback");
+            codex_ws_turn::fallback(source);
             codex_ws_turn::begin_attempt();
         }
         if execution.driver_is("oauth.grok_responses")
@@ -56274,9 +56421,14 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[tokio::test]
     async fn responses_image_json_heartbeats_preserve_one_json_document() {
-        let upstream = spawn_test_streaming_codex_images_upstream(
-            vec![(Duration::from_millis(80), image_generation_responses_sse())],
+        // Gate the upstream like the SSE test. Measure the heartbeat using
+        // Tokio time so host scheduling cannot win the 60 ms deadline.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("text/event-stream"),
+            vec![(Duration::ZERO, image_generation_responses_sse())],
             false,
+            Some(release.clone()),
         )
         .await;
         let (state, mut execution) = codex_bridge_test_context(
@@ -56311,12 +56463,15 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         let initial = body.next().await.unwrap().unwrap();
         assert_eq!(initial, Bytes::from_static(b"\n"));
         bytes.extend_from_slice(&initial);
+        tokio::time::pause();
         let heartbeat = tokio::time::timeout(Duration::from_millis(60), body.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(heartbeat, Bytes::from_static(b" \n"));
+        tokio::time::resume();
+        release.notify_one();
         bytes.extend_from_slice(&heartbeat);
         while let Some(chunk) = body.next().await {
             bytes.extend_from_slice(&chunk.unwrap());

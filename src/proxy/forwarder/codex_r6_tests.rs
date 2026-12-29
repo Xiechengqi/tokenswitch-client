@@ -10,6 +10,9 @@ enum CodexR6Behavior {
     CloseAfterComplete,
     LargeTurn,
     HoldTurn,
+    Controls,
+    Loopback,
+    Interrupt(bool),
     RejectTurn(u16),
     FailSecond,
     CancelSecond,
@@ -271,7 +274,34 @@ impl CodexR6Fixture {
                             }
                             continue;
                         }
+                        if matches!(behavior,CodexR6Behavior::Controls | CodexR6Behavior::Loopback) {
+                            for frame in [AxumWsMessage::Ping(vec![]),AxumWsMessage::Pong(vec![0xff]),AxumWsMessage::Ping(br#"{"type":"response.failed"}"#.to_vec())] {
+                                if socket.send(frame).await.is_err(){return;}
+                            }
+                        }
+                        if let CodexR6Behavior::Interrupt(terminal_first) = behavior {
+                            socket.send(AxumWsMessage::Text(json!({"type":"response.created","response":{"id":id}}).to_string())).await.unwrap();
+                            let frame = socket.next().await.unwrap().unwrap();
+                            let control:Value = serde_json::from_slice(&frame.into_data()).unwrap();
+                            assert_eq!(control["type"],"response.interrupt");
+                            assert_eq!(control["response_id"],id);
+                            let mut pair = [json!({"type":"response.interrupt.accepted","response_id":id}), codex_r6_completed(&id)];
+                            if terminal_first { pair.reverse(); }
+                            for item in pair {socket.send(AxumWsMessage::Text(item.to_string())).await.unwrap();}
+                            continue;
+                        }
                         let events = match behavior {
+                            CodexR6Behavior::Loopback=>{
+                                let mut done=codex_r6_completed(&id);
+                                let mut rows=vec![json!({"type":"response.created","response":{"id":id,"status":"in_progress"}})];
+                                if index%2==1 {
+                                    let item=json!({"type":"function_call","id":format!("fc_{index}"),"call_id":format!("call_{index}"),"name":"lookup","arguments":"{}","status":"completed"});
+                                    rows.push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+                                    done["response"]["output"]=json!([item]);
+                                }
+                                rows.push(done);
+                                rows
+                            }
                             CodexR6Behavior::HoldTurn => vec![
                                 json!({"type":"response.created","response":{"id":id}}),
                                 json!({"type":"response.output_text.delta","delta":id}),
@@ -413,7 +443,11 @@ impl CodexR6Fixture {
         let execution =
             ProviderExecution::from_store(&providers, execution.stored.clone()).unwrap();
         state.replace_provider_store_for_test(providers).await;
-        let share_id = format!("{name}-share");
+        let share_id = if matches!(behavior, CodexR6Behavior::Loopback) {
+            "queue-0".into()
+        } else {
+            format!("{name}-share")
+        };
         if !hosted {
             install_bound_test_share(
                 &state,

@@ -874,9 +874,9 @@
     "waitingForAuth": "等待授权中...",
     "waitingForManualCallback": "完成授权后，提交浏览器地址栏中的回调 URL",
     "websocket": "Responses WebSocket",
-    "websocketDescription": "控制是否接受 WebSocket 请求。关闭后会要求客户端改走 POST /v1/responses 流式传输。经 Router 的会话到 OpenAI 是否也用长连接，由下方“端到端长连接”决定。",
-    "upstreamWebsocket": "端到端长连接",
-    "upstreamWebsocketDescription": "经 Router 的 WebSocket 会话在 Client 与 OpenAI 之间也保持同一条长连接，逐轮续接。关闭时这一段使用 HTTP。实验功能，默认关闭。",
+    "websocketDescription": "允许客户端通过 WebSocket 发送 Responses 请求。关闭后客户端需改用 HTTP 流式请求。",
+    "upstreamWebsocket": "复用到 OpenAI 的 WebSocket",
+    "upstreamWebsocketDescription": "实验功能，默认关闭。开启后，经 Router 接入的 Codex 会话可复用上游连接，按条件只发送新增输入。切换会改变绑定指纹，请复核 Share 的工具授权。普通 HTTP 请求保持原样。",
     "workspace": "ChatGPT 工作区",
     "workspaceDescription": "只能选择已通过 OpenAI 身份声明或认证账号探测确认的工作区。"
   },

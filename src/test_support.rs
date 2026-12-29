@@ -67,6 +67,7 @@ pub(crate) fn signed_share_request(
     use sha2::Sha256;
 
     let context = ingress::IngressContext {
+        responses_session: None,
         tunnel_zstd_bytes: None,
         token_market: None,
         signature_version: ingress::CURRENT_SIGNATURE_VERSION,

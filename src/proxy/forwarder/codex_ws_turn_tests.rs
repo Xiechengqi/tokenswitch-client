@@ -827,3 +827,243 @@ async fn codex_ws_turn_follows_provider_switches_without_restart() {
     assert_eq!(transports(&f), expected);
     f.assert_idle();
 }
+
+#[tokio::test]
+async fn codex_ws_turn_controls_are_never_json_events() {
+    let f = CodexR6Fixture::bridged("post-controls", CodexR6Behavior::Controls).await;
+    f.post_key().await;
+    let events = post_events(
+        f.post(f.post_headers("req_ctrl"), native_create())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "response.created");
+    assert_eq!(events[1]["type"], "response.completed");
+    f.assert_idle();
+}
+
+fn session_identity(scope: &str, turn: u64) -> codex_session::Identity {
+    codex_session::Identity {
+        scope: scope.into(),
+        turn,
+        request: format!("req_{scope}_{turn}"),
+    }
+}
+
+async fn signed_post(
+    f: &CodexR6Fixture,
+    id: codex_session::Identity,
+    body: Value,
+) -> Result<Response, ProxyError> {
+    let h = f.post_headers(&id.request);
+    codex_session::SIGNED.scope(id, f.post(h, body)).await
+}
+
+#[tokio::test]
+async fn codex_ws_turn_signed_socket_ownership_and_replay() {
+    let f = CodexR6Fixture::bridged("owned-turn", CodexR6Behavior::Complete).await;
+    let a = session_identity("first_owner", 1);
+    let b = session_identity("second_owner", 1);
+    let mut keys = Vec::new();
+    for id in [a.clone(), b.clone()] {
+        keys.push(codex_session::SIGNED.scope(id.clone(), f.post_key()).await);
+        let response = signed_post(&f, id, native_create()).await.unwrap();
+        assert_eq!(
+            response
+                .extensions()
+                .get::<codex_ws_turn::Transfer>()
+                .unwrap()
+                .0,
+            "ws_new"
+        );
+        post_events(response).await;
+    }
+    assert_ne!(keys[0], keys[1]);
+    let child = native_delta(&json!({"response":{"id":"resp_r6_1_1"}}));
+    assert_eq!(
+        signed_post(&f, b, child.clone()).await.unwrap_err().status,
+        409
+    );
+    assert_eq!(
+        signed_post(&f, session_identity("second_owner", 2), child.clone())
+            .await
+            .unwrap_err()
+            .error_code(),
+        "previous_response_not_found"
+    );
+    let response = signed_post(&f, session_identity("first_owner", 2), child)
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .extensions()
+            .get::<codex_ws_turn::Transfer>()
+            .unwrap()
+            .0,
+        "ws_delta"
+    );
+    post_events(response).await;
+    assert_eq!(f.handshakes.lock().unwrap().len(), 2);
+    assert_eq!(
+        f.observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|obs| obs.connection)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 1]
+    );
+    f.assert_idle();
+}
+
+#[tokio::test]
+async fn codex_ws_turn_signed_interrupt_both_orders() {
+    for terminal_first in [false, true] {
+        let name = format!("interrupt_{terminal_first}");
+        let f = CodexR6Fixture::bridged(&name, CodexR6Behavior::Interrupt(terminal_first)).await;
+        let id = session_identity(&name, 1);
+        let key = codex_session::SIGNED.scope(id.clone(), f.post_key()).await;
+        let response = signed_post(&f, id.clone(), native_create()).await.unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let created = stream.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&created)
+            .unwrap()
+            .starts_with("event: response.created"));
+        let target = br#"{"response_id":"resp_r6_1_1"}"#;
+        for mut wrong in [
+            session_identity(&name, 2),
+            session_identity("another", 1),
+            id.clone(),
+        ] {
+            wrong.request = "wrong".into();
+            assert_eq!(
+                codex_session::interrupt(wrong, target).await.unwrap_err(),
+                409
+            );
+        }
+        assert_eq!(
+            codex_session::interrupt(id.clone(), br#"{"response_id":"old"}"#)
+                .await
+                .unwrap_err(),
+            409
+        );
+        assert_eq!(
+            signed_post(&f, session_identity(&name, 2), native_create())
+                .await
+                .unwrap_err()
+                .status,
+            409
+        );
+        let (ack, done) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(codex_session::interrupt(id.clone(), target), stream.next())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ack.unwrap()["type"], "response.interrupt.accepted");
+        assert!(std::str::from_utf8(&done.unwrap().unwrap())
+            .unwrap()
+            .starts_with("event: response.completed"));
+        assert!(stream.next().await.is_none());
+        assert_eq!(codex_session::interrupt(id, target).await.unwrap_err(), 409);
+        assert_eq!(f.state.usage_snapshot().await.logs.len(), 1);
+        assert_eq!(f.observations.lock().unwrap().len(), 1);
+        assert_eq!(idle_count(&key), 1);
+        f.assert_idle();
+    }
+}
+
+pub(crate) async fn loopback_turn_fixture() -> (ServerState, impl FnOnce()) {
+    let f = CodexR6Fixture::bridged("paired-bridge", CodexR6Behavior::Loopback).await;
+    (f.state.clone(), move || {
+        f.assert_idle();
+        assert_eq!(f.handshakes.lock().unwrap().len(), 4);
+        let observations = f.observations.lock().unwrap();
+        assert_eq!(observations.len(), 80);
+        for (i, obs) in observations.iter().enumerate() {
+            let conn = i / 20 + 1;
+            assert_eq!(obs.connection, conn);
+            assert_eq!(obs.transport, "ws");
+            let input = obs.body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 1);
+            if i % 20 == 0 {
+                assert!(obs.body["previous_response_id"].is_null());
+            } else {
+                assert_eq!(
+                    obs.body["previous_response_id"],
+                    format!("resp_r6_{conn}_{i}")
+                );
+            }
+            if i % 2 == 1 {
+                assert_eq!(input[0]["call_id"], format!("call_{i}"));
+                assert_eq!(input[0]["type"], "function_call_output");
+            } else {
+                assert_eq!(input[0]["content"], format!("question {i}"));
+            }
+        }
+    })
+}
+
+pub(crate) async fn interrupt_turn_fixture() -> (ServerState, String, impl FnOnce()) {
+    let f = CodexR6Fixture::bridged("signed-control", CodexR6Behavior::Interrupt(true)).await;
+    (f.state.clone(), f.share_id.clone(), move || {
+        f.assert_idle();
+        assert_eq!(f.handshakes.lock().unwrap().len(), 1);
+        assert_eq!(f.observations.lock().unwrap().len(), 1);
+    })
+}
+
+#[tokio::test]
+async fn codex_ws_turn_idle_probe_and_stale_socket() {
+    let f = CodexR6Fixture::bridged("post-probe", CodexR6Behavior::Complete).await;
+    let key = f.post_key().await;
+    let mut last = native_create();
+    for n in 0..2 {
+        let events = post_events(
+            f.post(f.post_headers(&format!("req_probe_{n}")), last)
+                .await
+                .unwrap(),
+        )
+        .await;
+        last = native_delta(events.last().unwrap());
+        let mut pool = responses_websocket_pool().lock().unwrap();
+        let cached = pool.entries.get_mut(&key).unwrap().back_mut().unwrap();
+        cached.last_used_at = Instant::now() - Duration::from_secs(31);
+    }
+    assert_eq!(f.handshakes.lock().unwrap().len(), 1);
+    assert_eq!(f.observations.lock().unwrap().len(), 2);
+    let mut pooled = acquire_cached_responses_websocket(&Some(key)).0.unwrap();
+    pooled.socket.writer.abort();
+    tokio::task::yield_now().await;
+    assert!(!codex_native::ready(&mut pooled).await);
+}
+
+#[tokio::test]
+async fn codex_ws_turn_negotiated_handshake_cooldown_is_per_connection() {
+    let f = CodexR6Fixture::bridged("post-cooldown", CodexR6Behavior::Fallback).await;
+    for (owner, n, expected) in [
+        ("cooldown_a", 1, "http_fallback"),
+        ("cooldown_a", 2, "http_cooldown"),
+        ("cooldown_b", 1, "http_fallback"),
+    ] {
+        let response = signed_post(&f, session_identity(owner, n), native_create())
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .extensions()
+                .get::<codex_ws_turn::Transfer>()
+                .unwrap()
+                .0,
+            expected
+        );
+        assert_eq!(
+            post_events(response).await.last().unwrap()["type"],
+            "response.completed"
+        );
+    }
+    assert_eq!(f.handshakes.lock().unwrap().len(), 2);
+    assert_eq!(f.observations.lock().unwrap().len(), 3);
+    f.assert_idle();
+}

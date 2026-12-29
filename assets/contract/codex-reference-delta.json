@@ -2841,7 +2841,7 @@
       ],
       "measurement": {
         "path": "assets/contract/codex-r4-server-probe.json",
-        "sha256": "b85bf87b27510c5ab7b333a0e9b1e7bde783aa3dcd2f046383abe46e25da3967",
+        "sha256": "e14090ef2cd828ba6ddea74bc7c93bde7cc6bf59133dd6380593fe267dc853f7",
         "evidenceState": "offline_loopback_test_assembly_measurement",
         "baselineSpeedupClaim": false,
         "productionCapacityClaim": false

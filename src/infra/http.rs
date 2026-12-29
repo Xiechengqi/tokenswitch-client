@@ -266,6 +266,8 @@ fn parse_outbound_proxy_config(value: &str) -> anyhow::Result<OutboundProxyConfi
     })
 }
 
+pub(crate) mod websocket_boundary;
+
 pub(crate) async fn connect_websocket(
     request: Request,
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), TungsteniteError> {
@@ -279,6 +281,14 @@ async fn connect_websocket_via_http_proxy(
     request: Request,
     proxy: &OutboundProxyConfig,
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), TungsteniteError> {
+    let stream = websocket_proxy_tcp(&request, proxy).await?;
+    tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await
+}
+
+async fn websocket_proxy_tcp(
+    request: &Request,
+    proxy: &OutboundProxyConfig,
+) -> Result<TcpStream, TungsteniteError> {
     let target = Url::parse(&request.uri().to_string())
         .map_err(|_| TungsteniteError::Url(UrlError::UnsupportedUrlScheme))?;
     if !matches!(target.scheme(), "ws" | "wss") {
@@ -321,7 +331,7 @@ async fn connect_websocket_via_http_proxy(
         return Err(TungsteniteError::Http(response));
     }
 
-    tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await
+    Ok(stream)
 }
 
 async fn read_connect_response_status(stream: &mut TcpStream) -> Result<u16, TungsteniteError> {

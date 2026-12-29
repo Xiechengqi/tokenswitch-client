@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 /// Off unless the Provider opts in. The Responses WebSocket switch only decides
 /// whether socket turns are accepted, so it stays a separate precondition.
-fn enabled(execution: &ProviderExecution) -> bool {
+pub(super) fn enabled(execution: &ProviderExecution) -> bool {
     codex_websocket_enabled(&execution.runtime_stored_view())
         && execution
             .plan
@@ -30,19 +30,63 @@ pub(super) fn eligible(
         && codex_scoped_cache_key(execution, context, context.session_id.as_deref()).is_some()
 }
 
+pub(super) fn duration(phase: &'static str, start: Instant) {
+    metrics::histogram!("tokenswitch_codex_ws_phase_seconds","phase"=>phase)
+        .record(start.elapsed().as_secs_f64());
+}
+
 pub(super) fn record(result: &'static str) {
     metrics::counter!("tokenswitch_codex_ws_turn_total", "result" => result).increment(1);
 }
 
 // Keep POST-only identity and pre-commit errors local to this bridge, including
 // its inline HTTP fallback. A native socket can carry many independent turns.
+#[derive(Clone, Copy)]
+pub(crate) struct Transfer(pub &'static str);
+pub(super) fn fallback(source: &'static str) {
+    let value = match source {
+        "connect_cooldown" => "http_cooldown",
+        "connect_timeout" => "http_timeout",
+        "message_too_big" => "http_size",
+        "socket_capacity" => "http_capacity",
+        _ => "http_fallback",
+    };
+    POST.with(|p| *p.transfer.lock().unwrap() = Transfer(value));
+    record("http_fallback");
+    if value != "http_fallback" {
+        record(value);
+    }
+}
+
+pub(super) fn transport(cached: bool, delta: bool) {
+    let value = if delta {
+        "ws_delta"
+    } else if cached {
+        "ws_reused"
+    } else {
+        "ws_new"
+    };
+    POST.with(|p| *p.transfer.lock().unwrap() = Transfer(value));
+    record(value);
+}
 struct Post {
+    transfer: StdMutex<Transfer>,
+    identity: Option<codex_session::Identity>,
+    retained: StdMutex<codex_session::Retained>,
     budget: RequestMemoryBudget,
     committed: AtomicBool,
     error: StdMutex<Option<ProxyError>>,
     response: StdMutex<Option<Response>>,
 }
 tokio::task_local! { static POST: Arc<Post>; }
+
+pub(super) fn identity() -> Option<codex_session::Identity> {
+    POST.try_with(|p| p.identity.clone()).ok().flatten()
+}
+pub(super) fn take_retained() -> codex_session::Retained {
+    POST.try_with(|p| std::mem::take(&mut *p.retained.lock().unwrap()))
+        .unwrap_or_default()
+}
 
 pub(super) fn active() -> bool {
     POST.try_with(|_| ()).is_ok()
@@ -178,10 +222,25 @@ fn create(
     Ok((AxumWsMessage::Text(value.to_string()), memory))
 }
 
-fn encode(frame: AxumWsMessage, budget: &RequestMemoryBudget) -> Result<(Bytes, bool), ProxyError> {
-    let raw = frame.into_data();
+fn encode(
+    frame: AxumWsMessage,
+    budget: &RequestMemoryBudget,
+    lease: Option<&codex_session::Lease>,
+) -> Result<Option<(Bytes, bool)>, ProxyError> {
+    // A WebSocket control payload can even look like a terminal JSON event.
+    let raw = match frame {
+        AxumWsMessage::Text(text) => text.into_bytes(),
+        AxumWsMessage::Binary(bytes) => bytes,
+        AxumWsMessage::Ping(_) | AxumWsMessage::Pong(_) => return Ok(None),
+        AxumWsMessage::Close(_) => {
+            return Err(ProxyError::bad_gateway("Missing Responses terminal"))
+        }
+    };
     let value: Value = serde_json::from_slice(&raw)
         .map_err(|_| ProxyError::bad_gateway("Invalid Responses event"))?;
+    if lease.is_some_and(|l| l.observe(&value)) {
+        return Ok(None);
+    }
     let kind = value["type"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
@@ -194,10 +253,10 @@ fn encode(frame: AxumWsMessage, budget: &RequestMemoryBudget) -> Result<(Bytes, 
     let memory = budget
         .reserve(RequestMemoryComponent::NormalizedEvent, len)
         .map_err(|e| e.into_proxy_error())?;
-    Ok((
+    Ok(Some((
         memory.retain_bytes(Bytes::from(format!("event: {kind}\ndata: {value}\n\n"))),
         terminal,
-    ))
+    )))
 }
 
 pub(super) async fn forward(
@@ -209,6 +268,7 @@ pub(super) async fn forward(
     budget: RequestMemoryBudget,
     guard: Option<ShareInFlightGuard>,
 ) -> Result<Response, ProxyError> {
+    let start = Instant::now();
     let heartbeat = responses_text_keepalive_interval(&execution);
     for name in [
         "x-client-request-id",
@@ -235,7 +295,17 @@ pub(super) async fn forward(
         inbound,
         outbound,
     };
+    let identity = codex_session::identity();
+    let (lease, retained) = if let Some(id) = identity.clone() {
+        let (lease, retained) = codex_session::Lease::acquire(id, &input, &budget).await?;
+        (Some(lease), retained)
+    } else {
+        (None, Default::default())
+    };
     let post = Arc::new(Post {
+        transfer: StdMutex::new(Transfer("http_fallback")),
+        identity,
+        retained: StdMutex::new(retained),
         budget,
         committed: AtomicBool::new(false),
         error: StdMutex::new(None),
@@ -256,14 +326,38 @@ pub(super) async fn forward(
                 })),
                 write = output.recv() => write.ok_or_else(|| ProxyError::bad_gateway("Responses bridge closed")),
             }?;
-            let (event, terminal) = encode(write.frame, &scope.budget)?;
+            let encoded = encode(write.frame, &scope.budget, lease.as_ref())?;
             let _ = write.delivered.send(());
+            let Some((event, terminal)) = encoded else { continue; };
             if terminal {
                 // The next signed POST can arrive as soon as the peer reads
                 // this event. Let the bridge release the producer socket first.
+                // A terminal can precede the real interrupt ACK. Keep polling the
+                // single reader until the ACK or its existing deadline wins.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                while lease.as_ref().is_some_and(codex_session::Lease::pending) {
+                    let Some(control) = (tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        _ = &mut bridge => None,
+                        item = output.recv() => item,
+                    }) else {
+                        drop(lease);
+                        yield event;
+                        return;
+                    };
+                    if !matches!(encode(control.frame, &scope.budget, lease.as_ref()), Ok(None)) {
+                        drop(lease);
+                        yield event;
+                        return;
+                    }
+                    let _ = control.delivered.send(());
+                }
                 drop(input);
                 // Usage is already settled; a slow exit only costs the socket.
+                let exit_started = Instant::now();
                 let exit = tokio::time::timeout(Duration::from_secs(2), bridge).await;
+                duration("release", exit_started);
+                drop(lease);
                 if exit.is_err() {
                     record("exit_timeout");
                 }
@@ -288,6 +382,7 @@ pub(super) async fn forward(
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(ProxyError::bad_gateway("Empty Responses stream")),
         Err(error) => {
+            record("failure_before_headers");
             if error.error_code() == "previous_response_not_found" {
                 record("continuation_unavailable");
             }
@@ -297,6 +392,8 @@ pub(super) async fn forward(
             return Err(error);
         }
     };
+    duration("headers", start);
+    let transfer = *post.transfer.lock().unwrap();
     let stream = async_stream::stream! {
         yield Ok::<Bytes, std::convert::Infallible>(first);
         loop {
@@ -315,6 +412,7 @@ pub(super) async fn forward(
             match next {
                 Some(Ok(bytes)) => yield Ok(bytes),
                 Some(Err(_)) => {
+                    record("failure_after_headers");
                     yield Ok(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"upstream_error\",\"message\":\"Responses stream interrupted\"}}\n\n"));
                     break;
                 }
@@ -323,6 +421,7 @@ pub(super) async fn forward(
         }
     };
     let mut response = Response::new(Body::from_stream(stream));
+    response.extensions_mut().insert(transfer);
     apply_openai_responses_streaming_headers(&mut response);
     Ok(response)
 }
