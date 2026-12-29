@@ -145,6 +145,12 @@ export function shareAccessErrorKey(code: string | null | undefined): string | n
   return null;
 }
 
+export function shareSubdomainErrorKey(code?: string): string | null {
+  if (code === "SHARE_SUBDOMAIN_HAS_TENANTS") return "providerBundle.shareAddressRented";
+  if (code === "SHARE_SUBDOMAIN_CONFLICT") return "providerBundle.shareAddressUnavailable";
+  return null;
+}
+
 export type BundleShareSaveNotice =
   | { kind: "success" }
   | { kind: "pending"; detail?: string }

@@ -1397,6 +1397,10 @@
       "save": "このまま保存"
     },
     "shareSaveFailed": "プロバイダーは保存済みです。接続設定の保存を再試行してください。{{error}}",
+    "shareAddressBuyers": "{{count}}人の有料購入者がこのアドレスを使用中のため、変更できません。販売を停止し、すべてのレンタルが終了してから変更してください。",
+    "shareAddressChange": "保存すると旧アドレスはすぐに使えなくなり、元に戻せません。利用中の方は全員、新しいアドレスに切り替える必要があります。",
+    "shareAddressRented": "この共有はレンタル中または試用中のため、アドレスを変更できません。販売を停止し、すべてのレンタルと試用が終了してから変更してください。",
+    "shareAddressUnavailable": "このアドレスは使用できません。別のアドレスを選んでください。",
     "shareRouterRejected": "Router が接続設定を拒否しました。{{error}}",
     "shareRouterPending": "このデバイスに保存しました。Router への同期を待っています",
     "shareFreeAccessMarketConflict": "この共有には Router 上で出品またはレンタルが残っているため、公開無料にはできません。先に出品を停止し、レンタルの終了を待ってください。",

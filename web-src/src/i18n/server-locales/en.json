@@ -1399,6 +1399,11 @@
       "save": "Save anyway"
     },
     "shareSaveFailed": "Provider saved. Retry saving access settings. {{error}}",
+    "shareAddressBuyers_one": "{{count}} paying buyer is using this address. To change it, stop selling and wait for the rental to end.",
+    "shareAddressBuyers": "{{count}} paying buyers are using this address. To change it, stop selling and wait for all rentals to end.",
+    "shareAddressChange": "Once you save, the old address stops working immediately and can’t be restored. Everyone using it will need the new address.",
+    "shareAddressRented": "You can’t change the address while someone is renting or trying this share. Stop selling and wait for all rentals and trials to end.",
+    "shareAddressUnavailable": "This address is unavailable. Choose another one.",
     "shareRouterRejected": "Router rejected these access settings. {{error}}",
     "shareRouterPending": "Saved on this device, waiting to sync to the Router",
     "shareFreeAccessMarketConflict": "This share still has a listing or rental on the Router, so it cannot become public and free. Stop the listing and wait for the rentals to end first.",

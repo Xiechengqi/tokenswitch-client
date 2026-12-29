@@ -13,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { shareApi, type ShareUserPolicy } from "@/lib/api/share";
+import { shareApi, type ShareRecord, type ShareUserPolicy } from "@/lib/api/share";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { buildShareUserGrants, SHARE_TOKEN_PRESETS } from "@/utils/shareFormUtils";
@@ -131,6 +131,8 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   onChange,
   ownerEmail,
   shareUrl,
+  existingShare,
+  subdomainError,
   onConnect,
   disabled = false,
   accessError,
@@ -149,6 +151,8 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   onChange: Dispatch<SetStateAction<ProviderBundleShareDraft>>;
   ownerEmail: string;
   shareUrl?: string | null;
+  existingShare?: ShareRecord;
+  subdomainError?: string | null;
   onConnect?: () => void;
   disabled?: boolean;
   /** A Router refusal of the access mode, shown beside the access field. */
@@ -183,7 +187,18 @@ export const ProviderShareSection = memo(function ProviderShareSection({
       }),
     [defaultUserPolicy, draft.userGrants, normalizedOwnerEmail],
   );
-  const slugInvalid = Boolean(draft.subdomain.trim() && !isValidShareSlug(draft.subdomain));
+  const slug = draft.subdomain.trim();
+  const buyers = existingShare?.marketSale?.affectedBuyers ?? 0;
+  // An edit made before the buyer count arrived stays editable, so it can be undone.
+  const slugChanged = Boolean(existingShare?.shareSlug && slug && slug !== existingShare.shareSlug);
+  const slugLocked = buyers > 0 && !slugChanged;
+  const slugError = !slugLocked && (subdomainError || (slug && !isValidShareSlug(slug) && t("share.validation.invalidShareSlug")));
+  const slugHint = buyers > 0
+    ? t("providerBundle.shareAddressBuyers", { count: buyers })
+    : slugChanged
+      ? t("providerBundle.shareAddressChange")
+      : null;
+  const slugNoteId = slugError ? "bundle-share-subdomain-error" : slugHint ? "bundle-share-subdomain-note" : undefined;
   const {
     onChange: updateUserGrants,
     onUsageEditsChange: updateUserUsageEdits,
@@ -274,25 +289,29 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 id="bundle-share-subdomain"
                 placeholder={t("bundleActions.automatic")}
                 value={draft.subdomain}
-                aria-invalid={slugInvalid}
-                aria-describedby={slugInvalid ? "bundle-share-subdomain-error" : undefined}
-                className={cn(slugInvalid && "border-destructive")}
+                disabled={disabled || slugLocked}
+                aria-invalid={!!slugError}
+                aria-describedby={slugNoteId}
+                className={cn(slugError && "border-destructive")}
                 onChange={(event) => updateDraft({ subdomain: event.target.value })}
               />
               <SubdomainGeneratorButton
                 embedded={false}
+                disabled={disabled || buyers > 0}
                 onGenerated={(subdomain) => updateDraft({ subdomain })}
                 onError={(message) => toast.error(message)}
                 suggest={() => shareApi.suggestShareSlug()}
               />
             </div>
-            {slugInvalid ? (
-              <p id="bundle-share-subdomain-error" className="text-xs text-destructive">
-                {t("share.validation.invalidShareSlug", {
-                  defaultValue: "Share slug must be 6-30 lowercase DNS characters without '--'",
-                })}
+            {slugNoteId && (
+              <p
+                id={slugNoteId}
+                role={slugError ? "alert" : undefined}
+                className={cn("text-xs", slugError ? "text-destructive" : slugLocked ? "text-muted-foreground" : "text-warning")}
+              >
+                {slugError || slugHint}
               </p>
-            ) : null}
+            )}
           </div>
           <div className="space-y-2 md:col-span-2">
             <Label htmlFor="bundle-share-description">

@@ -286,8 +286,8 @@ function saveDialogText(confirmation: BundleSaveConfirmation | null, t: TFunctio
   return {
     title,
     message: lines.join("\n\n"),
-    options: details.length > 0 && (
-      <div className="min-h-0 overflow-y-auto whitespace-pre-line px-6 pt-3 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+    options: (
+      <div hidden={!details.length} className="provider-market-edit-details min-h-0 overflow-y-auto whitespace-pre-line px-6 pt-3 text-left text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
         {details.join("\n\n")}
       </div>
     ),
@@ -417,6 +417,7 @@ function ActiveProviderBundleEditor({
     setSaveError,
     saveConfirmation,
     setSaveConfirmation,
+    subdomainError,
     shareAccessError,
     setShareAccessError,
   } = useProviderSave({
@@ -838,6 +839,8 @@ function ActiveProviderBundleEditor({
           onChange={setShareDraft}
           ownerEmail={ownerEmail}
           shareUrl={shareUrl}
+          existingShare={existingShare}
+          subdomainError={subdomainError}
           disabled={saving || shareUnavailable}
           accessError={shareAccessError}
           onAccessErrorDismiss={dismissAccessError}
@@ -1065,7 +1068,7 @@ function ActiveProviderBundleEditor({
     models: { tone: issueTone("models") ?? "ready", summary: surfacesSummary },
     access: {
       tone:
-        shareConflict || shareAccessError || sync?.status === "rejected"
+        shareConflict || subdomainError || shareAccessError || sync?.status === "rejected"
           ? "gap"
           : sync?.status === "pending" || shareSavePending
             ? "warn"

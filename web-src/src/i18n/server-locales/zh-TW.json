@@ -1397,6 +1397,10 @@
       "save": "仍要儲存"
     },
     "shareSaveFailed": "供應商已儲存，接入設定儲存失敗。請重試。{{error}}",
+    "shareAddressBuyers": "有 {{count}} 位付費買家在用這個網址，無法變更。請先停售，等租期都結束後再改。",
+    "shareAddressChange": "儲存後舊網址會立刻失效，也無法再改回來。正在使用的人都要換成新網址。",
+    "shareAddressRented": "還有人在租用或試用這份分享，無法變更網址。請先停售，等租期和試用都結束後再改。",
+    "shareAddressUnavailable": "這個網址無法使用，請換一個。",
     "shareRouterRejected": "Router 未接受接入設定，請檢查後重試。{{error}}",
     "shareRouterPending": "已儲存到本機，等待同步到 Router",
     "shareFreeAccessMarketConflict": "此分享在 Router 上仍有掛售或租約，不能改為公開免費。請先停止掛售並等租約結束。",
