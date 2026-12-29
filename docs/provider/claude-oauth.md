@@ -2,6 +2,13 @@
 
 本文描述 tokenswitch-client 对 Claude OAuth 的生产边界、运行时约束和验收方式。目标是把一个明确绑定的 Claude OAuth 账号稳定暴露为 Anthropic Messages API，不提供账号池、负载均衡或跨账号故障转移。
 
+## Share 搜索、续接与限流
+
+- 受能力策略约束的 Messages 请求按顶层工具及 system 消息中内联定义的并集授权和预留。同一资源只预留一次。移除工具不会抵消同一请求中的声明。自定义工具名称不构成托管搜索授权。
+- Thread 续接按 `thread.previous_message_id` 读取同一 Share、用户和绑定保存的能力记录，重新核对权限。缺少记录时需重建上下文。历史能力按并集保守预留，实际扣费仍依据用量证据。
+- Haiku 5.5 支持 Claude Code 2.1.355 的 128000 Token 流式搜索子请求，其他辅助请求沿用 8192 上限。识别为原生辅助请求不授予 Share 权限。
+- Fast 专用额度不足只影响本次请求。直接 429 和缓冲 JSON 中的相同拒绝向 Router 标明请求范围。已开始的 SSE 保留错误帧，不重放生成。普通模式仍可使用，真实账号和模型限流保护继续生效。
+
 ## Opus 5.6 与 Sonnet 5.6
 
 两个精确模型 ID 为 `claude-opus-5-6` 和 `claude-sonnet-5-6`。Claude OAuth 在原始请求模型过滤后识别这两个 ID 的 `5.6` 写法、可选的 `anthropic/` 前缀和 `[1m]` 或 `[1M]` 后缀。1M beta 仍取决于最终发送模型。目录声明 1M 上下文、128K 最大输出、文本与图片输入、五档 effort。订阅权益、组织保留策略和实际价格需分别核实。当前 tariff 没有适用规则时按原有机制显示未定价。

@@ -173,7 +173,11 @@ pub(crate) fn public_response_plan(body: &Value, operation: InferenceOperation) 
 }
 
 fn build_plan(body: &Value, operation: InferenceOperation, public: bool) -> ResourcePlan {
-    let body = if public {
+    // Native Messages controls live on the root. Unrelated envelope keys
+    // must not shadow its tools, including inline changes.
+    let body = if public
+        || (matches!(operation, InferenceOperation::Messages) && body.get("messages").is_some())
+    {
         body
     } else {
         body.get("request")
@@ -385,6 +389,20 @@ fn build_plan(body: &Value, operation: InferenceOperation, public: bool) -> Reso
     plan.continuation = body
         .get("previous_response_id")
         .is_some_and(|v| !v.is_null());
+    if matches!(operation, InferenceOperation::Messages) {
+        plan.invalid_reason = plan.invalid_reason.or_else(|| {
+            crate::domain::sharing::capability_intent::invalid_claude_changes(body)
+                .map(str::to_owned)
+        });
+        // Reuse the scoped Share admission record written for message_start
+        // or the buffered Message. Never accept a caller-selected substitute.
+        if body["thread"]["type"] == "continue" {
+            plan.continuation = true;
+            plan.previous_response_id = body["thread"]["previous_message_id"]
+                .as_str()
+                .map(str::to_owned);
+        }
+    }
     if body.get("cachedContent").is_some_and(|v| !v.is_null())
         || body.get("cached_content").is_some_and(|v| !v.is_null())
     {
@@ -940,6 +958,56 @@ mod tests {
             1
         );
     }
+    #[test]
+    fn claude_inline_controls_share_the_permission_and_reservation_plan() {
+        use crate::domain::sharing::capabilities::ShareOperation;
+        let search = json!({"type":"web_search_20250305","name":"web_search"});
+        let add = |def: Value| json!({"type":"tool_addition","tool":{"type":"tool_definition","definition":def}});
+        let mut body = json!({"messages":[{"role":"system","content":[
+            add(search.clone()),
+            {"type":"tool_removal","tool":{"type":"tool_reference","name":"web_search"}},
+            {"type":"tool_addition","tool":{"type":"tool_reference","name":"web_search"}}
+        ]}]});
+        let plan = |b: &Value| resource_request_plan(b, InferenceOperation::Messages);
+        body["request"] = json!({});
+        body["response"] = json!({});
+        for _ in 0..2 {
+            let p = plan(&body);
+            assert_eq!(p.invalid_reason, None);
+            assert!(p.requires_v2);
+            assert_eq!(p.operations, vec![ShareOperation::WebSearch]);
+            assert_eq!(p.quantities["tool.web_search"], TOOL_CALL_BOUND);
+            body["tools"] = json!([search]);
+        }
+        body["tools"] = json!([]);
+        assert!(
+            resource_request_plan(&body, InferenceOperation::ChatCompletions)
+                .operations
+                .is_empty()
+        );
+        body["messages"][0]["role"] = json!("user");
+        assert!(plan(&body).operations.is_empty());
+        body["messages"][0]["role"] = json!("system");
+        body["messages"][0]["content"][0] =
+            add(json!({"name":"web_search","input_schema":{"type":"object"}}));
+        assert!(plan(&body).quantities.is_empty());
+        body["messages"][0]["content"][0] = add(json!({"type":"new_hosted","name":"web_search"}));
+        assert!(plan(&body).invalid_reason.is_some());
+        body["messages"][0]["content"][0] = add(Value::Null);
+        assert!(plan(&body).invalid_reason.is_some());
+        body["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert!(plan(&body).invalid_reason.is_some());
+        body["thread"] = json!({"type":"continue","previous_message_id":"msg_1"});
+        body["previous_response_id"] = json!("other");
+        let p = plan(&body);
+        assert!(p.continuation);
+        assert_eq!(p.previous_response_id.as_deref(), Some("msg_1"));
+        assert!(p.invalid_reason.is_none());
+    }
+
     #[test]
     fn declarations_require_prices_client_schemas_do_not() {
         let plan = resource_request_plan(
