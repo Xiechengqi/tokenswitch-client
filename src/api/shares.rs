@@ -1271,7 +1271,7 @@ fn connect_info_for_share(
             AppKind::Gemini,
             "Gemini",
             vec![
-                ("GEMINI_BASE_URL", tunnel_url.clone()),
+                ("GOOGLE_GEMINI_BASE_URL", tunnel_url.clone()),
                 ("GEMINI_API_KEY", "<user_api_token>".to_string()),
             ],
         ),
@@ -1319,6 +1319,31 @@ pub(in crate::api) fn router_domain_from_url(url: Option<&str>) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_info_uses_gemini_cli_base_url() {
+        let mut config = ServerConfig::empty();
+        config.client.tunnel_subdomain = Some("client-alpha".into());
+        config.router.domain = Some("router.example.com".into());
+        let share = serde_json::from_value(serde_json::json!({
+            "id": "share-1", "app": "gemini", "tunnelSubdomain": "gemini-pro",
+            "providerId": "provider-1", "providerType": "gemini"
+        }))
+        .unwrap();
+        let providers = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "app": "gemini", "provider": {"id": "provider-1", "name": "Gemini"},
+                "providerType": "gemini", "providerTypeId": "gemini",
+                "profileId": "gemini.google_api_key"
+            }]
+        }))
+        .unwrap();
+        let response = connect_info_for_share(&config, &share, &providers).unwrap();
+        let env = &response.snippets[0].env;
+        assert_eq!(env["GOOGLE_GEMINI_BASE_URL"], response.tunnel_url);
+        assert_eq!(env["GEMINI_API_KEY"], "<user_api_token>");
+        assert!(!env.contains_key("GEMINI_BASE_URL"));
+    }
 
     #[test]
     fn connect_info_uses_canonical_share_host_and_router_domain() {

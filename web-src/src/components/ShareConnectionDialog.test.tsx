@@ -8,9 +8,10 @@ import { shareApi, type ShareRecord, type ConnectInfo } from "@/lib/api/share";
 import { canConnect, configuration, shareLink } from "@/lib/shareConnection";
 import type { ProviderBundleView } from "@/lib/api/providers";
 import { ShareConnectionDialog } from "./ShareConnectionDialog";
-vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => true }));
+vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => auth.remote }));
 const auth = vi.hoisted(() => ({
   actor: "session",
+  remote: true,
   send: vi.fn(),
 }));
 vi.mock("@/lib/routerAuth", async (importOriginal) => ({
@@ -60,6 +61,7 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   await i18n.changeLanguage("en");
   auth.actor = "session";
+  auth.remote = true;
   vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue(info);
   Object.defineProperty(navigator, "clipboard", {
     value: { writeText: copy },
@@ -77,12 +79,15 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(navigator, "clipboard");
 });
-async function render(tenant = false, bundle?: ProviderBundleView) {
+async function render(tenant = false, bundle?: ProviderBundleView, diagnose?: boolean) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
         <WorkspaceScope.Provider value={{ role: tenant ? "tenant" : "owner", commands: null }}>
-          <ShareConnectionDialog share={share} close={close} bundle={bundle} />
+          <ShareConnectionDialog
+            share={share} close={close} bundle={bundle} diagnose={diagnose}
+            diagnostics={diagnose !== undefined && <div>Health details</div>}
+          />
         </WorkspaceScope.Provider>
       </QueryClientProvider>,
     ),
@@ -103,8 +108,8 @@ it("uses the saved app URL, separates the public link and quotes shell secrets",
   for (const status of ["pending", "rejected", "local_only"] as const)
     expect(canConnect({ ...share, routerSync: { status } })).toBe(false);
   expect(shareLink(info)).toBe("https://example.com/?focusKind=share&focusId=s%261");
-  expect(configuration(info, info.snippets[0]).toml).toContain(base + "/v1/models");
-  expect(configuration(info, info.snippets[1], "a'b").shell).toContain("'a'\\''b'");
+  expect(configuration(info, info.snippets[0]).steps[0].content).toContain(base + "/v1/models");
+  expect(configuration(info, info.snippets[1], { key: "a'b" }).steps[0].content).toContain("'a'\\''b'");
 });
 it("dismisses the connection dialog only when clicking outside its content", async () => {
   await render();
@@ -128,7 +133,7 @@ it("never requests a key on mount and clears it when changing apps", async () =>
   expect(
     JSON.stringify(client.getQueryData(["share", "connect-info", share.id, share.configRevision])),
   ).not.toContain("example-secret");
-  await act(async () => button("Claude").click());
+  await act(async () => button("Claude Code").click());
   expect(document.body.textContent).not.toContain("example-secret");
   await act(async () => button("Copy Share link").click());
   expect(copy).toHaveBeenCalledWith(shareLink(info));
@@ -144,7 +149,7 @@ it("isolates diagnostics, secrets and model results across app switches", async 
   await act(async () => button(i18n.t("connection.start")).click());
   expect(JSON.parse(auth.send.mock.calls[1][1].body)).toMatchObject({ action: "test", app: "codex" });
   expect(document.body.textContent).toContain("HTTP 200");
-  await act(async () => button("Claude").click());
+  await act(async () => button("Claude Code").click());
   expect(document.body.textContent).not.toContain("HTTP 200");
   auth.send.mockResolvedValueOnce(
     Response.json({ apps: [{ app: "claude", state: "ready", models: [{ id: "example-model" }] }] }),
@@ -184,11 +189,158 @@ it("drops delayed secrets after an account switch", async () => {
   expect(copy).not.toHaveBeenCalled();
   expect(document.body.textContent).not.toContain("late-secret");
 });
+function password() {
+  return document.querySelector<HTMLInputElement>('input[type="password"]')!;
+}
+function commandButton(index = 1) {
+  return document.querySelectorAll("pre")[index].parentElement!.querySelector("button")!;
+}
+async function fill(value: string) {
+  await act(async () => {
+    const input = password();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("shows local setup and only inserts a pasted key on copy", async () => {
+  auth.remote = false;
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const writes = vi.spyOn(Storage.prototype, "setItem");
+  await render();
+  const link = document.querySelector("a")!;
+  expect(link.href).toBe(shareLink(info));
+  expect(link.target).toBe("_blank");
+  expect(password().autocomplete).toBe("new-password");
+  expect(password().hasAttribute("data-1p-ignore")).toBe(true);
+  expect(password().getAttribute("data-lpignore")).toBe("true");
+  expect(password().matches("[name], [id]")).toBe(false);
+  expect(document.body.textContent).toContain("1. " + i18n.t("connection.file"));
+  expect(document.body.textContent).toContain("2. " + i18n.t("connection.terminal"));
+  expect(document.body.textContent).toContain(i18n.t("connection.replace"));
+  expect(document.querySelector("details")?.open).toBe(false);
+  await act(async () => commandButton().click());
+  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
+
+  const value = "fake-local-example";
+  await fill("  " + value + "\t ");
+  expect(document.body.innerHTML).not.toContain(value);
+  expect(document.querySelectorAll("pre")[1].textContent).toContain("••••••••");
+  await act(async () => commandButton().click());
+  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='" + value + "'\ncodex");
+  await act(async () => {
+    const select = document.querySelector("select")!;
+    select.value = "windows";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    document.querySelector("summary")!.click();
+  });
+  await act(async () => commandButton(2).click());
+  expect(copy).toHaveBeenLastCalledWith(`curl.exe -fsS '${base}/v1/models' -H 'Authorization: Bearer ${value}'`);
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(document.querySelector("pre")!.textContent);
+  expect(document.body.innerHTML).not.toContain(value);
+  expect(location.href).not.toContain(value);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(auth.send).not.toHaveBeenCalled();
+  expect(shareApi.getConnectInfo).toHaveBeenCalledExactlyOnceWith(share.id);
+  expect(JSON.stringify([writes.mock.calls, localStorage, sessionStorage, client.getQueriesData({})])).not.toContain(value);
+});
+
+it("treats whitespace-only local input as an empty key", async () => {
+  auth.remote = false;
+  await render();
+  await fill("example");
+  await fill("   \t ");
+  expect(document.body.textContent).toContain(i18n.t("connection.replace"));
+  expect(document.querySelectorAll("pre")[1].textContent).toContain("your-key");
+  await act(async () => commandButton().click());
+  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
+});
+
+it("shows both sign-in paths only for Gemini CLI", async () => {
+  vi.mocked(shareApi.getConnectInfo).mockResolvedValue({
+    ...info,
+    snippets: [...info.snippets, { app: "gemini", title: "Gemini", env: { GOOGLE_GEMINI_BASE_URL: base } }],
+  });
+  await render();
+  expect(document.body.textContent).not.toContain("/auth");
+  await act(async () => button("Gemini CLI").click());
+  expect(document.body.textContent).toContain("press Enter twice");
+  expect(document.body.textContent).toContain("Use Gemini API Key");
+  expect(document.body.textContent).toContain("/auth");
+  await act(async () => button("Claude Code").click());
+  expect(document.body.textContent).not.toContain("/auth");
+});
+
+it("puts local diagnostics first only when opened from the health badge", async () => {
+  auth.remote = false;
+  for (const diagnose of [true, false]) {
+    await render(false, undefined, diagnose);
+    const text = document.body.textContent!;
+    expect(text).toContain("Health details");
+    expect(text).toContain(i18n.t("connection.setup"));
+    expect(text.indexOf("Health details") < text.indexOf(i18n.t("connection.setup"))).toBe(diagnose);
+  }
+});
+
+it("clears the local key on app switch, session change and close", async () => {
+  auth.remote = false;
+  await render();
+  await fill("first");
+  await act(async () => button("Claude Code").click());
+  expect(password().value).toBe("");
+  await act(async () => button("Codex").click());
+  expect(password().value).toBe("");
+  await fill("second");
+  await act(async () => { window.dispatchEvent(new StorageEvent("storage", { key: "tokenswitch_client_token" })); });
+  expect(close).toHaveBeenCalledOnce();
+  expect(password().value).toBe("");
+  await fill("third");
+  await act(async () => { window.dispatchEvent(new Event("tokenswitch-client-auth-expired")); });
+  expect(password().value).toBe("");
+  await fill("fourth");
+  close.mockImplementationOnce(() => root.render(null));
+  await act(async () => button(i18n.t("common.close")).click());
+  expect(password()).toBeNull();
+  await render();
+  expect(password().value).toBe("");
+});
+
+it("copies remote steps on demand and hides a revealed key on blur or after 30 seconds", async () => {
+  await render();
+  await act(async () => commandButton(0).click());
+  expect(auth.send).not.toHaveBeenCalled();
+  auth.send.mockImplementation(async () => Response.json({ apiToken: "fake-remote-example" }));
+  await act(async () => commandButton().click());
+  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='fake-remote-example'\ncodex");
+  expect(document.body.textContent).not.toContain("fake-remote-example");
+  vi.useFakeTimers();
+  try {
+    await act(async () => button("Show API key").click());
+    await act(async () => { window.dispatchEvent(new Event("blur")); });
+    expect(document.body.textContent).not.toContain("fake-remote-example");
+    await act(async () => button("Show API key").click());
+    await act(async () => { vi.advanceTimersByTime(29999); });
+    expect(document.body.textContent).toContain("fake-remote-example");
+    await act(async () => { vi.advanceTimersByTime(1); });
+    expect(document.body.textContent).not.toContain("fake-remote-example");
+  } finally {
+    vi.useRealTimers();
+    auth.send.mockReset();
+  }
+});
+
 it("keeps tenant windows outside owner controls", async () => {
   await render(true);
   expect(document.body.textContent).toContain(base);
   expect(document.querySelector("a")?.href).toBe(shareLink(info));
   expect(document.body.textContent).not.toContain("My API key");
+  expect(document.querySelector("input")).toBeNull();
+  expect(document.body.textContent).toContain(i18n.t("connection.tenant"));
+  expect(document.querySelectorAll("pre")).toHaveLength(3);
+  await act(async () => commandButton().click());
+  expect(copy).toHaveBeenCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
   expect(auth.send).not.toHaveBeenCalled();
 });
 
