@@ -138,7 +138,6 @@ afterEach(async () => {
 
 describe("Client console role parity", () => {
   it.each([
-    { state: "empty", bundles: [], shares: [], label: "provider.noProviders" },
     { state: "populated", bundles: [bundle], shares: [], label: "connection.connect" },
     { state: "sharing", bundles: [bundle], shares: [share], label: "bundleActions.connected" },
   ])("shows the same $state providers page except for Terminal", async ({ bundles, shares, label }) => {
@@ -148,14 +147,30 @@ describe("Client console role parity", () => {
     expect(toolbarButton(i18n.t("share.title"))).toBeDefined();
     const owner = pageContent();
     expect(owner.text).toContain(i18n.t(label));
-    expect(owner.text).toContain(bundles.length ? bundle.name : i18n.t("providers.addProvider"));
+    expect(owner.text).toContain(bundle.name);
     expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
     await mount("tenant", bundles, shares);
     expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();
     expect(pageContent()).toEqual(owner);
     expect(requests).not.toContain("/web-api/auth/methods");
-    if (bundles.length) expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
-    else expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
+    expect(embeddedAuth.reportTenantProvider).toHaveBeenCalledWith("lease-1");
+  });
+
+  it("asks a tenant without accounts to add their own, and leaves the owner page as it was", async () => {
+    await mount("owner");
+    const owner = pageContent();
+    expect(owner.text).toContain(i18n.t("provider.noProviders"));
+    expect(owner.text).toContain(i18n.t("providers.addProvider"));
+    await mount("tenant");
+    const tenant = pageContent();
+    expect(tenant.text).toContain(i18n.t("provider.tenantTitle"));
+    expect(tenant.text).toContain(i18n.t("provider.moreTypes"));
+    expect(tenant.text).not.toContain(i18n.t("provider.noProviders"));
+    expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();
+    // Everything outside the empty page is still the owner's console.
+    const last = owner.buttons.indexOf(i18n.t("providers.addProvider"));
+    expect(tenant.buttons.slice(0, last)).toEqual(owner.buttons.slice(0, last));
+    expect(embeddedAuth.reportTenantProvider).not.toHaveBeenCalled();
   });
 
   it("shows the return button only while the provider list is scrolled", async () => {
@@ -244,7 +259,7 @@ describe("Client console role parity", () => {
     trigger.focus();
     await navigate(i18n.t("share.title"));
     expect(dialog().textContent).toContain(i18n.t("share.empty"));
-    expect(pageContent().text).toContain(i18n.t("provider.noProviders"));
+    expect(pageContent().text).toContain(i18n.t(role === "owner" ? "provider.noProviders" : "provider.tenantTitle"));
     await closeDialog();
     expect(toolbarButton(i18n.t("share.title"))).toBe(trigger);
     expect(document.activeElement).toBe(trigger);
