@@ -1393,8 +1393,7 @@ fn transform_body_for_upstream_with_context(
             if route == Some(ProxyRoute::CodexResponses)
                 || (route.is_none() && input.get("input").is_some())
             {
-                super::codebuddy_runtime::validate_buddy_response_history(&input)
-                    .map_err(ProxyError::bad_request)?;
+                super::codebuddy_runtime::validate_buddy_response_history(&input)?;
             }
             if input
                 .get("n")

@@ -226,6 +226,7 @@ fn encode(
     frame: AxumWsMessage,
     budget: &RequestMemoryBudget,
     lease: Option<&codex_session::Lease>,
+    visibility: ResponsesEventVisibility,
 ) -> Result<Option<(Bytes, bool)>, ProxyError> {
     // A WebSocket control payload can even look like a terminal JSON event.
     let raw = match frame {
@@ -236,7 +237,7 @@ fn encode(
             return Err(ProxyError::bad_gateway("Missing Responses terminal"))
         }
     };
-    let value: Value = serde_json::from_slice(&raw)
+    let mut value: Value = serde_json::from_slice(&raw)
         .map_err(|_| ProxyError::bad_gateway("Invalid Responses event"))?;
     if lease.is_some_and(|l| l.observe(&value)) {
         return Ok(None);
@@ -244,9 +245,15 @@ fn encode(
     let kind = value["type"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains(['\r', '\n']))
-        .ok_or_else(|| ProxyError::bad_gateway("Missing Responses event type"))?;
+        .ok_or_else(|| ProxyError::bad_gateway("Missing Responses event type"))?
+        .to_owned();
     // Must agree with the bridge, which settles the turn on the same events.
     let terminal = response_semantics::is_responses_terminal_event(None, &value);
+    if !terminal
+        && !response_semantics::project_visible_responses_event(visibility, None, &mut value)
+    {
+        return Ok(None);
+    }
     let len = crate::proxy::request_memory::serialized_json_bytes(&value)
         .saturating_add(kind.len())
         .saturating_add(16);
@@ -270,6 +277,12 @@ pub(super) async fn forward(
 ) -> Result<Response, ProxyError> {
     let start = Instant::now();
     let heartbeat = responses_text_keepalive_interval(&execution);
+    // The bridge has already read account quota from the frames hidden here.
+    let visibility = if is_native_codex_responses_client(&headers) {
+        ResponsesEventVisibility::NativeCodexClient
+    } else {
+        ResponsesEventVisibility::StandardClient
+    };
     for name in [
         "x-client-request-id",
         "x-codex-turn-state",
@@ -326,7 +339,7 @@ pub(super) async fn forward(
                 })),
                 write = output.recv() => write.ok_or_else(|| ProxyError::bad_gateway("Responses bridge closed")),
             }?;
-            let encoded = encode(write.frame, &scope.budget, lease.as_ref())?;
+            let encoded = encode(write.frame, &scope.budget, lease.as_ref(), visibility)?;
             let _ = write.delivered.send(());
             let Some((event, terminal)) = encoded else { continue; };
             if terminal {
@@ -345,7 +358,7 @@ pub(super) async fn forward(
                         yield event;
                         return;
                     };
-                    if !matches!(encode(control.frame, &scope.budget, lease.as_ref()), Ok(None)) {
+                    if !matches!(encode(control.frame, &scope.budget, lease.as_ref(), visibility), Ok(None)) {
                         drop(lease);
                         yield event;
                         return;

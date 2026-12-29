@@ -174,11 +174,10 @@ async fn forward_opencode_zen_inner(
     );
     // Reject unsupported Responses resource semantics rather than silently
     // dropping history or promising persistence that this driver cannot provide.
-    if requested
-        .get("previous_response_id")
-        .is_some_and(|v| !v.is_null())
-        || requested.get("store") == Some(&Value::Bool(true))
-    {
+    if codex_continuation::has_parent(&requested)? {
+        return Err(ProxyError::codex_parent_unavailable());
+    }
+    if requested.get("store") == Some(&Value::Bool(true)) {
         return Err(ProxyError::bad_request(
             "OpenCode Zen requires explicit history and store=false",
         ));

@@ -844,6 +844,97 @@ async fn codex_ws_turn_controls_are_never_json_events() {
     f.assert_idle();
 }
 
+#[tokio::test]
+async fn codex_ws_turn_hides_account_events_from_callers() {
+    fn private() -> Vec<(u64, Value)> {
+        vec![
+            (
+                0,
+                json!({"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"primary":{"used_percent":41,"window_minutes":10080,"reset_after_seconds":3600}},"credits":{"has_credits":true,"unlimited":false,"balance":"12.5"}}),
+            ),
+            (
+                0,
+                json!({"type":"responsesapi.websocket_timing","latency_ms":1}),
+            ),
+            (
+                0,
+                json!({"type":"response.metadata","metadata":{"openai_chatgpt_moderation_metadata":{}}}),
+            ),
+            (
+                0,
+                json!({"type":"codex.response.metadata","headers":{"X-Codex-Primary-Used-Percent":"41","x-codex-credits-balance":"12.5","openai-model":"fixture"}}),
+            ),
+            (0, json!({"type":"response.future.delta","delta":"private"})),
+        ]
+    }
+    fn success(id: &str) -> Vec<(u64, Value)> {
+        let mut events = private();
+        events.push(script_created(id));
+        events.extend(private());
+        events.push((
+            0,
+            json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"hi"}),
+        ));
+        events.extend(private());
+        events.push((0, codex_r6_completed(id)));
+        events
+    }
+    fn rejected(_: &str) -> Vec<(u64, Value)> {
+        let mut events = private();
+        events.push((0, script_error("invalid_prompt")));
+        events
+    }
+    for (agent, native) in [
+        ("OpenAI/Python 2.0.0", false),
+        ("my-codex-wrapper/1.0", false),
+        (
+            "codex_cli_rs/0.144.1 (Ubuntu 22.04.0; x86_64) xterm-256color",
+            true,
+        ),
+    ] {
+        let name = format!("post-private-{}", agent.split('/').next().unwrap());
+        let f = CodexR6Fixture::bridged(&name, script(0, success)).await;
+        let mut headers = f.post_headers("req_post_private");
+        headers.insert("user-agent", agent.parse().unwrap());
+        let events = post_events(f.post(headers, native_create()).await.unwrap()).await;
+        let public: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] != "codex.response.metadata")
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            public,
+            [
+                "response.created",
+                "response.output_text.delta",
+                "response.completed"
+            ],
+            "{agent}"
+        );
+        let metadata: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "codex.response.metadata")
+            .collect();
+        assert_eq!(!metadata.is_empty(), native, "{agent}");
+        for event in metadata {
+            assert_eq!(event["headers"], json!({"openai-model":"fixture"}));
+        }
+        let logs = f.state.usage_snapshot().await.logs;
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].status_code, 200);
+        f.assert_idle();
+    }
+
+    // Hidden events are not output: a rejection after them keeps its status.
+    let f = CodexR6Fixture::bridged("post-private-reject", script(0, rejected)).await;
+    let response = f
+        .post(f.post_headers("req_post_private"), native_create())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    f.assert_one_failure(Some(400)).await;
+}
+
 fn session_identity(scope: &str, turn: u64) -> codex_session::Identity {
     codex_session::Identity {
         scope: scope.into(),
