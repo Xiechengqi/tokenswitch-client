@@ -132,9 +132,11 @@ mod route_failures {
             (app == AppKind::Claude).then_some("true")
         );
         let message = body["error"]["message"].as_str().unwrap();
-        assert!(message.starts_with(
-            "proxy upstream request failed: error sending request for url (http://127.0.0.1:"
-        ));
+        // The supplier address must not reach the caller.
+        assert_eq!(
+            message,
+            "proxy upstream request failed: error sending request"
+        );
         let expected = match app {
             AppKind::Claude => {
                 json!({"type":"error","request_id":id,"error":{"message":message,"type":"upstream_error","code":code,"details":{"retryable":true}}})
