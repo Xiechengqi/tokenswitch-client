@@ -77,7 +77,7 @@ impl Link {
             .as_deref()
             .and_then(|name| name.split("--").next())
             .filter(|slug| !slug.is_empty())
-            .unwrap_or("share")
+            .unwrap_or("my-share")
             .to_owned();
         let settings = UpsertShareInput {
             id: None,
@@ -289,7 +289,8 @@ impl Portable {
             while !names.insert(name.clone()) {
                 name = format!("share-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
             }
-            input.tunnel_subdomain = Some(format!("{}--{}", name, grant.alias));
+            // Stored without the Client name, like every other Share.
+            input.tunnel_subdomain = Some(name.clone());
             let owner = grant.tenant_email.clone();
             input.owner_email = Some(owner.clone());
             if let Some(policy) = link.owner_policy {
