@@ -822,12 +822,40 @@ pub fn prepare_upstream(requested: &Value) -> Result<PreparedUpstream, PrepareEr
         return Err(PrepareError::PaidModel);
     }
     let endpoint = catalog_endpoint(model).unwrap_or_else(|| CatalogEndpoint::legacy(model));
-    prepare_upstream_at(requested, endpoint)
+    prepare_upstream_at(requested, endpoint, None)
+}
+
+fn has_tool_history(body: &Value) -> bool {
+    ["input", "messages"].iter().any(|key| {
+        body[key].as_array().into_iter().flatten().any(|m| {
+            m["role"] == "tool"
+                || m["role"] == "function"
+                || m["tool_calls"].as_array().is_some_and(|v| !v.is_empty())
+                || !m["function_call"].is_null()
+                || matches!(
+                    m["type"].as_str(),
+                    Some(
+                        "function_call"
+                            | "function_call_output"
+                            | "custom_tool_call"
+                            | "custom_tool_call_output"
+                            | "tool_search_call"
+                            | "tool_search_output"
+                    )
+                )
+                || m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|v| matches!(v["type"].as_str(), Some("tool_use" | "tool_result")))
+        })
+    })
 }
 
 fn prepare_upstream_at(
     requested: &Value,
     endpoint: CatalogEndpoint,
+    admission: Option<&catalog::ZenAdmission>,
 ) -> Result<PreparedUpstream, PrepareError> {
     let model = requested
         .get("model")
@@ -865,7 +893,32 @@ fn prepare_upstream_at(
         .filter(|name| selected.is_none_or(|expected| expected == *name))
         .map(str::to_string)
         .collect();
-    let rename = apply_fingerprint_style(&mut body, style);
+    // An explicit negative declaration wins over transport defaults, even
+    // on a continuation. Reject tool-dependent input instead of dropping it.
+    let text_only = admission.is_some_and(|a| a.capabilities.tools == Some(false));
+    let rename = if text_only {
+        if body
+            .get("tools")
+            .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|t| !t.is_empty()))
+            || body
+                .get("tool_choice")
+                .is_some_and(|v| !v.is_null() && v != "auto" && v["type"] != "auto")
+            || body["parallel_tool_calls"] == true
+            || has_tool_history(&body)
+        {
+            return Err(PrepareError::Encode(
+                "OpenCode Zen model does not support tools or tool history".into(),
+            ));
+        }
+        if let Some(fields) = body.as_object_mut() {
+            for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+                fields.remove(field);
+            }
+        }
+        BTreeMap::new()
+    } else {
+        apply_fingerprint_style(&mut body, style)
+    };
     apply_system_profile(&mut body, style, base_model_id(model));
     let client_tool_names = client_names
         .into_iter()
@@ -876,6 +929,23 @@ fn prepare_upstream_at(
                 .unwrap_or(name)
         })
         .collect();
+    if let Some(a) = admission {
+        if a.endpoint != endpoint
+            || body["model"] != base_model_id(model)
+            || requested_limit(&body) != requested_limit(requested)
+            || a.max_output_tokens
+                .zip(requested_limit(&body))
+                .is_some_and(|(max, n)| n > max)
+            || (text_only
+                && ["tools", "tool_choice", "parallel_tool_calls"]
+                    .iter()
+                    .any(|k| body.get(k).is_some()))
+        {
+            return Err(PrepareError::Encode(
+                "OpenCode Zen final request conflicts with the admitted model".into(),
+            ));
+        }
+    }
     let bytes = marshal_upstream(&body).map_err(PrepareError::Encode)?;
     let lane_profile = LaneProfile::from_body(endpoint.path(), &body);
     Ok(PreparedUpstream {
@@ -952,7 +1022,7 @@ pub(super) fn prepare_for_route(
         endpoint,
         None,
         None,
-        validate_source_request(requested)?,
+        &validate_source_request(requested)?,
     )
 }
 
@@ -969,7 +1039,7 @@ pub(super) fn prepare_for_model(
         admitted.endpoint,
         Some(admitted),
         fixed_model,
-        validate_source_request(requested)?,
+        &validate_source_request(requested)?,
     )
 }
 
@@ -978,7 +1048,7 @@ pub(super) fn prepare_validated(
     route: super::ProxyRoute,
     admitted: &catalog::ZenAdmission,
     fixed_model: Option<FixedModel<'_>>,
-    images: media::Images,
+    images: &media::Images,
 ) -> Result<PreparedUpstream, super::ProxyError> {
     prepare_for_route_inner(
         requested,
@@ -996,7 +1066,7 @@ fn prepare_for_route_inner(
     endpoint: CatalogEndpoint,
     admitted: Option<&catalog::ZenAdmission>,
     fixed_model: Option<FixedModel<'_>>,
-    images: media::Images,
+    images: &media::Images,
 ) -> Result<PreparedUpstream, super::ProxyError> {
     images.authorize(requested["model"].as_str().unwrap_or_default(), admitted)?;
     if tool_choice_rejected(requested) {
@@ -1122,7 +1192,7 @@ fn prepare_for_route_inner(
         None
     };
     let mut prepared =
-        prepare_upstream_at(&converted, endpoint).map_err(|error| super::ProxyError {
+        prepare_upstream_at(&converted, endpoint, admitted).map_err(|error| super::ProxyError {
             status: if error == PrepareError::ToolChoiceNone {
                 http::StatusCode::FORBIDDEN
             } else {
@@ -1408,6 +1478,32 @@ fn copy_limit(body: &mut Value, requested: &Value) {
     }
 }
 
+// Only internal probes pass here. A short reply needs little headroom,
+// whereas the two diagnostic challenges must return complete nonces.
+pub(super) fn fit_probe_limit(
+    body: &mut Value,
+    max: Option<u64>,
+    images: &media::Images,
+) -> Result<(), super::ProxyError> {
+    let Some(max) = max else {
+        return Ok(());
+    };
+    for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+        if let Some(limit) = body[key].as_u64() {
+            let diagnostic =
+                !images.is_empty() || body["tools"].as_array().is_some_and(|t| !t.is_empty());
+            let minimum = if diagnostic { 64 } else { 8 };
+            if max < minimum {
+                return Err(super::ProxyError::bad_request(
+                    "OpenCode Zen probe output budget is insufficient; category=probe_budget",
+                ));
+            }
+            body[key] = limit.min(max).into();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn output_limit(
     request: &Value,
     admitted: Option<&catalog::ZenAdmission>,
@@ -1480,7 +1576,7 @@ pub(super) fn prepare_continuation(
     }
     next["messages"] = messages;
     next["max_completion_tokens"] = remaining.into();
-    let prepared = prepare_upstream_at(&next, admitted.endpoint).ok()?;
+    let prepared = prepare_upstream_at(&next, admitted.endpoint, Some(admitted)).ok()?;
     // The first input receipt includes the preamble and tools. Charge the
     // actual extra bytes conservatively, including escaping and separators.
     if let Some(context) = admitted.context_window {
@@ -1953,7 +2049,7 @@ mod tests {
             CatalogEndpoint::LegacyResponses,
         ] {
             let request = serde_json::json!({"model":"test-free","messages":[caller.clone(),{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"custom","parameters":schema.clone()}}]});
-            let prepared = prepare_upstream_at(&request, endpoint).unwrap();
+            let prepared = prepare_upstream_at(&request, endpoint, None).unwrap();
             let body: Value = serde_json::from_slice(&prepared.body).unwrap();
             let text = body.to_string();
             assert!(text.contains("You are opencode"));

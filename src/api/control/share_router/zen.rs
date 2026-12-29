@@ -94,7 +94,15 @@ pub(crate) async fn share_router_zen_observations(
         return Err(invalid());
     }
     let scope = authorize(&state, &q).await?;
-    let observations = state.zen_observations.recent(scope);
+    let v2 = headers
+        .get("accept")
+        .is_some_and(|h| h == "application/vnd.tokenswitch.zen-observations.v2+json");
+    let mut observations = state.zen_observations.recent(scope);
+    if !v2 {
+        for item in &mut observations {
+            item.legacy();
+        }
+    }
     if authorize(&state, &q).await? != scope {
         return Err(ApiError::conflict("Share binding changed"));
     }
@@ -104,7 +112,7 @@ pub(crate) async fn share_router_zen_observations(
             ("cache-control", "private, no-store"),
         ],
         Json(serde_json::json!({
-            "version":1,"model":q.model,"app":q.app,"windowMs":WINDOW_MS,
+            "version":if v2 {2} else {1},"model":q.model,"app":q.app,"windowMs":WINDOW_MS,
             "observations":observations
         })),
     )

@@ -1,5 +1,17 @@
 # Protocol evidence policy
 
+## 2026-12-29 · OpenCode Zen 流式交付、工具一致性与 CLI 连接
+
+只读核对 `zen-gate@58fa1b7b` 的 `internal/gateway/openai.go`、`anthropic.go`、`stream_error_test.go`、`internal/lane/http.go` 与 `internal/store/store.go`。参考空开场延迟、计数别名及有界时延样本。Server 沿用自身的目录核价、流式转换、计量、冷却和取消边界。未引入外部运行依赖或上游替换。
+
+使用临时身份、临时数据目录、回环 TLS 和模拟免费模型 `test-free`。请求穿过实际 Router 与 Share 隧道、Server 和固定 Bun 1.4.4。工具验证要求在第二次生成中收到本轮随机文件内容，续聊要求出现首轮回复。客户端版本为 Codex 0.177.3、Claude Code 2.1.355 和 OpenCode 2.4.5。
+
+- Chat 上游固定模型下，Codex Responses 与 Claude Messages 的默认和推荐配置均完成基础对话、工具往返和续聊。固定模式下，Claude Code 有时先发 `display=omitted`，收到本地 400 后客户端自行省略该字段才成功。被拒绝的尝试未到上游，不应据最终成功推断支持原生签名思考。透传下两者的推荐配置均完成上述操作。透传下默认配置中 Codex 的托管搜索及 Claude 的自适应思考或签名显示要求在本地被拒绝。对明确的托管功能不做静默降级。
+- OpenCode 自定义 Share 走 Chat，固定与透传均完成以上三项。没有使用内置免费通道推断自定义提供商获准访问。
+- 两个独立合成目录验证 Codex 关闭与省略档位。Messages 明确允许关闭时，出站为 `thinking.type=disabled`。Chat 明确无推理时，出站没有 `reasoning_effort`。Claude Code 在省略档位时仍可发出默认档位，因此不发布此类命令。原生 Responses 即使有正档位，Codex 仍发送命名空间工具，映射缺失时不推荐命令。
+- 上游以 200 开流，空角色之后出现结构化拒绝，Share 返回对应 403 或 429。受限请求保留 `Retry-After: 3823` 与 `x-should-retry: false`。首次生成一次，立即重复同类请求出站零次。用量别名矛盾在首段正文之前返回 502，正文之后只追加一次失败终态。
+- 证据仅说明当前软件与受控样本的行为。真实 Zen 的访问条件、容量、历史 502 触发字段和客户端在线可用性均未核实，继续标记 `live_pending`。流式自动续写保持关闭。
+
 ## 2026-12-28 · Router 签名的 Responses 会话
 
 本地对照 `CLIProxyAPI@3fd0027d` 的单会话控制和 `codex2api@c5f0b276` 的物理连接定位。实现保留现有逐轮 HTTP 签名和 SSE 返回，新增可选的连接代次、轮号和控制目标。未协商时保持旧 V2 向量。详见[签名会话和中断](codex-oauth.md#签名会话和中断)。

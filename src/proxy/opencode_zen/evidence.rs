@@ -11,6 +11,7 @@ pub(in crate::proxy) struct Output {
     pub text: bool,
     pub tool: bool,
     pub refusal: bool,
+    pub reasoning: bool,
 }
 
 fn nonempty(value: &Value) -> bool {
@@ -31,6 +32,12 @@ impl Output {
                 }
             }
             Some("output_text" | "text" | "text_delta") => self.text |= nonempty(&block["text"]),
+            Some("thinking" | "thinking_delta") => self.reasoning |= nonempty(&block["thinking"]),
+            Some("reasoning") => {
+                self.reasoning |= block["summary"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| nonempty(&p["text"])))
+            }
             Some("refusal") => self.refusal |= nonempty(&block["refusal"]),
             Some("tool_use" | "function_call" | "custom_tool_call") => self.tool = true,
             _ => {}
@@ -42,6 +49,8 @@ impl Output {
             ZenWire::Chat => {
                 let choice = &v["choices"][0];
                 let msg = choice.get("delta").unwrap_or(&choice["message"]);
+                self.reasoning |=
+                    crate::proxy::chat_reasoning::text(msg).is_some_and(|s| !s.trim().is_empty());
                 self.text |= nonempty(&msg["content"]);
                 self.tool |= msg["tool_calls"].as_array().is_some_and(|c| !c.is_empty())
                     || msg["function_call"].is_object();
@@ -57,6 +66,9 @@ impl Output {
             }
             ZenWire::Responses => {
                 match v["type"].as_str() {
+                    Some(
+                        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta",
+                    ) => self.reasoning |= nonempty(&v["delta"]),
                     Some("response.output_text.delta") => self.text |= nonempty(&v["delta"]),
                     Some("response.refusal.delta") => self.refusal |= nonempty(&v["delta"]),
                     Some("response.output_item.done") => self.block(&v["item"]),
@@ -71,6 +83,14 @@ impl Output {
                 }
             }
         }
+    }
+
+    pub fn empty_error(self) -> ProxyError {
+        ProxyError::bad_gateway(if self.reasoning {
+            "OpenCode Zen finished with reasoning only"
+        } else {
+            "OpenCode Zen finished without a visible answer or tool call"
+        })
     }
 
     pub fn present(self) -> bool {
@@ -96,7 +116,14 @@ impl ProbeOutput {
 
     pub(crate) fn record_roundtrip(self, model: &str) {
         if self.public && self.complete && self.text && !self.tool {
-            record(model, self.endpoint, "tool_roundtrip", "probe", None);
+            record(
+                model,
+                self.endpoint,
+                "tool_roundtrip",
+                "probe",
+                None,
+                Stages::default(),
+            );
         }
     }
 }
@@ -121,6 +148,17 @@ impl ProbeReceipt {
     }
 }
 
+#[derive(Default, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::proxy) struct Stages {
+    pub wire: Option<ZenWire>,
+    pub runtime_ms: Option<u64>,
+    pub queue_ms: Option<u64>,
+    pub headers_ms: Option<u64>,
+    pub first_output_ms: Option<u64>,
+    pub total_ms: Option<u64>,
+}
+
 struct Sample {
     model: String,
     endpoint: CatalogEndpoint,
@@ -128,6 +166,8 @@ struct Sample {
     source: &'static str,
     at: i64,
     first: Option<u128>,
+    timings: std::collections::VecDeque<(i64, u128)>,
+    stages: Stages,
 }
 
 const TTL: i64 = 600_000;
@@ -140,15 +180,29 @@ fn record(
     operation: &'static str,
     source: &'static str,
     first: Option<u128>,
+    stages: Stages,
 ) {
     let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
     // A busy text model must not evict its most recent tool verification.
-    samples.retain(|s| {
-        s.model != base_model_id(model)
-            || s.endpoint != endpoint
-            || s.operation != operation
-            || s.source != source
-    });
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut timings = samples
+        .iter()
+        .position(|s| {
+            s.model == base_model_id(model)
+                && s.endpoint == endpoint
+                && s.operation == operation
+                && s.source == source
+        })
+        .and_then(|i| samples.remove(i))
+        .map(|s| s.timings)
+        .unwrap_or_default();
+    timings.retain(|(at, _)| (0..TTL).contains(&(now - *at)));
+    if let Some(ms) = first {
+        if timings.len() == 31 {
+            timings.pop_front();
+        }
+        timings.push_back((now, ms));
+    }
     while samples.len() >= 512 {
         samples.pop_front();
     }
@@ -157,8 +211,10 @@ fn record(
         endpoint,
         operation,
         source,
-        at: chrono::Utc::now().timestamp_millis(),
+        at: now,
         first,
+        timings,
+        stages,
     });
 }
 
@@ -172,10 +228,42 @@ pub(super) fn view(model: &str, endpoint: CatalogEndpoint) -> Value {
         .filter(|s| s.model == model && s.endpoint == endpoint && (0..TTL).contains(&(now - s.at)))
         .take(8)
     {
-        history.push(json!({"operation":s.operation,"source":s.source,"atMs":s.at,"expiresAtMs":s.at+TTL,"firstTokenMs":s.first}));
+        let mut samples = s
+            .timings
+            .iter()
+            .filter(|(at, _)| (0..TTL).contains(&(now - *at)))
+            .map(|(_, ms)| *ms)
+            .collect::<Vec<_>>();
+        samples.sort_unstable();
+        let median = if samples.is_empty() {
+            None
+        } else {
+            Some(samples[(samples.len() - 1) / 2].saturating_add(samples[samples.len() / 2]) / 2)
+        };
+        history.push(json!({"operation":s.operation,"source":s.source,"atMs":s.at,"expiresAtMs":s.at+TTL,"firstTokenMs":s.first,
+            "sampleCount":samples.len(),"medianFirstTokenMs":median,"stages":s.stages}));
     }
     drop(samples);
     json!({"version":WIRE_PROFILE,"history":history,"cooldowns":super::lane::active_for(model)})
+}
+
+#[test]
+fn zen_admin_latency_is_bounded_and_keeps_operations_separate() {
+    let model = "median-samples-free";
+    for n in 1..=40 {
+        record(
+            model,
+            CatalogEndpoint::Chat,
+            "text",
+            "traffic",
+            Some(n),
+            Stages::default(),
+        );
+    }
+    let history = &view(model, CatalogEndpoint::Chat)["history"];
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["sampleCount"], 31);
+    assert_eq!(history[0]["medianFirstTokenMs"], 25);
 }
 
 #[test]
@@ -217,6 +305,7 @@ pub(in crate::proxy) struct Invocation {
     pub public: bool,
     pub endpoint: CatalogEndpoint,
     pub result: ProbeReceipt,
+    pub stages: Stages,
 }
 
 impl Invocation {
@@ -248,6 +337,7 @@ impl Invocation {
             if output.tool { "tool_call" } else { "text" },
             if self.probe { "probe" } else { "traffic" },
             first,
+            self.stages,
         );
         if self.probe {
             return;

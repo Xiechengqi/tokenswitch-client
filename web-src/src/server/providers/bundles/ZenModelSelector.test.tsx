@@ -264,7 +264,7 @@ it("shows fresh operation evidence and scoped cooldowns without promoting expire
     observations: {
       version: "test-profile",
       history: [
-        { operation: "tool_call", source: "traffic", atMs: now, expiresAtMs: now + 60000, firstTokenMs: 721 },
+        { operation: "tool_call", source: "traffic", atMs: now, expiresAtMs: now + 60000, firstTokenMs: 721, sampleCount: 3, medianFirstTokenMs: 512, stages: { queueMs: 0, firstOutputMs: 760, totalMs: 940 } },
         { operation: "tool_call", source: "probe", atMs: now - 100, expiresAtMs: now + 59900, firstTokenMs: 811 },
         { operation: "tool_roundtrip", source: "probe", atMs: 0, expiresAtMs: 1, firstTokenMs: 345 },
       ],
@@ -282,6 +282,9 @@ it("shows fresh operation evidence and scoped cooldowns without promoting expire
     }
     expect(text).toContain(i18n.t("zenModels.firstToken", { ms: 811 }));
     expect(text).toContain(i18n.t("zenModels.firstToken", { ms: 721 }));
+    expect(text).toContain(i18n.t("zenModels.median", { ms: 512, samples: 3 }));
+    expect(text).toContain(i18n.t("zenModels.queueMs", { ms: 0 }));
+    expect(text).toContain(i18n.t("zenModels.firstOutputMs", { ms: 760 }));
     expect(text).not.toContain(i18n.t("zenModels.tool_roundtrip"));
     expect(text).toContain(i18n.t("zenModels.request_profile", { time: new Date(now + 60000).toLocaleString() }));
   } finally { await view.close(); }

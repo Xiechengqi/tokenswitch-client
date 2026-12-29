@@ -83,6 +83,7 @@ export function useModelTest(appId: AppId) {
         } else if (
           zenWait ||
           result.errorCategory === "zenLocalCapacity" ||
+          result.errorCategory === "zenProbeBudget" ||
           result.errorCategory === "zenRegionRejected" ||
           result.errorCategory === "zenFrontProxyRefused"
         ) {

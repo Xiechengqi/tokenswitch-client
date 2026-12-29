@@ -210,7 +210,10 @@ async fn forward_opencode_zen_inner(
             ProxyError::bad_request(error)
         }
     })?;
-    let mut prepared = zen::prepare_validated(&requested, route, &admitted, fixed_model, images)?;
+    if request_context.is_health_check && PROVIDER_TEST_MODEL.try_with(|_| ()).is_ok() {
+        zen::fit_probe_limit(&mut requested, admitted.max_output_tokens, &images)?;
+    }
+    let mut prepared = zen::prepare_validated(&requested, route, &admitted, fixed_model, &images)?;
     let include_usage = requested
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
@@ -231,11 +234,24 @@ async fn forward_opencode_zen_inner(
     let loopback = origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://[::1]:");
     #[cfg(not(test))]
     let loopback = false;
-    if !loopback {
-        zen::runtime::ensure(&state.config_dir, first_deadline).await?;
-    }
+    let runtime_started = Instant::now();
+    let runtime = if loopback {
+        Ok(())
+    } else {
+        zen::runtime::ensure(&state.config_dir, first_deadline)
+            .await
+            .map(|_| ())
+    };
     let wire = prepared.wire;
-    let invocation = zen::evidence::Invocation {
+    let stages = zen::evidence::Stages {
+        wire: Some(wire),
+        runtime_ms: Some(runtime_started.elapsed().as_millis() as u64),
+        ..Default::default()
+    };
+    observation.measure(stages);
+    runtime?;
+    let mut invocation = zen::evidence::Invocation {
+        stages,
         model: model.clone(),
         catalog_at_ms: catalog.fetched_at_ms,
         endpoint: admitted.endpoint,
@@ -350,8 +366,11 @@ async fn forward_opencode_zen_inner(
     ))
     .map_err(|_| ProxyError::bad_request("invalid Zen conversation scope"))?;
     let session = zen::session_for_conversation(&seed);
-    let lane = match zen::acquire_lane(origin, &model, prepared.lane_profile, first_deadline).await
-    {
+    let queued = Instant::now();
+    let lane = zen::acquire_lane(origin, &model, prepared.lane_profile, first_deadline).await;
+    invocation.stages.queue_ms = Some(queued.elapsed().as_millis() as u64);
+    observation.measure(invocation.stages);
+    let lane = match lane {
         Ok(lane) => lane,
         Err(error) => {
             finish_qoder_stream_failure(&mut guard, route, &error).await;
@@ -373,6 +392,7 @@ async fn forward_opencode_zen_inner(
             });
         }
         admitted.ensure_current(&model)?;
+        images.authorize(&model, Some(&admitted))?;
         series
             .lock()
             .await
@@ -392,8 +412,10 @@ async fn forward_opencode_zen_inner(
         )
         .await?;
         admitted.ensure_current(&model)?;
+        images.authorize(&model, Some(&admitted))?;
         series.lock().await.sent();
         observation.sending();
+        let sent_at = Instant::now();
         let mut response = zen_post(
             origin,
             &client,
@@ -405,6 +427,8 @@ async fn forward_opencode_zen_inner(
             timing.get().as_ref(),
         )
         .await?;
+        invocation.stages.headers_ms = Some(sent_at.elapsed().as_millis() as u64);
+        observation.measure(invocation.stages);
         observation.response(response.status().as_u16());
         state.enrich_audit_request(
             &request_id,
@@ -478,7 +502,7 @@ async fn forward_opencode_zen_inner(
                 ) {
                     let continuation_result = async {
                         zen::check_lane(origin, &model, continuation.lane_profile)?;
-                        admitted.ensure_free_continuation(&model)?;
+                        admitted.ensure_current(&model)?;
                         series
                             .lock()
                             .await
@@ -507,8 +531,10 @@ async fn forward_opencode_zen_inner(
                                     "OpenCode Zen request log disappeared before continuation",
                                 )
                             })?;
-                        admitted.ensure_free_continuation(&model)?;
+                        admitted.ensure_current(&model)?;
                         series.lock().await.sent();
+                        invocation.stages.headers_ms = None;
+                        observation.measure(invocation.stages);
                         observation.sending();
                         let continuation_started = Instant::now();
                         if let Some(t) = timing.begin_for_driver(
@@ -521,6 +547,7 @@ async fn forward_opencode_zen_inner(
                         }
                         // Once a second generation starts, its failure is explicit;
                         // the public log still preserves first-generation usage.
+                        let sent_at = Instant::now();
                         let mut response = zen_post(
                             origin,
                             &client,
@@ -537,6 +564,8 @@ async fn forward_opencode_zen_inner(
                             timing.get().as_ref(),
                         )
                         .await?;
+                        invocation.stages.headers_ms = Some(sent_at.elapsed().as_millis() as u64);
+                        observation.measure(invocation.stages);
                         observation.response(response.status().as_u16());
                         state.enrich_audit_request(
                             &request_id,
@@ -672,9 +701,7 @@ async fn forward_opencode_zen_inner(
         let incomplete = zen_json_incomplete(&payload, wire);
         output.observe(wire, &payload);
         if !incomplete && !output.present() {
-            return Err(ProxyError::bad_gateway(
-                "OpenCode Zen finished without a visible answer or tool call",
-            ));
+            return Err(output.empty_error());
         }
         if prepared.adaptations.omitted_updates {
             zen::omit_chat_reasoning(&mut payload, "message");
@@ -695,6 +722,8 @@ async fn forward_opencode_zen_inner(
     let (upstream, json, incomplete) = match result {
         Ok(value) => value,
         Err(error) => {
+            invocation.stages.total_ms = Some(started.elapsed().as_millis() as u64);
+            observation.measure(invocation.stages);
             observation.progress(guard.first_token_ms);
             finish_qoder_stream_failure(&mut guard, route, &error).await;
             if let Some(t) = timing.get() {
@@ -704,6 +733,9 @@ async fn forward_opencode_zen_inner(
         }
     };
     if let Some(json) = json {
+        invocation.stages.total_ms = Some(started.elapsed().as_millis() as u64);
+        invocation.stages.first_output_ms = invocation.stages.total_ms;
+        observation.measure(invocation.stages);
         observation.complete(
             &guard.usage.snapshot(),
             &model,
@@ -839,6 +871,8 @@ async fn forward_opencode_zen_inner(
             match result {
                 Err(error) => {
                     if let Some(t) = timing.get() { t.observe_terminal(TimingResult::Failed); }
+                    invocation.stages.total_ms=Some(started.elapsed().as_millis() as u64);
+                    observation.measure(invocation.stages);
                     observation.fail(&error);
                     zen_audit_rejection(&state, &request_id, &error);
                     invocation.result.finish(Err(ProxyError{status:error.status,message:error.message.clone()}));
@@ -858,7 +892,13 @@ async fn forward_opencode_zen_inner(
                     return;
                 }
                 Ok((bytes, done)) => {
+                    if !bytes.is_empty() && !emitted {
+                        invocation.stages.first_output_ms=Some(started.elapsed().as_millis() as u64);
+                        observation.measure(invocation.stages);
+                    }
                     if done {
+                        invocation.stages.total_ms=Some(started.elapsed().as_millis() as u64);
+                        observation.measure(invocation.stages);
                         let outcome = decoder.chat_outcome();
                         let failure = outcome.failure;
                         if let Some(code) = failure {

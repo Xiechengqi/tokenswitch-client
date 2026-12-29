@@ -40,6 +40,9 @@ export interface ZenModelCatalog {
         history: Array<{
           operation: "text" | "tool_call" | "tool_roundtrip"; source: "traffic" | "probe";
           atMs: number; expiresAtMs: number; firstTokenMs: number | null;
+          sampleCount?: number;
+          medianFirstTokenMs?: number | null;
+          stages?: Partial<Record<"runtimeMs" | "queueMs" | "headersMs" | "firstOutputMs" | "totalMs", number | null>>;
         }>;
         cooldowns: Array<{
           scope: "public_lane" | "model" | "request_profile"; cause: string; startedAtMs: number; untilMs: number;

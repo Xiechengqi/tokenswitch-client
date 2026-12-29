@@ -70,8 +70,55 @@ pub(crate) struct Observation {
     attempts: u8,
     model_check: &'static str,
     first_token_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Diagnostics>,
     wait_until_ms: Option<i64>,
     retryable: Option<bool>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostics {
+    reason: Option<&'static str>,
+    #[serde(flatten)]
+    stages: evidence::Stages,
+}
+
+fn failure_reason(message: &str) -> Option<&'static str> {
+    let message = message
+        .strip_prefix("proxy upstream request failed: ")
+        .unwrap_or(message);
+    if message.starts_with("OpenCode Zen inconsistent or invalid usage counters; ") {
+        return match message.split("; ").nth(1)? {
+            "reason=field_type" => Some("usage_type"),
+            "reason=alias_conflict" => Some("usage_alias"),
+            "reason=cache_conflict" => Some("usage_cache"),
+            "reason=reasoning_exceeds_output" => Some("usage_reasoning"),
+            "reason=total_conflict" => Some("usage_total"),
+            "reason=snapshot_conflict" => Some("usage_snapshot"),
+            "reason=overflow" => Some("usage_overflow"),
+            _ => None,
+        };
+    }
+    if message.starts_with("OpenCode Zen upstream ") {
+        return message.split("; ").find_map(|part| match part {
+            "category=context_limit" => Some("context_limit"),
+            "category=parameter_rejected" => Some("parameter_rejected"),
+            _ => None,
+        });
+    }
+    match message {
+        "OpenCode Zen unsupported Responses output event" => Some("unsupported_event"),
+        "OpenCode Zen inconsistent native function call" => Some("tool_conflict"),
+        "OpenCode Zen finished without a visible answer or tool call" => Some("empty_answer"),
+        "OpenCode Zen finished with reasoning only" => Some("reasoning_only"),
+        "OpenCode Zen stream ended before [DONE]"
+        | "OpenCode Zen missing Responses terminal"
+        | "OpenCode Zen missing Messages terminal"
+        | "OpenCode Zen incomplete SSE event at EOF" => Some("missing_terminal"),
+        "OpenCode Zen stream deadline exceeded" => Some("stream_timeout"),
+        _ => None,
+    }
 }
 
 struct Entry {
@@ -80,6 +127,10 @@ struct Entry {
 }
 
 impl Observation {
+    pub(crate) fn legacy(&mut self) {
+        self.diagnostics = None;
+    }
+
     fn slot(&self) -> &'static str {
         match self.outcome {
             "completed" => "success",
@@ -274,10 +325,19 @@ impl Trace {
                 attempts: 0,
                 model_check: "unknown",
                 first_token_ms: None,
+                diagnostics: Some(Diagnostics::default()),
                 wait_until_ms: None,
                 retryable: None,
             },
         )))
+    }
+
+    pub(in crate::proxy) fn measure(&mut self, stages: evidence::Stages) {
+        if let Some((_, _, e)) = &mut self.0 {
+            if let Some(details) = &mut e.diagnostics {
+                details.stages = stages;
+            }
+        }
     }
 
     pub(in crate::proxy) fn sending(&mut self) {
@@ -304,6 +364,9 @@ impl Trace {
     pub(in crate::proxy) fn fail(&mut self, error: &ProxyError) {
         if let Some((_, _, e)) = &mut self.0 {
             let msg = error.client_message();
+            if let Some(details) = &mut e.diagnostics {
+                details.reason = failure_reason(msg);
+            }
             e.outcome = diagnostic_category(msg).unwrap_or(
                 match (e.attempts, e.upstream_status, error.status.as_u16()) {
                     (0, _, _) => "preflight",
@@ -419,10 +482,36 @@ mod tests {
                 attempts: 0,
                 model_check: "unknown",
                 first_token_ms: None,
+                diagnostics: Some(Diagnostics::default()),
                 wait_until_ms: None,
                 retryable: None,
             },
         )))
+    }
+
+    #[test]
+    fn zen_diagnostics_v2_never_expose_unreviewed_error_details_to_either_version() {
+        let book = Arc::new(Book::default());
+        let user = scope(1, 1);
+        let mut t = trace(&book, user);
+        t.sending();
+        t.response(200);
+        t.measure(evidence::Stages {
+            queue_ms: Some(12),
+            ..Default::default()
+        });
+        t.fail(&ProxyError::bad_gateway("OpenCode Zen inconsistent or invalid usage counters; reason=alias_conflict; field=private"));
+        let mut item = book.recent(user).pop().unwrap();
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["diagnostics"]["reason"], "usage_alias");
+        assert_eq!(v["diagnostics"]["queueMs"], 12);
+        assert!(!v.to_string().contains("private"));
+        item.legacy();
+        assert!(serde_json::to_value(item)
+            .unwrap()
+            .get("diagnostics")
+            .is_none());
+        assert!(failure_reason("private; category=context_limit").is_none());
     }
 
     #[test]

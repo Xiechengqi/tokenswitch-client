@@ -457,6 +457,19 @@ pub struct ZenModelCatalogView {
 pub(crate) struct ZenCliConnections {
     pub fixed: bool,
     pub models: Vec<ZenCliModel>,
+    // Old consumers see only explicit positive efforts in models.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternatives_v2: Vec<ZenCliAlternative>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ZenCliAlternative {
+    pub(crate) id: String,
+    display_name: String,
+    mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -484,17 +497,6 @@ impl ZenAdmission {
         &self,
         id: &str,
     ) -> Result<(), crate::proxy::ProxyError> {
-        self.check_catalog(id, false)
-    }
-
-    pub(in crate::proxy) fn ensure_free_continuation(
-        &self,
-        id: &str,
-    ) -> Result<(), crate::proxy::ProxyError> {
-        self.check_catalog(id, true)
-    }
-
-    fn check_catalog(&self, id: &str, continuation: bool) -> Result<(), crate::proxy::ProxyError> {
         let guard = CATALOG.lock().unwrap_or_else(|p| p.into_inner());
         let now = now_ms();
         let id = base_model_id(id);
@@ -507,16 +509,10 @@ impl ZenAdmission {
                     if row.id != id || row.unavailable_reason().is_some() {
                         return false;
                     }
-                    // A continuation belongs to the already admitted Chat turn.
-                    // A new default protocol cannot change its wire or supply
-                    // its controls. Revocation and pricing still apply above.
-                    if row.endpoint != Some(self.endpoint) {
-                        return continuation
-                            && self.endpoint.wire() == ZenWire::Chat
-                            && !row.declares_chat
-                            && row.endpoint.is_some_and(|e| e.wire() != ZenWire::Chat);
-                    }
-                    row.capabilities == self.capabilities
+                    // A second generation also needs current evidence for the
+                    // exact endpoint. Another free protocol cannot authorize it.
+                    row.endpoint == Some(self.endpoint)
+                        && row.capabilities == self.capabilities
                         && row.context_window == self.context_window
                         && row.max_output_tokens == self.max_output_tokens
                 })
@@ -564,29 +560,57 @@ impl ZenModelCatalogView {
         use crate::domain::providers::model::AppKind;
         use crate::domain::providers::runtime::RuntimeModelPolicy;
         let fixed = matches!(policy, RuntimeModelPolicy::Single { .. });
-        let models = self
-            .models
-            .iter()
-            .filter_map(|model| {
-                let menu = model.share_efforts(app, policy, self.stale)?;
-                if menu.is_empty() || model.capabilities.tools == Some(false) {
-                    return None;
-                }
-                let max_output_tokens = if app == AppKind::Claude {
-                    Some(model.max_output_tokens?.min(32_000))
-                } else {
-                    None
-                };
-                let effort = cli_effort(&menu, app == AppKind::Claude)?;
-                Some(ZenCliModel {
+        let mut models = Vec::new();
+        let mut alternatives_v2 = Vec::new();
+        let claude = app == AppKind::Claude;
+        for model in &self.models {
+            let Some(menu) = model.share_efforts(app, policy, self.stale) else {
+                continue;
+            };
+            if self.stale {
+                continue;
+            }
+            let (mode, reason) = if model.capabilities.tools == Some(false) {
+                ("unavailable", Some("tools"))
+            } else if !claude && model.protocol == Some(ZenWire::Responses) {
+                // Codex sends namespace tools even with a positive effort and
+                // web search disabled. Only the Chat/Messages bridges map them.
+                ("unavailable", Some("protocol"))
+            } else if claude && model.max_output_tokens.is_none() {
+                ("unavailable", Some("output"))
+            } else if let Some(effort) = cli_effort(&menu, claude) {
+                models.push(ZenCliModel {
                     id: model.id.clone(),
                     display_name: model.display_name.clone(),
-                    max_output_tokens,
+                    max_output_tokens: if claude {
+                        model.max_output_tokens.map(|v| v.min(32_000))
+                    } else {
+                        None
+                    },
                     effort: effort.into(),
-                })
-            })
-            .collect();
-        ZenCliConnections { fixed, models }
+                });
+                continue;
+            } else if claude || model.capabilities.tools != Some(true) {
+                ("unavailable", Some("effort"))
+            } else if menu.iter().any(|e| e == "none") {
+                ("none", None)
+            } else if menu.is_empty() && model.capabilities.reasoning == Some(false) {
+                ("omit", None)
+            } else {
+                ("unavailable", Some("effort"))
+            };
+            alternatives_v2.push(ZenCliAlternative {
+                id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                mode,
+                reason,
+            });
+        }
+        ZenCliConnections {
+            fixed,
+            models,
+            alternatives_v2,
+        }
     }
 
     pub(in crate::proxy) fn admit(&self, id: &str) -> Result<ZenAdmission, &'static str> {
@@ -1257,6 +1281,51 @@ mod tests {
     }
 
     #[test]
+    fn zen_cli_v2_requires_explicit_evidence_to_omit_effort() {
+        use crate::domain::providers::{model::AppKind, runtime::RuntimeModelPolicy};
+        let mut model = zero_model("simple-free");
+        model["capabilities"] = json!({"tools":{"supported":true},"reasoning":{"supported":false}});
+        let mut view = parse_catalog(&json!({"data":[model]}), now_ms())
+            .unwrap()
+            .view();
+        view.stale = false;
+        let policy = RuntimeModelPolicy::Passthrough {
+            request_filter: None,
+        };
+        let codex = view.cli_connections(AppKind::Codex, &policy);
+        assert!(codex.models.is_empty());
+        assert_eq!(codex.alternatives_v2[0].mode, "omit");
+        assert_eq!(
+            view.cli_connections(AppKind::Claude, &policy)
+                .alternatives_v2[0]
+                .mode,
+            "unavailable"
+        );
+        view.models[0].protocol = Some(ZenWire::Responses);
+        view.models[0].capabilities.reasoning = Some(true);
+        view.models[0].capabilities.reasoning_efforts = vec!["high".into()];
+        let native = view.cli_connections(AppKind::Codex, &policy);
+        assert!(native.models.is_empty());
+        assert_eq!(native.alternatives_v2[0].reason, Some("protocol"));
+        assert!(view.models[0]
+            .share_efforts(AppKind::Codex, &policy, false)
+            .is_some());
+        view.models[0].protocol = Some(ZenWire::Chat);
+        view.models[0].capabilities.reasoning = None;
+        assert_eq!(
+            view.cli_connections(AppKind::Codex, &policy)
+                .alternatives_v2[0]
+                .mode,
+            "unavailable"
+        );
+        view.stale = true;
+        assert!(view
+            .cli_connections(AppKind::Codex, &policy)
+            .alternatives_v2
+            .is_empty());
+    }
+
+    #[test]
     fn opencode_zen_requires_text_output_and_combines_only_the_selected_endpoint() {
         for exclusion in [
             json!({"task":"embedding"}),
@@ -1335,23 +1404,18 @@ mod tests {
                 "{patch}"
             );
             assert!(admitted.ensure_current("test-free").is_err(), "{patch}");
-            assert!(
-                admitted.ensure_free_continuation("test-free").is_err(),
-                "{patch}"
-            );
         }
         // If the new default changes, a veto without a usable base URL still
         // applies to the old endpoint of the in-flight generation.
         let mut changed = row.clone();
         changed["api"]["chat-completions"] = json!({"enabled":false});
         store_catalog_payload(&json!([changed]));
-        assert!(admitted.ensure_free_continuation("test-free").is_err());
+        assert!(admitted.ensure_current("test-free").is_err());
         changed["api"]
             .as_object_mut()
             .unwrap()
             .remove("chat-completions");
         store_catalog_payload(&json!([changed]));
-        assert!(admitted.ensure_free_continuation("test-free").is_ok());
         assert!(admitted.ensure_current("test-free").is_err());
         row["api"]["chat-completions"]["cost"] = json!({"input":0,"output":0});
         store_catalog_payload(&json!([row]));

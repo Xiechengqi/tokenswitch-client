@@ -325,7 +325,7 @@ impl Images {
         Ok(result)
     }
 
-    pub(super) fn authorize(
+    pub(in crate::proxy) fn authorize(
         &self,
         model: &str,
         admitted: Option<&ZenAdmission>,

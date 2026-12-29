@@ -70,6 +70,14 @@ export function ZenUpstreamModelInput({ catalog, ...input }: ModelInputProps & {
         {current.map((entry) => <p key={[entry.operation, entry.source].join("-")}>
           {t(`zenModels.${entry.operation}`)} · {t(`zenModels.${entry.source}`)} · {new Date(entry.atMs).toLocaleString()}
           {entry.firstTokenMs != null ? ` · ${t("zenModels.firstToken", { ms: entry.firstTokenMs })}` : null}
+          {entry.medianFirstTokenMs != null && !!entry.sampleCount &&
+            <span className="block">{t("zenModels.median", { ms: entry.medianFirstTokenMs, samples: entry.sampleCount })}</span>}
+          {entry.stages?.totalMs != null && <span className="block tabular-nums">
+            {(["runtimeMs", "queueMs", "headersMs", "firstOutputMs", "totalMs"] as const).map(key => {
+              const ms = entry.stages?.[key];
+              return ms != null ? t(`zenModels.${key}`, { ms }) : null;
+            }).filter(Boolean).join(" · ")}
+          </span>}
         </p>)}
       </div> : null}
       {selected.maxOutputTokens ? <p>{t("zenModels.output", { count: selected.maxOutputTokens })}</p> : null}

@@ -81,7 +81,7 @@ async fn opencode_zen_mislabeled_sse_merges_split_usage_and_rejects_incomplete_d
 async fn opencode_zen_sse_throttle_preserves_retry_before_and_after_http_commit() {
     use super::super::opencode_zen as zen;
     let _lock = zen::CATALOG_TEST_LOCK.lock().await;
-    for (after_content, coalesced) in [(false, false), (true, false), (true, true)] {
+    for (after_content, coalesced) in [(false, false), (false, true), (true, false), (true, true)] {
         let state = forwarder_test_state("zen-stream-throttle");
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
@@ -93,8 +93,16 @@ async fn opencode_zen_sse_throttle_preserves_retry_before_and_after_http_commit(
             async move {
                 let stream=async_stream::stream! {
                     let error = "event: error\ndata: {\"model\":\"chat-free\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"private-marker\"},\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n";
-                    if after_content {
-                        let first = zen_r6_wire(json!({"content":"first"}), None);
+                    let opening = zen_r6_wire(json!({"role":"assistant","content":""}), None);
+                    if !after_content {
+                        if coalesced {
+                            yield Ok::<_, std::io::Error>(Bytes::from(format!("{opening}{error}")));
+                            return;
+                        }
+                        yield Ok(Bytes::from(opening));
+                        tokio::task::yield_now().await;
+                    } else {
+                        let first = format!("{opening}{}",zen_r6_wire(json!({"content":"first"}), None));
                         if coalesced {
                             yield Ok::<_, std::io::Error>(Bytes::from(format!("{first}{error}")));
                             return;

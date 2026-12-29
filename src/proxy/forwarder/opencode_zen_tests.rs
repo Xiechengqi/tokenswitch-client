@@ -492,15 +492,20 @@ async fn opencode_zen_loopback_is_incremental_and_unread_bodies_settle_cancellat
 
 #[tokio::test]
 async fn opencode_zen_loopback_continuation_keeps_first_answer_and_sums_usage() {
-    zen_check_continuation_usage(false).await;
+    zen_check_continuation_usage(false, false).await;
 }
 
 #[tokio::test]
 async fn opencode_zen_failed_continuation_keeps_partial_answer_and_its_own_usage_receipt() {
-    zen_check_continuation_usage(true).await;
+    zen_check_continuation_usage(true, false).await;
 }
 
-async fn zen_check_continuation_usage(cut_second: bool) {
+#[tokio::test]
+async fn opencode_zen_removed_endpoint_keeps_partial_answer_and_one_receipt() {
+    zen_check_continuation_usage(false, true).await;
+}
+
+async fn zen_check_continuation_usage(cut_second: bool, removed: bool) {
     use super::super::opencode_zen as zen;
     let _lock = zen::CATALOG_TEST_LOCK.lock().await;
     let state = forwarder_test_state("zen-continuation");
@@ -547,12 +552,13 @@ async fn zen_check_continuation_usage(cut_second: bool) {
         async move {
             assert_eq!(uri.path(), "/inference/openai/v1/chat/completions");
             if n == 0 {
-                // A concurrent refresh changes the catalog's route; continuation
-                // must retain the admitted protocol of the original generation.
-                zen::store_catalog_payload(&json!({"data":[{
-                    "id":"hy4-flash-free","type":"chat","cost":{"input":0,"output":0},
-                    "api":{"messages":{"base_url":"https://opencode.ai/inference/anthropic/v1"}}
-                }]}));
+                // A refresh may authorize another generation only if the
+                // original endpoint and capabilities are still present.
+                let mut current=zen_hy4_catalog();
+                if removed {
+                    current["data"][0]["api"]=json!({"responses":{"base_url":"https://opencode.ai/inference/openai/v1"}});
+                }
+                zen::store_catalog_payload(&current);
             }
             let sent: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(sent["model"], "hy4-flash-free");
@@ -612,10 +618,17 @@ async fn zen_check_continuation_usage(cut_second: bool) {
         .await
         .unwrap();
     let response: Value = serde_json::from_slice(&bytes).unwrap();
-    let (input, output) = if cut_second { (16, 140) } else { (20, 200) };
+    let expected_attempts = if removed { 1 } else { 2 };
+    let (input, output) = if removed {
+        (10, 100)
+    } else if cut_second {
+        (16, 140)
+    } else {
+        (20, 200)
+    };
     assert_eq!(
         response["status"],
-        if cut_second {
+        if removed || cut_second {
             "incomplete"
         } else {
             "completed"
@@ -623,7 +636,7 @@ async fn zen_check_continuation_usage(cut_second: bool) {
     );
     assert_eq!(
         response["output_text"],
-        if cut_second {
+        if removed || cut_second {
             "partial"
         } else {
             "partial rest"
@@ -631,7 +644,7 @@ async fn zen_check_continuation_usage(cut_second: bool) {
     );
     assert_eq!(response["usage"]["input_tokens"], input);
     assert_eq!(response["usage"]["output_tokens"], output);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
     let log = state
         .usage_snapshot()
         .await
@@ -640,12 +653,12 @@ async fn zen_check_continuation_usage(cut_second: bool) {
         .clone();
     assert_eq!(log.output_tokens, Some(output));
     assert_eq!(log.input_tokens, Some(input));
-    assert_eq!(log.attempt_count, 2);
+    assert_eq!(log.attempt_count as usize, expected_attempts);
     assert_eq!(log.requested_reasoning_effort.as_deref(), Some("low"));
     assert_eq!(log.effective_reasoning_effort.as_deref(), Some("high"));
     assert_eq!(
-        log.value_generation_usage.unwrap().output_tokens,
-        Some(output - 100)
+        log.value_generation_usage.and_then(|v| v.output_tokens),
+        (!removed).then_some(output - 100)
     );
     let shares = state.shares.read().await;
     let grant = &shares
@@ -664,21 +677,20 @@ async fn zen_check_continuation_usage(cut_second: bool) {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(
-        rows,
-        vec![
-            ("1".into(), "1530000000".into()),
-            (
-                "2".into(),
-                if cut_second {
-                    "618000000"
-                } else {
-                    "1530000000"
-                }
-                .into()
-            )
-        ]
-    );
+    let mut expected_rows: Vec<(String, String)> = vec![
+        ("1".into(), "1530000000".into()),
+        (
+            "2".into(),
+            if cut_second {
+                "618000000"
+            } else {
+                "1530000000"
+            }
+            .into(),
+        ),
+    ];
+    expected_rows.truncate(expected_attempts);
+    assert_eq!(rows, expected_rows);
     assert_eq!(
         state
             .usage_snapshot()
@@ -703,7 +715,7 @@ async fn zen_check_continuation_usage(cut_second: bool) {
         .unwrap_err();
     assert_eq!(error.status, 400);
     assert_eq!(error.error_param(), Some("reasoning.context"));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
     let attempts: u64 = db
         .query_row(
             "SELECT count(*) FROM value_quota_attempts WHERE request_id='zen-rejected'",
@@ -848,9 +860,11 @@ async fn opencode_zen_role_only_stream_cannot_extend_first_semantic_deadline() {
     state.register_audit_request("zen-receipt");
     let router = axum::Router::new().fallback(axum::routing::post(|| async {
         Response::builder().header(CONTENT_TYPE,"text/event-stream").body(Body::from_stream(async_stream::stream! {
-            for _ in 0..30 {
+            // Keep emitting well beyond the first-semantic deadline. Leave
+            // enough time for the loopback HTTP headers even on a busy runner.
+            for _ in 0..50 {
                 yield Ok::<Bytes,std::io::Error>(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n"));
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
             }
         })).unwrap()
     }));
@@ -866,28 +880,20 @@ async fn opencode_zen_role_only_stream_cannot_extend_first_semantic_deadline() {
     .await;
     Arc::make_mut(&mut options.execution.plan)
         .transport_policy
-        .stream_first_byte_timeout_ms = Some(100);
+        .stream_first_byte_timeout_ms = Some(1000);
     options.started = Instant::now();
-    let response = forward_opencode_zen_at(options, &origin).await.unwrap();
-    let body = tokio::time::timeout(
-        Duration::from_secs(2),
-        axum::body::to_bytes(response.into_body(), 1024 * 1024),
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        forward_opencode_zen_at(options, &origin),
     )
     .await
     .unwrap()
-    .unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("deadline"));
+    .unwrap_err();
+    assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(error.client_message().contains("deadline"));
     let audit = state.take_audit_request_details("zen-receipt");
     assert_eq!(audit.upstream_status, Some(200));
-    let failure = audit.stream_error.expect("error after committed HTTP 200");
-    assert_eq!(failure.status, StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(failure.code, "timeout");
-    // Chat's shared failure encoder terminates its explicit error with [DONE].
-    // That delimiter alone is not a successful completion.
-    let text = String::from_utf8_lossy(&body);
-    let error_at = text.find("\"error\"").expect("explicit stream error");
-    assert!(error_at < text.find("[DONE]").unwrap());
-    assert!(!text.contains("\"finish_reason\":\"stop\""));
+    assert!(audit.stream_error.is_none());
     let log = state
         .usage_snapshot()
         .await

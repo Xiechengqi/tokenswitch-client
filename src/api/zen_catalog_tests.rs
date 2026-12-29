@@ -223,6 +223,8 @@ async fn opencode_zen_signed_share_lists_only_the_bound_model_and_effort() {
             }
         }
         let commands = if model == Some("union-alpha(none)") {
+            assert_eq!(list["codexCli"]["alternativesV2"][0]["id"], "union-alpha");
+            assert_eq!(list["codexCli"]["alternativesV2"][0]["mode"], "none");
             &[][..]
         } else {
             ids.as_slice()
@@ -345,12 +347,28 @@ async fn zen_observations_require_signed_actor_and_live_binding() {
         data: Option<Value>,
         signed: bool,
     ) -> Response {
+        versioned_control(state, path, data, signed, false).await
+    }
+
+    async fn versioned_control(
+        state: &ServerState,
+        path: &str,
+        data: Option<Value>,
+        signed: bool,
+        v2: bool,
+    ) -> Response {
         let method = if data.is_some() { "POST" } else { "GET" };
         let body = data.map(|x| x.to_string()).unwrap_or_default();
         let mut request = Request::builder()
             .uri(path)
             .method(method)
             .header("content-type", "application/json");
+        if v2 {
+            request = request.header(
+                "accept",
+                "application/vnd.tokenswitch.zen-observations.v2+json",
+            );
+        }
         let nonce = unique_test_ingress_request_id("zen-private");
         let stamp = chrono::Utc::now().timestamp_millis();
         if signed {
@@ -429,11 +447,17 @@ async fn zen_observations_require_signed_actor_and_live_binding() {
     }
     let query = json!({"actor":"owner@example.com","app":"codex","shareId":SHARE,
         "providerId":"zen-bound","model":"chat-free","scope":scope});
-    let ok = control(&state, PATH, Some(query.clone()), true).await;
+    let legacy = control(&state, PATH, Some(query.clone()), true).await;
+    let raw = axum::body::to_bytes(legacy.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["version"], 1);
+    let ok = versioned_control(&state, PATH, Some(query.clone()), true, true).await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(ok.headers()["cache-control"], "private, no-store");
     let raw = axum::body::to_bytes(ok.into_body(), 4096).await.unwrap();
     let result: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(result["version"], 2);
     assert_eq!(result["observations"], json!([]));
     assert!(!result.to_string().contains("owner@"));
     assert_ne!(

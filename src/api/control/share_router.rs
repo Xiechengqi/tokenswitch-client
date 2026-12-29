@@ -494,6 +494,7 @@ fn model_health_evidence(
         "protocol" => ("provider_config", "provider_protocol_rejected"),
         "zenLocalCooldown" => ("unknown", "zen_local_cooldown"),
         "zenLocalCapacity" => ("unknown", "zen_local_capacity"),
+        "zenProbeBudget" => ("unknown", "zen_probe_budget"),
         "zenRequestGate" => ("upstream", "zen_request_gate"),
         "zenFreeTierGate" => ("upstream", "zen_free_tier_gate"),
         "zenFreeUsageLimit" => ("upstream", "zen_free_usage_limit"),

@@ -904,7 +904,7 @@ fn local_zen_probe(provider: &StoredProvider, result: &StreamCheckResult) -> boo
     provider.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen
         && matches!(
             result.error_category.as_deref(),
-            Some("zenLocalCooldown" | "zenLocalCapacity")
+            Some("zenLocalCooldown" | "zenLocalCapacity" | "zenProbeBudget")
         )
 }
 

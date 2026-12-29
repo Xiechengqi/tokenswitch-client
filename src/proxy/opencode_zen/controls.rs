@@ -923,6 +923,63 @@ mod tests {
     }
 
     #[test]
+    fn zen_text_only_models_never_receive_implicit_tools_on_any_wire() {
+        for endpoint in [
+            CatalogEndpoint::Chat,
+            CatalogEndpoint::Messages,
+            CatalogEndpoint::Responses,
+        ] {
+            let mut admitted = admission(endpoint);
+            admitted.capabilities.tools = Some(false);
+            for route in [
+                ProxyRoute::CodexResponses,
+                ProxyRoute::ClaudeMessages,
+                ProxyRoute::CodexChatCompletions,
+            ] {
+                let mut req = if route == ProxyRoute::CodexResponses {
+                    json!({"model":"test-free","input":"hello"})
+                } else {
+                    json!({"model":"test-free","messages":[{"role":"user","content":"hello"}]})
+                };
+                let prepared = prepare_for_model(&req, route, &admitted).unwrap();
+                let body: Value = serde_json::from_slice(&prepared.body).unwrap();
+                for key in ["tools", "tool_choice", "parallel_tool_calls"] {
+                    assert!(body.get(key).is_none(), "{route:?} {endpoint:?} {key}");
+                }
+                assert!(prepared.client_tool_names.is_empty());
+                req["tools"] = source(route)["tools"].clone();
+                assert!(prepare_for_model(&req, route, &admitted).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn zen_probe_budget_is_distinct_from_user_output_limits() {
+        let mut admitted = admission(CatalogEndpoint::Chat);
+        admitted.max_output_tokens = Some(128);
+        for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+            let mut req = json!({"model":"test-free",key:512});
+            assert!(
+                super::super::output_limit(&req, Some(&admitted), ProxyRoute::CodexResponses)
+                    .is_err()
+            );
+            let images = super::super::validate_source_request(&req).unwrap();
+            super::super::fit_probe_limit(&mut req, admitted.max_output_tokens, &images).unwrap();
+            assert_eq!(req[key], 128);
+            req[key] = json!(512);
+            super::super::fit_probe_limit(&mut req, Some(16), &images).unwrap();
+            assert_eq!(req[key], 16);
+            req[key] = json!(256);
+            req["tools"] = json!([{"name":"echo_probe"}]);
+            let error = super::super::fit_probe_limit(&mut req, Some(16), &images).unwrap_err();
+            assert_eq!(
+                super::super::diagnostic_category(error.client_message()),
+                Some("probe_budget")
+            );
+        }
+    }
+
+    #[test]
     fn zen_fixed_codex_0169_cached_search_is_only_optional_on_chat() {
         let cached = json!({"type":"web_search","external_web_access":false});
         let function =

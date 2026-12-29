@@ -48,7 +48,7 @@ pub(super) fn events(mut doc: Value, wire: ZenWire) -> Result<Vec<u8>, ProxyErro
         push(doc)?;
         return Ok(data);
     }
-    super::usage::Counters::default().normalize(wire, &mut doc)?;
+    super::usage::Counters::default().report(wire, &mut doc, "json")?;
     match wire {
         ZenWire::Chat => {
             push(chat_chunk(doc)?)?;

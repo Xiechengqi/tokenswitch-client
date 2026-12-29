@@ -36,6 +36,9 @@ pub(crate) fn diagnostic_category(message: &str) -> Option<&'static str> {
     {
         return Some("local_capacity");
     }
+    if message == "OpenCode Zen probe output budget is insufficient; category=probe_budget" {
+        return Some("probe_budget");
+    }
     if !message.starts_with("OpenCode Zen upstream ") {
         return None;
     }
@@ -81,7 +84,7 @@ pub(in crate::proxy) fn audit_rejection(
         }
     })?;
     let source = match reason {
-        "local_capacity" | "local_cooldown" => reason,
+        "probe_budget" | "local_capacity" | "local_cooldown" => reason,
         _ if message
             .split_once(": ")
             .is_some_and(|(_, text)| text.starts_with("SSE mapped to HTTP ")) =>

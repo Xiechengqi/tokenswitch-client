@@ -192,7 +192,7 @@ describe("model test quota and rate limit feedback", () => {
   });
 });
 
-it.each(["zenRequestGate", "zenLocalCapacity", "zenRegionRejected", "zenFrontProxyRefused"])(
+it.each(["zenRequestGate", "zenLocalCapacity", "zenProbeBudget", "zenRegionRejected", "zenFrontProxyRefused"])(
   "shows an independent diagnostic for %s", async (errorCategory) => {
     await run({ ...failed, errorCategory });
     expect(mocks.warning.mock.calls[0][0]).toBe(i18n.t(`streamCheck.${errorCategory}`, { providerName: "OpenCode Zen/Codex" }));

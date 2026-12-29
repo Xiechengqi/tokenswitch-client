@@ -2016,9 +2016,11 @@ async fn proxy_models_in_store(
         catalog.data.retain(|row| allows(&row.id));
         if let Some(cli) = &mut catalog.claude_code {
             cli.models.retain(|row| allows(&row.id));
+            cli.alternatives_v2.retain(|row| allows(&row.id));
         }
         if let Some(cli) = &mut catalog.codex_cli {
             cli.models.retain(|row| allows(&row.id));
+            cli.alternatives_v2.retain(|row| allows(&row.id));
         }
         if let Some(rows) = &mut catalog.catalog_entries {
             rows.retain(|row| allows(&row.model_key));

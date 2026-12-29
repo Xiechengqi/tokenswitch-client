@@ -256,7 +256,11 @@ pub(in crate::proxy) struct ZenStream {
     wire: ZenWire,
     pending: Vec<u8>,
     deferred_error: Option<ProxyError>,
+    // Before delivery this holds only the opening. Once a native Responses
+    // call starts it holds the transaction through the authoritative snapshot.
     held: Vec<u8>,
+    delivered: bool,
+    opening_events: usize,
     rename: BTreeMap<String, String>,
     transformer: StreamEventTransformer,
     responses: crate::proxy::response_semantics::ResponsesSseInspector,
@@ -283,7 +287,68 @@ pub(in crate::proxy) struct ZenStream {
     generation: Option<super::errors::Generation>,
 }
 
+// Inspect the *converted* SSE, since the bridge may suppress reasoning, or
+// synthesize an empty protocol opening from an upstream semantic event.
+fn delivers_content(frame: &[u8]) -> bool {
+    frame
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line.strip_prefix(b"data:")?).ok())
+        .any(|v| {
+            let nonempty = |s: &Value| s.as_str().is_some_and(|s| !s.trim().is_empty());
+            let chat = &v["choices"][0]["delta"];
+            nonempty(&chat["content"])
+                || nonempty(&chat["refusal"])
+                || crate::proxy::chat_reasoning::text(chat).is_some_and(|s| !s.trim().is_empty())
+                || matches!(
+                    v["type"].as_str(),
+                    Some(
+                        "response.output_text.delta"
+                            | "response.refusal.delta"
+                            | "response.reasoning_text.delta"
+                            | "response.reasoning_summary_text.delta"
+                    )
+                ) && nonempty(&v["delta"])
+                || ["content_block", "delta"].iter().any(|&field| {
+                    let block = &v[field];
+                    nonempty(&block["text"]) || nonempty(&block["thinking"])
+                })
+        })
+}
+
 impl ZenStream {
+    fn stage(&mut self, frame: Bytes, output: &mut Vec<u8>) -> Result<(), ProxyError> {
+        if frame.is_empty() {
+            return Ok(());
+        }
+        let hold = self.terminal_candidate
+            || (self.wire == ZenWire::Responses && self.native_calls.has_calls());
+        if !hold && (self.delivered || delivers_content(&frame)) {
+            if !self.delivered {
+                self.delivered = true;
+                *output = std::mem::take(&mut self.held);
+            }
+            output.extend_from_slice(&frame);
+            return Ok(());
+        }
+        // A native Messages call may carry many input_json_delta fragments.
+        // These are real, byte-bounded payload, not repeated empty openings.
+        if !hold && !self.native_calls.has_calls() {
+            self.opening_events += 1;
+            if self.opening_events > 256 {
+                return Err(ProxyError::bad_gateway(
+                    "OpenCode Zen too many opening events",
+                ));
+            }
+        }
+        if self.held.len().saturating_add(frame.len()) > EVENT_LIMIT {
+            return Err(ProxyError::bad_gateway(
+                "OpenCode Zen pending delivery exceeds 1 MiB",
+            ));
+        }
+        self.held.extend_from_slice(&frame);
+        Ok(())
+    }
+
     pub(in crate::proxy) fn new(
         stored: &crate::domain::providers::store::StoredProvider,
         route: ProxyRoute,
@@ -298,6 +363,8 @@ impl ZenStream {
             pending: Vec::new(),
             deferred_error: None,
             held: Vec::new(),
+            delivered: false,
+            opening_events: 0,
             rename,
             transformer: StreamEventTransformer::new_with_formats(
                 stored,
@@ -445,16 +512,19 @@ impl ZenStream {
                     .as_ref()
                     .map_or(0, |calls| calls.retained_bytes().saturating_mul(4)),
             )
-            .saturating_add(if self.aggregation.is_some() {
-                // An encoded tool-argument string may become a dense JSON
-                // collection when a later block_stop completes this chunk.
-                self.pending
-                    .len()
-                    .saturating_add(incoming.len())
-                    .saturating_mul(128)
-            } else {
-                0
-            })
+            .saturating_add(self.native_calls.working_bytes())
+            .saturating_add(
+                if self.aggregation.is_some() || self.wire == ZenWire::Responses {
+                    // An encoded tool-argument string may become a dense JSON
+                    // collection when a later block_stop completes this chunk.
+                    self.pending
+                        .len()
+                        .saturating_add(incoming.len())
+                        .saturating_mul(128)
+                } else {
+                    0
+                },
+            )
     }
 
     #[cfg(test)]
@@ -513,34 +583,28 @@ impl ZenStream {
         let mut output = Vec::new();
         for part in chunk.split_inclusive(|byte| *byte == b'\n') {
             if self.pending.len().saturating_add(part.len()) > EVENT_LIMIT {
-                return Err(ProxyError::bad_gateway(
-                    "OpenCode Zen SSE event exceeds 1 MiB",
-                ));
+                let error = ProxyError::bad_gateway("OpenCode Zen SSE event exceeds 1 MiB");
+                if output.is_empty() {
+                    return Err(error);
+                }
+                self.deferred_error = Some(error);
+                return Ok(Bytes::from(output));
             }
             self.pending.extend_from_slice(part);
             while let Some((at, delimiter)) =
                 crate::proxy::anthropic_semantics::next_event_boundary(&self.pending)
             {
                 let raw: Vec<u8> = self.pending.drain(..at + delimiter).collect();
-                let frame = match self.event(&raw, usage.as_deref_mut()) {
-                    Ok(frame) => frame,
-                    Err(error) if !output.is_empty() => {
-                        // Preserve frames already ready for delivery when the transport
-                        // coalesced them with a later failure into the same chunk.
-                        self.deferred_error = Some(error);
-                        return Ok(Bytes::from(output));
+                let result = self
+                    .event(&raw, usage.as_deref_mut())
+                    .and_then(|frame| self.stage(frame, &mut output));
+                if let Err(error) = result {
+                    if output.is_empty() {
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
-                };
-                if self.terminal_candidate {
-                    if self.held.len().saturating_add(frame.len()) > EVENT_LIMIT {
-                        return Err(ProxyError::bad_gateway(
-                            "OpenCode Zen terminal tail exceeds 1 MiB",
-                        ));
-                    }
-                    self.held.extend_from_slice(&frame);
-                } else {
-                    output.extend_from_slice(&frame);
+                    // Only real deliverable data may precede a coalesced failure.
+                    self.deferred_error = Some(error);
+                    return Ok(Bytes::from(output));
                 }
             }
         }
@@ -741,6 +805,10 @@ impl ZenStream {
                     timing.observe_chat_value(&value);
                 }
                 if self.omit_updates {
+                    self.output.reasoning |= value
+                        .pointer("/choices/0/delta")
+                        .and_then(crate::proxy::chat_reasoning::text)
+                        .is_some_and(|s| !s.trim().is_empty());
                     super::omit_chat_reasoning(&mut value, "delta");
                 }
             }
@@ -762,6 +830,7 @@ impl ZenStream {
                 if batch.normalized.is_empty() {
                     return Ok(Bytes::new());
                 }
+                super::validation::response_event(&value, event)?;
                 for observation in batch.observations {
                     if matches!(
                         observation,
@@ -779,9 +848,7 @@ impl ZenStream {
                 }
                 self.terminal_candidate = self.responses.terminal().is_some();
                 if self.terminal_candidate {
-                    if let Some(response) = value.get("response") {
-                        validate_json(response, ZenWire::Responses)?;
-                    }
+                    validate_json(value.get("response").unwrap_or(&value), ZenWire::Responses)?;
                 }
                 self.incomplete = matches!(
                     self.responses.terminal(),
@@ -892,9 +959,7 @@ impl ZenStream {
             return Ok(Bytes::new());
         }
         if !self.incomplete && !self.output.present() {
-            return Err(ProxyError::bad_gateway(
-                "OpenCode Zen finished without a visible answer or tool call",
-            ));
+            return Err(self.output.empty_error());
         }
         let tail = self.transformer.finish()?;
         let mut output = std::mem::take(&mut self.held);
@@ -1632,6 +1697,161 @@ mod tests {
                 decoder.push(frame(invalid).as_bytes()).is_err(),
                 "variant {variant}"
             );
+        }
+    }
+
+    #[test]
+    fn zen_stream_distinguishes_hidden_reasoning_from_empty_stop_without_retry() {
+        for reasoning in ["", "thinking"] {
+            let mut d = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions);
+            d.omit_updates = true;
+            let mut events =
+                frame(json!({"choices":[{"index":0,"delta":{"reasoning_content":reasoning}}]}));
+            events.push_str(&frame(
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+            ));
+            events.push_str(
+                "data: [DONE]
+
+",
+            );
+            assert!(d.push(events.as_bytes()).unwrap().is_empty());
+            let error = d.finish().unwrap_err();
+            assert_eq!(
+                error.message.contains("reasoning only"),
+                !reasoning.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn zen_opening_is_bounded_and_only_delivered_with_real_content() {
+        let role =
+            frame(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}));
+        let mut d = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions);
+        assert!(d.push(role.as_bytes()).unwrap().is_empty());
+        let answer = frame(json!({"choices":[{"index":0,"delta":{"content":"now"}}]}));
+        let prefix = d.push(answer.as_bytes()).unwrap();
+        let prefix = String::from_utf8_lossy(&prefix);
+        assert!(prefix.contains("assistant") && prefix.contains("now"));
+        let mut coalesced = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions);
+        let mut bytes = answer.into_bytes();
+        bytes.extend(std::iter::repeat_n(b'x', EVENT_LIMIT + 1));
+        assert!(!coalesced.push(&bytes).unwrap().is_empty());
+        assert!(coalesced
+            .take_deferred_error()
+            .unwrap()
+            .message
+            .contains("1 MiB"));
+        let mut d = decoder(ZenWire::Chat, ProxyRoute::CodexChatCompletions);
+        assert!(d
+            .push(role.repeat(257).as_bytes())
+            .unwrap_err()
+            .message
+            .contains("opening"));
+        for wire in [ZenWire::Messages, ZenWire::Responses] {
+            let opening = if wire == ZenWire::Messages {
+                json!({"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"test-free","content":[],"usage":{"input_tokens":1,"output_tokens":0}}})
+            } else {
+                json!({"type":"response.created","response":{"id":"resp_test","model":"test-free","status":"in_progress","output":[]}})
+            };
+            for route in [
+                ProxyRoute::ClaudeMessages,
+                ProxyRoute::CodexResponses,
+                ProxyRoute::CodexChatCompletions,
+            ] {
+                let mut d = decoder(wire, route);
+                assert!(d
+                    .push(frame(opening.clone()).as_bytes())
+                    .unwrap()
+                    .is_empty());
+                let e=d.push(frame(json!({"type":"error","error":{"type":"rate_limit_error","message":"limited"}})).as_bytes()).unwrap_err();
+                assert_eq!(e.status, 429);
+            }
+        }
+    }
+
+    #[test]
+    fn zen_responses_guard_applies_before_stream_and_aggregate_delivery() {
+        let item =
+            json!({"type":"function_call","call_id":"a","id":"fc","name":"lookup","arguments":""});
+        let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
+        let delta = json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc","delta":"{\"a\":1,\"b\":2}"});
+        let args = json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc","arguments":"{ \"b\":2,\"a\":1}"});
+        let mut done = added.clone();
+        done["type"] = json!("response.output_item.done");
+        done["item"]["arguments"] = args["arguments"].clone();
+        let terminal = json!({"type":"response.completed","response":{"id":"resp_test","model":"test-free","status":"completed","output":[done["item"].clone()]}});
+        for buffered in [false, true] {
+            let make = || {
+                let d = decoder(ZenWire::Responses, ProxyRoute::CodexResponses)
+                    .with_client_tools(["lookup".into()].into_iter().collect());
+                if buffered {
+                    d.with_aggregation()
+                } else {
+                    d
+                }
+            };
+            for kind in [
+                "web_search_call.searching",
+                "file_search_call.completed",
+                "image_generation_call.generating",
+                "mcp_call.in_progress",
+                "code_interpreter_call.completed",
+            ] {
+                let mut d = make();
+                assert!(
+                    d.push(frame(json!({"type":format!("response.{kind}")})).as_bytes())
+                        .is_err(),
+                    "{kind}"
+                );
+            }
+            for bad_event in [
+                json!({"type":"response.created","response":{"status":"in_progress","output":[item.clone()]}}),
+                json!({"type":"response.content_part.added","part":{"type":"web_search_call"}}),
+                json!({"type":"response.in_progress","item":item.clone()}),
+            ] {
+                assert!(make().push(frame(bad_event).as_bytes()).is_err());
+            }
+            for bad in [
+                "delta",
+                "id",
+                "arguments",
+                "done",
+                "terminal",
+                "duplicate",
+                "ok",
+            ] {
+                let mut d = make();
+                let mut frames = [
+                    added.clone(),
+                    delta.clone(),
+                    args.clone(),
+                    done.clone(),
+                    terminal.clone(),
+                ];
+                match bad {
+                    "delta" => frames[1]["delta"] = json!("{\"a\":2}"),
+                    "id" => frames[1]["item_id"] = json!("wrong"),
+                    "arguments" => frames[2]["arguments"] = json!("{}"),
+                    "done" => frames[3]["item"]["arguments"] = json!("{}"),
+                    "terminal" => frames[4]["response"]["output"][0]["arguments"] = json!("{}"),
+                    "duplicate" => frames[2]["arguments"] = json!("{\"a\":3,\"a\":1,\"b\":2}"),
+                    _ => (),
+                }
+                let all = frames.into_iter().map(frame).collect::<String>();
+                let result = d.push(all.as_bytes());
+                if bad != "ok" {
+                    assert!(result.is_err(), "{bad}");
+                } else {
+                    assert!(result.unwrap().is_empty());
+                    if buffered {
+                        assert_eq!(d.finish_document().unwrap()["output"][0]["call_id"], "a");
+                    } else {
+                        assert!(String::from_utf8_lossy(&d.finish().unwrap()).contains("lookup"));
+                    }
+                }
+            }
         }
     }
 

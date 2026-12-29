@@ -229,22 +229,173 @@ pub(in crate::proxy) fn stream_usage(value: &Value) -> Result<(), ProxyError> {
 
 /// A tool emitted on one turn must be suitable for the next turn's history.
 /// Messages emits one start per call. Responses may repeat the identity on
-/// added, done, and the final document. Store no tool arguments.
+/// added, done, and the final document. Arguments stay in request memory
+/// only until EOF, under the same limit as pending tool output.
 #[derive(Default)]
-pub(super) struct NativeCalls(BTreeMap<u64, NativeCall>);
+pub(super) struct NativeCalls {
+    calls: BTreeMap<u64, NativeCall>,
+    other_items: BTreeSet<u64>,
+}
 
 struct NativeCall {
     id: String,
     name: String,
     complete: bool,
+    item_id: Option<String>,
+    arguments: String,
+    arguments_done: bool,
+}
+
+fn tool_error() -> ProxyError {
+    ProxyError::bad_gateway("OpenCode Zen inconsistent native function call")
+}
+
+fn argument_object(text: &str) -> Result<Value, ProxyError> {
+    crate::proxy::unique_json::parse(text)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(tool_error)
+}
+
+impl NativeCall {
+    fn snapshot(&mut self, text: &str) -> Result<(), ProxyError> {
+        let current = argument_object(text)?;
+        if !self.arguments.is_empty()
+            && self.arguments != text
+            && argument_object(&self.arguments)? != current
+        {
+            return Err(tool_error());
+        }
+        if self.arguments.is_empty() {
+            self.arguments = text.to_owned();
+        }
+        self.arguments_done = true;
+        Ok(())
+    }
+}
+
+// StandardClient includes hosted execution streams for other drivers. Zen
+// exposes only reviewed public events and flat, declared function calls.
+pub(super) fn response_event(value: &Value, event: Option<&str>) -> Result<(), ProxyError> {
+    let kind = value["type"].as_str().or(event);
+    let unavailable = || ProxyError::bad_gateway("OpenCode Zen unsupported Responses output event");
+    if event.is_some_and(|label| label.starts_with("response.") && Some(label) != kind) {
+        return Err(unavailable());
+    }
+    if !matches!(
+        kind,
+        None | Some(
+            "response.created"
+                | "response.queued"
+                | "response.in_progress"
+                | "response.output_item.added"
+                | "response.output_item.done"
+                | "response.content_part.added"
+                | "response.content_part.done"
+                | "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.output_text.annotation.added"
+                | "response.refusal.delta"
+                | "response.refusal.done"
+                | "response.reasoning_summary_part.added"
+                | "response.reasoning_summary_part.done"
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_summary_text.done"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_text.done"
+                | "response.function_call_arguments.delta"
+                | "response.function_call_arguments.done"
+                | "response.completed"
+                | "response.incomplete"
+        )
+    ) {
+        return Err(unavailable());
+    }
+    let item_event = matches!(
+        kind,
+        Some("response.output_item.added" | "response.output_item.done")
+    );
+    let terminal = matches!(kind, Some("response.completed" | "response.incomplete"))
+        || (kind.is_none() && matches!(value["status"].as_str(), Some("completed" | "incomplete")));
+    if item_event != value.get("item").is_some()
+        || value.get("part").is_some_and(|p| {
+            !matches!(
+                p["type"].as_str(),
+                Some("output_text" | "refusal" | "reasoning_text" | "summary_text")
+            )
+        })
+        || !terminal
+            && [&value["response"]["output"], &value["output"]]
+                .iter()
+                .any(|items| !items.is_null() && items.as_array().is_none_or(|a| !a.is_empty()))
+    {
+        return Err(unavailable());
+    }
+    for item in value
+        .get("item")
+        .into_iter()
+        .chain(value["response"]["output"].as_array().into_iter().flatten())
+        .chain(value["output"].as_array().into_iter().flatten())
+    {
+        if !matches!(
+            item["type"].as_str(),
+            Some("message" | "reasoning" | "function_call")
+        ) {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
 }
 
 impl NativeCalls {
+    pub(super) fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
     pub(super) fn retained_bytes(&self) -> usize {
-        self.0
+        self.calls
             .values()
-            .map(|c| 96 + c.id.capacity() + c.name.capacity())
-            .sum()
+            .map(|c| {
+                192 + c.id.capacity()
+                    + c.name.capacity()
+                    + c.arguments.capacity()
+                    + c.item_id.as_ref().map_or(0, String::capacity)
+            })
+            .sum::<usize>()
+            .saturating_add(self.other_items.len().saturating_mul(64))
+    }
+
+    pub(super) fn working_bytes(&self) -> usize {
+        self.calls
+            .values()
+            .map(|c| c.arguments.len())
+            .max()
+            .unwrap_or_default()
+            .saturating_mul(128)
+    }
+
+    fn bind_item(&mut self, index: u64, item: Option<&Value>) -> Result<(), ProxyError> {
+        let Some(value) = item else {
+            return Ok(());
+        };
+        let id = value
+            .as_str()
+            .filter(|s| super::tool_history::valid_identity(s))
+            .ok_or_else(tool_error)?;
+        if self
+            .calls
+            .iter()
+            .any(|(i, c)| *i != index && c.item_id.as_deref() == Some(id))
+        {
+            return Err(tool_error());
+        }
+        let call = self.calls.get_mut(&index).ok_or_else(tool_error)?;
+        if call.item_id.as_deref().is_some_and(|prior| prior != id) {
+            return Err(tool_error());
+        }
+        if call.item_id.is_none() {
+            call.item_id = Some(id.into());
+        }
+        Ok(())
     }
 
     fn register(
@@ -254,6 +405,13 @@ impl NativeCalls {
         complete: bool,
         terminal: bool,
     ) -> Result<(), ProxyError> {
+        if self.other_items.contains(&index)
+            || (complete
+                && call["type"] == "function_call"
+                && call.get("status").is_some_and(|s| s != "completed"))
+        {
+            return Err(tool_error());
+        }
         let id_key = if call["type"] == "tool_use" {
             "id"
         } else {
@@ -262,26 +420,38 @@ impl NativeCalls {
         let id = call[id_key]
             .as_str()
             .filter(|s| super::tool_history::valid_identity(s))
-            .ok_or_else(invalid)?;
-        let name = call["name"].as_str().ok_or_else(invalid)?;
-        if let Some(prior) = self.0.get_mut(&index) {
+            .ok_or_else(tool_error)?;
+        let name = call["name"].as_str().ok_or_else(tool_error)?;
+        if let Some(prior) = self.calls.get_mut(&index) {
             if prior.id != id || prior.name != name || (!terminal && (!complete || prior.complete))
             {
-                return Err(invalid());
+                return Err(tool_error());
             }
             prior.complete |= complete;
         } else {
-            if self.0.len() >= 128 || self.0.values().any(|p| p.id == id) {
-                return Err(invalid());
+            if self.calls.len() >= 128 || self.calls.values().any(|p| p.id == id) {
+                return Err(tool_error());
             }
-            self.0.insert(
+            self.calls.insert(
                 index,
                 NativeCall {
                     id: id.into(),
                     name: name.into(),
                     complete,
+                    item_id: None,
+                    arguments: String::new(),
+                    arguments_done: false,
                 },
             );
+        }
+        if id_key == "call_id" {
+            self.bind_item(index, call.get("id"))?;
+            let prior = self.calls.get_mut(&index).ok_or_else(tool_error)?;
+            if complete {
+                prior.snapshot(call["arguments"].as_str().ok_or_else(tool_error)?)?;
+            } else if let Some(args) = call.get("arguments") {
+                prior.arguments = args.as_str().ok_or_else(tool_error)?.to_owned();
+            }
         }
         Ok(())
     }
@@ -300,7 +470,7 @@ impl NativeCalls {
                     && v["content_block"]["type"] == "tool_use" =>
             {
                 self.register(
-                    v["index"].as_u64().ok_or_else(invalid)?,
+                    v["index"].as_u64().ok_or_else(tool_error)?,
                     &v["content_block"],
                     true,
                     false,
@@ -313,17 +483,45 @@ impl NativeCalls {
                 ) =>
             {
                 let call = &v["item"];
-                if call["type"] == "function_call" {
+                let index = v["output_index"].as_u64().ok_or_else(tool_error)?;
+                if call["type"] != "function_call" {
+                    if self.calls.contains_key(&index)
+                        || (self.other_items.insert(index) && self.other_items.len() > 256)
+                    {
+                        return Err(tool_error());
+                    }
+                } else {
                     let done = kind == Some("response.output_item.done");
                     if done && !function(call, false) {
-                        return Err(invalid());
+                        return Err(tool_error());
                     }
-                    self.register(
-                        v["output_index"].as_u64().ok_or_else(invalid)?,
-                        call,
-                        done,
-                        false,
-                    )?;
+                    self.register(index, call, done, false)?;
+                }
+            }
+            ZenWire::Responses
+                if matches!(
+                    kind,
+                    Some(
+                        "response.function_call_arguments.delta"
+                            | "response.function_call_arguments.done"
+                    )
+                ) =>
+            {
+                let index = v["output_index"].as_u64().ok_or_else(tool_error)?;
+                self.bind_item(index, v.get("item_id"))?;
+                let call = self.calls.get_mut(&index).ok_or_else(tool_error)?;
+                if call.complete
+                    || call.arguments_done
+                    || v.get("call_id").is_some_and(|id| id != &call.id)
+                    || v.get("name").is_some_and(|name| name != &call.name)
+                {
+                    return Err(tool_error());
+                }
+                if kind == Some("response.function_call_arguments.delta") {
+                    call.arguments
+                        .push_str(v["delta"].as_str().ok_or_else(tool_error)?);
+                } else {
+                    call.snapshot(v["arguments"].as_str().ok_or_else(tool_error)?)?;
                 }
             }
             ZenWire::Responses if terminal => {
@@ -337,14 +535,23 @@ impl NativeCalls {
                 }
                 // Some endpoints omit the final output array after item.done.
                 // A populated output must agree with every published call.
-                if self.0.values().any(|c| !c.complete)
+                if self.calls.values().any(|c| !c.complete)
                     || (doc["output"].as_array().is_some_and(|a| !a.is_empty())
-                        && count != self.0.len())
+                        && count != self.calls.len())
                 {
-                    return Err(invalid());
+                    return Err(tool_error());
                 }
             }
             _ => {}
+        }
+        if self
+            .calls
+            .values()
+            .map(|c| c.arguments.len())
+            .sum::<usize>()
+            > 1024 * 1024
+        {
+            return Err(tool_error());
         }
         Ok(())
     }
@@ -414,6 +621,27 @@ pub(in crate::proxy) fn client_tools(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn zen_native_calls_do_not_reuse_message_indices_or_accept_incomplete_calls() {
+        let mut calls = NativeCalls::default();
+        let other =
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message"}});
+        calls
+            .observe(ZenWire::Responses, &other, None, false)
+            .unwrap();
+        let mut call = json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","name":"echo","call_id":"call1","arguments":"{}"}});
+        assert!(calls
+            .observe(ZenWire::Responses, &call, None, false)
+            .is_err());
+        call["output_index"] = json!(2);
+        call["item"]["status"] = json!("incomplete");
+        assert!(calls
+            .observe(ZenWire::Responses, &call, None, false)
+            .is_err());
+        let doc = json!({"id":"resp_test","model":"test-free","status":"completed","output":[{"type":"message","role":"assistant","content":[]}]});
+        response_event(&doc, None).unwrap();
+    }
 
     #[test]
     fn zen_native_calls_bind_unique_ids_to_the_same_index_and_name() {

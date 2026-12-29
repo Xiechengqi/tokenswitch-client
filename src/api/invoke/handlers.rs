@@ -251,6 +251,7 @@ fn provider_test_error_category(response: &TestProviderResponse) -> Option<Strin
                     "region_rejected" => Some("zenRegionRejected"),
                     "front_proxy_refused" => Some("zenFrontProxyRefused"),
                     "local_capacity" => Some("zenLocalCapacity"),
+                    "probe_budget" => Some("zenProbeBudget"),
                     "free_usage_limit" => Some("zenFreeUsageLimit"),
                     "free_tier_gate" => Some("zenFreeTierGate"),
                     "local_cooldown" => Some("zenLocalCooldown"),

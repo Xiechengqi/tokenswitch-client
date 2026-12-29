@@ -16,11 +16,34 @@ pub(super) struct Counters {
     hour: Option<u64>,
 }
 
-fn invalid() -> ProxyError {
-    ProxyError::bad_gateway("OpenCode Zen inconsistent or invalid usage counters")
+// Only reviewed, static identifiers may reach the error or private diagnostics.
+#[derive(Clone, Copy)]
+enum Violation {
+    Type(&'static str),
+    Alias(&'static str),
+    Cache,
+    Reasoning,
+    Total,
+    Snapshot,
+    Overflow,
 }
 
-fn take(u: &mut Value, keys: &[&str]) -> Result<Option<u64>, ProxyError> {
+impl Violation {
+    fn error(self, wire: ZenWire, format: &str) -> ProxyError {
+        let (reason, field) = match self {
+            Self::Type(field) => ("field_type", field),
+            Self::Alias(field) => ("alias_conflict", field),
+            Self::Cache => ("cache_conflict", "cache"),
+            Self::Reasoning => ("reasoning_exceeds_output", "reasoning"),
+            Self::Total => ("total_conflict", "total"),
+            Self::Snapshot => ("snapshot_conflict", "usage"),
+            Self::Overflow => ("overflow", "usage"),
+        };
+        ProxyError::bad_gateway(format!("OpenCode Zen inconsistent or invalid usage counters; reason={reason}; field={field}; wire={wire:?}; format={format}"))
+    }
+}
+
+fn take(u: &mut Value, keys: &[&'static str]) -> Result<Option<u64>, Violation> {
     let mut n = None;
     for k in keys {
         let (map, field) = match k.split_once('.') {
@@ -32,10 +55,14 @@ fn take(u: &mut Value, keys: &[&str]) -> Result<Option<u64>, ProxyError> {
             }
             None => (&mut *u, *k),
         };
-        if let Some(value) = map.as_object_mut().ok_or_else(invalid)?.remove(field) {
-            let v = value.as_u64().ok_or_else(invalid)?;
+        if let Some(value) = map
+            .as_object_mut()
+            .ok_or(Violation::Type(keys[0]))?
+            .remove(field)
+        {
+            let v = value.as_u64().ok_or(Violation::Type(keys[0]))?;
             if n.replace(v).is_some_and(|old| old != v) {
-                return Err(invalid());
+                return Err(Violation::Alias(keys[0]));
             }
         }
     }
@@ -72,6 +99,20 @@ pub(super) fn has_token_pair(u: &Value) -> bool {
 
 impl Counters {
     pub fn normalize(&mut self, wire: ZenWire, v: &mut Value) -> Result<(), ProxyError> {
+        self.report(wire, v, "sse")
+    }
+
+    pub(super) fn report(
+        &mut self,
+        wire: ZenWire,
+        v: &mut Value,
+        format: &'static str,
+    ) -> Result<(), ProxyError> {
+        self.merge(wire, v)
+            .map_err(|violation| violation.error(wire, format))
+    }
+
+    fn merge(&mut self, wire: ZenWire, v: &mut Value) -> Result<(), Violation> {
         let doc = match wire {
             ZenWire::Messages if v.pointer("/message/usage").is_some() => &mut v["message"],
             ZenWire::Responses if v.pointer("/response/usage").is_some() => &mut v["response"],
@@ -81,7 +122,7 @@ impl Counters {
             return Ok(());
         };
         if !u.is_object() {
-            return Err(invalid());
+            return Err(Violation::Type("usage"));
         }
         let mut next = *self;
         let input = take(u, INPUT)?;
@@ -139,24 +180,26 @@ impl Counters {
         let detail_floor = five
             .unwrap_or(0)
             .checked_add(hour.unwrap_or(0))
-            .ok_or_else(invalid)?;
+            .ok_or(Violation::Overflow)?;
         if writes.is_some_and(|n| {
             n < detail_floor || (five.is_some() && hour.is_some() && n != detail_floor)
-        }) || output.zip(reasoning).is_some_and(|(n, r)| r > n)
-        {
-            return Err(invalid());
+        }) {
+            return Err(Violation::Cache);
+        }
+        if output.zip(reasoning).is_some_and(|(n, r)| r > n) {
+            return Err(Violation::Reasoning);
         }
         if wire != ZenWire::Messages {
             let reported_cache = read
                 .unwrap_or(0)
                 .checked_add(writes.unwrap_or(detail_floor))
-                .ok_or_else(invalid)?;
+                .ok_or(Violation::Overflow)?;
             if input.is_some_and(|n| reported_cache > n) {
-                return Err(invalid());
+                return Err(Violation::Cache);
             }
             if let Some((n, (i, o))) = total.zip(input.zip(output)) {
-                if i.checked_add(o) != Some(n) {
-                    return Err(invalid());
+                if i.checked_add(o).ok_or(Violation::Overflow)? != n {
+                    return Err(Violation::Total);
                 }
             }
         }
@@ -165,29 +208,29 @@ impl Counters {
         let detail = next
             .five
             .zip(next.hour)
-            .map(|(a, b)| a.checked_add(b).ok_or_else(invalid))
+            .map(|(a, b)| a.checked_add(b).ok_or(Violation::Overflow))
             .transpose()?;
         next.written = next.written.max(writes).max(detail);
         let cache = next
             .read
             .unwrap_or(0)
             .checked_add(next.written.unwrap_or(0))
-            .ok_or_else(invalid)?;
+            .ok_or(Violation::Overflow)?;
         let exclusive = wire == ZenWire::Messages;
         if (!exclusive && next.input.is_some_and(|n| cache > n))
             || next.output.zip(next.reasoning).is_some_and(|(n, r)| r > n)
             || detail.zip(next.written).is_some_and(|(d, n)| d != n)
         {
-            return Err(invalid());
+            return Err(Violation::Snapshot);
         }
         next.total = next.total.max(total);
         if let Some((i, o)) = next.input.zip(next.output) {
             let actual = i
                 .checked_add(o)
                 .and_then(|v| v.checked_add(if exclusive { cache } else { 0 }))
-                .ok_or_else(invalid)?;
+                .ok_or(Violation::Overflow)?;
             if next.total.is_some_and(|n| n > actual) {
-                return Err(invalid());
+                return Err(Violation::Snapshot);
             }
             if next.total.is_some() {
                 next.total = Some(actual)
@@ -240,7 +283,7 @@ impl Counters {
                     .iter()
                     .any(|k| m.get(*k).is_some_and(|v| !v.is_u64()))
                 {
-                    return Err(invalid());
+                    return Err(Violation::Type(key));
                 }
             }
         }
@@ -325,5 +368,50 @@ mod tests {
                 .normalize(ZenWire::Chat, &mut json!({"usage":usage}))
                 .is_err());
         }
+    }
+
+    #[test]
+    fn zen_diagnostics_are_bounded_and_distinguish_stale_usage_from_a_contradiction() {
+        for (usage, reason) in [
+            (json!({"input_tokens":"sensitive"}), "field_type"),
+            (
+                json!({"input_tokens":5,"prompt_tokens":6}),
+                "alias_conflict",
+            ),
+            (
+                json!({"cached_tokens":3,"prompt_tokens":2}),
+                "cache_conflict",
+            ),
+            (
+                json!({"reasoning_tokens":2,"completion_tokens":1}),
+                "reasoning_exceeds_output",
+            ),
+            (
+                json!({"input_tokens":10,"output_tokens":2,"total_tokens":11}),
+                "total_conflict",
+            ),
+            (
+                json!({"input_tokens":u64::MAX,"output_tokens":1}),
+                "overflow",
+            ),
+        ] {
+            let error = Counters::default()
+                .normalize(ZenWire::Chat, &mut json!({"usage":usage}))
+                .unwrap_err();
+            assert!(error.message.contains(reason) && !error.message.contains("sensitive"));
+        }
+        let mut c = Counters::default();
+        c.normalize(
+            ZenWire::Chat,
+            &mut json!({"usage":{"input_tokens":10,"output_tokens":2}}),
+        )
+        .unwrap();
+        let mut stale = json!({"usage":{"total_tokens":11}});
+        c.normalize(ZenWire::Chat, &mut stale).unwrap();
+        assert_eq!(stale["usage"]["total_tokens"], 12);
+        let err = c
+            .normalize(ZenWire::Chat, &mut json!({"usage":{"total_tokens":13}}))
+            .unwrap_err();
+        assert!(err.message.contains("snapshot_conflict"));
     }
 }

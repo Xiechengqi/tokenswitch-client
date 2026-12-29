@@ -130,6 +130,7 @@ mod tool_schema;
 pub(crate) mod trae;
 pub(crate) mod trae_runtime;
 mod transforms;
+mod unique_json;
 mod usage;
 pub(crate) mod value_metering;
 pub(crate) mod web_session;
