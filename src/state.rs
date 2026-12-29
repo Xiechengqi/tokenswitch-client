@@ -164,6 +164,8 @@ pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
 mod claude_limit_resets;
+#[path = "market_lease/commit.rs"]
+mod workspace_move;
 pub(crate) use claude_limit_resets::{ClaudeLimitSignal, ClaudeResetCommand};
 mod codex_banked_reset;
 pub use codex_banked_reset::spawn_codex_banked_resets;
@@ -15693,6 +15695,11 @@ impl ServerStateInner {
         force: bool,
         access: ManagedAccountRefreshAccess,
     ) -> Result<(), ManagedAccountRefreshError> {
+        let _permit = self
+            .market_workspace
+            .moves
+            .enter()
+            .ok_or(ManagedAccountRefreshError::Conflict { provider_type })?;
         let now = crate::infra::time::now_ms() as i64;
         let (account, incarnation) = {
             let accounts = self.accounts.read().await;

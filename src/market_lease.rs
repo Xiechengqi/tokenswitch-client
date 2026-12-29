@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+pub(crate) mod moves;
 pub(crate) const ACCESS_EVENT_BATCH: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +78,7 @@ pub struct Workspace {
     pub root: PathBuf,
     pub boot_lease: Option<String>,
     journal: RwLock<Journal>,
+    pub(crate) moves: moves::Moves,
     pub(crate) commands: tokio::sync::Mutex<()>,
 }
 
@@ -277,6 +279,7 @@ impl Workspace {
         }
         park_owner_stores(&root, journal.grant.is_some())?;
         Ok(Self {
+            moves: moves::Moves::open(&root, journal.grant.as_ref())?,
             root,
             boot_lease: journal.grant.as_ref().map(|g| g.lease_id.clone()),
             journal: RwLock::new(journal),

@@ -1243,8 +1243,10 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
             }
             let now = tokio::time::Instant::now();
             let stale_before = if now >= next_full_sweep {
-                if let Err(error) = state.reconcile_muse_jobs(None).await {
-                    tracing::warn!(%error,"Muse media receipts still pending");
+                if let Some(_permit) = state.market_workspace.moves.enter() {
+                    if let Err(error) = state.reconcile_muse_jobs(None).await {
+                        tracing::warn!(%error,"Muse media receipts still pending");
+                    }
                 }
                 next_full_sweep = now + Duration::from_secs(300);
                 state.value_quota_stale_before_ms(now_ms_i64()).await
@@ -1389,7 +1391,7 @@ pub fn spawn_account_quota_refresh(state: ServerState) {
                 }
                 tokio::select! {
                     _ = stop_jobs.changed() => break,
-                    _ = crate::proxy::poll_openai_responses(&state) => {}
+                    _ = async { if let Some(_permit) = state.market_workspace.moves.enter() { crate::proxy::poll_openai_responses(&state).await; } } => {}
                 }
             }
             tokio::select! {
@@ -1409,7 +1411,9 @@ pub fn spawn_account_quota_refresh(state: ServerState) {
                 if state.is_shutting_down() {
                     break;
                 }
-                state.refresh_openai_accounts().await;
+                if let Some(_permit) = state.market_workspace.moves.enter() {
+                    state.refresh_openai_accounts().await;
+                };
             }
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -1440,8 +1444,10 @@ pub fn spawn_account_quota_refresh(state: ServerState) {
             refresh_due_native_account_tokens(&state).await;
             refresh_due_account_quotas(&state).await;
             refresh_referenced_share_account_quotas(&state).await;
-            if let Err(error) = state.collect_public_quota_resets().await {
-                tracing::warn!(%error, "public quota announcement collection deferred");
+            if let Some(_permit) = state.market_workspace.moves.enter() {
+                if let Err(error) = state.collect_public_quota_resets().await {
+                    tracing::warn!(%error, "public quota announcement collection deferred");
+                }
             }
             let delay = next_account_quota_refresh_delay(&state).await;
             sleep(delay).await;
@@ -1479,6 +1485,9 @@ pub fn spawn_codex_cli_version_sync(state: ServerState) {
 }
 
 async fn refresh_due_native_account_tokens(state: &ServerState) {
+    let Some(_permit) = state.market_workspace.moves.enter() else {
+        return;
+    };
     if state.credential_persistence_degraded() {
         return;
     }
@@ -1643,6 +1652,9 @@ pub(super) fn account_quota_refresh_candidate(accounts: &AccountStore, account: 
 }
 
 async fn refresh_due_account_quotas(state: &ServerState) {
+    let Some(_permit) = state.market_workspace.moves.enter() else {
+        return;
+    };
     let now = crate::infra::time::now_ms() as i64;
     let accounts = state.accounts_snapshot().await;
     let due_accounts = accounts
@@ -1664,6 +1676,9 @@ const PROJECTED_ACCOUNT_CYCLE_SWEEP_MS: i64 = 10 * 60 * 1_000;
 /// candidate. Network work is outside state locks and uses the existing
 /// per-account / per-Coding-Plan singleflight and generation checks.
 async fn refresh_referenced_share_account_quotas(state: &ServerState) {
+    let Some(_permit) = state.market_workspace.moves.enter() else {
+        return;
+    };
     use crate::domain::sharing::quota_cycle_source::resolve_share_source;
     use std::sync::atomic::Ordering;
     let now = now_ms_i64();

@@ -641,6 +641,10 @@ pub fn spawn_workbuddy_activities(state: ServerState) {
             if *shutdown.borrow() {
                 break;
             }
+            let Some(permit) = state.market_workspace.moves.enter() else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
             let now = now_ms_i64();
             let due = {
                 let providers = state.providers.read().await;
@@ -685,6 +689,7 @@ pub fn spawn_workbuddy_activities(state: ServerState) {
                 });
             }
             while workers.join_next().await.is_some() {}
+            drop(permit);
             tokio::select! {_=tokio::time::sleep(Duration::from_secs(30))=>{},_=shutdown.changed()=>break}
         }
     });

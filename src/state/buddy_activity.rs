@@ -100,6 +100,9 @@ pub(super) fn spawn(state: &ServerState) {
                 break;
             }
             if let Some(target) = state.buddy_refresh_queue.take(now_ms_i64()) {
+                let Some(_permit) = state.market_workspace.moves.enter() else {
+                    continue;
+                };
                 // Scope cancellation to network I/O. Never interrupt persistence.
                 if state.refresh_buddy_after_generation(target).await.is_err() {
                     tracing::debug!("Buddy package refresh deferred to periodic billing");

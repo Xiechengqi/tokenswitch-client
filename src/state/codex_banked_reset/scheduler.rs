@@ -242,12 +242,24 @@ pub fn spawn_codex_banked_resets(state: ServerState) {
         let mut active = BTreeSet::new();
         let mut workers = futures_util::stream::FuturesUnordered::new();
         while !*shutdown.borrow() {
+            if state.market_workspace.moves.enter().is_none() {
+                // A started check still holds its permit, so keep driving it.
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    Some(id) = workers.next(), if !workers.is_empty() => { active.remove(&id); },
+                    _ = sleep(Duration::from_secs(3)) => {},
+                }
+                continue;
+            }
             let now = now_ms_i64();
             let (due, next) = state.scheduled_resets(&active, now).await;
             for (deadline, auth) in due.into_iter().take(MAX_WORKERS - workers.len()) {
                 active.insert(auth.binding.id.clone());
                 let state = state.clone();
                 workers.push(Box::pin(async move {
+                    let Some(_permit) = state.market_workspace.moves.enter() else {
+                        return auth.binding.id;
+                    };
                     if state.run_reset_check(&auth).await.is_err() {
                         let now = now_ms_i64();
                         let urgent =

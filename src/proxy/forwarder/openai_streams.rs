@@ -110,6 +110,7 @@ pub(super) async fn serve(
                         tracing::debug!(%error,"Responses stream ended");
                     }
                 }
+                _ = options.state.market_workspace.moves.held(), if jobs.is_empty() => break,
                 Some(event) = events.recv() => {
                     write(&mut socket, tag(&event.id, event.frame)?).await?;
                     let _ = event.delivered.send(());

@@ -254,6 +254,7 @@ async fn watch_credentials(state: ServerState) {
 }
 
 async fn recheck_credentials(state: &ServerState, key: &ProviderKey) -> Option<CredentialWatch> {
+    let _permit = state.market_workspace.moves.enter()?;
     let _background = crate::infra::resources::background().await;
     let _probe = state
         .lock_provider_health_probe(key.app, &key.provider_id)
@@ -351,6 +352,9 @@ pub(crate) async fn run_share_model_health_cycle(state: &ServerState) {
 }
 
 async fn run_share_model_health_cycle_once(state: &ServerState) {
+    let Some(_permit) = state.market_workspace.moves.enter() else {
+        return;
+    };
     let shares = state.shares.read().await.shares.clone();
     let providers = state.providers_snapshot().await;
     let config = web_provider_health_check_config(state).await;

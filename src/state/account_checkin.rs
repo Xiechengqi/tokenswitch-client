@@ -860,6 +860,10 @@ pub fn spawn_account_checkin(state: ServerState) {
             if *shutdown.borrow() {
                 break;
             }
+            let Some(permit) = state.market_workspace.moves.enter() else {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            };
             if !state.credential_persistence_degraded() {
                 let _references = state.reference_mutations.lock().await;
                 if let Err(error) = state.ensure_checkin_defaults_under_reference_guard().await {
@@ -954,6 +958,7 @@ pub fn spawn_account_checkin(state: ServerState) {
                     }
                 }
             }
+            drop(permit);
             tokio::select! {
                 _ = sleep_until_wall_clock_ms(wake_at) => {},
                 _ = shutdown.changed() => break,

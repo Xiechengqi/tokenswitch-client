@@ -450,6 +450,7 @@
     "daysLeft": "{{count}} d remaining",
     "hoursLeft": "Expires in {{count}} h",
     "minutesLeft": "Expires in {{count}} min",
+    "portableBackup": "Keep your backup private. It contains login credentials. Once this rental ends, import it on a new Client in Router.",
     "backupFailed": "Workspace export failed.",
     "export": "Export workspace backup",
     "downloaded": "Backup downloaded",

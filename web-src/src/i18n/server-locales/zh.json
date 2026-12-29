@@ -450,6 +450,7 @@
     "daysLeft": "剩余 {{count}} 天",
     "hoursLeft": "将在 {{count}} 小时内到期",
     "minutesLeft": "将在 {{count}} 分钟内到期",
+    "portableBackup": "备份含登录凭据，请妥善保管。退租后可在 Router 的新 Client 中导入。",
     "backupFailed": "工作区导出失败。",
     "export": "导出工作区备份",
     "downloaded": "备份已下载",

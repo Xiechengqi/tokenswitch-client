@@ -462,7 +462,7 @@ fn validate_share_save_base(
     Ok(())
 }
 
-fn validate_share_provider_reference(
+pub(in crate::api) fn validate_share_provider_reference(
     providers: &crate::domain::providers::store::ProviderStore,
     app: AppKind,
     provider_id: &str,

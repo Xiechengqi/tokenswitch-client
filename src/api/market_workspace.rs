@@ -7,6 +7,8 @@ use axum::extract::OriginalUri;
 use tokio::time::Instant;
 
 mod ai_reach;
+pub(super) mod moves;
+mod portable;
 
 const CHECK_PATH: &str = "/_ctl/market/check";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
@@ -342,12 +344,25 @@ async fn workspace_status(
     hardware: Option<Value>,
 ) -> Value {
     let journal = state.market_workspace.view();
+    let move_providers = state.providers.read().await.providers.len();
+    let move_accounts = state.accounts.read().await.accounts.len();
+    let move_shares = state
+        .shares
+        .read()
+        .await
+        .shares
+        .iter()
+        .filter(|s| s.status != "deleted")
+        .count();
     json!({"capability":"marketLeaseV1","exclusiveManagement":true,"upgradeBusy":state.client_update_in_progress().await,"awaitingReturn":journal.awaiting_return,"ownerRental":true,"ownerEmail":owner,"listedOwner":journal.owner,
         "sequence":journal.last.as_ref().map_or(0,|c|c.sequence), "grant":journal.grant,
         "runningLease":state.market_workspace.boot_lease,"switching":state.market_workspace.switch_required(),
         "events":journal.events.iter().take(ACCESS_EVENT_BATCH).collect::<Vec<_>>(),"fenced":journal.fenced,"cleanupSafe":clear,"hardware":hardware,"version":env!("CARGO_PKG_VERSION"),
         // This Client accepts a grant naming its own tunnel subdomain.
-        "physicalHostLease":true})
+        "physicalHostLease":true, "workspaceMoveV1":true,
+        "moveAccounts":move_accounts,
+        "moveProviders":move_providers,
+        "moveShares":move_shares})
 }
 
 fn in_family(path: &str, base: &str) -> bool {
@@ -431,6 +446,9 @@ fn tenant_path(route: &str, path: &str) -> bool {
         route,
         "/web-api/market/workspace"
             | "/web-api/market/upgrade-policy"
+            | "/web-api/market/move/hold"
+            | "/web-api/market/move/import"
+            | "/web-api/market/move/release"
             | "/web-api/market/token"
             | "/web-api/market/backups"
             | "/web-api/market/backups/:id/restore"
@@ -656,6 +674,14 @@ pub(super) async fn authorize(
         return next.run(request).await;
     }
     let grant = grant.unwrap();
+    let _permit = if route.starts_with("/web-api/market/move/") {
+        None
+    } else {
+        let Some(permit) = state.market_workspace.moves.enter() else {
+            return workspace_error(StatusCode::LOCKED, "workspace_held").into_response();
+        };
+        Some(permit)
+    };
     if in_family(path, "/web-api/terminal") {
         return denied();
     }
@@ -847,6 +873,11 @@ pub(super) async fn owner_export(
 
 async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Response, ApiError> {
     use std::io::{Read, Write};
+    let portable = if let Some(id) = &lease {
+        Some(moves::export(state, id).await?)
+    } else {
+        None
+    };
     let mut manifest = state
         .create_consistent_backup(Some(
             if lease.is_some() {
@@ -870,6 +901,13 @@ async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Respon
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(0o600);
+        if let Some(data) = portable {
+            archive.start_file(
+                "workspace.json",
+                options.compression_method(zip::CompressionMethod::Stored),
+            )?;
+            archive.write_all(&data)?;
+        }
         archive.start_file(format!("{}/manifest.json", manifest.id), options)?;
         archive.write_all(&serde_json::to_vec(&manifest)?)?;
         let mut remaining = 128_u64 * 1024 * 1024;

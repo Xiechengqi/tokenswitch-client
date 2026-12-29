@@ -296,6 +296,9 @@ pub fn app_router(state: ServerState) -> Router {
         .route(PROCESS_SHUTDOWN_PATH, post(self_update::control_process_shutdown))
         .route("/web-api/market/workspace", get(market_workspace::view))
         .route("/web-api/market/upgrade-policy", post(market_workspace::upgrade_policy))
+        .route("/web-api/market/move/hold", post(market_workspace::moves::command))
+        .route("/web-api/market/move/import", post(market_workspace::moves::command).layer(DefaultBodyLimit::max(crate::market_lease::moves::MAX_BYTES)))
+        .route("/web-api/market/move/release", post(market_workspace::moves::command))
         .route("/web-api/market/token", post(market_workspace::token))
         .route("/web-api/market/backups", get(market_workspace::backups).post(market_workspace::export))
         .route("/web-api/market/backups/:id/restore",post(market_workspace::restore))
@@ -4015,6 +4018,13 @@ mod grok_catalog_provider_tests {
             );
             if path == "/web-api/market/backups" {
                 let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+                let first = archive.by_index(0).unwrap();
+                assert_eq!(first.name(), "workspace.json");
+                assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+                assert_eq!(
+                    serde_json::from_reader::<_, Value>(first).unwrap()["leaseId"],
+                    lease
+                );
                 let manifest = archive
                     .file_names()
                     .find(|n| n.ends_with("/manifest.json"))

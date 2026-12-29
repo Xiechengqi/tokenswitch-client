@@ -16218,6 +16218,7 @@ async fn bridge_responses_websocket_inner(
                     _ = async { if let Some(at)=expiry { tokio::time::sleep_until(at.into()).await; } }, if !response_in_flight && expiry.is_some() => {
                         image_socket.clear();
                     }
+                    _ = state.market_workspace.moves.held(), if !response_in_flight => break,
                     // The first-content deadline stays unchanged. Later failures are in-band.
                     _ = async { if let Some(at)=lifecycle_release_at { tokio::time::sleep_until(at).await; } },
                         if lifecycle_release_at.is_some() && !pending_lifecycle_messages.is_empty() =>
