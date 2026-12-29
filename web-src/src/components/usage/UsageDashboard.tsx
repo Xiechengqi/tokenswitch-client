@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { ProviderIcon } from "@/components/ProviderIcon";
@@ -22,7 +22,7 @@ import {
   type UsageApp,
   type UsageAppFilter,
   type UsageFilters,
-  type UsageOutcome,
+  type UsageEntry,
   type UsageRangeSelection,
   type UsageState,
 } from "@/types/usage";
@@ -49,16 +49,16 @@ function decoded(value: string) {
   return value === ALL ? undefined : value.slice(2);
 }
 
-export function UsageDashboard() {
+export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initial?: UsageEntry; jumpToRequests?: boolean }) {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
-  const [range, setRange] = useState<UsageRangeSelection>({ preset: "today" });
+  const [range, setRange] = useState<UsageRangeSelection>({ preset: initial ? "1d" : "today" });
   const [app, setApp] = useState<UsageAppFilter>("all");
-  const [bundleId, setBundleId] = useState<string>();
+  const [bundleId, setBundleId] = useState(initial?.bundleId);
   const [shareId, setShareId] = useState<string>();
   const [userEmail, setUserEmail] = useState<string>();
   const [modelKey, setModelKey] = useState<string>();
-  const [outcome, setOutcome] = useState<UsageOutcome>();
+  const [outcome, setOutcome] = useState<UsageFilters["outcome"]>(initial?.outcome);
   const [usageState, setUsageState] = useState<UsageState>();
   const [clientFamily, setClientFamily] = useState<string>();
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
@@ -110,6 +110,24 @@ export function UsageDashboard() {
     filters.clientFamily ?? null,
   ]);
 
+  const records = useRef<HTMLDivElement>(null);
+  const jumpKey = useRef(jumpToRequests ? requestTableKey : null);
+  const fetching = useIsFetching({ queryKey: usageKeys.all });
+  useEffect(() => {
+    // Wait for the initial layout, including the cards above the table.
+    if (jumpKey.current !== requestTableKey) {
+      jumpKey.current = null;
+      return;
+    }
+    if (fetching) return;
+    const frame = requestAnimationFrame(() => {
+      if (!jumpKey.current) return;
+      jumpKey.current = null;
+      records.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [fetching, requestTableKey]);
+
   const changeApp = (next: UsageAppFilter) => {
     setApp(next);
     if (parsedModel && parsedModel.app !== next) setModelKey(undefined);
@@ -134,7 +152,7 @@ export function UsageDashboard() {
           <h2 className="text-2xl font-semibold">{t("usage.title", "使用统计")}</h2>
           <p className="mt-1 text-sm text-muted-foreground">{t("usage.subtitle", "查看经 Router Share 进入 Server 的请求、Token 与路由链路。")}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <div className="flex h-9 items-center rounded-md border bg-background p-1">
             {(["all", ...USAGE_APPS] as UsageAppFilter[]).map((value) => {
               const label = value === "all" ? t("common.all", "全部") : t(`usage.appFilter.${value}`, value);
@@ -159,7 +177,8 @@ export function UsageDashboard() {
               return <SelectItem key={key} value={encoded(key)}>{item.app} · {item.actualModel}</SelectItem>;
             })}
           </FilterSelect>
-          <FilterSelect value={encoded(outcome)} onChange={(value) => setOutcome(decoded(value) as UsageOutcome | undefined)} placeholder={t("usage.allOutcomes", "所有结果")}>
+          <FilterSelect value={encoded(outcome)} onChange={(value) => setOutcome(decoded(value) as UsageFilters["outcome"])} placeholder={t("usage.allOutcomes", "所有结果")}>
+            <SelectItem value={encoded("failed")}>{t("usage.allFailed")}</SelectItem>
             {(facets?.outcomes ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.outcomeValue.${item.value}`, item.value)}</SelectItem>)}
           </FilterSelect>
           <FilterSelect value={encoded(usageState)} onChange={(value) => setUsageState(decoded(value) as UsageState | undefined)} placeholder={t("usage.allUsageStates", "所有 Usage 状态")}>
@@ -180,7 +199,7 @@ export function UsageDashboard() {
       <UsageHero range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} />
       <UsageTrendChart range={range} filters={filters} rangeLabel={rangeLabel} refreshIntervalMs={refreshIntervalMs} />
 
-      <Tabs defaultValue="requests">
+      <Tabs ref={records} defaultValue="requests" onValueChange={() => { jumpKey.current = null; }}>
         <TabsList>
           <TabsTrigger value="requests" className="gap-2"><ListFilter className="h-4 w-4" />{t("usage.requestLogs", "请求记录")}</TabsTrigger>
           <TabsTrigger value="providers" className="gap-2"><Activity className="h-4 w-4" />{t("usage.providerStats", "供应商")}</TabsTrigger>

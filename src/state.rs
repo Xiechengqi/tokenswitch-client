@@ -952,9 +952,7 @@ impl DeviceFlowPrincipalStore {
         self.cleanup(now_ms);
         self.bindings
             .get(&(provider_type.as_str().to_string(), device_code.to_string()))
-            .is_some_and(|binding| {
-                login_owner_matches(&binding.principal_id, principal_id.as_ref())
-            })
+            .is_some_and(|binding| login_owner_matches(&binding.principal_id, principal_id))
     }
 
     fn remove_for_principal(
@@ -989,7 +987,7 @@ impl DeviceFlowPrincipalStore {
             .iter()
             .filter(|((binding_provider_type, _), binding)| {
                 binding_provider_type.as_str() == provider_type
-                    && login_owner_matches(&binding.principal_id, principal_id.as_ref())
+                    && login_owner_matches(&binding.principal_id, principal_id)
             })
             .map(|((_, device_code), _)| device_code.clone())
             .collect::<Vec<_>>();
@@ -17945,6 +17943,7 @@ impl ServerStateInner {
         self.kimi_device_flows.write().await.cancel(device_code)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_qoder_device_flow_for_principal_under_managed_auth_guard(
         &self,
         _operation: &tokio::sync::MutexGuard<'_, ()>,

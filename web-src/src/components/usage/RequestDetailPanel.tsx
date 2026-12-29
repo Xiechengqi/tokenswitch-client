@@ -11,7 +11,7 @@ import { AgentClientName } from "@/components/AgentClientName";
 import { agentClientLabel } from "@/lib/agentClients";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, usageToken } from "@/types/usage";
-import { getLocaleFromLanguage } from "./format";
+import { getLocaleFromLanguage, outcomeLabelKey } from "./format";
 
 interface RequestDetailPanelProps {
   requestId: string;
@@ -53,7 +53,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
               <Detail label={t("usage.parentRequestId", "父请求 ID")} value={request.parentRequestId} mono />
               <Detail label={t("usage.startedAt", "开始时间")} value={new Date(request.startedAtMs).toLocaleString(locale)} />
               <Detail label={t("usage.completedAt", "完成时间")} value={request.completedAtMs > 0 ? new Date(request.completedAtMs).toLocaleString(locale) : t("usage.pending", "进行中")} />
-              <Detail label={t("usage.outcome", "结果")} value={`${t(`usage.outcomeValue.${request.outcome}`, request.outcome)} (${request.statusCode})`} mono />
+              <Detail label={t("usage.outcome", "结果")} value={`${t(outcomeLabelKey(request), request.outcome)} (${request.statusCode})`} mono />
               <Detail label={t("usage.failureKind", "失败分类")} value={request.failureKind} mono />
               <Detail label={t("usage.errorMessage", "错误信息")} value={request.errorMessage} mono />
               <Detail label={t("usage.usageStateLabel", "Usage 状态")} value={t(`usage.usageState.${request.usageState}`, request.usageState)} mono />

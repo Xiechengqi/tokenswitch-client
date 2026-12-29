@@ -1,9 +1,9 @@
 use crate::domain::providers::model::{AppKind, ProviderType};
 use crate::domain::usage::query::{
-    ClientUsage, ModelUsage, ProviderBundleUsage, ShareUsage, UsageFacets, UsageOverview,
-    UsageTrendPoint,
+    ClientUsage, ModelUsage, OutcomeFilter, ProviderBundleUsage, ShareUsage, UsageFacets,
+    UsageOverview, UsageTrendPoint,
 };
-use crate::domain::usage::store::{UsageLog, UsageOutcome, UsageState};
+use crate::domain::usage::store::{UsageLog, UsageState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -24,7 +24,7 @@ pub(in crate::api) struct UsageQueryParams {
     #[serde(default)]
     pub(in crate::api) actual_model: Option<String>,
     #[serde(default)]
-    pub(in crate::api) outcome: Option<UsageOutcome>,
+    pub(in crate::api) outcome: Option<OutcomeFilter>,
     #[serde(default)]
     pub(in crate::api) usage_state: Option<UsageState>,
     #[serde(default)]
@@ -64,8 +64,30 @@ pub(in crate::api) struct UsageRequestPageMeta {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(in crate::api) struct UsageRequestView {
+    #[serde(flatten)]
+    log: UsageLog,
+    service_failure_reason: Option<crate::domain::usage::traffic::FailureReason>,
+}
+
+impl From<UsageLog> for UsageRequestView {
+    fn from(log: UsageLog) -> Self {
+        use crate::domain::usage::traffic::{classify, Traffic};
+        let service_failure_reason = match classify(&log) {
+            Traffic::Failure(reason) => Some(reason),
+            _ => None,
+        };
+        Self {
+            log,
+            service_failure_reason,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::api) struct UsageRequestPageResponse {
-    pub(in crate::api) data: Vec<UsageLog>,
+    pub(in crate::api) data: Vec<UsageRequestView>,
     pub(in crate::api) meta: UsageRequestPageMeta,
 }
 
@@ -76,7 +98,7 @@ pub(in crate::api) type UsageProviderBundlesResponse = UsageDataResponse<Vec<Pro
 pub(in crate::api) type UsageModelsResponse = UsageDataResponse<Vec<ModelUsage>>;
 pub(in crate::api) type UsageSharesResponse = UsageDataResponse<Vec<ShareUsage>>;
 pub(in crate::api) type UsageClientsResponse = UsageDataResponse<Vec<ClientUsage>>;
-pub(in crate::api) type UsageRequestDetailResponse = UsageDataResponse<UsageLog>;
+pub(in crate::api) type UsageRequestDetailResponse = UsageDataResponse<UsageRequestView>;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

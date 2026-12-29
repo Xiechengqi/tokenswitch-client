@@ -52,6 +52,9 @@ import {
   useSharesQuery,
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
+import { useProviderBundles } from "@/lib/query/usage";
+import { HttpResponseError } from "@/lib/runtime";
+import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { enableBundleShare, shareForBundle } from "./bundleShare";
 import { isRetiredBundle } from "./bundleCard";
@@ -95,6 +98,7 @@ function TenantAccounts({ add }: { add: (familyId?: string) => void }) {
 }
 
 interface ProviderBundlesPageProps {
+  onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
   backToTop?: ReactNode;
@@ -132,6 +136,7 @@ function SortableProviderBundleCard(
 }
 
 export function ProviderBundlesPage({
+  onOpenUsage,
   onOpenShareSettings,
   toolbarActions,
   backToTop,
@@ -170,6 +175,13 @@ export function ProviderBundlesPage({
   >(null);
   const { role, leaseId, routerHome } = useWorkspaceScope();
   const tenant = role === "tenant";
+  const usage = useProviderBundles({
+    range: { preset: "1d" },
+    homeScope: tenant ? `tenant:${leaseId}` : "owner",
+    options: { refetchInterval: 60_000, refetchIntervalInBackground: false },
+  });
+  const denied = usage.error instanceof HttpResponseError && [401, 403, 404].includes(usage.error.status);
+  const byBundle = useMemo(() => new Map(usage.data?.data?.map(row => [row.bundleId, row])), [usage.data]);
   useEffect(() => {
     if (!bundlesQuery.isSuccess) return;
     const url = new URL(window.location.href);
@@ -509,6 +521,8 @@ export function ProviderBundlesPage({
                 <SortableProviderBundleCard
                   key={bundle.id}
                   bundle={bundle}
+                  usage={denied ? undefined : byBundle.get(bundle.id)}
+                  onOpenUsage={onOpenUsage}
                   share={sharesByBundle.get(bundle.id)}
                   accounts={accountsQuery.data ?? []}
                   onConnect={

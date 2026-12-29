@@ -725,3 +725,91 @@ fn codex_image_history_selects_local_and_signed_rows_before_paging() {
         assert_eq!(ids, [expected]);
     }
 }
+
+#[test]
+fn failed_filter_and_surface_streak_match_memory_across_pages() {
+    use crate::domain::usage::{
+        query::{OutcomeFilter, UsageCursorError, UsageQuery},
+        store::UsageOutcome,
+    };
+    let mut connection = Connection::open_in_memory().unwrap();
+    schema::initialize_schema(&connection).unwrap();
+    let tx = connection.transaction().unwrap();
+    let mut memory = UsageStore::default();
+    let base = crate::infra::time::now_ms() - 1000;
+    for (i, code) in [
+        (6, 500),
+        (1, 200),
+        (3, 400),
+        (4, 401),
+        (2, 502),
+        (5, 0),
+        (7, 499),
+    ] {
+        let at = base + u128::from(i);
+        let mut log = record(&format!("req_{i}"), i, at);
+        log.started_at_ms = at;
+        log.include_in_share_counters();
+        log.status_code = code;
+        log.completed_at_ms = if code == 0 { 0 } else { at + 1 };
+        log.outcome = match code {
+            0 => UsageOutcome::Pending,
+            499 => UsageOutcome::Interrupted,
+            _ => UsageOutcome::from_status(code),
+        };
+        upsert_usage_row(&tx, &log).unwrap();
+        memory.logs.push(log);
+    }
+    tx.commit().unwrap();
+    let sqlite = UsageStore {
+        history: Some(Arc::new(reader(Arc::new(Mutex::new(connection))))),
+        ..Default::default()
+    };
+    let query = UsageQuery {
+        outcome: Some(OutcomeFilter::Failed),
+        ..Default::default()
+    };
+    let report = |store: &UsageStore| {
+        store
+            .query_provider_bundles(&UsageQuery::default(), &Default::default())
+            .unwrap()
+    };
+    assert_eq!(
+        serde_json::to_value(report(&memory)).unwrap(),
+        serde_json::to_value(report(&sqlite)).unwrap()
+    );
+    for store in [&memory, &sqlite] {
+        assert_eq!(
+            report(store)[0].surfaces[0].failing.as_ref().unwrap().count,
+            3
+        );
+        assert!(store
+            .query_provider_bundles(&query, &Default::default())
+            .unwrap()[0]
+            .surfaces[0]
+            .failing
+            .is_none());
+        let mut cursor = None;
+        for (ids, next) in [
+            (vec!["req_7", "req_6"], Some("req_6")),
+            (vec!["req_4", "req_3"], Some("req_3")),
+            (vec!["req_2"], None),
+        ] {
+            let (items, after, total) = store.query_requests(&query, cursor.as_deref(), 2).unwrap();
+            assert_eq!(total, 5);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|l| l.request_id.as_str())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(after.as_deref(), next);
+            cursor = after;
+        }
+        assert!(matches!(
+            store.query_requests(&query, Some("req_1"), 2),
+            Err(UsageCursorError::NotFound)
+        ));
+    }
+}

@@ -43,6 +43,7 @@ import { ThemeSettings } from "@/components/settings/ThemeSettings";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import { ModelTestConfigPanel } from "@/components/usage/ModelTestConfigPanel";
 import { ProviderRuntimeDefaultsPanel } from "@/components/settings/ProviderRuntimeDefaultsPanel";
+import type { UsageEntry } from "@/types/usage";
 import { UsageDashboard } from "@/components/usage/UsageDashboard";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { ApiManagementPanel } from "@/components/settings/ApiManagementPanel";
@@ -76,6 +77,7 @@ interface SettingsDialogProps {
   open: boolean;
   embedded?: boolean;
   onOpenChange: (open: boolean) => void;
+  usageEntry?: UsageEntry;
   defaultTab?: SettingsTab | "router" | "diagnostics" | "tunnel" | "backup";
   /** Scroll to this section (its DOM id) once, on the tab that holds it. */
   focusSection?: ServerSettingsSection | null;
@@ -94,7 +96,7 @@ export const SettingsPage = forwardRef<
   SettingsPageHandle,
   SettingsDialogProps
 >(function SettingsPage(
-  { open, embedded, onOpenChange, defaultTab = "general", focusSection, onSignOut },
+  { open, embedded, onOpenChange, defaultTab = "general", usageEntry, focusSection, onSignOut },
   ref,
 ) {
   const { t } = useTranslation();
@@ -123,6 +125,7 @@ export const SettingsPage = forwardRef<
   const [shareSaveState, setShareSaveState] =
     useState<ShareSettingsSaveState | null>(null);
 
+  const [jumpToRequests, setJumpToRequests] = useState(Boolean(usageEntry));
   const [activeTab, setActiveTab] = useState<string>("general");
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation | null>(null);
@@ -214,6 +217,7 @@ export const SettingsPage = forwardRef<
   const handleTabChange = useCallback(
     (nextTab: string) => {
       if (nextTab === activeTab) return;
+      setJumpToRequests(false);
       if (activeTab === "advanced") {
         requestNavigation({ kind: "tab", tab: nextTab });
         return;
@@ -559,7 +563,7 @@ export const SettingsPage = forwardRef<
               </TabsContent>
 
               <TabsContent value="usage" className="mt-0">
-                <UsageDashboard />
+                <UsageDashboard initial={usageEntry} jumpToRequests={jumpToRequests} />
               </TabsContent>
             </div>
 

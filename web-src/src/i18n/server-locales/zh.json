@@ -2863,7 +2863,7 @@
     "pendingRequests": "进行中 {{count}}",
     "performance": "性能信息",
     "preset14d": "14d",
-    "preset1d": "1d",
+    "preset1d": "近 24 小时",
     "preset30d": "30d",
     "preset7d": "7d",
     "presetToday": "当天",
@@ -2926,6 +2926,25 @@
       "claude": "Claude Code",
       "codex": "Codex",
       "gemini": "Gemini"
+    },
+    "allFailed": "所有失败",
+    "traffic": {
+      "requests": "近 24 小时 {{total}} 次请求",
+      "success": "全部成功",
+      "failures": "{{total}} 次失败",
+      "pending": "{{total}} 次进行中",
+      "badge": "请求失败",
+      "streak": "最近 {{total}} 次请求都失败了：{{reason}}",
+      "view": "查看失败记录"
+    },
+    "serviceFailure": {
+      "auth": "密钥或登录被拒绝",
+      "quota": "额度已用完",
+      "rate_limit": "被限流",
+      "timeout": "请求超时",
+      "network": "网络连不上",
+      "upstream": "对方服务出错",
+      "local": "本机没有可用账号"
     },
     "outcomeValue": {
       "pending": "进行中",

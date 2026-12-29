@@ -325,8 +325,11 @@ pub(in crate::api) async fn usage_provider_bundles(
 ) -> Result<DashboardReply<UsageProviderBundlesResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
-        other_dashboard_report(&state, move |usage| usage.query_provider_bundles(&query)).await?;
+    let runtime = state.providers.read().await.runtime_index.clone();
+    let DashboardReply(data, slot) = other_dashboard_report(&state, move |usage| {
+        usage.query_provider_bundles(&query, &runtime)
+    })
+    .await?;
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
 }
 
@@ -390,7 +393,7 @@ pub(in crate::api) async fn usage_requests(
     })?;
     Ok(DashboardReply(
         UsageRequestPageResponse {
-            data,
+            data: data.into_iter().map(Into::into).collect(),
             meta: UsageRequestPageMeta {
                 from_ms: meta.from_ms,
                 to_ms: meta.to_ms,
@@ -427,7 +430,7 @@ pub(in crate::api) async fn usage_request_detail(
                 to_ms: log.completed_at_ms.max(log.started_at_ms).saturating_add(1),
                 generated_at_ms,
             },
-            data: log,
+            data: log.into(),
         },
         slot,
     ))
@@ -703,6 +706,23 @@ mod tests {
     use crate::domain::accounts::store::UpsertAccountInput;
     use crate::domain::providers::model::{AuthBinding, Provider, ProviderMeta};
     use crate::domain::providers::store::ProviderResourceMetadata;
+
+    #[test]
+    fn failed_and_exact_outcomes_parse_from_usage_urls() {
+        use crate::domain::usage::{query::OutcomeFilter, store::UsageOutcome};
+        let parse = |s: &str| {
+            Query::<UsageQueryParams>::try_from_uri(&s.parse().unwrap())
+                .unwrap()
+                .0
+                .outcome
+                .unwrap()
+        };
+        assert!(matches!(parse("/?outcome=failed"), OutcomeFilter::Failed));
+        assert!(matches!(
+            parse("/?outcome=client_error"),
+            OutcomeFilter::Exact(UsageOutcome::ClientError)
+        ));
+    }
 
     fn account_provider() -> StoredProvider {
         StoredProvider {

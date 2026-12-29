@@ -59,7 +59,18 @@ export interface UsageTrendPoint {
   metrics: UsageMetrics;
 }
 
+export type ServiceFailureReason = "auth" | "quota" | "rate_limit" | "timeout" | "network" | "upstream" | "local";
+
+export type UsageEntry = { bundleId: string; outcome?: "failed" };
+
 export interface BundleSurfaceUsage {
+  failing?: {
+    count: number;
+    sinceMs: number;
+    lastAtMs: number;
+    statusCode: number;
+    reason: ServiceFailureReason;
+  } | null;
   app: UsageApp;
   providerId: string;
   providerType: string;
@@ -179,6 +190,7 @@ export interface UsageRequest {
   serviceTierDecision?: string | null;
   statusCode: number;
   outcome: UsageOutcome;
+  serviceFailureReason?: ServiceFailureReason | null;
   failureKind?: string | null;
   errorMessage?: string | null;
   durationMs: number;
@@ -241,7 +253,7 @@ export interface UsageFilters {
   shareId?: string;
   userEmail?: string;
   actualModel?: string;
-  outcome?: UsageOutcome;
+  outcome?: UsageOutcome | "failed";
   usageState?: UsageState;
   clientFamily?: string;
 }

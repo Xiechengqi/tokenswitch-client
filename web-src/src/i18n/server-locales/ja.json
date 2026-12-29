@@ -2857,7 +2857,7 @@
     "pendingRequests": "処理中 {{count}}",
     "performance": "パフォーマンス",
     "preset14d": "14d",
-    "preset1d": "1d",
+    "preset1d": "過去24時間",
     "preset30d": "30d",
     "preset7d": "7d",
     "presetToday": "当日",
@@ -2920,6 +2920,25 @@
       "claude": "Claude Code",
       "codex": "Codex",
       "gemini": "Gemini"
+    },
+    "allFailed": "すべての失敗",
+    "traffic": {
+      "requests": "過去24時間に{{total}}件のリクエスト",
+      "success": "すべて成功",
+      "failures": "{{total}}件失敗",
+      "pending": "{{total}}件処理中",
+      "badge": "リクエスト失敗",
+      "streak": "直近{{total}}件が連続で失敗（{{reason}}）",
+      "view": "失敗の記録を見る"
+    },
+    "serviceFailure": {
+      "auth": "キーまたはログインが拒否されました",
+      "quota": "利用枠を使い切りました",
+      "rate_limit": "回数制限に達しました",
+      "timeout": "タイムアウト",
+      "network": "ネットワークに接続できません",
+      "upstream": "相手のサービスでエラーが発生しました",
+      "local": "この端末で使えるアカウントがありません"
     },
     "outcomeValue": {
       "pending": "処理中",

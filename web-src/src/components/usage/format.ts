@@ -1,3 +1,11 @@
+import type { UsageRequest } from "@/types/usage";
+
+export function outcomeLabelKey(row: UsageRequest) {
+  return row.serviceFailureReason && [401, 402, 403].includes(row.statusCode)
+    ? `usage.serviceFailure.${row.serviceFailureReason}`
+    : `usage.outcomeValue.${row.outcome}`;
+}
+
 export function parseFiniteNumber(value: unknown): number | null {
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : null;

@@ -31,6 +31,9 @@ import { Button } from "@/components/ui/button";
 import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
+import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
+import { fmtInt, getLocaleFromLanguage } from "@/components/usage/format";
+import type { ProviderBundleUsage, UsageEntry } from "@/types/usage";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
 import { MarketSaleLine } from "@/components/share/MarketSale";
@@ -89,6 +92,8 @@ function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
 
 interface ProviderBundleCardProps {
   bundle: ProviderBundleView;
+  usage?: ProviderBundleUsage;
+  onOpenUsage?: (entry: UsageEntry) => void;
   share?: ShareRecord;
   accounts: ManagedAuthAccount[];
   onDiagnose: () => void;
@@ -112,6 +117,8 @@ interface ProviderBundleCardProps {
 
 export function ProviderBundleCard({
   bundle,
+  usage,
+  onOpenUsage,
   share,
   accounts,
   onConnect,
@@ -128,7 +135,7 @@ export function ProviderBundleCard({
   onDelete,
   dragHandleProps,
 }: ProviderBundleCardProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { role, commands } = useWorkspaceScope();
   const tenant = role === "tenant";
   const canEdit = onEdit && (!commands || commands.has("upsert_provider_bundle"));
@@ -142,6 +149,12 @@ export function ProviderBundleCard({
   );
   const bound = savedManagedAccount(bundle, accounts);
   const expired = bound?.requiresReauthorization;
+  const metrics = usage?.metrics;
+  const failing = expired ? [] : (usage?.surfaces ?? []).filter(
+    row => row.failing && bundle.enabledApps.includes(row.app),
+  );
+  const count = (n: number) => fmtInt(n, getLocaleFromLanguage(i18n.language));
+  const openUsage = () => onOpenUsage?.({ bundleId: bundle.id, outcome: metrics?.failureCount ? "failed" : undefined });
   const buddy = bound?.buddy ? bound : undefined;
   const target = providerBundleDisplayTarget(bundle, accounts);
   let targetText =
@@ -257,7 +270,12 @@ export function ProviderBundleCard({
                   <ProviderShareStatusTag share={share} />
                 )
               ) : null}
-              {!expired && health && (
+              {failing.length > 0 ? (
+                <button type="button" className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-medium text-destructive"
+                  onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
+                  {t("usage.traffic.badge")}
+                </button>
+              ) : !expired && health && (
                 <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
                   <ProviderHealthBadge health={health} />
                 </button>
@@ -286,6 +304,28 @@ export function ProviderBundleCard({
                 {share.routerSync.message || share.routerSync.code || t("connection.unavailable")}
               </p>
             )}
+            {metrics && metrics.requestCount > 0 && (
+              <button type="button" onClick={openUsage}
+                className="block max-w-full break-words text-left text-xs text-muted-foreground hover:underline">
+                {t("usage.traffic.requests", { total: count(metrics.requestCount) })}
+                {" · "}
+                {metrics.failureCount > 0
+                  ? t("usage.traffic.failures", { total: count(metrics.failureCount) })
+                  : metrics.pendingCount > 0
+                    ? t("usage.traffic.pending", { total: count(metrics.pendingCount) })
+                    : t("usage.traffic.success")}
+              </button>
+            )}
+            {failing.map(({ app, failing: streak }) => streak && (
+              <p key={app} role="status" className="break-words text-sm font-semibold text-destructive">
+                {bundle.enabledApps.length > 1 && `${t(`usage.appFilter.${app}`)} · `}
+                {t("usage.traffic.streak", { total: count(streak.count), reason: t(`usage.serviceFailure.${streak.reason}`) })}
+                {" · "}{formatRelativeTime(streak.lastAtMs, Date.now(), t)}{" · "}
+                <button type="button" onClick={openUsage} className="underline underline-offset-2">
+                  {t("usage.traffic.view")}
+                </button>
+              </p>
+            ))}
             {expired && (
               <p role="status" className="text-sm font-semibold text-destructive">
                 {t("accountRepair.stopped")}

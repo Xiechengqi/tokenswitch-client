@@ -5,6 +5,16 @@ use serde::Serialize;
 use crate::domain::providers::model::{AppKind, ProviderType};
 
 pub(crate) mod openai_account;
+mod traffic;
+use crate::domain::providers::runtime::ProviderRuntimeIndex;
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeFilter {
+    Failed,
+    #[serde(untagged)]
+    Exact(UsageOutcome),
+}
 
 use super::store::{UsageLog, UsageOutcome, UsageRecordKind, UsageState, UsageStore};
 
@@ -17,7 +27,7 @@ pub struct UsageQuery {
     pub share_id: Option<String>,
     pub user_email: Option<String>,
     pub actual_model: Option<String>,
-    pub outcome: Option<UsageOutcome>,
+    pub outcome: Option<OutcomeFilter>,
     pub usage_state: Option<UsageState>,
     /// Agent client family key, or [`UNRECORDED_CLIENT`] for logs written
     /// without one (older records and health checks).
@@ -66,7 +76,12 @@ impl UsageQuery {
                 .actual_model
                 .as_deref()
                 .is_none_or(|model| effective_model(log) == model)
-            && self.outcome.is_none_or(|outcome| log.outcome == outcome)
+            && self.outcome.is_none_or(|filter| match filter {
+                OutcomeFilter::Failed => {
+                    !matches!(log.outcome, UsageOutcome::Success | UsageOutcome::Pending)
+                }
+                OutcomeFilter::Exact(outcome) => log.outcome == outcome,
+            })
             && self
                 .usage_state
                 .is_none_or(|usage_state| log.usage_state == usage_state)
@@ -260,6 +275,7 @@ pub struct UsageTrendPoint {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundleSurfaceUsage {
+    pub failing: Option<traffic::Failing>,
     pub app: AppKind,
     pub provider_id: String,
     pub provider_type: ProviderType,
@@ -875,10 +891,43 @@ impl UsageStore {
     pub fn query_provider_bundles(
         &self,
         query: &UsageQuery,
+        runtime: &ProviderRuntimeIndex,
     ) -> anyhow::Result<Vec<ProviderBundleUsage>> {
+        let continuous = query.share_id.is_none()
+            && query.user_email.is_none()
+            && query.actual_model.is_none()
+            && query.outcome.is_none()
+            && query.usage_state.is_none()
+            && query.client_family.is_none();
+        let mut streaks = BTreeMap::new();
         let mut groups = BTreeMap::<String, BundleAccumulator>::new();
         let mut budget = ReportBudget::default();
-        self.visit_query(query, false, |log| {
+        self.visit_logs(&self.report_selection([query])?, |log| {
+            let matched = query.matches(log);
+            if continuous
+                && ((matched && log.is_user_inference())
+                    || (log.is_health_check
+                        && query.app.is_none_or(|app| log.app == app)
+                        && query.from_ms.is_none_or(|t| log.created_at_ms >= t)
+                        && query.to_ms.is_none_or(|t| log.created_at_ms < t)))
+            {
+                budget
+                    .entry(
+                        &mut streaks,
+                        (log.app, log.provider_id.clone()),
+                        log.provider_id.len() + 128,
+                    )?
+                    .or_insert_with(|| {
+                        traffic::Streak::new(
+                            self,
+                            runtime.get(log.app, &log.provider_id).as_deref(),
+                        )
+                    })
+                    .observe(log, &mut budget)?;
+            }
+            if !matched {
+                return Ok(());
+            }
             let metadata = log.provider_name.len() + optional_len(&log.family_id);
             let group = budget
                 .entry(
@@ -940,6 +989,9 @@ impl UsageStore {
                     .into_iter()
                     .map(
                         |(app, (provider_id, provider_type, _, metrics))| BundleSurfaceUsage {
+                            failing: streaks
+                                .remove(&(app, provider_id.clone()))
+                                .and_then(traffic::Streak::finish),
                             app,
                             provider_id,
                             provider_type,
@@ -1313,6 +1365,95 @@ mod tests {
     }
 
     #[test]
+    fn streaks_follow_completion_per_surface_and_require_unfiltered_history() {
+        let mut store = UsageStore::default();
+        let query = UsageQuery::default();
+        let report = |store: &UsageStore, query: &UsageQuery| {
+            store
+                .query_provider_bundles(query, &Default::default())
+                .unwrap()
+                .remove(0)
+                .surfaces
+        };
+        for (at, status) in [
+            (70, 401),
+            (20, 500),
+            (10, 500),
+            (40, 500),
+            (30, 200),
+            (50, 400),
+            (80, 0),
+        ] {
+            let mut log = usage_log(AppKind::Claude, &at.to_string(), at);
+            log.status_code = status;
+            log.outcome = if status == 0 {
+                UsageOutcome::Pending
+            } else {
+                UsageOutcome::from_status(status)
+            };
+            if status == 0 {
+                log.completed_at_ms = 0;
+            }
+            store.logs.push(log);
+        }
+        assert!(report(&store, &query)[0].failing.is_none());
+        let mut third = usage_log(AppKind::Claude, "third", 60);
+        third.status_code = 502;
+        third.outcome = UsageOutcome::UpstreamError;
+        store.logs.push(third);
+        store.logs.push(usage_log(AppKind::Codex, "other", 100));
+        let rows = report(&store, &query);
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .find(|r| r.app == AppKind::Codex)
+            .unwrap()
+            .failing
+            .is_none());
+        let scoped = UsageQuery {
+            app: Some(AppKind::Claude),
+            bundle_id: Some("bundle".into()),
+            ..Default::default()
+        };
+        let streak = report(&store, &scoped).remove(0).failing.unwrap();
+        assert_eq!(
+            (
+                streak.count,
+                streak.since_ms,
+                streak.last_at_ms,
+                streak.status_code
+            ),
+            (3, 60, 90, 401)
+        );
+        for filter in [
+            UsageQuery {
+                actual_model: Some("actual-model".into()),
+                ..Default::default()
+            },
+            UsageQuery {
+                client_family: Some(UNRECORDED_CLIENT.into()),
+                ..Default::default()
+            },
+            UsageQuery {
+                usage_state: Some(UsageState::Observed),
+                ..Default::default()
+            },
+            UsageQuery {
+                outcome: Some(OutcomeFilter::Failed),
+                ..Default::default()
+            },
+            UsageQuery {
+                from_ms: Some(50),
+                ..Default::default()
+            },
+        ] {
+            assert!(report(&store, &filter).iter().all(|s| s.failing.is_none()));
+        }
+        store.logs.push(usage_log(AppKind::Claude, "recover", 110));
+        assert!(report(&store, &scoped)[0].failing.is_none());
+    }
+
+    #[test]
     fn bundle_groups_surfaces_without_duplicating_requests() {
         let mut older = usage_log(AppKind::Claude, "claude-request", 100);
         older.provider_name = "Old Bundle".to_string();
@@ -1331,7 +1472,7 @@ mod tests {
         };
 
         let bundles = store
-            .query_provider_bundles(&UsageQuery::default())
+            .query_provider_bundles(&UsageQuery::default(), &Default::default())
             .unwrap();
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[0].provider_name, "Current Bundle");
