@@ -1733,6 +1733,21 @@ impl ServerStateInner {
         window(grant, now)?;
         Ok(*grant != original)
     }
+    /// Sets a USD limit in memory only, without the owner's conversion preview
+    /// and price snapshot that a saved limit needs.
+    #[cfg(test)]
+    pub(crate) async fn set_value_quota_for_test(&self, id: &str, email: &str, limit: &str) {
+        let mut shares = self.shares.write().await;
+        let share = shares.shares.iter_mut().find(|s| s.id == id).unwrap();
+        let grant = share.user_grants.get_mut(email).unwrap();
+        grant.policy.value_quota = Some(
+            serde_json::from_value(serde_json::json!({
+                "limitUsdMicros": limit, "tariffPolicyId": "api-equivalent-v2"
+            }))
+            .unwrap(),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_value_grant(
         &self,

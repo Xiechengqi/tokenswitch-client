@@ -7590,16 +7590,9 @@ mod grok_catalog_provider_tests {
     /// These reads only look at the current grant, so skip the owner's
     /// conversion preview and price snapshot that a saved USD limit needs.
     async fn set_catalog_value_quota(state: &ServerState, id: &str) {
-        let mut shares = state.shares.write().await;
-        let share = shares.shares.iter_mut().find(|s| s.id == id).unwrap();
-        let grant = share.user_grants.get_mut("owner@example.com").unwrap();
-        grant.policy.value_quota = Some(
-            serde_json::from_value(json!({
-                "limitUsdMicros":"1000000", "tariffPolicyId":"api-equivalent-v2"
-            }))
-            .unwrap(),
-        );
-        drop(shares);
+        state
+            .set_value_quota_for_test(id, "owner@example.com", "1000000")
+            .await;
         assert!(
             state
                 .share_uses_value_quota(id, Some("owner@example.com"))
