@@ -58,7 +58,7 @@ export function UsageTrendChart({
         {response.isLoading ? (
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("common.loading", "加载中")}</div>
         ) : response.isError ? (
-          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("usage.queryFailed", "查询失败")}</div>
+          <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("usage.queryFailed", "读取失败")}</div>
         ) : data.length === 0 ? (
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("usage.noData", "暂无数据")}</div>
         ) : <ResponsiveContainer width="100%" height="100%">
@@ -74,10 +74,10 @@ export function UsageTrendChart({
             />
             <Tooltip formatter={(value) => fmtInt(Number(value), locale)} />
             <Legend wrapperStyle={{ fontSize: 12 }} />
-            <Area type="monotone" dataKey="input" name={t("usage.freshInput", "新增输入")} stroke="#2563eb" fill="#2563eb" fillOpacity={0.08} />
+            <Area type="monotone" dataKey="input" name={t("usage.freshInput", "输入")} stroke="#2563eb" fill="#2563eb" fillOpacity={0.08} />
             <Area type="monotone" dataKey="output" name={t("usage.output", "输出")} stroke="#16a34a" fill="#16a34a" fillOpacity={0.06} />
-            <Area type="monotone" dataKey="cacheRead" name={t("usage.cacheRead", "缓存读取")} stroke="#0891b2" fill="#0891b2" fillOpacity={0.05} />
-            <Area type="monotone" dataKey="cacheWrite" name={t("usage.cacheWrite", "缓存写入")} stroke="#d97706" fill="#d97706" fillOpacity={0.05} />
+            <Area type="monotone" dataKey="cacheRead" name={t("usage.cacheRead", "读取缓存")} stroke="#0891b2" fill="#0891b2" fillOpacity={0.05} />
+            <Area type="monotone" dataKey="cacheWrite" name={t("usage.cacheWrite", "写入缓存")} stroke="#d97706" fill="#d97706" fillOpacity={0.05} />
           </AreaChart>
         </ResponsiveContainer>}
       </div>

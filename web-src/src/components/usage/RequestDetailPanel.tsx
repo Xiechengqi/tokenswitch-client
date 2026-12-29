@@ -42,7 +42,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
       <DialogContent className="max-h-[85vh] max-w-3xl overflow-y-auto">
         <DialogHeader><DialogTitle>{t("usage.requestDetail", "请求详情")}</DialogTitle></DialogHeader>
         {response.isLoading ? <div className="h-64 animate-pulse rounded bg-muted" /> : response.isError ? (
-          <div className="py-16 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</div>
+          <div className="py-16 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</div>
         ) : !request ? (
           <div className="py-16 text-center text-muted-foreground">{t("usage.requestNotFound", "请求未找到")}</div>
         ) : (
@@ -55,11 +55,12 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
               <Detail label={t("usage.startedAt", "开始时间")} value={new Date(request.startedAtMs).toLocaleString(locale)} />
               <Detail label={t("usage.completedAt", "完成时间")} value={request.completedAtMs > 0 ? new Date(request.completedAtMs).toLocaleString(locale) : t("usage.pending", "进行中")} />
               <Detail label={t("usage.outcome", "结果")} value={`${t(outcomeLabelKey(request), request.outcome)} (${request.statusCode})`} mono />
-              <Detail label={t("usage.failureKind", "失败分类")} value={request.failureKind} mono />
+              <Detail label={t("usage.rawOutcome")} value={request.outcome} mono />
+              <Detail label={t("usage.failureKind", "失败代码")} value={request.failureKind} mono />
               <Detail label={t("usage.errorMessage", "错误信息")} value={request.errorMessage} mono />
-              <Detail label={t("usage.usageStateLabel", "Usage 状态")} value={t(`usage.usageState.${request.usageState}`, request.usageState)} mono />
-              <Detail label={t("usage.usageRevision", "Usage 修订")} value={request.usageRevision} />
-              <Detail label={t("usage.usageEstimated", "估算 Usage")} value={request.usageEstimated ? yes : no} />
+              <Detail label={t("usage.usageStateLabel", "用量状态")} value={t(`usage.usageState.${request.usageState}`, request.usageState)} mono />
+              <Detail label={t("usage.usageRevision", "用量版本")} value={request.usageRevision} />
+              <Detail label={t("usage.usageEstimated", "用量是否为估算")} value={request.usageEstimated ? yes : no} />
             </dl>
 
             <section>
@@ -75,7 +76,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
                 <Detail label={t("usage.account", "上游账号")} value={request.accountDisplay} mono />
                 <Detail label={t("usage.accountRef", "账号引用")} value={request.accountRef} mono />
                 <Detail label={t("usage.identityGeneration", "身份代次")} value={request.authIdentityGeneration} />
-                <Detail label={t("usage.share", "Share")} value={request.shareName} />
+                <Detail label={t("usage.share", "分享")} value={request.shareName} />
                 <Detail label={t("usage.shareId", "Share ID")} value={request.shareId} mono />
                 <Detail label={t("usage.shareSlug", "Share 子域名")} value={request.shareSlug} mono />
                 <Detail label={t("usage.userEmail", "用户邮箱")} value={request.userEmail} mono />
@@ -104,17 +105,17 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
             <section>
               <h3 className="mb-3 text-sm font-semibold">{t("usage.performance", "性能与 Token")}</h3>
               <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <Detail label={t("usage.endToEnd", "端到端耗时")} value={`${request.endToEndDurationMs} ms`} />
+                <Detail label={t("usage.endToEnd", "耗时")} value={`${request.endToEndDurationMs} ms`} />
                 <Detail label={t("usage.upstreamDuration", "上游耗时")} value={`${request.upstreamDurationMs} ms`} />
-                <Detail label={t("usage.firstToken", "首 Token")} value={request.firstTokenMs == null ? "-" : `${request.firstTokenMs} ms`} />
+                <Detail label={t("usage.firstToken", "首字")} value={request.firstTokenMs == null ? "-" : `${request.firstTokenMs} ms`} />
                 <Detail label={t("usage.streaming", "流式请求")} value={request.isStreaming ? yes : no} />
                 <Detail label={t("usage.streamStatus", "流状态")} value={request.streamStatus} mono />
-                <Detail label={t("usage.processedTokens", "处理 Tokens")} value={requestProcessedTokens(request).toLocaleString(locale)} />
+                <Detail label={t("usage.processedTokens", "Token 用量")} value={requestProcessedTokens(request).toLocaleString(locale)} />
                 <Detail label={t("usage.rawInput", "原始输入")} value={request.rawInputTokens?.toLocaleString(locale)} />
-                <Detail label={t("usage.freshInput", "新增输入")} value={usageToken(request.inputTokens).toLocaleString(locale)} />
+                <Detail label={t("usage.freshInput", "输入")} value={usageToken(request.inputTokens).toLocaleString(locale)} />
                 <Detail label={t("usage.output", "输出")} value={usageToken(request.outputTokens).toLocaleString(locale)} />
-                <Detail label={t("usage.cacheRead", "缓存读取")} value={usageToken(request.cacheReadTokens).toLocaleString(locale)} />
-                <Detail label={t("usage.cacheWrite", "缓存写入")} value={usageToken(request.cacheCreationTokens).toLocaleString(locale)} />
+                <Detail label={t("usage.cacheRead", "读取缓存")} value={usageToken(request.cacheReadTokens).toLocaleString(locale)} />
+                <Detail label={t("usage.cacheWrite", "写入缓存")} value={usageToken(request.cacheCreationTokens).toLocaleString(locale)} />
                 <Detail label={t("usage.reportedTotal", "上游上报总量")} value={request.totalTokens?.toLocaleString(locale)} />
               </dl>
             </section>

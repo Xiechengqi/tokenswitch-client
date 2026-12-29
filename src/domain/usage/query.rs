@@ -17,6 +17,26 @@ pub enum OutcomeFilter {
 }
 
 use super::store::{UsageLog, UsageOutcome, UsageRecordKind, UsageState, UsageStore};
+use super::traffic::{
+    classify, failure_class, is_failure, FailureClass, FailureFilter, FailureReason, Traffic,
+};
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStateFilter {
+    MissingOnSuccess,
+    #[serde(untagged)]
+    Exact(UsageState),
+}
+
+fn missing_on_success(log: &UsageLog) -> bool {
+    log.is_user_inference()
+        && log.outcome == UsageOutcome::Success
+        && matches!(
+            log.usage_state,
+            UsageState::Missing | UsageState::ParseError
+        )
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageQuery {
@@ -28,7 +48,8 @@ pub struct UsageQuery {
     pub user_email: Option<String>,
     pub actual_model: Option<String>,
     pub outcome: Option<OutcomeFilter>,
-    pub usage_state: Option<UsageState>,
+    pub failure: Option<FailureFilter>,
+    pub usage_state: Option<UsageStateFilter>,
     /// Agent client family key, or [`UNRECORDED_CLIENT`] for logs written
     /// without one (older records and health checks).
     pub client_family: Option<String>,
@@ -82,9 +103,11 @@ impl UsageQuery {
                 }
                 OutcomeFilter::Exact(outcome) => log.outcome == outcome,
             })
-            && self
-                .usage_state
-                .is_none_or(|usage_state| log.usage_state == usage_state)
+            && self.usage_state.is_none_or(|filter| match filter {
+                UsageStateFilter::Exact(state) => log.usage_state == state,
+                UsageStateFilter::MissingOnSuccess => missing_on_success(log),
+            })
+            && self.failure.is_none_or(|filter| filter.matches(log))
             && self
                 .client_family
                 .as_deref()
@@ -102,6 +125,11 @@ pub struct UsageMetrics {
     pub request_count: u64,
     pub success_count: u64,
     pub failure_count: u64,
+    pub service_failure_count: u64,
+    pub stopped_count: u64,
+    pub rejected_count: u64,
+    pub unknown_failure_count: u64,
+    pub missing_usage_on_success_count: u64,
     pub pending_count: u64,
     pub processed_tokens: u64,
     pub fresh_input_tokens: u64,
@@ -170,12 +198,24 @@ impl MetricsAccumulator {
         self.metrics.request_count = self.metrics.request_count.saturating_add(1);
         match log.outcome {
             UsageOutcome::Success => {
-                self.metrics.success_count = self.metrics.success_count.saturating_add(1)
+                self.metrics.success_count = self.metrics.success_count.saturating_add(1);
+                if missing_on_success(log) {
+                    self.metrics.missing_usage_on_success_count += 1;
+                }
             }
             UsageOutcome::Pending => {
                 self.metrics.pending_count = self.metrics.pending_count.saturating_add(1)
             }
-            _ => self.metrics.failure_count = self.metrics.failure_count.saturating_add(1),
+            _ => {
+                self.metrics.failure_count = self.metrics.failure_count.saturating_add(1);
+                match failure_class(log) {
+                    Some(FailureClass::Service) => self.metrics.service_failure_count += 1,
+                    Some(FailureClass::Stopped) => self.metrics.stopped_count += 1,
+                    Some(FailureClass::Rejected) => self.metrics.rejected_count += 1,
+                    Some(FailureClass::Unknown) => self.metrics.unknown_failure_count += 1,
+                    None => unreachable!("terminal user failure"),
+                }
+            }
         }
         match log.usage_state {
             UsageState::Observed => {
@@ -259,7 +299,21 @@ pub struct SurfaceUsage {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ServiceFailure {
+    pub bundle_id: String,
+    pub provider_name: String,
+    pub reason: FailureReason,
+    pub count: u64,
+    pub last_at_ms: u128,
+}
+
+const SERVICE_FAILURE_LIMIT: usize = 50;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageOverview {
+    pub service_failures: Vec<ServiceFailure>,
+    pub omitted_service_failure_count: u64,
     pub metrics: UsageMetrics,
     pub surfaces: Vec<SurfaceUsage>,
 }
@@ -487,6 +541,8 @@ pub(crate) trait UsageReport: Send + 'static {
 
 #[derive(Default)]
 pub(crate) struct OverviewReport {
+    failures: BTreeMap<(String, FailureReason), (String, u64, u128)>,
+    budget: ReportBudget,
     total: MetricsAccumulator,
     surfaces: BTreeMap<AppKind, MetricsAccumulator>,
 }
@@ -495,13 +551,57 @@ impl UsageReport for OverviewReport {
     type Output = UsageOverview;
     const INFERENCE_ONLY: bool = false;
     fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        if is_failure(log) {
+            if let Traffic::Failure(reason) = classify(log) {
+                let (name, count, last) = self
+                    .budget
+                    .entry(
+                        &mut self.failures,
+                        (log.bundle_id.clone(), reason),
+                        log.bundle_id.len(),
+                    )?
+                    .or_default();
+                *count += 1;
+                if log.completed_at_ms >= *last {
+                    self.budget.replace(name.len(), log.provider_name.len())?;
+                    *name = log.provider_name.clone();
+                    *last = log.completed_at_ms;
+                }
+            }
+        }
         self.total.push(log);
         self.surfaces.entry(log.app).or_default().push(log);
         Ok(())
     }
 
     fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<UsageOverview> {
+        let mut service_failures: Vec<_> = self
+            .failures
+            .into_iter()
+            .map(
+                |((bundle_id, reason), (provider_name, count, last_at_ms))| ServiceFailure {
+                    bundle_id,
+                    provider_name,
+                    reason,
+                    count,
+                    last_at_ms,
+                },
+            )
+            .collect();
+        service_failures.sort_unstable_by(|a, b| {
+            (b.count, b.last_at_ms)
+                .cmp(&(a.count, a.last_at_ms))
+                .then_with(|| (&a.bundle_id, a.reason).cmp(&(&b.bundle_id, b.reason)))
+        });
+        let omitted_service_failure_count = service_failures
+            .iter()
+            .skip(SERVICE_FAILURE_LIMIT)
+            .map(|row| row.count)
+            .sum();
+        service_failures.truncate(SERVICE_FAILURE_LIMIT);
         Ok(UsageOverview {
+            service_failures,
+            omitted_service_failure_count,
             metrics: self.total.finish(),
             surfaces: self
                 .surfaces
@@ -897,6 +997,7 @@ impl UsageStore {
             && query.user_email.is_none()
             && query.actual_model.is_none()
             && query.outcome.is_none()
+            && query.failure.is_none()
             && query.usage_state.is_none()
             && query.client_family.is_none();
         let mut streaks = BTreeMap::new();
@@ -1435,7 +1536,7 @@ mod tests {
                 ..Default::default()
             },
             UsageQuery {
-                usage_state: Some(UsageState::Observed),
+                usage_state: Some(UsageStateFilter::Exact(UsageState::Observed)),
                 ..Default::default()
             },
             UsageQuery {
@@ -1552,6 +1653,167 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(100, 1), (150, 0), (200, 0), (250, 1)]
         );
+    }
+
+    fn failed(id: &str, at: u128, status: u16, kind: &str) -> UsageLog {
+        let mut row = usage_log(AppKind::Claude, id, at);
+        row.status_code = status;
+        row.outcome = UsageOutcome::from_status(status);
+        row.usage_state = UsageState::Missing;
+        row.failure_kind = Some(kind.into());
+        row
+    }
+
+    #[test]
+    fn failure_counts_preserve_legacy_metrics_and_only_flag_missing_successes() {
+        let mut logs = vec![
+            failed("service", 10, 502, "upstream_connect_error"),
+            failed("stopped", 11, 499, "client_cancelled"),
+            failed("rejected", 12, 404, "tokenswitch_not_found"),
+            failed("unknown", 13, 502, "tokenswitch_forward_failed"),
+        ];
+        for (index, state) in [
+            UsageState::Observed,
+            UsageState::Missing,
+            UsageState::ParseError,
+            UsageState::NotApplicable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut log = usage_log(AppKind::Claude, state.as_str(), 14 + index as u128);
+            log.usage_state = state;
+            logs.push(log);
+        }
+        let store = UsageStore {
+            logs,
+            ..Default::default()
+        };
+        let query = UsageQuery::default();
+        let m = store.query_overview(&query).unwrap().metrics;
+        assert_eq!(
+            (
+                m.service_failure_count,
+                m.stopped_count,
+                m.rejected_count,
+                m.unknown_failure_count
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            m.failure_count,
+            m.service_failure_count + m.stopped_count + m.rejected_count + m.unknown_failure_count
+        );
+        assert_eq!(m.missing_usage_on_success_count, 2);
+        let mut old = serde_json::to_value(&m).unwrap();
+        for key in [
+            "serviceFailureCount",
+            "stoppedCount",
+            "rejectedCount",
+            "unknownFailureCount",
+            "missingUsageOnSuccessCount",
+        ] {
+            old.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        assert_eq!(
+            old,
+            serde_json::json!({
+                "requestCount":8,"successCount":4,"failureCount":4,"pendingCount":0,
+                "processedTokens":160,"freshInputTokens":80,"outputTokens":40,"cacheReadTokens":24,
+                "cacheCreationTokens":16,"supplementalTokens":0,"observedUsageCount":1,
+                "missingUsageCount":5,"parseErrorUsageCount":1,"interruptedUsageCount":0,
+                "successRate":50.0,"usageCoverage":12.5,"averageEndToEndMs":20.0,
+                "averageUpstreamMs":20.0,"averageFirstTokenMs":null,"lastRequestAtMs":17
+            })
+        );
+        let query = UsageQuery {
+            usage_state: Some(UsageStateFilter::MissingOnSuccess),
+            ..query
+        };
+        let (rows, _, total) = store.query_requests(&query, None, 10).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["parse_error", "missing"]
+        );
+    }
+
+    #[test]
+    fn service_failures_merge_across_apps_sort_and_count_omitted_requests() {
+        let mut logs = vec![failed("recent", 500, 504, "timeout")];
+        for index in 0..=SERVICE_FAILURE_LIMIT {
+            for app in [AppKind::Claude, AppKind::Codex] {
+                let mut log = failed(&format!("{index}-{app:?}"), index as u128, 502, "network");
+                log.bundle_id = index.to_string();
+                log.app = app;
+                logs.push(log);
+            }
+        }
+        let mut newer = failed("newer", 100, 502, "network");
+        newer.provider_name = "Renamed".into();
+        newer.bundle_id = "0".into();
+        logs.insert(0, newer);
+        let store = UsageStore {
+            logs,
+            ..Default::default()
+        };
+        let query = UsageQuery::default();
+        let overview = store.query_overview(&query).unwrap();
+        assert_eq!(overview.service_failures.len(), SERVICE_FAILURE_LIMIT);
+        assert_eq!(overview.omitted_service_failure_count, 3);
+        let first = &overview.service_failures[0];
+        assert_eq!(
+            (first.count, first.last_at_ms, first.provider_name.as_str()),
+            (3, 120, "Renamed")
+        );
+        assert_eq!(
+            overview.service_failures[1].bundle_id,
+            SERVICE_FAILURE_LIMIT.to_string()
+        );
+        let mut report = OverviewReport::default();
+        report.budget.remaining = 1;
+        assert!(report
+            .push(&store.logs[0])
+            .unwrap_err()
+            .is::<UsageReportLimit>());
+    }
+
+    #[test]
+    fn reason_filter_scopes_totals_pages_and_cursors_to_the_selected_bundle() {
+        let mut other = failed("other", 5, 502, "network");
+        other.bundle_id = "other".into();
+        let store = UsageStore {
+            logs: vec![
+                failed("a", 1, 502, "network"),
+                failed("b", 2, 502, "upstream_connect_error"),
+                failed("timeout", 3, 504, "timeout"),
+                failed("stop", 4, 499, "downstream_cancelled"),
+                other,
+            ],
+            ..Default::default()
+        };
+        let mut query = UsageQuery {
+            bundle_id: Some("bundle".into()),
+            failure: Some(FailureFilter::Class(FailureClass::Service)),
+            ..Default::default()
+        };
+        let overview = store.query_overview(&query).unwrap();
+        assert_eq!(overview.service_failures.len(), 2);
+        assert_eq!(overview.metrics.failure_count, 3);
+        query.failure = Some(FailureFilter::Reason(FailureReason::Network));
+        let (rows, cursor, total) = store.query_requests(&query, None, 1).unwrap();
+        assert_eq!(
+            (total, rows[0].request_id.as_str(), cursor.as_deref()),
+            (2, "b", Some("b"))
+        );
+        let (rows, next, total) = store.query_requests(&query, cursor.as_deref(), 1).unwrap();
+        assert_eq!((total, rows[0].request_id.as_str(), next), (2, "a", None));
+        assert!(matches!(
+            store.query_requests(&query, Some("timeout"), 1),
+            Err(UsageCursorError::NotFound)
+        ));
     }
 
     #[test]

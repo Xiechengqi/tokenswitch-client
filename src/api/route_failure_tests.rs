@@ -253,6 +253,7 @@ mod route_failures {
                     .find(|s| s["app"] == app.as_str())
                     .unwrap();
                 assert_eq!(surface["metrics"]["failureCount"], n + 1);
+                assert_eq!(surface["metrics"]["serviceFailureCount"], n + 1);
                 if n == 2 {
                     assert_eq!(surface["failing"]["reason"], "network");
                     assert_eq!(surface["failing"]["count"], 3);
@@ -261,6 +262,23 @@ mod route_failures {
                 }
             }
         }
+        let overview = usage_page(&state, "/web-api/usage/overview?bundleId=test-http").await;
+        let failures = overview["data"]["serviceFailures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["providerName"], "G");
+        assert_eq!(failures[0]["reason"], "network");
+        assert_eq!(failures[0]["count"], 9);
+        let page = usage_page(
+            &state,
+            "/web-api/usage/requests?bundleId=test-http&failure=network",
+        )
+        .await;
+        assert_eq!(page["meta"]["total"], 9);
+        assert!(page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["failureClass"] == "service"));
         let history = usage_page(
             &state,
             "/web-api/usage/requests?bundleId=test-http&outcome=failed",
@@ -462,6 +480,9 @@ mod route_failures {
             ));
             assert_eq!(classify(&log), Traffic::Ignore);
         }
+        let page = usage_page(&state, "/web-api/usage/overview?failure=rejected").await;
+        assert_eq!(page["data"]["metrics"]["rejectedCount"], 4);
+        assert_eq!(page["data"]["metrics"]["serviceFailureCount"], 0);
         drop(held);
         let page = usage_page(&state, "/web-api/usage/provider-bundles?bundleId=test-http").await;
         assert!(page["data"].as_array().unwrap().is_empty());

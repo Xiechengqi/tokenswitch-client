@@ -4,7 +4,8 @@ import zh from "@/i18n/server-locales/zh.json";
 import tw from "@/i18n/server-locales/zh-TW.json";
 import en from "@/i18n/server-locales/en.json";
 import ja from "@/i18n/server-locales/ja.json";
-import { usageModel, usageService } from "./format";
+import type { UsageMetrics, UsageRequest } from "@/types/usage";
+import { outcomeLabelKey, successRate, usageModel, usageService } from "./format";
 
 it.each([
   ["zh", zh, "未选定服务", "未知"],
@@ -21,4 +22,31 @@ it.each([
   for (const model of ["unknown", "", null, undefined]) expect(usageModel(t, model)).toBe(unknown);
   expect(usageService(t, { bundleId: "abc", providerName: "G" })).toEqual({ name: "G", id: "abc" });
   expect(usageModel(t, "model-x")).toBe("model-x");
+});
+
+it("excludes stops and rejections and shows a dash for a zero denominator", () => {
+  const metrics = { successCount: 0, serviceFailureCount: 0, unknownFailureCount: 0, stoppedCount: 3, rejectedCount: 8 } as UsageMetrics;
+  expect(successRate(metrics)).toBe("-");
+  expect(successRate({ ...metrics, successCount: 1 })).toBe("100.0%");
+  expect(successRate({ ...metrics, serviceFailureCount: 1 })).toBe("0.0%");
+  expect(successRate({ ...metrics, successCount: 2, unknownFailureCount: 1, serviceFailureCount: 1 })).toBe("50.0%");
+});
+
+it("uses the classified result even for 502 and falls back safely on old rows", () => {
+  const row = { outcome: "upstream_error", statusCode: 502 } as UsageRequest;
+  expect(outcomeLabelKey(row)).toBe("usage.failureClass.unknown");
+  expect(outcomeLabelKey({ ...row, serviceFailureReason: "network" })).toBe("usage.serviceFailure.network");
+  for (const failureClass of ["stopped", "rejected", "unknown"] as const) {
+    expect(outcomeLabelKey({ ...row, failureClass })).toBe(`usage.failureClass.${failureClass}`);
+  }
+});
+
+it("provides failure diagnostics and usage record labels in all four languages", () => {
+  for (const { usage } of [zh, tw, en, ja]) {
+    for (const key of ["failureReasons", "failureTimes", "viewRecords", "openService", "moreReasons", "collapseReasons",
+      "omittedFailures", "complete", "successOnly", "missingUsage", "rawOutcome", "usageCoverage", "queryFailed"] as const) expect(usage[key]).toBeTruthy();
+    for (const key of ["service", "stopped", "rejected", "unknown"] as const) expect(usage.failureClass[key]).toBeTruthy();
+    expect(usage.usageState.missing_on_success).toBeTruthy();
+    expect(usage.usageState.not_applicable).toBeTruthy();
+  }
 });

@@ -219,6 +219,11 @@
     "authentication": "authorization_header",
     "queryTokensAllowed": false
   },
+  "usageFilters": {
+    "failure": ["service", "stopped", "rejected", "unknown", "auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"],
+    "usageState": ["pending", "observed", "missing", "parse_error", "interrupted", "not_applicable", "missing_on_success"],
+    "notes": "All usage reports combine filters before aggregation and pagination. Invalid failure values return 400. missing_on_success selects successful user requests with missing or unparseable usage."
+  },
   "restEndpoints": [
     {
       "method": "GET",
@@ -226,7 +231,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Aggregates user requests and supplemental Token usage by Provider Surface over a half-open time range."
+      "notes": "Aggregates user requests and supplemental usage over a half-open time range. All metrics add serviceFailureCount, stoppedCount, rejectedCount, unknownFailureCount and missingUsageOnSuccessCount. The first four sum to failureCount. serviceFailures groups {bundleId, providerName, reason, count, lastAtMs} by bundle and reason, sorted by count then last completion descending. Up to 50 groups are returned. omittedServiceFailureCount counts requests beyond the limit."
     },
     {
       "method": "GET",
@@ -282,7 +287,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta_cursor",
-      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window. Includes nullable serviceFailureReason (auth, quota, rate_limit, timeout, network, upstream, local) alongside the original outcome."
+      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window. Includes nullable failureClass (service, stopped, rejected, unknown) and serviceFailureReason (auth, quota, rate_limit, timeout, network, upstream, local) alongside the original outcome."
     },
     {
       "method": "GET",
@@ -290,7 +295,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Returns one retained request lifecycle record by request ID with nullable serviceFailureReason and original outcome."
+      "notes": "Returns one retained request lifecycle record by request ID with nullable failureClass, serviceFailureReason and original outcome."
     }
   ],
   "retainedFeatures": [

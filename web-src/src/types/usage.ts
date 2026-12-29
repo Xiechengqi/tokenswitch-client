@@ -17,6 +17,7 @@ export type UsageState =
   | "pending"
   | "observed"
   | "missing"
+  | "not_applicable"
   | "parse_error"
   | "interrupted";
 
@@ -24,6 +25,11 @@ export interface UsageMetrics {
   requestCount: number;
   successCount: number;
   failureCount: number;
+  serviceFailureCount: number;
+  stoppedCount: number;
+  rejectedCount: number;
+  unknownFailureCount: number;
+  missingUsageOnSuccessCount: number;
   pendingCount: number;
   processedTokens: number;
   freshInputTokens: number;
@@ -51,6 +57,14 @@ export interface UsageSurface {
 export interface UsageOverview {
   metrics: UsageMetrics;
   surfaces: UsageSurface[];
+  serviceFailures: {
+    bundleId: string;
+    providerName: string;
+    reason: ServiceFailureReason;
+    count: number;
+    lastAtMs: number;
+  }[];
+  omittedServiceFailureCount: number;
 }
 
 export interface UsageTrendPoint {
@@ -59,7 +73,9 @@ export interface UsageTrendPoint {
   metrics: UsageMetrics;
 }
 
-export type ServiceFailureReason = "auth" | "quota" | "rate_limit" | "timeout" | "network" | "upstream" | "local";
+export const SERVICE_FAILURE_REASONS = ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"] as const;
+export type ServiceFailureReason = typeof SERVICE_FAILURE_REASONS[number];
+export type FailureClass = "service" | "stopped" | "rejected" | "unknown";
 
 export type UsageEntry = { bundleId: string; outcome?: "failed" };
 
@@ -190,6 +206,7 @@ export interface UsageRequest {
   serviceTierDecision?: string | null;
   statusCode: number;
   outcome: UsageOutcome;
+  failureClass?: FailureClass | null;
   serviceFailureReason?: ServiceFailureReason | null;
   failureKind?: string | null;
   errorMessage?: string | null;
@@ -254,7 +271,8 @@ export interface UsageFilters {
   userEmail?: string;
   actualModel?: string;
   outcome?: UsageOutcome | "failed";
-  usageState?: UsageState;
+  failure?: FailureClass | ServiceFailureReason;
+  usageState?: UsageState | "missing_on_success";
   clientFamily?: string;
 }
 

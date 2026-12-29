@@ -3,7 +3,7 @@ import { SharePage } from "@/components/share/SharePage";
 import { shareKeys } from "@/lib/query/share";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
 import { formatUtcDateTime } from "@/utils/shareUtils";
-import type { UsageRequestPage } from "@/types/usage";
+import type { UsageRequestPage, UsageOverview, UsageMetrics } from "@/types/usage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -584,6 +584,7 @@ describe("Home request history", () => {
     const [query] = fetchPage.mock.calls[0];
     expect(query.bundleId).toBe(bundle.id);
     expect(query.outcome).toBe("failed");
+    expect(dialog().querySelector(`button[title="${i18n.t("usage.allOutcomes")}"]`)?.textContent).toBe(i18n.t("usage.allFailed"));
     expect(query.toMs - query.fromMs).toBe(86_400_000);
     await frame();
     expect(scroll).not.toHaveBeenCalled();
@@ -640,6 +641,129 @@ describe("Home request history", () => {
       for (const key of ["requests", "success", "failures", "pending", "badge", "streak", "view"]) expect(usage.traffic[key]).toBeTruthy();
       for (const key of ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"]) expect(usage.serviceFailure[key]).toBeTruthy();
     }
+  });
+});
+
+describe("Usage failure diagnostics", () => {
+  const service = { ...bundle, revision: 1, transport: {}, modelPolicyScope: "global" };
+  const metrics = {
+    successCount: 2, failureCount: 15, serviceFailureCount: 10, stoppedCount: 1,
+    rejectedCount: 2, unknownFailureCount: 2, missingUsageOnSuccessCount: 0,
+  } as UsageMetrics;
+  const data: UsageOverview = {
+    metrics, surfaces: [], omittedServiceFailureCount: 1,
+    serviceFailures: Array.from({ length: 6 }, (_, i) => ({
+      providerName: i ? "Deleted " + i : "Main", bundleId: i ? "gone-" + i : service.id,
+      reason: "network", count: i ? 1 : 4, lastAtMs: 1700000000000,
+    })),
+  };
+  const buttons = (text: string) => Array.from(dialog().querySelectorAll("button")).filter(el => el.textContent === text);
+  async function click(text: string) {
+    await act(async () => buttons(text)[0].click());
+    await settle();
+  }
+  async function tab(key: string) {
+    await act(async () => { buttons(i18n.t(key))[0].dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+    await settle();
+  }
+  async function open(overview: UsageOverview | null = data) {
+    const api = vi.spyOn(usageApi, "overview");
+    if (overview) api.mockResolvedValue({ data: overview } as UsageResponse<UsageOverview>);
+    else api.mockRejectedValue(new Error("unavailable"));
+    const pages = vi.spyOn(usageApi, "requests").mockResolvedValue({
+      data: [{ requestId: "a", app: "codex", outcome: "upstream_error", statusCode: 502,
+        serviceFailureReason: "network", failureKind: "upstream_connect_error", usageState: "missing",
+        startedAtMs: 1700000000000, providerName: "Main", bundleId: service.id } as UsageRequest],
+      meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 },
+    });
+    await mount("owner", [service, { ...service, id: "other", name: "Other" }]);
+    await navigate(i18n.t("common.settings"));
+    await tab("usage.title");
+    await settle();
+    return pages;
+  }
+
+  it("expands grouped failures, filters network requests and opens only an existing service", async ({ onTestFinished }) => {
+    const previous = HTMLElement.prototype.scrollIntoView;
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    onTestFinished(() => { HTMLElement.prototype.scrollIntoView = previous; });
+    const pages = await open();
+    const view = i18n.t("usage.viewRecords");
+    const edit = i18n.t("usage.openService");
+    const reason = i18n.t("usage.serviceFailure.network");
+    expect(buttons(view)).toHaveLength(5);
+    expect(buttons(edit)).toHaveLength(1);
+    expect(dialog().textContent).toContain(`Main · ${reason} · 4 failures`);
+    expect(dialog().textContent).toContain(new Date(1700000000000).toLocaleString("en-US"));
+    expect(dialog().textContent).toContain(i18n.t("usage.omittedFailures", { count: 1 }));
+    expect(dialog().textContent).toContain("14.3%");
+    expect(dialog().textContent).toContain(i18n.t("usage.complete"));
+    await click(i18n.t("usage.moreReasons", { count: 1 }));
+    expect(buttons(view)).toHaveLength(6);
+    await tab("usage.modelStats");
+    await click(view);
+    await act(async () => { await new Promise(requestAnimationFrame); });
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ bundleId: service.id, failure: "network", outcome: undefined });
+    expect(scroll).toHaveBeenCalledWith({ block: "start", behavior: "instant" });
+    const row = dialog().querySelector("tbody tr")!.textContent;
+    expect(row).toContain(reason);
+    expect(row).toContain("502");
+    expect(row).not.toContain("upstream_connect_error");
+    await click(edit);
+    expect(dialog()).toBeNull();
+    expect(container.querySelector("#bundle-title")?.textContent).toBe(service.name);
+  });
+
+  it("asks before leaving an unsaved service and keeps the draft on cancel", async () => {
+    window.history.replaceState(null, "", "/?view=settings&editBundle=other");
+    vi.spyOn(usageApi, "overview").mockResolvedValue({ data } as UsageResponse<UsageOverview>);
+    await mount("owner", [service, { ...service, id: "other", name: "Other" }]);
+    await settle();
+    await tab("usage.title");
+    await act(async () => container.querySelector<HTMLButtonElement>("#bundle-nav-connection")!.click());
+    const field = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "Draft");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(i18n.t("usage.openService"));
+    const keep = Array.from(document.querySelectorAll("button")).find(el => el.textContent === i18n.t("provider.unsavedChanges.keepEditing"))!;
+    await act(async () => keep.click());
+    expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Draft");
+  });
+
+  it("links each non-service count and keeps stopped and rejected requests out of the rate", async () => {
+    const pages = await open({ ...data, serviceFailures: [], omittedServiceFailureCount: 0,
+      metrics: { ...metrics, failureCount: 5, serviceFailureCount: 0 } });
+    expect(dialog().textContent).toContain("50.0%");
+    for (const failure of ["stopped", "rejected", "unknown"] as const) {
+      await click(i18n.t(`usage.failureClass.${failure}`) + (failure === "stopped" ? " 1" : " 2"));
+      expect(pages.mock.calls.at(-1)?.[0].failure).toBe(failure);
+    }
+  });
+
+  it("hides empty failure details and links missing usage for successful requests and share users", async () => {
+    const complete = { ...metrics, failureCount: 0, serviceFailureCount: 0, unknownFailureCount: 0, missingUsageOnSuccessCount: 1 };
+    vi.spyOn(usageApi, "shares").mockResolvedValue({ data: [{
+      shareId: "one", metrics: complete, users: [{ userEmail: "user@example.test", metrics: complete }],
+    }], meta: { fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    const pages = await open({ metrics: complete, serviceFailures: [], omittedServiceFailureCount: 0, surfaces: [] });
+    expect(dialog().textContent).not.toContain(i18n.t("usage.failureReasons"));
+    const missing = i18n.t("usage.missingUsage", { count: 1 });
+    await click(missing);
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ outcome: "success", usageState: "missing_on_success" });
+    await tab("usage.shareUsers");
+    expect(buttons(missing)).toHaveLength(3);
+    await act(async () => buttons(missing)[2].click());
+    await settle();
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: "one", userEmail: "user@example.test", outcome: "success", usageState: "missing_on_success" });
+  });
+
+  it("reports a failed overview read instead of empty statistics", async () => {
+    await open(null);
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe(i18n.t("usage.queryFailed"));
+    expect(dialog().textContent).not.toContain(i18n.t("usage.failureReasons"));
   });
 });
 

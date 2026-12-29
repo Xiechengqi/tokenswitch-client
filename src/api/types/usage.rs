@@ -1,9 +1,10 @@
 use crate::domain::providers::model::{AppKind, ProviderType};
 use crate::domain::usage::query::{
     ClientUsage, ModelUsage, OutcomeFilter, ProviderBundleUsage, ShareUsage, UsageFacets,
-    UsageOverview, UsageTrendPoint,
+    UsageOverview, UsageStateFilter, UsageTrendPoint,
 };
-use crate::domain::usage::store::{UsageLog, UsageState};
+use crate::domain::usage::store::UsageLog;
+use crate::domain::usage::traffic::{failure_class, FailureClass, FailureFilter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -26,7 +27,9 @@ pub(in crate::api) struct UsageQueryParams {
     #[serde(default)]
     pub(in crate::api) outcome: Option<OutcomeFilter>,
     #[serde(default)]
-    pub(in crate::api) usage_state: Option<UsageState>,
+    pub(in crate::api) failure: Option<FailureFilter>,
+    #[serde(default)]
+    pub(in crate::api) usage_state: Option<UsageStateFilter>,
     #[serde(default)]
     pub(in crate::api) client_family: Option<String>,
     #[serde(default)]
@@ -67,6 +70,7 @@ pub(in crate::api) struct UsageRequestPageMeta {
 pub(in crate::api) struct UsageRequestView {
     #[serde(flatten)]
     log: UsageLog,
+    failure_class: Option<FailureClass>,
     service_failure_reason: Option<crate::domain::usage::traffic::FailureReason>,
 }
 
@@ -79,6 +83,7 @@ impl From<UsageLog> for UsageRequestView {
             _ => None,
         };
         Self {
+            failure_class: failure_class(&log),
             log,
             service_failure_reason,
         }

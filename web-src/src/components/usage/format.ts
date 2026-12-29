@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import type { UsageRequest } from "@/types/usage";
+import type { UsageMetrics, UsageRequest } from "@/types/usage";
 
 export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
@@ -13,9 +13,16 @@ export function usageModel(t: TFunction, model?: string | null) {
 }
 
 export function outcomeLabelKey(row: UsageRequest) {
-  return row.serviceFailureReason && [401, 402, 403].includes(row.statusCode)
+  if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
+  return row.serviceFailureReason
     ? `usage.serviceFailure.${row.serviceFailureReason}`
-    : `usage.outcomeValue.${row.outcome}`;
+    : `usage.failureClass.${row.failureClass ?? "unknown"}`;
+}
+
+export function successRate(metrics?: UsageMetrics) {
+  if (!metrics) return "-";
+  const total = metrics.successCount + metrics.serviceFailureCount + metrics.unknownFailureCount;
+  return total ? `${(100 * metrics.successCount / total).toFixed(1)}%` : "-";
 }
 
 export function parseFiniteNumber(value: unknown): number | null {

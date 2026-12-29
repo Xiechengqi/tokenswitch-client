@@ -120,7 +120,11 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       </Suspense>
     );
 
-  const renderPanel = (resolveService?: ResolveShareService, editService?: EditAccountService) => panel && (
+  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService) => panel && (
+    <OpenAccountService.Provider value={(bundle, repair) => {
+      closePanel();
+      editService(bundle, repair);
+    }}>
     <Dialog
       open
       onOpenChange={(open) => {
@@ -151,12 +155,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         </DialogHeader>
         {panel === "auth" && (
           <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 min-w-0 overflow-y-auto py-4")}>
-            <OpenAccountService.Provider value={(bundle, repair) => {
-              closePanel();
-              editService?.(bundle, repair);
-            }}>
-              <AuthCenterPanel serverMode />
-            </OpenAccountService.Provider>
+            <AuthCenterPanel serverMode />
           </div>
         )}
         {panel === "shares" && (
@@ -182,6 +181,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         )}
       </DialogContent>
     </Dialog>
+    </OpenAccountService.Provider>
   );
 
   return (
@@ -193,7 +193,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       >
         <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
           <ProviderBundlesPage
-            renderOverview={panel === "shares" || panel === "auth" ? renderPanel : undefined}
+            renderOverview={panel ? renderPanel : undefined}
             onOpenUsage={entry => openPanel("settings", "usage", entry)}
             onOpenShareSettings={() => openPanel("settings", "share")}
             backToTop={showBackToTop && !panel && (
@@ -265,7 +265,6 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
           />
         </div>
       </main>
-      {panel === "settings" && renderPanel()}
       {enableWebTerminal && terminal !== "closed" && (
         <Suspense fallback={null}>
           <TerminalPage

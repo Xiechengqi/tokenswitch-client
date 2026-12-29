@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useProviderBundles } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { fmtInt, usageService, getLocaleFromLanguage } from "./format";
+import { successRate, fmtInt, usageService, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = {
   claude: "claude",
@@ -52,7 +52,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
           {response.isLoading ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
           ) : response.isError ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : (
@@ -78,7 +78,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{row.metrics.successRate.toFixed(1)}%</TableCell>
+                  <TableCell className="text-right tabular-nums">{successRate(row.metrics)}</TableCell>
                   <TableCell className="text-right tabular-nums">{row.metrics.averageEndToEndMs == null ? "-" : `${Math.round(row.metrics.averageEndToEndMs)} ms`}</TableCell>
                 </TableRow>
               );
