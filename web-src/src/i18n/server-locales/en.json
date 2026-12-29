@@ -1455,6 +1455,7 @@
     "modelScopeMergeTitle": "Unify model policies",
     "modelScopePerApp": "Per interface",
     "modelScopePerAppHint": "Each App surface has its own model policy.",
+    "modelSingleHint": "All requests use this model, regardless of the client’s selection.",
     "modelSingle": "Fixed model",
     "modelSummarySingle": "Fixed: {{model}}",
     "moreOptions": "More options",
@@ -3346,6 +3347,14 @@
       "network": "Cannot reach this address",
       "upstream": "The upstream returned an error",
       "protocol": "The answer was not recognised. Check the address and protocol."
+    },
+    "needsModel": "All {{total}} APIs connected. Choose a model for {{missing}}.",
+    "someNeedModel": "{{passed}} of {{total}} APIs connected. Choose a model for {{missing}}.",
+    "fixModel": "Use one fixed model",
+    "missingModels": {
+      "claude": "No upstream model starts with claude-. Default Claude Code requests will fail.",
+      "codex": "No upstream model starts with gpt-, o followed by a digit, or codex. Default Codex requests will fail.",
+      "gemini": "No upstream model starts with gemini-. Default Gemini CLI requests will fail."
     },
     "unlisted": "Fixed model not in the upstream's list: {{models}}",
     "changeModel": "Change model",

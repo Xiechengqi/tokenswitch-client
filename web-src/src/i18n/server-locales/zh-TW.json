@@ -1454,6 +1454,7 @@
     "modelScopeMergeTitle": "統一模型策略",
     "modelScopePerApp": "按介面獨立",
     "modelScopePerAppHint": "各應用介面分別設定模型策略。",
+    "modelSingleHint": "所有請求都會改用這個模型，無論用戶端選的是哪個。",
     "modelSingle": "固定上游模型",
     "modelSummarySingle": "固定：{{model}}",
     "moreOptions": "更多選項",
@@ -3337,6 +3338,14 @@
       "network": "連不上這個位址",
       "upstream": "上游回傳錯誤",
       "protocol": "上游回應無法識別，請檢查位址和協定"
+    },
+    "needsModel": "{{total}} 個介面都能連線，{{missing}} 個需要選模型",
+    "someNeedModel": "{{total}} 個介面中 {{passed}} 個能連線，{{missing}} 個需要選模型",
+    "fixModel": "固定使用一個上游模型",
+    "missingModels": {
+      "claude": "上游沒有以 claude- 開頭的模型，Claude Code 預設請求會失敗。",
+      "codex": "上游沒有以 gpt-、o 加數字或 codex 開頭的模型，Codex 預設請求會失敗。",
+      "gemini": "上游沒有以 gemini- 開頭的模型，Gemini CLI 預設請求會失敗。"
     },
     "unlisted": "固定模型 {{models}} 不在上游的模型清單中",
     "changeModel": "變更模型",

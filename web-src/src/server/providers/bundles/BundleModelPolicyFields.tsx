@@ -174,6 +174,9 @@ function ModelFields({
           )
         )}
       </div>
+      {policy.modelPolicy === "single" && (
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{t("providerBundle.modelSingleHint")}</p>
+      )}
       {policy.modelPolicy === "passthrough" && (
         <RequestModelFilterEditor
           id={"bundle-field-modelPolicy" + suffix}
@@ -219,6 +222,7 @@ export function BundleModelPolicyFields({
   const sharedSurfaces = sharedModelPolicySurfaces(draft);
   const shared = multi && sharedSurfaces.length > 0;
   const required = requiresPerAppModelPolicy(family);
+  const custom = family.familyId === "family.custom_http";
   const scopeLabel = global ? "providerBundle.modelScopeGlobal" : "providerBundle.modelScopePerApp";
   const updateSurface = (app: CoreProviderApp, patch: Partial<BundleSurfaceEditorDraft>) =>
     setDraft((current) => ({
@@ -230,7 +234,7 @@ export function BundleModelPolicyFields({
     <ModelFields
       policy={draft}
       allowed={modelPoliciesForFamily(family)}
-      defaultModel={defaultUpstreamModelForFamily(family)}
+      defaultModel={custom ? "" : defaultUpstreamModelForFamily(family)}
       fixedApps={sharedSurfaces
         .filter((s) => s.enabled && modelPoliciesForSurface(s).includes("single"))
         .map((s) => s.app)}
@@ -368,7 +372,7 @@ export function BundleModelPolicyFields({
                 <ModelFields
                   policy={effective}
                   allowed={allowed}
-                  defaultModel={profileById(surface.profileId)?.defaultUpstreamModel ?? ""}
+                  defaultModel={custom ? "" : profileById(surface.profileId)?.defaultUpstreamModel ?? ""}
                   app={app}
                   fixedApps={[app]}
                   requestApps={[app]}

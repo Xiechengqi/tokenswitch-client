@@ -143,6 +143,7 @@ export function useBundleModelCatalogs(
   }
   function fixedSavedScopes(apps: CoreProviderApp[]) {
     if (!active || managedProviderType || usesSharedOAuthMenu || buddyCatalog.supported || devinCatalog.supported || zenCatalog.supported) return undefined;
+    if (family.familyId === "family.custom_http" && checkedModels(apps).length) return [];
     const scopes = requestSavedScopes(apps);
     return scopes.length === apps.length ? scopes : [];
   }

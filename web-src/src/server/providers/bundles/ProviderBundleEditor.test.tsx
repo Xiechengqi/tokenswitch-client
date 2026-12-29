@@ -161,8 +161,8 @@ describe("Provider editor disclosures", () => {
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
     };
-    const create = () => act(async () => root.render(<QueryClientProvider client={client}>
-      <ProviderBundleEditor onSaved={mocks.onSaved} onCancel={cancel} />
+    const create = (initialFamilyId?: string) => act(async () => root.render(<QueryClientProvider client={client}>
+      <ProviderBundleEditor initialFamilyId={initialFamilyId} onSaved={mocks.onSaved} onCancel={cancel} />
     </QueryClientProvider>));
     const expanded = (id: string) => container.querySelector("#" + id)?.getAttribute("aria-expanded");
     const close = async () => { await act(async () => root.unmount()); client.clear(); container.remove(); };
@@ -177,6 +177,110 @@ describe("Provider editor disclosures", () => {
   };
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  const relayResults = (apps: string[]) => ({
+    probe: "models",
+    results: apps.map((app) => ({
+      app, outcome: "success", upstreamChecked: true, latencyMs: 1,
+      models: [{ id: "relay-model", upstreamModel: "relay-model" }],
+    })),
+  });
+
+  it("translates the fixed model hint and connection warnings in all four locales", () => {
+    for (const language of ["zh", "zh-TW", "en", "ja"]) {
+      for (const key of ["providerBundle.modelSingleHint", "providerSetup.fixModel",
+        "providerSetup.needsModel", "providerSetup.someNeedModel",
+        ...["claude", "codex", "gemini"].map((app) => "providerSetup.missingModels." + app)]) {
+        expect(i18n.getResource(language, "translation", key)).toBeTruthy();
+      }
+    }
+  });
+
+  it("warns in the single API result and clears the warning on an empty recheck", async () => {
+    const view = editorFixture();
+    const empty = relayResults(["codex"]);
+    empty.results[0].models = [];
+    mocks.checkBundleDraft.mockResolvedValueOnce(relayResults(["codex"])).mockResolvedValueOnce(empty);
+    try {
+      await view.render(fixture());
+      await act(async () => control("providerSetup.check").click());
+      const warning = control("providerSetup.fixModel");
+      expect(warning.closest('[role="status"]')?.textContent).toContain(i18n.t("providerSetup.missingModels.codex"));
+      await act(async () => control("providerSetup.check").click());
+      expect(control("providerSetup.fixModel")).toBeUndefined();
+      await openPanel(view.container, "#bundle-card-surfaces");
+      await openPanel(view.container, "#bundle-shared-policy");
+      await selectTab(control("providerBundle.modelSingle"));
+      const input = view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
+      expect(input.value).toBe("");
+      expect(input.placeholder).toBe(i18n.t("serverProviderForm.model.upstreamModel"));
+      await act(async () => inputValue(input, "chosen-model"));
+      await selectTab(control("providerBundle.modelPassthrough"));
+      await selectTab(control("providerBundle.modelSingle"));
+      expect(view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!.value).toBe("chosen-model");
+    } finally {
+      await view.close();
+    }
+  });
+
+  it.each([390, 1360])("wraps warnings and focuses only the chosen fixed model at %i px", async (width) => {
+    vi.stubGlobal("innerWidth", width);
+    const view = editorFixture();
+    const { container } = view;
+    const apps = ["claude", "codex", "gemini"];
+    mocks.checkBundleDraft.mockResolvedValue(relayResults(apps));
+    mocks.upsertBundle.mockResolvedValue(fixture());
+    const save = () => act(async () => control("bundleActions.saveConnect").click());
+    try {
+      await view.create("family.custom_http");
+      await act(async () => {
+        inputValue(container.querySelector("#bundle-field-endpoint")!, "https://relay.example/v1");
+      });
+      await act(async () => {
+        inputValue(container.querySelector("#bundle-field-surfaceSecret")!, "fixture");
+      });
+      await act(async () => control("providerSetup.check").click());
+      const summary = container.querySelector('[role="status"].rounded-md > p')!;
+      expect(summary.textContent).toBe(i18n.t("providerSetup.needsModel", { total: 3, missing: 3 }));
+      expect(summary.className).toContain("text-amber");
+      const buttons = Array.from(container.querySelectorAll("button")).filter((b) => b.textContent === i18n.t("providerSetup.fixModel"));
+      expect(buttons).toHaveLength(3);
+      buttons.forEach((button, index) => {
+        expect(button.parentElement?.textContent).toContain(i18n.t("providerSetup.missingModels." + apps[index]));
+        expect(button.parentElement?.classList.contains("flex-wrap")).toBe(true);
+        expect(button.classList.contains("whitespace-normal")).toBe(true);
+        expect(button.classList.contains("max-w-full")).toBe(true);
+      });
+      await act(async () => buttons[1].click());
+      const input = container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel-codex")!;
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-field-upstreamModel-codex"));
+      expect(input.value).toBe("");
+      expect(input.placeholder).toBe(i18n.t("serverProviderForm.model.upstreamModel"));
+      expect(container.textContent).toContain(i18n.t("providerBundle.modelSingleHint"));
+      control("bundleActions.saveConnect").focus();
+      await save();
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe(input.id));
+      await act(async () => inputValue(input, "missing"));
+      expect(summary.textContent).toBe(i18n.t("providerSetup.needsModel", { total: 3, missing: 3 }));
+      expect(summary.className).toContain("text-amber");
+      const choose = input.parentElement!.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("buddyModels.choose")}"]`)!;
+      expect(choose.isConnected).toBe(true);
+      expect(choose.disabled).toBe(false);
+      await act(async () => choose.click());
+      const option = document.querySelector<HTMLButtonElement>('button[role="option"]')!;
+      await act(async () => option.click());
+      expect(input.value).toBe("relay-model");
+      await save();
+      const write = mocks.upsertBundle.mock.calls[0][0] as ProviderBundleWriteDraft;
+      expect(write.surfaces.map((s) => s.modelPolicy)).toEqual(["passthrough", "single", "passthrough"]);
+      expect(write.surfaceTestModels).toEqual({ claude: "relay-model", codex: "relay-model", gemini: "relay-model" });
+    } finally {
+      await view.close();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it.each(["ready", "blocked", "needsLimit", "stale"])("rechecks %s Claude resets before confirmation and never retries a claim", async (initialState) => {
     const view = editorFixture();
@@ -1154,7 +1258,7 @@ describe("Provider Bundle editor save stages", () => {
       await press("providerSetup.check");
       expect(mocks.checkBundleDraft).toHaveBeenCalledTimes(1);
       expect(mocks.checkBundleDraft.mock.calls[0][1]).toEqual({ probe: "models" });
-      expect(container.textContent).toContain(i18n.t("providerSetup.passed", { passed: 3, total: 3 }));
+      expect(container.textContent).toContain(i18n.t("providerSetup.needsModel", { total: 3, missing: 3 }));
       expect(container.textContent).toContain("https://relay.example/v1/messages");
       await press("providerSetup.sendTest");
       const sent = mocks.checkBundleDraft.mock.calls.slice(1).map(([, options]) => options);
@@ -1163,7 +1267,7 @@ describe("Provider Bundle editor save stages", () => {
       expect(sent.every(({ model }) => model)).toBe(true);
       // A result never outlives the inputs it describes.
       await type("bundle-field-surfaceSecret", "sk-final");
-      expect(container.textContent).not.toContain(i18n.t("providerSetup.passed", { passed: 3, total: 3 }));
+      expect(container.textContent).not.toContain(i18n.t("providerSetup.needsModel", { total: 3, missing: 3 }));
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
       await press("bundleActions.saveConnect");
       const write = mocks.upsertBundle.mock.calls[0]![0] as ProviderBundleWriteDraft;

@@ -1454,6 +1454,7 @@
     "modelScopeMergeTitle": "モデルポリシーを統一",
     "modelScopePerApp": "インターフェース別",
     "modelScopePerAppHint": "アプリごとにモデルポリシーを設定します。",
+    "modelSingleHint": "クライアントの選択にかかわらず、すべてのリクエストでこのモデルを使います。",
     "modelSingle": "固定モデル",
     "modelSummarySingle": "固定：{{model}}",
     "moreOptions": "詳細オプション",
@@ -3337,6 +3338,14 @@
       "network": "この接続先に到達できません",
       "upstream": "アップストリームがエラーを返しました",
       "protocol": "応答を解釈できません。接続先とプロトコルを確認してください"
+    },
+    "needsModel": "全 {{total}} 件の API に接続できました。{{missing}} 件でモデルを選んでください。",
+    "someNeedModel": "{{total}} 件中 {{passed}} 件の API に接続できました。{{missing}} 件でモデルを選んでください。",
+    "fixModel": "上流モデルを固定する",
+    "missingModels": {
+      "claude": "上流に claude- で始まるモデルがないため、Claude Code の既定のリクエストは失敗します。",
+      "codex": "上流に gpt-、o と数字、codex で始まるモデルがないため、Codex の既定のリクエストは失敗します。",
+      "gemini": "上流に gemini- で始まるモデルがないため、Gemini CLI の既定のリクエストは失敗します。"
     },
     "unlisted": "固定モデル {{models}} はアップストリームの一覧にありません",
     "changeModel": "モデルを変更",

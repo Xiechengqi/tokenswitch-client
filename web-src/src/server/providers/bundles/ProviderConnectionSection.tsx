@@ -23,7 +23,7 @@ import { ConfigCard } from "./ConfigCard";
 import { CheckButton, CheckResults } from "./ConnectionCheck";
 import { CustomConnectionSection } from "./CustomConnectionSection";
 import { StatusDot, useGapLabel, type ReadinessTone } from "./StatusDot";
-import { unlistedModels, type DraftCheckControl } from "./useDraftCheck";
+import type { DraftCheckControl } from "./useDraftCheck";
 import { type BundleGap } from "./bundleReadiness";
 
 function fieldLabel(logical: string): string {
@@ -112,7 +112,6 @@ export function ProviderConnectionSection({
       check={check}
       perInterface={custom}
       onRequest={() => onCheck("request")}
-      unlisted={check.state && !check.state.running ? unlistedModels(draft, check.state.results) : []}
       onOpenModels={onOpenModels}
     />
   );
