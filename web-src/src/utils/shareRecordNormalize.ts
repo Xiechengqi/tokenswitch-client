@@ -438,14 +438,14 @@ function normalizeWholeRental(raw: unknown): ShareWholeRental | undefined {
   };
 }
 
-function normalizeExpiresAt(raw: RawRecord): string {
-  const iso = readString(raw, "expiresAt", "expires_at");
-  if (iso) return iso;
-  const millis = readNumber(raw, "expiresAt", "expires_at");
-  if (typeof millis === "number" && millis > 0) {
-    return new Date(millis).toISOString();
+function readTimestamp(raw: RawRecord, ...keys: string[]): string | null {
+  const millis = readNumber(raw, ...keys);
+  if (millis != null) {
+    const date = new Date(millis);
+    return date.getTime() > 0 ? date.toISOString() : null;
   }
-  return new Date(0).toISOString();
+  const iso = readString(raw, ...keys);
+  return iso && Date.parse(iso) > 0 ? iso : null;
 }
 
 export function normalizeShareRecord(raw: unknown): ShareRecord | null {
@@ -455,6 +455,10 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
   if (!id) return null;
 
   const bindings = normalizeShareBindings(record);
+  const enabled = record.enabledApps ?? record.enabled_apps;
+  const enabledApps = Array.isArray(enabled)
+    ? SHARE_APP_TYPES.filter(app => bindings[app] && enabled.includes(app))
+    : undefined;
   const shareSlug =
     readString(record, "shareSlug", "share_slug", "tunnelSubdomain", "tunnel_subdomain") ??
     null;
@@ -486,6 +490,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     grantCapabilityPolicy: readBool(record, "grantCapabilityPolicy", "grant_capability_policy") ?? false,
     grokMediaPolicy: normalizeGrokMediaPolicy(record.grokMediaPolicy ?? record.grok_media_policy),
     bindings,
+    enabledApps,
     apiKey: readString(record, "apiKey", "api_key") ?? "",
     settingsConfig:
       readString(record, "settingsConfig", "settings_config") ?? null,
@@ -493,17 +498,13 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     parallelLimit: readShareLimit(record, "parallelLimit", "parallel_limit"),
     tokensUsed: readNumber(record, "tokensUsed", "tokens_used") ?? 0,
     requestsCount: readNumber(record, "requestsCount", "requests_count") ?? 0,
-    expiresAt: normalizeExpiresAt(record),
+    expiresAt: readTimestamp(record, "expiresAt", "expires_at"),
     shareSlug,
     subdomain,
     tunnelUrl,
     status: status === "stopped" ? "paused" : status,
     autoStart: readBool(record, "autoStart", "auto_start") ?? false,
-    createdAt:
-      readString(record, "createdAt", "created_at") ??
-      new Date().toISOString(),
-    lastUsedAt:
-      readString(record, "lastUsedAt", "last_used_at") ?? null,
+    createdAt: readTimestamp(record, "createdAtMs", "created_at_ms", "createdAt", "created_at"),
     configRevision:
       readNumber(record, "configRevision", "config_revision") ?? 0,
     routerSyncedRevision:

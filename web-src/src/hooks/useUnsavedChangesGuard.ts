@@ -9,7 +9,7 @@ export function useUnsavedChangesGuard({
   dirty: boolean;
   onClose: () => void;
 }) {
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [onDiscard, setOnDiscard] = useState<() => void>();
 
   useEffect(() => {
     if (!active || !dirty) return;
@@ -22,26 +22,22 @@ export function useUnsavedChangesGuard({
   }, [active, dirty]);
 
   useEffect(() => {
-    if (!active) setConfirmOpen(false);
+    if (!active) setOnDiscard(undefined);
   }, [active]);
 
-  const requestClose = useCallback(() => {
-    if (dirty) {
-      setConfirmOpen(true);
-      return;
-    }
-    onClose();
-  }, [dirty, onClose]);
-
-  const discardAndClose = useCallback(() => {
-    setConfirmOpen(false);
-    onClose();
-  }, [onClose]);
+  const requestLeave = useCallback((leave: () => void) => {
+    if (dirty) setOnDiscard(() => leave);
+    else leave();
+  }, [dirty]);
 
   return {
-    confirmOpen,
-    requestClose,
-    discardAndClose,
-    keepEditing: () => setConfirmOpen(false),
+    confirmOpen: Boolean(onDiscard),
+    requestClose: () => requestLeave(onClose),
+    requestLeave,
+    discardAndClose: () => {
+      setOnDiscard(undefined);
+      onDiscard?.();
+    },
+    keepEditing: () => setOnDiscard(undefined),
   };
 }

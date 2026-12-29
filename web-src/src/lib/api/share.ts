@@ -219,20 +219,20 @@ export interface ShareRecord {
   freeAccess: boolean;
   /** One to three entries, with at most one provider per app. */
   bindings: ShareBindings;
+  enabledApps?: Array<keyof ShareBindings>;
   apiKey: string;
   settingsConfig?: string | null;
   tokenLimit: number;
   parallelLimit: number;
   tokensUsed: number;
   requestsCount: number;
-  expiresAt: string;
+  expiresAt: string | null;
   shareSlug?: string | null;
   subdomain?: string | null;
   tunnelUrl?: string | null;
   status: string;
   autoStart: boolean;
-  createdAt: string;
-  lastUsedAt?: string | null;
+  createdAt: string | null;
   configRevision: number;
   routerSyncedRevision: number;
   descriptorGeneration: number;

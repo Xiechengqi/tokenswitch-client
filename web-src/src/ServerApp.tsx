@@ -26,7 +26,7 @@ import {
 } from "@/lib/serverView";
 import type { UsageEntry } from "@/types/usage";
 import { cn } from "@/lib/utils";
-import { ProviderBundlesPage } from "@/server/providers/bundles/ProviderBundlesPage";
+import { ProviderBundlesPage, type ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 
 const TerminalPage = lazy(() => import("@/components/terminal/TerminalPage"));
 
@@ -119,6 +119,65 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       </Suspense>
     );
 
+  const renderPanel = (resolveService?: ResolveShareService) => panel && (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (open) return;
+        if (panel === "settings") settingsPageRef.current?.requestClose();
+        else closePanel();
+      }}
+    >
+      <DialogContent
+        aria-describedby={undefined}
+        className={cn(
+          "max-h-[90dvh] w-[calc(100%-1rem)] overflow-hidden rounded-xl",
+          panel === "settings" && "h-[90dvh]",
+          panel === "auth" ? "max-w-3xl" : "max-w-6xl",
+        )}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          opener.current?.focus({ preventScroll: true });
+        }}
+      >
+        <DialogHeader className="flex-row items-center justify-between gap-3 space-y-0 px-4 py-3 sm:px-6 lg:px-8">
+          <DialogTitle>{titles[panel]}</DialogTitle>
+          <DialogClose asChild>
+            <Button variant="ghost" size="icon" aria-label={t("common.close")}>
+              <X className="size-4" />
+            </Button>
+          </DialogClose>
+        </DialogHeader>
+        {panel === "auth" && (
+          <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 overflow-y-auto py-4")}>
+            <AuthCenterPanel serverMode />
+          </div>
+        )}
+        {panel === "shares" && (
+          <SharePage
+            resolveService={resolveService}
+            onCloseOverview={closePanel}
+            onOpenShareSettings={() => openPanel("settings", "share")}
+          />
+        )}
+        {panel === "settings" && (
+          <div className="min-h-0 flex-1 py-4">
+            <SettingsPage
+              ref={settingsPageRef}
+              open
+              embedded={embedded}
+              onOpenChange={closePanel}
+              defaultTab={settingsDefaultTab}
+              usageEntry={usageEntry}
+              focusSection={settingsSection}
+              onSignOut={onSignOut}
+            />
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground selection:bg-primary/30">
       <main
@@ -128,6 +187,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       >
         <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
           <ProviderBundlesPage
+            renderShareOverview={panel === "shares" ? renderPanel : undefined}
             onOpenUsage={entry => openPanel("settings", "usage", entry)}
             onOpenShareSettings={() => openPanel("settings", "share")}
             backToTop={showBackToTop && !panel && (
@@ -199,60 +259,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
           />
         </div>
       </main>
-      {panel && (
-        <Dialog
-          open
-          onOpenChange={(open) => {
-            if (open) return;
-            if (panel === "settings") settingsPageRef.current?.requestClose();
-            else closePanel();
-          }}
-        >
-          <DialogContent
-            aria-describedby={undefined}
-            className={cn(
-              "max-h-[90dvh] w-[calc(100%-1rem)] overflow-hidden rounded-xl",
-              panel === "settings" && "h-[90dvh]",
-              panel === "auth" ? "max-w-3xl" : "max-w-6xl",
-            )}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              opener.current?.focus({ preventScroll: true });
-            }}
-          >
-            <DialogHeader className="flex-row items-center justify-between gap-3 space-y-0 px-4 py-3 sm:px-6 lg:px-8">
-              <DialogTitle>{titles[panel]}</DialogTitle>
-              <DialogClose asChild>
-                <Button variant="ghost" size="icon" aria-label={t("common.close")}>
-                  <X className="size-4" />
-                </Button>
-              </DialogClose>
-            </DialogHeader>
-            {panel === "auth" && (
-              <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 overflow-y-auto py-4")}>
-                <AuthCenterPanel serverMode />
-              </div>
-            )}
-            {panel === "shares" && (
-              <SharePage defaultApp="claude" onOpenShareSettings={() => openPanel("settings", "share")} />
-            )}
-            {panel === "settings" && (
-              <div className="min-h-0 flex-1 py-4">
-                <SettingsPage
-                  ref={settingsPageRef}
-                  open
-                  embedded={embedded}
-                  onOpenChange={closePanel}
-                  defaultTab={settingsDefaultTab}
-                  usageEntry={usageEntry}
-                  focusSection={settingsSection}
-                  onSignOut={onSignOut}
-                />
-              </div>
-            )}
-          </DialogContent>
-        </Dialog>
-      )}
+      {panel !== "shares" && renderPanel()}
       {enableWebTerminal && terminal !== "closed" && (
         <Suspense fallback={null}>
           <TerminalPage

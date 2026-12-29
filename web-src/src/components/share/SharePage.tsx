@@ -1,10 +1,9 @@
+import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
-  authApi,
   shareApi,
-  type AppId,
   type ShareRecord,
   type ShareTunnelStatus,
 } from "@/lib/api";
@@ -15,7 +14,6 @@ import {
   useDisableShareMutation,
   useEnableShareMutation,
   useClientTunnelQuery,
-  useProvidersQuery,
   useResetShareUsageMutation,
   useSharesQuery,
 } from "@/lib/query";
@@ -27,11 +25,6 @@ import {
 } from "@/utils/shareUtils";
 import { PAGE_SHELL_PADDING_X } from "@/lib/layout";
 import { ShareList } from "./ShareList";
-import {
-  getProviderAccountLabel,
-  SHARE_PROVIDER_AUTH_PROVIDERS,
-  type ManagedAuthStatusByProvider,
-} from "./providerOptions";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -44,14 +37,16 @@ import {
 } from "@/lib/routerAuth";
 
 interface SharePageProps {
-  defaultApp?: AppId;
+  resolveService?: ResolveShareService;
+  onCloseOverview?: () => void;
   shareScoped?: boolean;
   readOnly?: boolean;
   onOpenShareSettings?: () => void;
 }
 
 export function SharePage({
-  defaultApp,
+  resolveService,
+  onCloseOverview,
   shareScoped = false,
   readOnly = true,
   onOpenShareSettings,
@@ -65,38 +60,6 @@ export function SharePage({
     error: routerSessionError,
     refresh: refreshRouterSession,
   } = useRouterSession(shareScoped);
-  const claudeProvidersQuery = useProvidersQuery("claude");
-  const codexProvidersQuery = useProvidersQuery("codex");
-  const geminiProvidersQuery = useProvidersQuery("gemini");
-  const managedAuthStatusResults = useQueries({
-    queries: SHARE_PROVIDER_AUTH_PROVIDERS.map((authProvider) => ({
-      queryKey: ["managed-auth-status", authProvider],
-      queryFn: () => authApi.authGetStatus(authProvider),
-      staleTime: 30000,
-    })),
-  });
-  const deepSeekAccountStatusResult = useQuery({
-    queryKey: ["deepseek-account-status"],
-    queryFn: () => authApi.deepseekAccountStatus(),
-    staleTime: 30000,
-  });
-  const managedAuthStatusVersion = managedAuthStatusResults
-    .map((result) => String(result.dataUpdatedAt))
-    .concat(String(deepSeekAccountStatusResult.dataUpdatedAt))
-    .join(":");
-  const managedAuthStatuses = useMemo<ManagedAuthStatusByProvider>(() => {
-    const result: ManagedAuthStatusByProvider = {};
-    SHARE_PROVIDER_AUTH_PROVIDERS.forEach((authProvider, index) => {
-      const status = managedAuthStatusResults[index]?.data;
-      if (status) result[authProvider] = status;
-    });
-    if (deepSeekAccountStatusResult.data) {
-      result.deepseek_account = deepSeekAccountStatusResult.data;
-    }
-    return result;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [managedAuthStatusVersion]);
-
   const tunnelConfigured = useMemo(
     () => isTunnelConfigured(settings),
     [settings],
@@ -116,18 +79,6 @@ export function SharePage({
   const resetUsageMutation = useResetShareUsageMutation();
   const clientTunnelQuery = useClientTunnelQuery(!shareScoped);
   const clientTunnel = clientTunnelQuery.data;
-  const providerQueries = useMemo(
-    () => ({
-      claude: claudeProvidersQuery.data,
-      codex: codexProvidersQuery.data,
-      gemini: geminiProvidersQuery.data,
-    }),
-    [
-      claudeProvidersQuery.data,
-      codexProvidersQuery.data,
-      geminiProvidersQuery.data,
-    ],
-  );
   const tunnelQueries = useQueries({
     queries: shares.map((share) => ({
       queryKey: shareKeys.tunnelStatus(share.id),
@@ -151,17 +102,6 @@ export function SharePage({
     [shares, tunnelQueries],
   );
 
-  const tunnelStatusMap = useMemo(
-    () =>
-      Object.fromEntries(
-        shares.map((share) => [
-          share.id,
-          tunnelRuntimeStatusMap[share.id]?.info ?? null,
-        ]),
-      ),
-    [shares, tunnelRuntimeStatusMap],
-  );
-
   const primaryShare = shares[0] ?? null;
   const routerSessionEmail = routerSession?.user?.email?.trim().toLowerCase();
   const primaryShareOwnerEmail = primaryShare?.ownerEmail?.trim().toLowerCase();
@@ -176,36 +116,6 @@ export function SharePage({
     routerSessionEmail === primaryShareOwnerEmail;
   const effectiveReadOnly =
     readOnly || (shareScoped && !canManageShareFromRouter);
-
-  const providerNameByKey = useMemo(() => {
-    const map: Record<string, string> = {};
-    (["claude", "codex", "gemini"] as const).forEach((app) => {
-      const data = providerQueries[app];
-      if (!data) return;
-      Object.values(data.providers ?? {}).forEach((provider) => {
-        if (provider) {
-          map[`${app}:${provider.id}`] = provider.name;
-        }
-      });
-    });
-    return map;
-  }, [providerQueries]);
-
-  const providerAccountByKey = useMemo(() => {
-    const map: Record<string, string> = {};
-    (["claude", "codex", "gemini"] as const).forEach((app) => {
-      const data = providerQueries[app];
-      if (!data) return;
-      Object.values(data.providers ?? {}).forEach((provider) => {
-        if (!provider) return;
-        const account = getProviderAccountLabel(provider, managedAuthStatuses);
-        if (account) {
-          map[`${app}:${provider.id}`] = account;
-        }
-      });
-    });
-    return map;
-  }, [providerQueries, managedAuthStatuses]);
 
   const runShareAction = async (
     share: ShareRecord,
@@ -223,10 +133,10 @@ export function SharePage({
     <div
       className={cn(
         PAGE_SHELL_PADDING_X,
-        "h-full min-h-0 overflow-y-auto overflow-x-hidden py-2 sm:py-3",
+        "h-full min-h-0 min-w-0 overflow-y-auto py-2 sm:py-3",
       )}
     >
-      <div className="flex flex-col gap-5 pb-8 sm:pb-10">
+      <div className="flex min-w-0 flex-col gap-5 pb-8 sm:pb-10">
         {shareScoped ? (
           <ShareOwnerAuthBar
             share={primaryShare}
@@ -242,10 +152,7 @@ export function SharePage({
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-sm text-amber-800 dark:text-amber-200">
-                {t("share.settingsSetupHint", {
-                  defaultValue:
-                    "请先在设置 → 分享中配置默认 Router 节点与 Client Tunnel。",
-                })}
+                {t("share.settingsSetupHint")}
               </p>
               <Button
                 variant="outline"
@@ -263,14 +170,14 @@ export function SharePage({
 
         <ShareList
           shares={shares}
-          tunnelStatusMap={tunnelStatusMap}
+          tunnelStatusMap={tunnelRuntimeStatusMap}
           tunnelConfig={tunnelConfig}
           tunnelConfigured={tunnelConfigured}
           isLoading={isLoading}
           error={error ? extractErrorMessage(error) : null}
           pendingAction={pendingActionShareId}
-          providerNameByKey={providerNameByKey}
-          providerAccountByKey={providerAccountByKey}
+          resolveService={shareScoped ? undefined : resolveService}
+          onCloseOverview={onCloseOverview}
           readOnly={effectiveReadOnly}
           hideRuntimeActions={shareScoped || effectiveReadOnly}
           onRetry={() => void refetch()}

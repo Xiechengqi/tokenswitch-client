@@ -2120,8 +2120,6 @@
       "recordedAmount": "记录金额 {{amount}}",
       "tariff": "价目版本"
     },
-    "authorizedUsers": "授权用户",
-    "boundProviderHint": "此应用的请求固定使用绑定的 Provider，不参与故障转移。",
     "clientTunnel": {
       "saveError": "保存 Client Tunnel 设置失败",
       "saveSuccess": "Client Tunnel 设置已保存",
@@ -2132,15 +2130,13 @@
     },
     "confirmDeleteMessage": "确认删除分享 “{{name}}” 吗？若存在运行中的隧道，会先停止再删除。",
     "confirmDeleteTitle": "删除分享",
-    "confirmResetUsageMessage": "这会清空当前 share 的 Token 计数、请求数和最后使用时间。是否继续？",
-    "connectInfo": "连接信息",
+    "confirmResetUsageMessage": "清空这项分享的用量和请求计数？",
     "createdAt": "创建时间",
     "delete": "删除",
     "description": "文字说明",
     "disable": "关闭分享",
-    "empty": "还没有任何分享",
-    "emptyDescription": "先配置 tunnel，再创建设备级 share。创建后即可把本地代理服务端口穿透出去。",
-    "emptyReadOnlyHint": "分享在 Provider 编辑页的“远程分享”区域创建与管理。",
+    "empty": "还没有分享",
+    "emptyDescription": "在首页的服务卡片上点「连接」即可开始分享。",
     "enable": "开启分享",
     "error": {
       "title": "加载分享失败"
@@ -2165,9 +2161,7 @@
       "privateHint": "只有下方列出的用户可以调用。"
     },
     "id": "ID",
-    "lastUsedAt": "最后使用",
-    "listCount": "{{count}} 个 share",
-    "never": "从未使用",
+    "listCount": "{{count}} 个服务在分享",
     "openShareSettings": "前往分享设置",
     "ownerChange": {
       "action": "换绑 Owner 邮箱",
@@ -2184,10 +2178,9 @@
       "success": "Share owner 已换绑为 {{email}}",
       "title": "换绑 Owner 邮箱"
     },
-    "ownerEmail": "Owner 邮箱",
+    "ownerEmail": "所有者邮箱",
     "parallelLimit": "并发上限",
     "permanent": "永久",
-    "readOnlyOverviewHint": "此为只读总览。修改分享设置请前往绑定的 Provider 编辑页。",
     "remotePort": "远端端口",
     "requestCacheCreate": "Cache Create",
     "requestCacheRead": "Cache Read",
@@ -2195,21 +2188,21 @@
     "requestLatency": "延迟",
     "requestLogs": "请求记录",
     "requestLogsCollapse": "折叠",
-    "requestLogsEmpty": "暂无 share 请求记录",
+    "requestLogsEmpty": "近 7 天没有记录",
     "requestLogsExpand": "展开",
     "requestLogsNext": "下一页",
     "requestLogsPage": "第 {{page}} / {{totalPages}} 页",
     "requestLogsPrev": "上一页",
     "requestLogsRange": "显示第 {{start}} - {{end}} 条，共 {{total}} 条",
     "requestLogsRangeEmpty": "暂无记录",
-    "requestLogsSummary": "最近 {{count}} 条请求 · 成功 {{success}} · 失败 {{failed}} · 平均延迟 {{avg}} ms",
+    "requestLogsSummary": "最近 {{count}} 条 · 成功 {{success}} · 失败 {{failed}} · 平均 {{avg}} ms",
     "requestModel": "模型",
     "requestOutput": "Output",
     "requestStatus": "状态",
     "requestTime": "时间",
     "requestTotal": "Total",
     "requestUser": "用户",
-    "requestsCount": "请求数",
+    "requestsCount": "累计计入用量 {{count}} 次",
     "resetUsage": "重置 Token 计数",
     "routerOwner": {
       "changeEmail": "更换邮箱",
@@ -2221,14 +2214,12 @@
       "signedInReadOnly": "当前登录 {{email}}，只有 Owner {{owner}} 可以编辑配置",
       "verify": "验证"
     },
-    "settings": "设置项",
-    "settingsSetupHint": "请先在设置 → 分享中配置默认 Router 节点与 Client Tunnel。",
+    "settingsSetupHint": "请先在分享设置中配置连接。",
     "shareSlug": "Share slug",
     "subdomain": "Share 完整域名",
-    "title": "Share",
+    "title": "分享",
     "toast": {
       "configureTunnelError": "保存隧道配置失败: {{error}}",
-      "copySubdomain": "已复制 Share slug",
       "copyUrl": "已复制 URL",
       "createError": "创建分享失败: {{error}}",
       "createSuccess": "分享已创建",
@@ -2260,7 +2251,7 @@
       "updateTokenLimitSuccess": "Token 上限已更新"
     },
     "tokenLimit": "Token 上限",
-    "tokensUsed": "已用 Tokens",
+    "tokensUsed": "已用 Token",
     "transportState": "传输阶段",
     "tunnel": {
       "configSaved": "隧道配置已保存",
@@ -2272,7 +2263,7 @@
     },
     "tunnelGeneration": "隧道代际",
     "tunnelHealth": "隧道状态",
-    "tunnelUrl": "Tunnel URL",
+    "tunnelUrl": "分享地址",
     "unlimited": "无上限",
     "userLimit": {
       "parallelDefault": "留空默认 10",
@@ -2653,7 +2644,14 @@
       "degraded": "性能下降",
       "unhealthy": "不可用",
       "confirmationPending": "健康状态待确认"
-    }
+    },
+    "editSharing": "编辑分享",
+    "technicalInfo": "技术信息",
+    "recentUse": "最近使用 {{time}}",
+    "noRecentRequests": "近 7 天没有请求",
+    "noRequests": "还没有请求",
+    "logsFailed": "请求记录加载失败",
+    "routerNode": "Router"
   },
   "streamCheck": {
     "testedModel": "本次测试模型：{{model}}",

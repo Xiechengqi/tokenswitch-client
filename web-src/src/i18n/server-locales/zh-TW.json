@@ -2114,8 +2114,6 @@
       "recordedAmount": "記錄金額 {{amount}}",
       "tariff": "價目版本"
     },
-    "authorizedUsers": "授權使用者",
-    "boundProviderHint": "此應用程式的請求固定使用綁定的 Provider，不參與故障轉移。",
     "clientTunnel": {
       "saveError": "儲存 Client Tunnel 設定失敗",
       "saveSuccess": "Client Tunnel 設定已儲存",
@@ -2126,15 +2124,13 @@
     },
     "confirmDeleteMessage": "確認刪除 Share「{{name}}」嗎？若有執行中的 tunnel，會先停止再刪除。",
     "confirmDeleteTitle": "刪除 Share",
-    "confirmResetUsageMessage": "這會清空目前 share 的 Token 計數、請求數和最後使用時間。是否繼續？",
-    "connectInfo": "連線資訊",
+    "confirmResetUsageMessage": "清空這項分享的用量和請求計數？",
     "createdAt": "建立時間",
     "delete": "刪除",
     "description": "文字說明",
     "disable": "關閉分享",
-    "empty": "還沒有任何分享",
-    "emptyDescription": "先設定 tunnel，再建立裝置級 share。建立後即可把本機代理服務埠穿透出去。",
-    "emptyReadOnlyHint": "分享需在 Provider 編輯頁的「遠端分享」區域建立與管理。",
+    "empty": "還沒有分享",
+    "emptyDescription": "在首頁的服務卡片上點「連線」即可開始分享。",
     "enable": "開啟分享",
     "error": {
       "title": "載入分享失敗"
@@ -2159,9 +2155,7 @@
       "privateHint": "只有下方列出的使用者可以呼叫。"
     },
     "id": "ID",
-    "lastUsedAt": "最後使用",
-    "listCount": "{{count}} share(s)",
-    "never": "從未使用",
+    "listCount": "{{count}} 個服務分享中",
     "openShareSettings": "前往分享設定",
     "ownerChange": {
       "action": "換綁 Owner 信箱",
@@ -2178,10 +2172,9 @@
       "success": "Share owner 已換綁為 {{email}}",
       "title": "換綁 Owner 信箱"
     },
-    "ownerEmail": "Owner 信箱",
+    "ownerEmail": "擁有者信箱",
     "parallelLimit": "並行上限",
     "permanent": "永久",
-    "readOnlyOverviewHint": "此為唯讀總覽。若要修改分享設定，請前往綁定的 Provider 編輯頁。",
     "remotePort": "遠端埠",
     "requestCacheCreate": "快取寫入",
     "requestCacheRead": "快取讀取",
@@ -2189,21 +2182,21 @@
     "requestLatency": "延遲",
     "requestLogs": "請求記錄",
     "requestLogsCollapse": "收合",
-    "requestLogsEmpty": "暫無 share 請求記錄",
+    "requestLogsEmpty": "近 7 天沒有記錄",
     "requestLogsExpand": "展開",
     "requestLogsNext": "下一頁",
     "requestLogsPage": "第 {{page}} / {{totalPages}} 頁",
     "requestLogsPrev": "上一頁",
     "requestLogsRange": "顯示第 {{start}} - {{end}} 筆，共 {{total}} 筆",
     "requestLogsRangeEmpty": "暫無記錄",
-    "requestLogsSummary": "最近 {{count}} 筆請求 · 成功 {{success}} · 失敗 {{failed}} · 平均延遲 {{avg}} ms",
+    "requestLogsSummary": "最近 {{count}} 筆 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
     "requestModel": "模型",
     "requestOutput": "輸出",
     "requestStatus": "狀態",
     "requestTime": "時間",
     "requestTotal": "合計",
     "requestUser": "使用者",
-    "requestsCount": "請求數",
+    "requestsCount": "累計計入用量 {{count}} 次",
     "resetUsage": "重置 Token 計數",
     "routerOwner": {
       "changeEmail": "更換信箱",
@@ -2215,14 +2208,12 @@
       "signedInReadOnly": "目前登入 {{email}}，只有 Owner {{owner}} 可以編輯設定",
       "verify": "驗證"
     },
-    "settings": "設定項",
-    "settingsSetupHint": "請先在設定 → 分享中設定預設 Router 節點與 Client Tunnel。",
+    "settingsSetupHint": "請先在分享設定中設定連線。",
     "shareSlug": "Share slug",
     "subdomain": "Share 完整網域",
-    "title": "Share",
+    "title": "分享",
     "toast": {
       "configureTunnelError": "儲存隧道設定失敗：{{error}}",
-      "copySubdomain": "已複製 Share slug",
       "copyUrl": "已複製 URL",
       "createError": "建立分享失敗：{{error}}",
       "createSuccess": "分享已建立",
@@ -2254,7 +2245,7 @@
       "updateTokenLimitSuccess": "Token 上限已更新"
     },
     "tokenLimit": "Token 上限",
-    "tokensUsed": "已用 Tokens",
+    "tokensUsed": "已用 Token",
     "transportState": "傳輸階段",
     "tunnel": {
       "configSaved": "隧道設定已儲存",
@@ -2266,7 +2257,7 @@
     },
     "tunnelGeneration": "隧道代際",
     "tunnelHealth": "隧道狀態",
-    "tunnelUrl": "Tunnel URL",
+    "tunnelUrl": "分享網址",
     "unlimited": "無上限",
     "userLimit": {
       "parallelDefault": "留空預設 10",
@@ -2647,7 +2638,14 @@
       "degraded": "效能下降",
       "unhealthy": "不可用",
       "confirmationPending": "健康狀態待確認"
-    }
+    },
+    "editSharing": "編輯分享",
+    "technicalInfo": "技術資訊",
+    "recentUse": "最近使用 {{time}}",
+    "noRecentRequests": "近 7 天沒有請求",
+    "noRequests": "還沒有請求",
+    "logsFailed": "請求記錄載入失敗",
+    "routerNode": "Router"
   },
   "streamCheck": {
     "testedModel": "本次測試模型：{{model}}",
