@@ -182,6 +182,7 @@ mod provider_bundle;
 pub(crate) mod provider_model_menu;
 mod share_capability;
 mod share_counter_repair;
+mod share_edit_stream;
 mod share_value_quota;
 pub(crate) mod token_market;
 mod usage_finalizers;
@@ -26725,10 +26726,8 @@ pub async fn reconcile_all_shares_to_router(state: ServerState) -> anyhow::Resul
 
 async fn share_edit_event_loop(state: ServerState) {
     loop {
-        if let Err(error) = listen_for_share_edit_events_once(state.clone()).await {
-            tracing::debug!(error = %error, "share edit event listener cycle ended");
-        }
-        sleep(Duration::from_secs(30)).await;
+        let result = Box::pin(listen_for_share_edit_events_once(state.clone())).await;
+        sleep(share_edit_stream::retry_after(result)).await;
     }
 }
 
@@ -26780,15 +26779,11 @@ async fn process_share_edit_trigger(state: &ServerState, trigger: &str) -> Share
     summary
 }
 
-fn share_edit_event_trigger(line: &str) -> Option<&str> {
-    let event = line.strip_prefix("event:")?.trim();
-    matches!(event, "resync" | "share_edit_available").then_some(event)
-}
-
-async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result<()> {
+async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result<Duration> {
+    use share_edit_stream::Event;
     let config = state.config.read().await.clone();
     if !config.has_registered_router_identity() || state.shares.read().await.shares.is_empty() {
-        return Ok(());
+        return Ok(Duration::ZERO);
     }
     let url = client::share_edit_events_url(&config)?;
     let http_client = state.http_client().await;
@@ -26804,6 +26799,7 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
             response.text().await.unwrap_or_default()
         );
     }
+    let connected = Instant::now();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     while let Some(chunk) = stream.next().await {
@@ -26812,12 +26808,16 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
         while let Some(index) = buffer.find('\n') {
             let line = buffer[..index].trim().to_string();
             buffer = buffer[index + 1..].to_string();
-            if let Some(trigger) = share_edit_event_trigger(&line) {
-                process_share_edit_trigger(&state, trigger).await;
+            match share_edit_stream::event(&line) {
+                Event::Restarting => return Ok(connected.elapsed()),
+                Event::Pull(trigger) => {
+                    process_share_edit_trigger(&state, trigger).await;
+                }
+                Event::Ignore => {}
             }
         }
     }
-    Ok(())
+    Ok(connected.elapsed())
 }
 
 pub(crate) async fn share_request_log_entry(
@@ -28665,14 +28665,15 @@ mod tests {
 
     #[test]
     fn share_edit_event_triggers_cover_reconnect_and_live_notifications() {
-        assert_eq!(share_edit_event_trigger("event: ready"), None);
-        assert_eq!(share_edit_event_trigger("event:resync"), Some("resync"));
+        use share_edit_stream::{event, Event};
+        assert_eq!(event("event: ready"), Event::Ignore);
+        assert_eq!(event("event:resync"), Event::Pull("resync"));
         assert_eq!(
-            share_edit_event_trigger("event: share_edit_available"),
-            Some("share_edit_available")
+            event("event: share_edit_available"),
+            Event::Pull("share_edit_available")
         );
-        assert_eq!(share_edit_event_trigger("data: {}"), None);
-        assert_eq!(share_edit_event_trigger("event: unrelated"), None);
+        assert_eq!(event("data: {}"), Event::Ignore);
+        assert_eq!(event("event: unrelated"), Event::Ignore);
     }
 
     #[tokio::test]
@@ -28685,6 +28686,12 @@ mod tests {
             axum::response::sse::Sse::new(futures_util::stream::iter([
                 Ok(axum::response::sse::Event::default()
                     .event("ready")
+                    .data("{}")),
+                Ok(axum::response::sse::Event::default()
+                    .event("resync")
+                    .data("{}")),
+                Ok(axum::response::sse::Event::default()
+                    .event("restarting")
                     .data("{}")),
                 Ok(axum::response::sse::Event::default()
                     .event("resync")
