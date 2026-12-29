@@ -11,6 +11,12 @@ import { readToken, writeToken } from "@/lib/runtime";
 import { setRouterApiToken, readRouterAccessToken } from "@/lib/routerAuth";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import type { WorkspaceRole } from "@/lib/workspaceScope";
+import { UsageDateRangePicker } from "@/components/usage/UsageDateRangePicker";
+import { ServerEvents } from "@/hooks/useServerEvent";
+import { shareApi } from "@/lib/api/share";
+import { usageKeys } from "@/lib/query/usage";
+import { usageApi } from "@/lib/api/usage";
+import type { ProviderBundleUsage, UsageRequest, UsageResponse } from "@/types/usage";
 import App from "./App";
 
 // Keep the real console and pages mounted. A toolbar-only stub would miss
@@ -40,6 +46,7 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = String(input);
     requests.push(path);
+    if (path.startsWith("/web-api/usage/overview?")) return Response.json({ data: { metrics: {} } });
     switch (path) {
       case "/web-api/context":
         return Response.json({
@@ -391,5 +398,199 @@ describe("Client console role parity", () => {
     expect(container.querySelector('[data-page="terminal"]')).toBeNull();
     expect(toolbarButton(i18n.t("terminal.nav"))).toBeUndefined();
     expect(toolbarButton(i18n.t("common.settings"))).toBeDefined();
+  });
+});
+
+describe("Home request history", () => {
+  function summary(id: string, requests: number, failures: number, streak = false) {
+    return {
+      bundleId: id, metrics: { requestCount: requests, failureCount: failures, pendingCount: 0 },
+      surfaces: [{ app: "codex", failing: streak ? { count: failures, reason: "auth", lastAtMs: Date.now() } : null }],
+    } as ProviderBundleUsage;
+  }
+
+  function history(...data: ProviderBundleUsage[]) {
+    return vi.spyOn(usageApi, "providerBundles").mockResolvedValue({ data } as UsageResponse<ProviderBundleUsage[]>);
+  }
+
+  it("shares one daily query and retains inactive, successful and mixed cards on errors", async () => {
+    const api = history(summary("empty", 0, 0), summary("good", 1234, 0), summary("mixed", 9, 2));
+    await mount("owner", ["empty", "good", "mixed"].map(id => ({ ...bundle, id })));
+    await settle();
+    expect(api).toHaveBeenCalledOnce();
+    const [{ fromMs, toMs }] = api.mock.calls[0];
+    expect(toMs - fromMs).toBe(86_400_000);
+    const cards = () => Array.from(container.querySelectorAll("article"), el => el.textContent);
+    const before = cards();
+    expect(before[0]).not.toContain("24 hours");
+    expect(before[1]).toContain("1,234 requests in 24 hours · All succeeded");
+    expect(before[2]).toContain("9 requests in 24 hours · 2 failed");
+    expect(before[2]).not.toContain("Requests failing");
+    api.mockRejectedValue(new Error("Busy"));
+    await act(async () => { await client.invalidateQueries({ queryKey: usageKeys.home }); });
+    await settle();
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(cards()).toEqual(before);
+  });
+
+  it("opens diagnostics from the failure badge and filtered history from the summary", async () => {
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    history(summary(bundle.id, 26, 8, true));
+    vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue({
+      shareId: share.id, subdomain: share.subdomain, routerDomain: "example.test",
+      tunnelUrl: "https://example.test", note: "", snippets: [{ app: "codex", title: "Codex", env: {} }],
+    });
+    await mount("owner", [bundle], [share]);
+    await settle();
+    const badge = toolbarButton(i18n.t("bundleActions.diagnostics"))!;
+    expect(badge.textContent).toBe(i18n.t("usage.traffic.badge"));
+    await act(async () => badge.click());
+    await settle();
+    expect(dialog().querySelector("details[open]")?.textContent).toContain(i18n.t("bundleActions.upstream"));
+    expect(requests.some(path => path.startsWith("/web-api/usage/requests?"))).toBe(false);
+    await closeDialog();
+    const summaryButton = Array.from(container.querySelectorAll("article button")).find(el => el.textContent?.includes("8 failed"))!;
+    await act(async () => summaryButton.click());
+    await settle();
+    await settle();
+    expect(requests.find(path => path.startsWith("/web-api/usage/requests?"))).toContain("outcome=failed");
+  });
+
+  it("batches health events across apps and refreshes after the last event", async ({ onTestFinished }) => {
+    const subscriptions = vi.spyOn(ServerEvents.prototype, "subscribe");
+    const api = history(summary(bundle.id, 8, 8, true));
+    await mount("owner", [bundle]);
+    await settle();
+    const notify = subscriptions.mock.calls.find(([name]) => name === "provider-health.changed")![1];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    const badge = () => toolbarButton(i18n.t("bundleActions.diagnostics"));
+    expect(badge()?.textContent).toBe(i18n.t("usage.traffic.badge"));
+    let finishReport!: () => void;
+    api.mockImplementationOnce(() => new Promise(resolve => {
+      finishReport = () => resolve({ data: [summary(bundle.id, 8, 8, true)] } as UsageResponse<ProviderBundleUsage[]>);
+    }));
+    notify({ app: "codex" });
+    await advance(1_999);
+    notify({ app: "claude" });
+    notify({ app: "gemini" });
+    expect(api).toHaveBeenCalledOnce();
+    await advance(1);
+    expect(api).toHaveBeenCalledTimes(2);
+    api.mockResolvedValue({ data: [summary(bundle.id, 8, 8)] } as UsageResponse<ProviderBundleUsage[]>);
+    notify({ app: "codex" });
+    // The last event arrived while the previous report was still running.
+    await advance(2_000);
+    expect(api).toHaveBeenCalledTimes(2);
+    finishReport();
+    await advance(4_500);
+    expect(api).toHaveBeenCalledTimes(3);
+    expect(container.textContent).not.toContain(i18n.t("usage.traffic.badge"));
+    expect(container.textContent).toContain("8 failed");
+  });
+
+  it("sizes all daily labels to their content and bounds custom dates", async () => {
+    for (const lang of ["zh", "zh-TW", "en", "ja", "custom"]) {
+      const custom = lang === "custom";
+      const label = custom ? "2026-01-01 10:00:00 - 2026-01-20 10:00:00" : i18n.t("usage.preset1d", { lng: lang });
+      await act(async () => root.render(
+        <UsageDateRangePicker selection={{ preset: custom ? "custom" : "1d" }} triggerLabel={label} onApply={() => {}} />,
+      ));
+      const trigger = container.querySelector("button")!;
+      expect(trigger.title).toBe(label);
+      expect(trigger.textContent).toBe(label);
+      expect(trigger.classList.contains("w-fit")).toBe(true);
+      expect(trigger.classList.contains("max-w-full")).toBe(true);
+      expect(trigger.classList.contains("shrink-0")).toBe(true);
+    }
+  });
+
+  it("names the failing app, opens filtered requests and clears them on toolbar reopen", async ({ onTestFinished }) => {
+    const scroll = vi.fn(function (this: HTMLElement) { return this.querySelectorAll("tbody tr").length; });
+    const previous = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scroll;
+    onTestFinished(() => { HTMLElement.prototype.scrollIntoView = previous; });
+    const frame = () => act(async () => { await new Promise(requestAnimationFrame); });
+    let release!: () => void;
+    const loading = new Promise<void>(resolve => { release = resolve; });
+    const fetchPage = vi.spyOn(usageApi, "requests").mockImplementation(async () => {
+      await loading;
+      const data = Array.from({ length: 8 }, (_, i) => ({
+        requestId: String(i), app: "codex", startedAtMs: i, outcome: "client_error", statusCode: 401, usageState: "missing",
+      } as UsageRequest));
+      return { data, meta: { total: data.length, fromMs: 0, toMs: 10, generatedAtMs: 10 } };
+    });
+    history(summary(bundle.id, 26, 8, true));
+    await mount("owner", [{ ...bundle, enabledApps: ["claude", "codex"], supportedApps: ["claude", "codex"] }]);
+    await settle();
+    const warning = container.querySelector('article [role="status"]')!;
+    expect(warning.textContent).toContain("Codex · Last 8 requests failed");
+    expect(warning.textContent).toContain(i18n.t("usage.serviceFailure.auth"));
+    expect(container.textContent).toContain(i18n.t("usage.traffic.badge"));
+    expect(container.textContent).not.toContain(i18n.t("health.unknown"));
+    await act(async () => warning.querySelector("button")!.click());
+    await settle();
+    await settle();
+    expect(fetchPage).toHaveBeenCalledOnce();
+    const [query] = fetchPage.mock.calls[0];
+    expect(query.bundleId).toBe(bundle.id);
+    expect(query.outcome).toBe("failed");
+    expect(query.toMs - query.fromMs).toBe(86_400_000);
+    await frame();
+    expect(scroll).not.toHaveBeenCalled();
+    await act(async () => { release(); await loading; });
+    await settle();
+    await frame();
+    expect(scroll).toHaveBeenCalledOnce();
+    expect(scroll).toHaveBeenCalledWith({ block: "start", behavior: "instant" });
+    const target = scroll.mock.contexts[0] as HTMLElement;
+    expect(target.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(i18n.t("usage.requestLogs"));
+    expect(scroll).toHaveReturnedWith(8);
+    await act(async () => { await client.invalidateQueries({ queryKey: ["usage"] }); });
+    await frame();
+    await act(async () => dialog().querySelector<HTMLButtonElement>('button[title="Codex"]')!.click());
+    await settle();
+    await frame();
+    const switchTab = async (label: string) => {
+      const tab = Array.from(dialog().querySelectorAll('[role="tab"]')).find(el => el.textContent === label)!;
+      await act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+      await settle();
+      await frame();
+    };
+    await switchTab(i18n.t("usage.modelStats"));
+    await switchTab(i18n.t("usage.requestLogs"));
+    await switchTab(i18n.t("settings.tabGeneral"));
+    await switchTab(i18n.t("usage.title"));
+    expect(scroll).toHaveBeenCalledOnce();
+    await closeDialog();
+    await navigate(i18n.t("common.settings"));
+    await switchTab(i18n.t("usage.title"));
+    const [normal] = fetchPage.mock.calls.at(-1)!;
+    expect(normal.bundleId).toBeUndefined();
+    expect(normal.outcome).toBeUndefined();
+    expect(scroll).toHaveBeenCalledOnce();
+  });
+
+  it("opens all requests from a successful summary", async () => {
+    history(summary(bundle.id, 9, 0));
+    await mount("owner", [bundle]);
+    await settle();
+    const button = Array.from(container.querySelectorAll("article button")).find(el => el.textContent?.includes("All succeeded"))!;
+    await act(async () => button.click());
+    await settle();
+    await settle();
+    const path = requests.find(path => path.startsWith("/web-api/usage/requests?"));
+    expect(path).toContain("bundleId=example");
+    expect(path).not.toContain("outcome=");
+  });
+
+  it("translates every traffic label and reason in all four locales", async () => {
+    for (const lang of ["zh", "zh-TW", "en", "ja"]) {
+      const { usage } = await import(`./i18n/server-locales/${lang}.json`);
+      expect(usage.allFailed).toBeTruthy();
+      for (const key of ["requests", "success", "failures", "pending", "badge", "streak", "view"]) expect(usage.traffic[key]).toBeTruthy();
+      for (const key of ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"]) expect(usage.serviceFailure[key]).toBeTruthy();
+    }
   });
 });

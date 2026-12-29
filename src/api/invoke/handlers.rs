@@ -4327,19 +4327,16 @@ pub(in crate::api) fn map_managed_auth_account(
                 "workspace":health["workspace"].as_str(),"page":health["page"].as_str(),"observedAtMs":health["observedAtMs"].as_i64()});
         }
     }
-    if account.provider_type.is_buddy_oauth() {
-        if account.needs_relogin {
-            let failure = account
-                .raw
-                .as_ref()
-                .and_then(|raw| raw.get("buddyRefreshFailure"));
-            summary["reauthorizationReason"] =
-                json!(match failure.and_then(|f| f["code"].as_str()) {
-                    Some("invalid_grant") => "invalid_grant",
-                    _ => "authorization_required",
-                });
-            summary["reauthorizationSinceMs"] = json!(failure.and_then(|f| f["atMs"].as_i64()));
-        }
+    if account.provider_type.is_buddy_oauth() && account.needs_relogin {
+        let failure = account
+            .raw
+            .as_ref()
+            .and_then(|raw| raw.get("buddyRefreshFailure"));
+        summary["reauthorizationReason"] = json!(match failure.and_then(|f| f["code"].as_str()) {
+            Some("invalid_grant") => "invalid_grant",
+            _ => "authorization_required",
+        });
+        summary["reauthorizationSinceMs"] = json!(failure.and_then(|f| f["atMs"].as_i64()));
     }
     if account.provider_type == ProviderType::DevinOAuth {
         summary["displayName"] = account

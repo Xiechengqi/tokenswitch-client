@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import type { ProviderBundleUsage } from "@/types/usage";
 import { repairError } from "@/lib/authBinding";
 import type { ManagedAuthAccount, ManagedAuthProvider } from "@/lib/api/auth";
 import type { ProviderBundleView } from "@/lib/api/providers";
@@ -41,7 +42,7 @@ function fixture(provider: ManagedAuthProvider) {
   } as ManagedAuthAccount;
 }
 
-function View({ account, generation = 7 }: { account?: ManagedAuthAccount; generation?: number }) {
+function View({ account, generation = 7, usage }: { account?: ManagedAuthAccount; generation?: number; usage?: ProviderBundleUsage }) {
   const { data } = useManagedAccountsQuery({ enabled: !account });
   const accounts = account ? [account] : data ?? [];
   const product = accounts[0]?.provider ?? "kimi_code";
@@ -54,7 +55,7 @@ function View({ account, generation = 7 }: { account?: ManagedAuthAccount; gener
   } as ProviderBundleView;
   const bound = savedManagedAccount(bundle, accounts);
   return <>
-    <ProviderBundleCard bundle={bundle} accounts={accounts} onEdit={noop} onRepair={repair} onClients={noop}
+    <ProviderBundleCard usage={usage} bundle={bundle} accounts={accounts} onEdit={noop} onRepair={repair} onClients={noop}
       onDelete={noop} onPrepareAccess={noop} onDiagnose={noop} onDuplicate={noop} />
     {bound && <AccountRepair bound={bound} />}
   </>;
@@ -222,4 +223,16 @@ it("provides repair messages in all four languages", async () => {
     expect(messages.accountRepair.failedWithReason).toContain("{{reason}}");
     expect(messages.subscription.expiredHint).not.toContain("{{tool}}");
   }
+});
+
+it("prioritizes expired sign-in over a traffic warning but keeps request counts", async () => {
+  const usage = { metrics: { requestCount: 8, failureCount: 8 },
+    surfaces: [{ app: "codex", failing: { count: 8, reason: "auth", lastAtMs: Date.now() } }] } as ProviderBundleUsage;
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <View usage={usage} account={fixture("kimi_code")} />
+  </QueryClientProvider>));
+  expect(card().textContent).toContain("8 次失败");
+  expect(card().textContent).toContain(i18n.t("accountRepair.stopped"));
+  expect(card().textContent).not.toContain(i18n.t("usage.traffic.badge"));
+  expect(card().textContent).not.toContain(i18n.t("usage.traffic.view"));
 });

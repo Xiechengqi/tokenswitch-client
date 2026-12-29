@@ -24,6 +24,7 @@ import {
   SERVER_SETTINGS_SECTION_PARAM,
   type ServerSettingsSection,
 } from "@/lib/serverView";
+import type { UsageEntry } from "@/types/usage";
 import { cn } from "@/lib/utils";
 import { ProviderBundlesPage } from "@/server/providers/bundles/ProviderBundlesPage";
 
@@ -67,6 +68,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     return view === "settings" || view === "shares" ? view : null;
   });
   const opener = useRef<HTMLElement | null>(null);
+  const [usageEntry, setUsageEntry] = useState<UsageEntry>();
   const [settingsDefaultTab, setSettingsDefaultTab] = useState<SettingsTab>("general");
   // `?view=settings&section=server-storage` scrolls to that section once;
   // opening Settings from the toolbar clears it.
@@ -83,10 +85,11 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     }
   }, [enableWebTerminal]);
 
-  const openPanel = useCallback((next: Panel, tab: SettingsTab = "general") => {
+  const openPanel = useCallback((next: Panel, tab: SettingsTab = "general", entry?: UsageEntry) => {
     if (!panel && document.activeElement instanceof HTMLElement) {
       opener.current = document.activeElement;
     }
+    setUsageEntry(entry);
     setSettingsDefaultTab(tab);
     setSettingsSection(null);
     setPanel(next);
@@ -125,6 +128,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       >
         <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
           <ProviderBundlesPage
+            onOpenUsage={entry => openPanel("settings", "usage", entry)}
             onOpenShareSettings={() => openPanel("settings", "share")}
             backToTop={showBackToTop && !panel && (
               <Button
@@ -240,6 +244,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
                   embedded={embedded}
                   onOpenChange={closePanel}
                   defaultTab={settingsDefaultTab}
+                  usageEntry={usageEntry}
                   focusSection={settingsSection}
                   onSignOut={onSignOut}
                 />

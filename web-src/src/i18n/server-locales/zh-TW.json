@@ -2857,7 +2857,7 @@
     "pendingRequests": "進行中 {{count}}",
     "performance": "效能資訊",
     "preset14d": "14d",
-    "preset1d": "1d",
+    "preset1d": "近 24 小時",
     "preset30d": "30d",
     "preset7d": "7d",
     "presetToday": "當天",
@@ -2920,6 +2920,25 @@
       "claude": "Claude Code",
       "codex": "Codex",
       "gemini": "Gemini"
+    },
+    "allFailed": "所有失敗",
+    "traffic": {
+      "requests": "近 24 小時 {{total}} 次請求",
+      "success": "全部成功",
+      "failures": "{{total}} 次失敗",
+      "pending": "{{total}} 次進行中",
+      "badge": "請求失敗",
+      "streak": "最近 {{total}} 次請求都失敗了：{{reason}}",
+      "view": "查看失敗記錄"
+    },
+    "serviceFailure": {
+      "auth": "金鑰或登入遭拒",
+      "quota": "額度已用完",
+      "rate_limit": "請求過於頻繁",
+      "timeout": "請求逾時",
+      "network": "無法連上網路",
+      "upstream": "對方服務出錯",
+      "local": "本機沒有可用帳號"
     },
     "outcomeValue": {
       "pending": "進行中",

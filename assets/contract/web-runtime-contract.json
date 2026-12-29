@@ -250,7 +250,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Aggregates all enabled Provider Surfaces under their owning Provider Bundle."
+      "notes": "Aggregates surfaces by bundle. Each surface includes nullable failing {count, sinceMs, lastAtMs, statusCode, reason} for at least three consecutive service failures. Filters other than time, app and bundleId suppress failing. All usage reports accept outcome=failed to exclude success and pending."
     },
     {
       "method": "GET",
@@ -282,7 +282,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta_cursor",
-      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window."
+      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window. Includes nullable serviceFailureReason (auth, quota, rate_limit, timeout, network, upstream, local) alongside the original outcome."
     },
     {
       "method": "GET",
@@ -290,7 +290,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Returns one retained request lifecycle record by request ID."
+      "notes": "Returns one retained request lifecycle record by request ID with nullable serviceFailureReason and original outcome."
     }
   ],
   "retainedFeatures": [

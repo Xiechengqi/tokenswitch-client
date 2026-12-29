@@ -28,7 +28,7 @@ export type UsageRequestsInput = UsageQueryInput & {
 function apiQuery(range: UsageRangeSelection, filters: UsageFilters = {}): UsageApiQuery {
   const { startDate, endDate } = resolveUsageRange(range);
   return {
-    fromMs: startDate * 1_000,
+    fromMs: (startDate + (range.preset === "1d" ? 1 : 0)) * 1_000,
     toMs: endDate * 1_000 + 1_000,
     ...filters,
   };
@@ -65,6 +65,7 @@ function queryOptions(options?: UsageQueryOptions) {
 
 export const usageKeys = {
   all: ["usage"] as const,
+  home: ["home-usage"] as const,
   resource: (
     resource: string,
     range: UsageRangeSelection,
@@ -107,9 +108,10 @@ export function useUsageFacets({ range, filters, options }: UsageQueryInput) {
   });
 }
 
-export function useProviderBundles({ range, filters, options }: UsageQueryInput) {
+export function useProviderBundles({ range, filters, options, homeScope }: UsageQueryInput & { homeScope?: string }) {
   return useQuery({
-    queryKey: usageKeys.resource("provider-bundles", range, filters),
+    queryKey: homeScope ? [...usageKeys.home, homeScope] : usageKeys.resource("provider-bundles", range, filters),
+    ...(homeScope && { retry: false, staleTime: 60_000, refetchOnWindowFocus: true }),
     queryFn: () => usageApi.providerBundles(apiQuery(range, filters)),
     ...queryOptions(options),
   });

@@ -768,3 +768,94 @@ async fn usage_recovery_legacy_repair_proves_route_rolls_back_and_charges_once()
         "105000000"
     );
 }
+
+#[tokio::test]
+async fn traffic_report_respects_binding_and_probe_without_changing_health_or_router() {
+    use crate::domain::providers::runtime::{ProviderRuntimeIndex, RuntimeAuthRef};
+    use crate::domain::usage::query::UsageQuery;
+    let state = capability_test_state().await;
+    let providers = state.providers_snapshot().await;
+    let provider = providers
+        .providers
+        .iter()
+        .find(|p| p.provider.id == "cap-provider")
+        .unwrap();
+    let plan = providers
+        .runtime_plan(provider.app, &provider.provider.id)
+        .unwrap();
+    let mut usage = UsageStore::default();
+    let at = crate::infra::time::now_ms();
+    let mut observation =
+        healthy_provider_observation(provider, &plan.health_fingerprint(), at - 1000);
+    observation.source = "tokenswitch-scheduled".into();
+    usage.provider_health.record(observation.clone());
+    let health = |usage: &UsageStore| {
+        usage
+            .provider_health
+            .snapshot_for_plan(provider, Some(&plan))
+    };
+    let before = health(&usage);
+    let mut failure = metered_log("failure");
+    failure.status_code = 401;
+    failure.outcome = UsageOutcome::ClientError;
+    failure.failure_kind = Some("tokenswitch_auth_error".into());
+    failure.completed_at_ms = at;
+    failure.account_ref = Some(crate::logging::opaque_ref("account", "first"));
+    failure.auth_identity_generation = Some(1);
+    let router = share_request_log_entry(&state, &failure).await.unwrap();
+    usage.logs.push(failure.clone());
+    for i in 1..3 {
+        let mut log = failure.clone();
+        log.request_id = format!("failure-{i}");
+        usage.logs.push(log);
+    }
+    let failing = |usage: &UsageStore, runtime: &ProviderRuntimeIndex| {
+        usage
+            .query_provider_bundles(&UsageQuery::default(), runtime)
+            .unwrap()[0]
+            .surfaces[0]
+            .failing
+            .is_some()
+    };
+    assert!(failing(&usage, &providers.runtime_index));
+    let after = health(&usage);
+    assert_eq!(
+        (before.status, before.available, before.checked_at_ms),
+        (after.status, after.available, after.checked_at_ms)
+    );
+    assert_eq!(
+        serde_json::to_value(router).unwrap(),
+        serde_json::to_value(
+            share_request_log_entry(&state, &usage.logs[0])
+                .await
+                .unwrap()
+        )
+        .unwrap()
+    );
+    for (id, generation, expected) in [
+        ("first", 1, true),
+        ("changed", 1, false),
+        ("first", 2, false),
+    ] {
+        let mut current = (*plan).clone();
+        current.auth_ref = RuntimeAuthRef::ManagedAccount {
+            account_id: id.into(),
+            expected_provider_type: ProviderType::CodexOAuth,
+            auth_identity_generation: generation,
+        };
+        let mut runtime = ProviderRuntimeIndex::default();
+        runtime.insert_plan_for_test(current);
+        assert_eq!(failing(&usage, &runtime), expected);
+    }
+    for (source, fingerprint, expected) in [
+        ("network", plan.health_fingerprint(), true),
+        ("tokenswitch-manual", "old".into(), true),
+        ("tokenswitch-manual", plan.health_fingerprint(), false),
+    ] {
+        observation.checked_at_ms += 2000;
+        observation.source = source.into();
+        observation.runtime_fingerprint = fingerprint;
+        usage.provider_health.record(observation.clone());
+        assert_eq!(failing(&usage, &providers.runtime_index), expected);
+    }
+}

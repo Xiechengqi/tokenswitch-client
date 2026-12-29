@@ -19,7 +19,7 @@ import {
   type UsageFilters,
   type UsageRangeSelection,
 } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage } from "./format";
+import { fmtInt, getLocaleFromLanguage, outcomeLabelKey } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
@@ -87,7 +87,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
                 <TableCell className="text-right tabular-nums">{row.usageState === "observed" ? fmtInt(requestProcessedTokens(row), locale) : t(`usage.usageState.${row.usageState}`, row.usageState)}</TableCell>
                 <TableCell className="text-right tabular-nums">{row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-"}</TableCell>
                 <TableCell className="text-right tabular-nums">{row.attemptCount}</TableCell>
-                <TableCell><span className={row.outcome === "success" ? "text-emerald-600 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"}>{t(`usage.outcomeValue.${row.outcome}`, row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
+                <TableCell><span className={row.outcome === "success" ? "text-emerald-600 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
               </TableRow>
             ))}
           </TableBody>

@@ -2866,7 +2866,7 @@
     "pendingRequests": "In progress {{count}}",
     "performance": "Performance",
     "preset14d": "14d",
-    "preset1d": "1d",
+    "preset1d": "Last 24 hours",
     "preset30d": "30d",
     "preset7d": "7d",
     "presetToday": "Today",
@@ -2929,6 +2929,25 @@
       "claude": "Claude Code",
       "codex": "Codex",
       "gemini": "Gemini"
+    },
+    "allFailed": "All failures",
+    "traffic": {
+      "requests": "{{total}} requests in 24 hours",
+      "success": "All succeeded",
+      "failures": "{{total}} failed",
+      "pending": "{{total}} pending",
+      "badge": "Requests failing",
+      "streak": "Last {{total}} requests failed — {{reason}}",
+      "view": "View failures"
+    },
+    "serviceFailure": {
+      "auth": "Key or sign-in rejected",
+      "quota": "Quota used up",
+      "rate_limit": "Rate limit reached",
+      "timeout": "Request timed out",
+      "network": "Connection failed",
+      "upstream": "Service error",
+      "local": "No local account available"
     },
     "outcomeValue": {
       "pending": "In progress",
