@@ -6,6 +6,7 @@ import {
 } from "@/lib/api/providers";
 import { HttpResponseError } from "@/lib/runtime";
 import { stableStringify } from "@/lib/stableStringify";
+import { bundleMarketImpacts, type BundleMarketImpact, type SoldShare } from "./bundleMarketImpact";
 import {
   editProviderBundleDraft,
   normalizeRequestFilter,
@@ -13,9 +14,10 @@ import {
   type ProviderBundleEditorDraft,
 } from "./bundleDraft";
 
-export interface BundleRebindConfirmation {
+export interface BundleSaveConfirmation {
   writeDraft: ProviderBundleWriteDraft;
-  preview: ProviderBundleRebindPreview;
+  preview?: ProviderBundleRebindPreview;
+  market?: { impacts: BundleMarketImpact[]; buyers: number; whole?: boolean };
 }
 
 export class BundleSaveUncertainError extends Error {
@@ -143,15 +145,13 @@ export function providerDraftFingerprint(draft: ProviderBundleEditorDraft) {
 export async function prepareBundleProviderSave(
   draft: ProviderBundleEditorDraft,
   baseline?: ProviderBundleView,
+  share?: SoldShare,
 ): Promise<
   | { kind: "saved"; bundle: ProviderBundleView }
-  | { kind: "confirm"; confirmation: BundleRebindConfirmation }
+  | { kind: "confirm"; confirmation: BundleSaveConfirmation }
 > {
-  if (
-    baseline &&
-    providerDraftFingerprint(draft) ===
-      providerDraftFingerprint(editProviderBundleDraft(baseline))
-  ) {
+  const saved = baseline && editProviderBundleDraft(baseline);
+  if (baseline && saved && providerDraftFingerprint(draft) === providerDraftFingerprint(saved)) {
     return { kind: "saved", bundle: baseline };
   }
   const writeDraft = structuredClone(toProviderBundleWriteDraft(draft));
@@ -164,9 +164,16 @@ export async function prepareBundleProviderSave(
         stableStringify(before) !== stableStringify(surface.customBinding)
       );
     });
-  if (changesBinding) {
-    const preview = await providersApi.previewBundleRebind(writeDraft);
-    return { kind: "confirm", confirmation: { writeDraft, preview } };
+  const preview = changesBinding ? await providersApi.previewBundleRebind(writeDraft) : undefined;
+  const sale = share?.marketSale;
+  const impacts = saved ? bundleMarketImpacts(saved, draft, share) : [];
+  const market = sale && impacts.length
+    ? { impacts, buyers: sale.affectedBuyers,
+        // A closed offer no longer says so, but its renter may still be there.
+        whole: sale.daily.whole || !!share?.wholeRental }
+    : undefined;
+  if (preview || market) {
+    return { kind: "confirm", confirmation: { writeDraft, preview, market } };
   }
   return {
     kind: "saved",
@@ -178,11 +185,12 @@ export async function prepareBundleProviderSave(
 
 export async function applyBundleProviderSave(
   draft: ProviderBundleEditorDraft,
-  confirmation: BundleRebindConfirmation,
+  confirmation: BundleSaveConfirmation,
 ): Promise<ProviderBundleView> {
+  const { writeDraft, preview } = confirmation;
   if (
     stableStringify(toProviderBundleWriteDraft(draft)) !==
-    stableStringify(confirmation.writeDraft)
+    stableStringify(writeDraft)
   ) {
     throw new HttpResponseError(
       "Provider draft changed; preview the binding changes again",
@@ -190,10 +198,8 @@ export async function applyBundleProviderSave(
       { code: "tokenswitch_provider_preview_conflict" },
     );
   }
-  return writeProvider(draft.id, () =>
-    providersApi.applyBundleRebind(
-      confirmation.writeDraft,
-      confirmation.preview.previewToken,
-    ),
+  return writeProvider(draft.id, () => preview
+    ? providersApi.applyBundleRebind(writeDraft, preview.previewToken)
+    : providersApi.upsertBundle(writeDraft),
   );
 }

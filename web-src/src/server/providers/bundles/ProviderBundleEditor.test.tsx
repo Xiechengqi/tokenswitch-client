@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
+  previewBundleRebind: vi.fn(), applyBundleRebind: vi.fn(),
   shares: [] as ShareRecord[]|undefined,
   shareReadError:false, refetch:vi.fn(),
   fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
@@ -33,6 +34,8 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   getBundles: mocks.getBundles,
   getBundleDeletePreview: mocks.getBundleDeletePreview,
   validateBundleDraft: mocks.validateBundleDraft,
+  previewBundleRebind: mocks.previewBundleRebind,
+  applyBundleRebind: mocks.applyBundleRebind,
   checkBundleDraft: mocks.checkBundleDraft,
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
   fetchDevinAccountModels: mocks.fetchDevinAccountModels,
@@ -177,6 +180,157 @@ describe("Provider editor disclosures", () => {
   };
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  function listedBundle(whole = false) {
+    const bundle = fixture();
+    const share = normalizeShareRecord({
+      id: "listed", bindings: { codex: bundle.id }, ownerEmail: "owner@example.com",
+      status: "active", shareSlug: "listed", configRevision: 1,
+      marketSale: {
+        affectedBuyers: whole ? 1 : 2,
+        daily: { status: "active", canList: false, soldDailyUsd: 10, totalDailyUsd: 10, whole },
+        token: { status: "active", canList: false, coefficientPpm: 1_000_000 },
+        dailyUrl: "https://example.org/d", tokenUrl: "https://example.org/t",
+      },
+    })!;
+    mocks.shares = [share];
+    mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2 });
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    return bundle;
+  }
+
+  function expectNoWrites() {
+    expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    expect(mocks.applyBundleRebind).not.toHaveBeenCalled();
+    expect(mocks.shareSave).not.toHaveBeenCalled();
+  }
+
+  it("includes the market confirmation and its placeholders in all four languages", () => {
+    for (const language of ["en", "ja", "zh", "zh-TW"]) {
+      const copy = i18n.getResource(language, "translation", "providerBundle.marketEdit");
+      for (const field of ["pause", "choice", "upstream", "metered", "daily", "whole", "save"]) {
+        expect(copy[field], language + "." + field).toBeTruthy();
+      }
+      expect(copy.buyers).toContain("{{count}}");
+      for (const field of ["fixed", "filter", "disabled"]) expect(copy[field]).toContain("{{app}}");
+      expect(copy.fixed).toContain("{{before}} → {{after}}");
+    }
+    const en = i18n.getFixedT("en");
+    expect(en("providerBundle.marketEdit.buyers", { count: 1 })).toMatch(/^1 paying buyer is/);
+    expect(en("providerBundle.marketEdit.buyers", { count: 2 })).toMatch(/^2 paying buyers are/);
+  });
+
+  it("keeps the model draft on cancel and writes once only after buyer confirmation", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(listedBundle(), OWNER_SCOPE, { initialSection: "model" });
+      await selectTab(control("providerBundle.modelSingle"));
+      const model = () => view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
+      const name = "long-model".repeat(16);
+      await act(async () => inputValue(model(), name));
+      await act(async () => saveButton().click());
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.buyers", { count: 2 }));
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.daily"));
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.choice") + " → " + name);
+      expect(dialog.textContent).not.toContain(i18n.t("providerBundle.marketEdit.metered"));
+      expectNoWrites();
+      await act(async () => control("provider.unsavedChanges.keepEditing", dialog).click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(model().value).toBe(name);
+      expect(view.cancel).not.toHaveBeenCalled();
+      expectNoWrites();
+      await act(async () => saveButton().click());
+      await act(async () => control("providerBundle.marketEdit.save").click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.upsertBundle).toHaveBeenCalledWith(expect.objectContaining({ upstreamModel: name }));
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+      expect(mocks.upsertBundle).toHaveBeenCalledBefore(mocks.shareSave);
+      expect(mocks.onSaved).toHaveBeenCalledOnce();
+    } finally { await view.close(); }
+  });
+
+  it("combines a protocol preview, whole rental and metered sales in one confirmation", async () => {
+    const view = editorFixture();
+    const bundle = listedBundle(true);
+    mocks.previewBundleRebind.mockImplementation(async (write: ProviderBundleWriteDraft) => ({
+      shareIds: ["listed"], changes: [{
+        app: "gemini", before: bundle.surfaces.gemini!.customBinding,
+        after: write.surfaces.find((s) => s.app === "gemini")!.customBinding,
+      }],
+    }));
+    mocks.applyBundleRebind.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle);
+      const field = (id: string) => view.container.querySelector<HTMLInputElement>("#bundle-field-" + id)!;
+      // Adding Gemini alongside Codex switches its automatic protocol to OpenAI Chat.
+      await act(async () => view.container.querySelector<HTMLButtonElement>("#surface-gemini-enabled")!.click());
+      await act(async () => inputValue(field("surfaceSecret"), "replacement"));
+      await act(async () => inputValue(field("endpoint"), "https://other.example/v1"));
+      await act(async () => saveButton().click());
+      expect(mocks.validateBundleDraft).toHaveBeenCalledBefore(mocks.previewBundleRebind);
+      expect(mocks.previewBundleRebind).toHaveBeenCalledOnce();
+      expectNoWrites();
+      const dialogs = document.querySelectorAll('[role="dialog"]');
+      expect(dialogs).toHaveLength(1);
+      const text = dialogs[0].textContent;
+      expect(text).toContain(i18n.t("providerBundle.rebindShares", { count: 1 }));
+      expect(text).toContain("Gemini Native");
+      expect(text).toContain("OpenAI Chat Completions");
+      for (const key of ["whole", "upstream", "metered"]) {
+        expect(text).toContain(i18n.t("providerBundle.marketEdit." + key));
+      }
+      await act(async () => control("providerBundle.marketEdit.save").click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(mocks.applyBundleRebind).toHaveBeenCalledOnce();
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+    } finally { await view.close(); }
+  });
+
+  it("validates before warning and checks metered impact again after a failed save", async () => {
+    const view = editorFixture();
+    mocks.validateBundleDraft.mockRejectedValueOnce(new Error("Invalid draft"));
+    mocks.upsertBundle.mockRejectedValueOnce(new HttpResponseError("Save failed", 400));
+    try {
+      await view.render(listedBundle());
+      const key = () => view.container.querySelector<HTMLInputElement>("#bundle-field-surfaceSecret")!;
+      await act(async () => control("providerEdit.replace").click());
+      await act(async () => inputValue(key(), "replacement"));
+      await act(async () => saveButton().click());
+      expect(mocks.toastError).toHaveBeenCalledWith("Invalid draft");
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expectNoWrites();
+      await act(async () => saveButton().click());
+      const dialog = document.querySelector('[role="dialog"]')!;
+      expect(dialog.textContent).toContain(i18n.t("providerBundle.marketEdit.pause"));
+      expect(dialog.textContent).not.toContain(i18n.t("providerBundle.marketEdit.daily"));
+      expectNoWrites();
+      await act(async () => control("providerBundle.marketEdit.save").click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+      await act(async () => inputValue(key(), "revised"));
+      await act(async () => saveButton().click());
+      expect(control("providerBundle.marketEdit.save")).toBeDefined();
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+    } finally { await view.close(); }
+  });
+
+  it("preserves the save sequence without confirmation for a listed name change", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(listedBundle());
+      await act(async () => inputValue(view.container.querySelector("#bundle-field-name")!, "Renamed"));
+      await act(async () => saveButton().click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(mocks.previewBundleRebind).not.toHaveBeenCalled();
+      const sequence = [mocks.validateBundleDraft, mocks.upsertBundle, mocks.preflight, mocks.shareSave];
+      sequence.forEach((request, index) => {
+        expect(request).toHaveBeenCalledOnce();
+        if (index) expect(sequence[index - 1]).toHaveBeenCalledBefore(request);
+      });
+    } finally { await view.close(); }
+  });
 
   const relayResults = (apps: string[]) => ({
     probe: "models",

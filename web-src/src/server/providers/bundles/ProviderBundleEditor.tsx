@@ -13,6 +13,7 @@ import { SurfaceRuntimeDetails } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -67,6 +68,7 @@ import {
 import { useProviderValidation } from "./useProviderValidation";
 import { useProviderDraft } from "./useProviderDraft";
 import { useProviderSave } from "./useProviderSave";
+import type { BundleSaveConfirmation } from "./bundleSave";
 import { cn } from "@/lib/utils";
 import { createBundleShareDraft } from "./bundleShare";
 import {
@@ -268,6 +270,52 @@ function RetiredProviderPreview({
   );
 }
 
+function saveDialogText(confirmation: BundleSaveConfirmation | null, t: TFunction) {
+  const { market, preview } = confirmation ?? {};
+  const rebind = preview ? [
+    ...preview.changes.map(({ app, before, after }) =>
+      `${APP_LABELS[app]}: ${protocolLabel(before.upstreamProtocol)} / ${authSchemeLabel(before.authScheme, before.upstreamProtocol)} → ${protocolLabel(after.upstreamProtocol)} / ${authSchemeLabel(after.authScheme, after.upstreamProtocol)}`,
+    ),
+    t("providerBundle.rebindShares", { count: preview.shareIds.length }),
+  ].join("\n\n") : "";
+  if (!market) return { title: t("providerBundle.rebindTitle"), message: rebind };
+
+  const lines = market.impacts.map((impact) => {
+    switch (impact.kind) {
+      case "fixed":
+        return t("providerBundle.marketEdit.fixed", {
+          app: APP_LABELS[impact.app],
+          before: impact.before ?? t("providerBundle.marketEdit.choice"),
+          after: impact.after,
+        });
+      case "filter":
+        return t("providerBundle.marketEdit.filter", { app: APP_LABELS[impact.app] });
+      case "disabled":
+        return t("providerBundle.marketEdit.disabled", { app: APP_LABELS[impact.app] });
+      case "upstream":
+        return t("providerBundle.marketEdit.upstream");
+      case "metered":
+        return t("providerBundle.marketEdit.metered");
+    }
+  });
+  const timed = market.impacts.some(({ kind }) => kind === "fixed" || kind === "filter" || kind === "upstream");
+  const details = [
+    ...(timed ? [t(market.whole ? "providerBundle.marketEdit.whole" : "providerBundle.marketEdit.daily")] : []),
+    ...(preview ? [t("providerBundle.rebindTitle"), rebind] : []),
+  ];
+  return {
+    title: market.impacts.every(({ kind }) => kind === "metered")
+      ? t("providerBundle.marketEdit.pause")
+      : t("providerBundle.marketEdit.buyers", { count: market.buyers }),
+    message: lines.join("\n\n"),
+    options: details.length > 0 && (
+      <div className="min-h-0 overflow-y-auto whitespace-pre-line px-6 pt-3 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+        {details.join("\n\n")}
+      </div>
+    ),
+  };
+}
+
 export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
   const workspace = useWorkspaceScope();
   if (props.bundle && isRetiredBundle(props.bundle)) {
@@ -389,8 +437,8 @@ function ActiveProviderBundleEditor({
     stage,
     saveError,
     setSaveError,
-    rebindConfirmation,
-    setRebindConfirmation,
+    saveConfirmation,
+    setSaveConfirmation,
     shareAccessError,
     setShareAccessError,
   } = useProviderSave({
@@ -403,6 +451,10 @@ function ActiveProviderBundleEditor({
     mergingPolicies,
     shareUnavailable,
   });
+  // The dialog keeps its text while it fades out.
+  const lastConfirmation = useRef(saveConfirmation);
+  if (saveConfirmation) lastConfirmation.current = saveConfirmation;
+  const shownConfirmation = saveConfirmation ?? lastConfirmation.current;
   const [requestDefaults, setRequestDefaults] = useState<ProviderRequestDefaults | null>(null);
   const editorRef = useRef<HTMLFieldSetElement>(null);
   const healthResource =
@@ -1349,28 +1401,15 @@ function ActiveProviderBundleEditor({
         }}
       />
       <ConfirmDialog
-        isOpen={rebindConfirmation !== null}
-        title={t("providerBundle.rebindTitle")}
-        message={
-          rebindConfirmation
-            ? [
-                ...rebindConfirmation.preview.changes.map(
-                  (change) =>
-                    `${APP_LABELS[change.app]}: ${protocolLabel(change.before.upstreamProtocol)} / ${authSchemeLabel(change.before.authScheme, change.before.upstreamProtocol)} → ${protocolLabel(change.after.upstreamProtocol)} / ${authSchemeLabel(change.after.authScheme, change.after.upstreamProtocol)}`,
-                ),
-                t("providerBundle.rebindShares", {
-                  count: rebindConfirmation.preview.shareIds.length,
-                }),
-              ].join("\n\n")
-            : ""
-        }
-        confirmText={t("providerBundle.rebindConfirm")}
-        cancelText={t("common.cancel")}
+        isOpen={saveConfirmation !== null}
+        {...saveDialogText(shownConfirmation, t)}
+        confirmText={t(shownConfirmation?.market ? "providerBundle.marketEdit.save" : "providerBundle.rebindConfirm")}
+        cancelText={t(shownConfirmation?.market ? "provider.unsavedChanges.keepEditing" : "common.cancel")}
         confirmDisabled={saving}
         variant="info"
         zIndex="top"
-        onConfirm={() => (rebindConfirmation ? submit(rebindConfirmation) : undefined)}
-        onCancel={() => setRebindConfirmation(null)}
+        onConfirm={() => (saveConfirmation ? submit(saveConfirmation) : undefined)}
+        onCancel={() => setSaveConfirmation(null)}
       />
       <ConfirmDialog
         isOpen={closeGuard.confirmOpen}

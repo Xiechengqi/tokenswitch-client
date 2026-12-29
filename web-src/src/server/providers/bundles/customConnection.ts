@@ -27,7 +27,7 @@ function withoutTrailingSlash(value: string): string {
 }
 
 /** The service an address belongs to, without the version its protocol adds. */
-function serviceScope(endpoint: string, protocol?: string): string {
+export function serviceScope(endpoint: string, protocol?: string): string {
   const base = withoutTrailingSlash(endpoint);
   const suffix = versionSuffix(protocol);
   return base.endsWith(suffix) ? base.slice(0, -suffix.length) : base;

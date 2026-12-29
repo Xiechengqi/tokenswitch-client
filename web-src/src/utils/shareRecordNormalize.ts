@@ -490,6 +490,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     grantCapabilityPolicy: readBool(record, "grantCapabilityPolicy", "grant_capability_policy") ?? false,
     grokMediaPolicy: normalizeGrokMediaPolicy(record.grokMediaPolicy ?? record.grok_media_policy),
     bindings,
+    app: normalizeAppKey(record.app) ?? undefined,
     enabledApps,
     apiKey: readString(record, "apiKey", "api_key") ?? "",
     settingsConfig:
