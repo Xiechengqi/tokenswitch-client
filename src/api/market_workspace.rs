@@ -678,7 +678,10 @@ pub(super) async fn authorize(
         None
     } else {
         let Some(permit) = state.market_workspace.moves.enter() else {
-            return workspace_error(StatusCode::LOCKED, "workspace_held").into_response();
+            // Callers of a Share see this during a move and on the old Client after it.
+            let mut error = workspace_error(StatusCode::LOCKED, "workspace_held");
+            error.message = "The accounts on this Client are being moved or have moved to another Client. Check Client Market on the Router. 这台 Client 的账号正在搬家或已经搬走。请到 Router 的 Client 市场查看。".into();
+            return error.into_response();
         };
         Some(permit)
     };

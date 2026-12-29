@@ -180,7 +180,13 @@ async fn atomic_import_replay_and_cancel() {
         assert_eq!(store.shares.len(), 1);
         let s = &store.shares[0];
         assert_ne!(s.id, "share-1");
-        assert_eq!(s.tunnel_subdomain, Some(format!("prefix--{}", g.alias)));
+        assert_eq!(s.tunnel_subdomain.as_deref(), Some("prefix"));
+        // The workspace page must be able to list what was moved.
+        let mut config = state.config_snapshot().await;
+        config.client.tunnel_subdomain = Some("newhost".into());
+        let shown = crate::api::invoke::handlers::web_share_json(&config, s).unwrap();
+        let client = config.share_client_subdomain().unwrap();
+        assert_eq!(shown["subdomain"], format!("prefix--{client}"));
         assert_eq!(s.parallel_limit, Some(2));
         assert_eq!(s.description.as_deref(), Some("kept"));
         assert!(!s.free_access);
@@ -280,7 +286,19 @@ async fn an_expired_login_or_a_share_without_an_address_does_not_block_the_rest(
     )
     .unwrap();
     let value = serde_json::to_value(portable).unwrap();
-    assert_eq!(value["shares"][0]["slug"], "share");
+    assert_eq!(value["shares"][0]["slug"], "my-share");
+
+    // A backup of that workspace can be imported again.
+    let (state, g) = tenant_state();
+    let request = request(&g, &Uuid::new_v4().to_string());
+    let _ = run(&state, &g, "/import", request, value.to_string().into())
+        .await
+        .unwrap();
+    let store = state.shares.read().await;
+    assert_eq!(
+        store.shares[0].tunnel_subdomain.as_deref(),
+        Some("my-share")
+    );
 }
 
 /// Confirming the import is what lets the new workspace use the login.
