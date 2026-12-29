@@ -3321,7 +3321,7 @@ impl ShareStore {
         for grant in share.user_grants.values().filter(|g| g.active) {
             if let Some(ops) = &grant.policy.allowed_operations {
                 super::capabilities::validate_operations(ops).map_err(SharePatchError::Invalid)?;
-                if share.grant_capabilities.is_some() {
+                if share.grant_capabilities.is_some() || grant.market_web_search() {
                     continue;
                 }
                 if let Some(policy) = &share.capability_policy {
@@ -5110,6 +5110,11 @@ fn apply_managed_grant_operation(
             let mut policy = operation.policy.clone().ok_or_else(|| {
                 SharePatchError::Invalid("managed grant upsert requires policy".to_string())
             })?;
+            if policy.allowed_operations.as_deref().is_some_and(|ops| {
+                !matches!(ops, [] | [super::capabilities::ShareOperation::WebSearch])
+            }) {
+                return Err(SharePatchError::Invalid("SHARE_CAPABILITY_DISABLED".into()));
+            }
             if operation.market_phase.is_none()
                 && share
                     .market_entitlements
@@ -6182,6 +6187,41 @@ mod tests {
                 .tokens_used,
             100
         );
+    }
+
+    #[test]
+    fn market_grants_accept_only_search_or_no_operations() {
+        use crate::domain::sharing::capabilities::ShareOperation::*;
+        for (ops, valid) in [
+            (None, true),
+            (Some(vec![]), true),
+            (Some(vec![WebSearch]), true),
+            (Some(vec![ImageGenerate]), false),
+            (Some(vec![WebSearch, CodeExecution]), false),
+            (Some(vec![WebSearch, WebSearch]), false),
+        ] {
+            let mut store = ShareStore::default();
+            let original = store.upsert(codex_share_input("market-search")).unwrap();
+            let mut op = managed_operation(
+                "upsert",
+                "daily",
+                original.config_revision,
+                ShareManagedGrantAction::Upsert,
+                "buyer@example.com",
+            );
+            op.policy.as_mut().unwrap().allowed_operations = ops.clone();
+            let mut wire = serde_json::to_value(&op).unwrap();
+            wire["policy"]["allowedOperations"] = serde_json::json!(["future.tool"]);
+            assert!(serde_json::from_value::<ShareManagedGrantOperation>(wire).is_err());
+            let result = store.apply_settings_patch(
+                &original.id,
+                ShareSettingsPatch {
+                    managed_grant: Some(op),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.is_ok(), valid, "{ops:?}");
+        }
     }
 
     #[test]

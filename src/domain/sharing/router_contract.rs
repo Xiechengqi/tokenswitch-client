@@ -635,6 +635,15 @@ impl ShareUserGrant {
             && self.policy.value_quota.is_none()
             && self.policy.token_limit.is_none()
     }
+    /// The market owns this permission. Personal approvals belong to a binding.
+    pub(crate) fn market_web_search(&self) -> bool {
+        self.active
+            && self.manager == ShareGrantManager::RouterShareMarket
+            && matches!(
+                self.policy.allowed_operations.as_deref(),
+                Some([super::capabilities::ShareOperation::WebSearch])
+            )
+    }
     /// An active block of daily quota bought on the Router.
     pub(crate) fn is_daily_quota(&self) -> bool {
         self.manager == ShareGrantManager::RouterShareMarket
@@ -1574,12 +1583,22 @@ pub fn descriptor_for_share_with_accounts_and_usage(
     if let Some(permissions) = &share.grant_capabilities {
         for (email, grant) in &mut user_grants {
             let approved = permissions.get(email);
-            let market = grant.manager == ShareGrantManager::RouterShareMarket;
+            if grant.manager == ShareGrantManager::RouterShareMarket {
+                let enabled = grant.market_web_search() && super::shares::callable_bindings(share,providers)
+                    .iter().any(|(app,id)| (grant.policy.allowed_apps.is_empty() || grant.policy.allowed_apps.contains(app))
+                        && providers.runtime_plan(*app,id).is_some_and(|plan|
+                            crate::domain::providers::share_operations::market_search_supported(&plan,accounts)));
+                grant.effective_operations = Some(if enabled {
+                    vec![super::capabilities::ShareOperation::WebSearch]
+                } else {
+                    vec![]
+                });
+                continue;
+            }
             let effective = approved.into_iter().filter(|_| grant.active)
                 .flat_map(|p| p.operation_bindings.iter())
                 .filter(|(op, approvals)| {
-                    (!market || grant.policy.allowed_operations.as_ref().is_some_and(|ops| ops.contains(op)))
-                        && share.bindings.iter().any(|binding| {
+                    share.bindings.iter().any(|binding| {
                             super::shares::share_app_api_enabled(share, binding.app)
                                 && (grant.policy.allowed_apps.is_empty() || grant.policy.allowed_apps.contains(&binding.app))
                                 && providers.runtime_plan(binding.app, &binding.provider_id).is_some_and(|runtime| {
@@ -1594,14 +1613,12 @@ pub fn descriptor_for_share_with_accounts_and_usage(
                         })
                 }).map(|(op,_)| *op).collect();
             grant.effective_operations = Some(effective);
-            if !market {
-                // Fingerprints, confirmations and actor identities remain on Server.
-                grant.policy.allowed_operations = Some(
-                    approved
-                        .map(|p| p.allowed_operations.clone())
-                        .unwrap_or_default(),
-                );
-            }
+            // Fingerprints, confirmations and actor identities remain on Server.
+            grant.policy.allowed_operations = Some(
+                approved
+                    .map(|p| p.allowed_operations.clone())
+                    .unwrap_or_default(),
+            );
         }
     }
     if !serializes_account_reset {

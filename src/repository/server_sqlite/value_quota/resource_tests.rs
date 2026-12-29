@@ -1092,3 +1092,74 @@ fn public_tool_price_must_exist_even_for_a_permissive_owner() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn market_daily_search_debits_observed_calls_once_and_stops_at_the_daily_limit() {
+    use crate::domain::usage::value_pricing::ResourceUsageObserver;
+    for key in [
+        SEARCH_PRICE,
+        "tool.web_search/codex-v1/ws/web_search",
+        "tool.web_search",
+    ] {
+        let hosted = key != "tool.web_search";
+        let (rate, limit) = if hosted {
+            ("30000000000", "60000")
+        } else {
+            ("10000000000", "20000")
+        };
+        let (mut conn, owner, window, quota, rev) = hosted_fixture(key, rate, limit);
+        let scope = market_scope(&owner);
+        let tx = conn.transaction().unwrap();
+        let a = if hosted {
+            hosted_admission(&scope, &window, &quota, &rev, "daily", key, 2)
+        } else {
+            resource_admission(&scope, &window, &quota, &rev, "daily", (key, 8), false)
+        };
+        assert_eq!(
+            admit_in_tx(&tx, &a).unwrap().reserved_picos,
+            quota.limit_picos().unwrap()
+        );
+        let mut observer = ResourceUsageObserver::default();
+        if hosted {
+            observer.observe(&serde_json::json!({"type":"response.completed","response":{"output":[
+                {"type":"web_search_call","id":"a","status":"completed","action":{"type":"search"}},
+                {"type":"web_search_call","id":"b","status":"completed","action":{"type":"search"}}
+            ]}}));
+        } else {
+            observer.observe(
+                &serde_json::json!({"usage":{"server_tool_use":{"web_search_requests":2}}}),
+            );
+        }
+        let raw = observer.usage().unwrap();
+        let mut receipt = hosted_observation(&scope, "daily", 1, key, 2, true);
+        receipt.resources = Some(if hosted {
+            raw.codex_receipt
+                .as_ref()
+                .unwrap()
+                .quantities(&raw, a.resource_plan.as_ref().unwrap())
+        } else {
+            raw
+        });
+        assert_eq!(receipt.resources.as_ref().unwrap().quantities[key], 2);
+        assert!(settle_in_tx(&tx, &receipt).unwrap());
+        assert!(!settle_in_tx(&tx, &receipt).unwrap());
+        assert_eq!(
+            status_with_coverage_in(&tx, &scope, &window, false)
+                .unwrap()
+                .used_picos,
+            quota.limit_picos().unwrap().to_string()
+        );
+        let next = Admission {
+            request_id: "next",
+            ..a
+        };
+        assert_eq!(
+            admit_in_tx(&tx, &next)
+                .unwrap_err()
+                .downcast_ref::<ValueQuotaRejection>()
+                .unwrap()
+                .kind,
+            ValueQuotaRejectionKind::Exhausted
+        );
+    }
+}

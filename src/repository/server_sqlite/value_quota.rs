@@ -1858,7 +1858,9 @@ fn admit_with_allowance_in_tx(
         return Err(tariff::price_rejection(tx,a.scope,a.pricing_revision,a.effective_model,a.effective_tier,"tier_unpriced",a.resource_plan.as_ref()).into());
     }
     if let (Some(plan), Some(model)) = (
-        a.resource_plan.as_ref().filter(|_| paid_public_resource),
+        a.resource_plan
+            .as_ref()
+            .filter(|_| paid_public_resource || (a.enforce && a.scope.entitlement_id.is_some())),
         model,
     ) {
         for key in plan.quantities.keys() {
@@ -2113,7 +2115,7 @@ fn admit_with_allowance_in_tx(
         ],
     )?;
     if let Some(plan) = a.resource_plan.as_ref().filter(|p| {
-        a.enforce && a.scope.entitlement_id.is_none() && (p.soft_limit || p.codex_tool_billing)
+        a.enforce && (p.codex_tool_billing || (a.scope.entitlement_id.is_none() && p.soft_limit))
     }) {
         let (resources, text) = if plan.codex_tool_billing {
             let model = model.context("hosted tool tariff unavailable")?;

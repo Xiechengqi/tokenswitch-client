@@ -3,6 +3,45 @@
 use super::*;
 
 pub(super) const CAPABILITY: &str = "dailyQuotaV1";
+pub(super) const SEARCH: &str = "dailyWebSearchV1";
+
+impl ServerStateInner {
+    // Only advertise a bound, callable runtime. The Router checks the models
+    // against this installation's resource tariff before offering search.
+    pub(super) async fn daily_search_shares(
+        &self,
+        installation: &str,
+        hosted: bool,
+    ) -> serde_json::Value {
+        use crate::domain::providers::share_operations::market_search_supported;
+        use crate::domain::sharing::capability_intent::binding_fingerprint;
+        use crate::domain::usage::value_pricing::codex_tools::billing_binding;
+        let providers = self.providers.read().await;
+        let accounts = self.accounts.read().await;
+        let shares = self.shares.read().await;
+        let mut supported = serde_json::Map::new();
+        for share in &shares.shares {
+            if share.grant_capabilities.is_none() {
+                continue;
+            }
+            let Some(id) = callable_bindings(share, &providers).remove(&share.app) else {
+                continue;
+            };
+            let Some(plan) = providers.runtime_plan(share.app, &id) else {
+                continue;
+            };
+            let codex = plan.driver_id.as_str() == "oauth.openai_codex";
+            if (codex && !hosted) || !market_search_supported(&plan, Some(&accounts)) {
+                continue;
+            }
+            supported.insert(share.id.clone(), serde_json::json!({
+                "providerId": id, "app":share.app, "model":plan.health_probe_model(),
+                "codexBinding": codex.then(|| billing_binding(installation, &binding_fingerprint(&plan)))
+            }));
+        }
+        serde_json::Value::Object(supported)
+    }
+}
 /// The most the Router takes in one request.
 const BATCH: usize = 64;
 

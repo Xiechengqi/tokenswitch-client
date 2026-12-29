@@ -275,6 +275,23 @@ pub fn implemented(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
     driver_implements(plan, op) && provider_enabled(plan, op)
 }
 
+/// Re-evaluated for advertised and requested market access after each binding change.
+pub(crate) fn market_search_supported(
+    plan: &ProviderRuntimePlan,
+    accounts: Option<&AccountStore>,
+) -> bool {
+    plan.configuration_state != super::runtime::RuntimeConfigurationState::NeedsAttention
+        && implemented(plan, ShareOperation::WebSearch)
+        && accounts.and_then(|accounts| {
+            observed_account_state(
+                plan,
+                accounts,
+                ShareOperation::WebSearch,
+                crate::infra::time::now_ms() as i64,
+            )
+        }) != Some(AccountCapabilityObservationState::Unsupported)
+}
+
 /// Reuse generation-scoped evidence where a Driver already publishes it.
 /// Missing/stale evidence remains unknown and never becomes a static success claim.
 pub fn observed_account_state(

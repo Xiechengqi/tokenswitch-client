@@ -1232,3 +1232,96 @@ async fn grant_capability_migration_keeps_only_confirmed_named_bindings() {
     assert_eq!(migrated.tokens_used, saved.tokens_used);
     assert!(migrated.capability_policy.is_none());
 }
+
+#[tokio::test]
+async fn market_search_follows_the_current_binding_and_only_allows_search() {
+    use crate::domain::sharing::{
+        capabilities::ShareOperation,
+        capability_intent::binding_fingerprint,
+        router_contract::{ShareGrantManager, ShareUserGrant, ShareUserPolicy},
+    };
+    use crate::domain::usage::{
+        store::InferenceOperation,
+        value_pricing::{resource_request_plan, ValueQuota, RESOURCE_TARIFF_POLICY},
+    };
+    let state = capability_test_state().await;
+    state
+        .upsert_provider_command(
+            AppKind::Codex,
+            test_provider("second", "Second account"),
+            Some(ProfileId::parse("codex.openai_api_key").unwrap()),
+            None,
+            None,
+            test_api_key_credential(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let config = state.config_snapshot().await;
+    let providers = state.providers.read().await;
+    let accounts = state.accounts.read().await;
+    let sources = share_capability::ShareCapabilityRuntime {
+        providers: &providers,
+        accounts: &accounts,
+    };
+    let mut share = state.shares.read().await.get("cap-share").unwrap().clone();
+    share.grant_capabilities = Some(Default::default());
+    share.capability_policy = None;
+    let email = "buyer@example.com";
+    share.user_grants.insert(
+        email.into(),
+        ShareUserGrant {
+            email: email.into(),
+            active: true,
+            manager: ShareGrantManager::RouterShareMarket,
+            entitlement_id: Some("daily".into()),
+            policy: ShareUserPolicy {
+                allowed_operations: Some(vec![ShareOperation::WebSearch]),
+                daily_quota: true,
+                value_quota: Some(ValueQuota {
+                    limit_usd_micros: "1000000".into(),
+                    tariff_policy_id: RESOURCE_TARIFF_POLICY.into(),
+                    unpriced_usage: Default::default(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let context = UsageLogContext {
+        quota_app: Some(AppKind::Codex),
+        operation: InferenceOperation::Responses,
+        user_email: Some(email.into()),
+        ..Default::default()
+    };
+    let check = |share: &crate::domain::sharing::shares::Share, tool: &str| {
+        let runtime = providers
+            .runtime_plan(AppKind::Codex, &share.bindings[0].provider_id)
+            .unwrap();
+        let mut plan = resource_request_plan(&json!({"tools":[{"type":tool}]}), context.operation);
+        plan.binding_fingerprint = Some(binding_fingerprint(&runtime));
+        state.check_share_capabilities(share, &context, "model", Some(&plan), sources, &config)
+    };
+    check(&share, "web_search").unwrap();
+    share.bindings[0].provider_id = "second".into();
+    check(&share, "web_search").unwrap();
+    check(&share, "web_search_20250305").unwrap();
+    for tool in ["image_generation", "code_interpreter", "web_fetch_20250910"] {
+        assert!(check(&share, tool).is_err(), "{tool}");
+    }
+    share
+        .user_grants
+        .get_mut(email)
+        .unwrap()
+        .policy
+        .allowed_operations = Some(vec![]);
+    assert!(check(&share, "web_search").is_err());
+    share
+        .user_grants
+        .get_mut(email)
+        .unwrap()
+        .policy
+        .allowed_operations = Some(vec![ShareOperation::WebSearch]);
+    share.enabled_apps = Some(Default::default());
+    assert!(check(&share, "web_search").is_err());
+}

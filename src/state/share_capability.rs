@@ -890,7 +890,14 @@ impl ServerStateInner {
         let email = context.user_email.as_deref();
         let app = context.quota_app;
         let operation = context.operation;
-        if share.grant_capabilities.is_none() && share.capability_policy.is_none() {
+        let grant = email
+            .and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
+            .filter(|g| g.active);
+        let market = grant.filter(|g| g.manager == ShareGrantManager::RouterShareMarket);
+        if market.is_none()
+            && share.grant_capabilities.is_none()
+            && share.capability_policy.is_none()
+        {
             // Pre-migration Shares have no tool permissions. Enabling Images
             // by default must not grant generation or editing on those links.
             let codex = app
@@ -958,7 +965,7 @@ impl ServerStateInner {
         }
         operations.sort();
         operations.dedup();
-        if operations.is_empty() && share.grant_capabilities.is_some() {
+        if operations.is_empty() && (share.grant_capabilities.is_some() || market.is_some()) {
             return Ok(());
         }
         let app = app.context("CAPABILITY_STATE_CHANGED")?;
@@ -998,9 +1005,62 @@ impl ServerStateInner {
         if operations.is_empty() {
             return Ok(());
         }
-        let grant = email
-            .and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
-            .filter(|g| g.active);
+        // Market authority follows the entitlement. The request fingerprint
+        // above still protects against a runtime change during this request.
+        if let Some(grant) = market {
+            anyhow::ensure!(
+                grant.market_web_search()
+                    && operations == [ShareOperation::WebSearch]
+                    && crate::domain::sharing::shares::share_app_api_enabled(share, app)
+                    && (grant.policy.allowed_apps.is_empty()
+                        || grant.policy.allowed_apps.contains(&app))
+                    && !sources
+                        .providers
+                        .surface_is_disabled(app, &binding.provider_id),
+                "SHARE_CAPABILITY_DISABLED"
+            );
+            anyhow::ensure!(
+                crate::domain::providers::share_operations::market_search_supported(
+                    &runtime,
+                    Some(sources.accounts)
+                ),
+                "CAPABILITY_NOT_SUPPORTED"
+            );
+            let plan = resource_plan.context("CAPABILITY_REQUEST_INVALID")?;
+            anyhow::ensure!(
+                plan.requires_v2
+                    && plan
+                        .quantities
+                        .iter()
+                        .any(|(key, n)| *n > 0 && key.split('/').next() == Some("tool.web_search")),
+                "CAPABILITY_REQUEST_INVALID"
+            );
+            // Metered requests verify the exact price and Codex limits in the
+            // reservation transaction. Whole rentals have no such reservation.
+            if grant.policy.value_quota.is_some() {
+                return Ok(());
+            }
+            let (_, snapshot) = tariff(&self.config_dir, config, share)?
+                .context("VALUE_QUOTA_PRICE_UNAVAILABLE")?;
+            let price = snapshot.model(model)?;
+            let priced = if runtime.driver_id.as_str() == "oauth.openai_codex" {
+                use crate::domain::usage::value_pricing::codex_tools;
+                let installation = &config
+                    .registered_router_identity()
+                    .context("CAPABILITY_UPGRADE_REQUIRED")?
+                    .installation_id;
+                let mut billed = plan.clone();
+                codex_tools::activate(&mut billed, &share.id, &grant.email, installation).is_ok()
+                    && codex_tools::verified_plan(&price.resources, &billed)
+            } else {
+                price
+                    .resources
+                    .get("tool.web_search")
+                    .is_some_and(|r| r != "0")
+            };
+            anyhow::ensure!(priced, "VALUE_QUOTA_PRICE_UNAVAILABLE");
+            return Ok(());
+        }
         let scope = grant.map(|g| g.email.as_str()).unwrap_or("$default");
         let quota_unit = unit(share, grant.map(|g| &g.policy));
         if let Some(permissions) = &share.grant_capabilities {
@@ -1017,13 +1077,7 @@ impl ServerStateInner {
             );
             for op in operations {
                 anyhow::ensure!(
-                    policy.allowed_operations.contains(&op)
-                        && (grant.manager != ShareGrantManager::RouterShareMarket
-                            || grant
-                                .policy
-                                .allowed_operations
-                                .as_ref()
-                                .is_some_and(|ops| ops.contains(&op))),
+                    policy.allowed_operations.contains(&op),
                     "SHARE_CAPABILITY_DISABLED"
                 );
                 anyhow::ensure!(implemented(&runtime, op)
@@ -1060,7 +1114,7 @@ impl ServerStateInner {
                     }
                     .into());
                 }
-                if quota_unit == "tokens" && grant.manager != ShareGrantManager::RouterShareMarket {
+                if quota_unit == "tokens" {
                     let required = condition(
                         scope,
                         quota_unit,

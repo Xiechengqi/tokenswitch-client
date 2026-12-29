@@ -1414,10 +1414,10 @@ impl ServerStateInner {
             .and_then(|s| s.user_grants.get(&email.to_ascii_lowercase()))
             .is_some_and(|g| {
                 g.active
-                    && g.manager != ShareGrantManager::RouterShareMarket
+                    && (g.market_web_search() || g.manager != ShareGrantManager::RouterShareMarket)
                     // Token Market buyers never get hosted tools added.
                     && !g.role.starts_with("token_market")
-                    && g.policy.value_quota.is_some()
+                    && (g.policy.value_quota.is_some() || g.market_web_search())
             })
     }
     /// Market seats bind money to the price: an unpriced model is refused
@@ -1946,6 +1946,14 @@ impl ServerStateInner {
         }
         if self.daily_quota_router_negotiated().await {
             policies.push(daily::CAPABILITY);
+            if policies.contains(&"api-equivalent-v2") {
+                policies.push(daily::SEARCH);
+                let hosted =
+                    policies.contains(&crate::domain::usage::value_pricing::codex_tools::POLICY);
+                payload["dailyWebSearchShares"] = self
+                    .daily_search_shares(&identity.installation_id, hosted)
+                    .await;
+            }
             if self.whole_share_router_negotiated().await {
                 policies.push(whole::CAPABILITY);
             }
@@ -1953,17 +1961,33 @@ impl ServerStateInner {
         if !policies.is_empty() {
             payload["supportedTariffPolicies"] = serde_json::json!(policies);
         }
-        let request =
-            client::signed_canonical_request(identity, "share_value_pricing_fetch", payload)?;
-        Ok(http
-            .post(format!(
-                "{}/v1/shares/value-pricing/fetch",
-                base.trim_end_matches('/')
-            ))
-            .timeout(Duration::from_secs(20))
-            .json(&request)
-            .send()
-            .await?)
+        let url = format!(
+            "{}/v1/shares/value-pricing/fetch",
+            base.trim_end_matches('/')
+        );
+        loop {
+            let request = client::signed_canonical_request(
+                identity,
+                "share_value_pricing_fetch",
+                payload.clone(),
+            )?;
+            let response = http
+                .post(&url)
+                .timeout(Duration::from_secs(20))
+                .json(&request)
+                .send()
+                .await?;
+            // Older Routers accept unknown policy names, but reject new fields.
+            // Retry the old shape before the separate knownRevision fallback.
+            if response.status() != reqwest::StatusCode::BAD_REQUEST
+                || payload
+                    .as_object_mut()
+                    .and_then(|p| p.remove("dailyWebSearchShares"))
+                    .is_none()
+            {
+                return Ok(response);
+            }
+        }
     }
     /// Sends the signed pricing ACK (`{"revision","storageSchema":6}`) and
     /// checks the echoed revision.
@@ -2651,7 +2675,7 @@ impl ServerStateInner {
                 },
                 &config,
             )?;
-            let personal_usd = (grant_capabilities
+            let tool_billing = (grant_capabilities
                 || resource_plan.as_ref().is_some_and(|p| p.openai_public))
                 && context
                     .user_email
@@ -2659,14 +2683,15 @@ impl ServerStateInner {
                     .and_then(|e| share.user_grants.get(&e.to_ascii_lowercase()))
                     .is_some_and(|g| {
                         g.active
-                            && g.manager != ShareGrantManager::RouterShareMarket
                             && g.policy.value_quota.is_some()
+                            && (g.manager != ShareGrantManager::RouterShareMarket
+                                || g.market_web_search())
                     });
             anyhow::ensure!(
-                !bridge_child || (personal_usd && codex_tools_negotiated),
+                !bridge_child || (tool_billing && codex_tools_negotiated),
                 "CAPABILITY_STATE_CHANGED"
             );
-            if let Some(plan) = resource_plan.as_mut().filter(|_| personal_usd) {
+            if let Some(plan) = resource_plan.as_mut().filter(|_| tool_billing) {
                 // All new attempts sharing this allowance allocate from the same balance.
                 let mut executing_codex = false;
                 // Public API resources use the ordinary v2 tariff. Only the
