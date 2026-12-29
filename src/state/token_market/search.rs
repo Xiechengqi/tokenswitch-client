@@ -187,6 +187,42 @@ pub(super) fn valid(doc: &Value, api: &str, allowed: bool) -> bool {
     }
 }
 
+/// Value quotas use the same frozen resource dimensions as the market.
+/// OAuth Codex already activates its own verified plan in the quota transaction.
+pub(crate) fn bound(
+    plan: &mut crate::domain::usage::value_pricing::ResourcePlan,
+    body: &Value,
+    api: AppKind,
+) {
+    use crate::domain::usage::value_pricing::market_search;
+    if !active()
+        || plan.codex_tools.is_some()
+        || plan.quantities.remove("tool.web_search").is_none()
+    {
+        return;
+    }
+    let (key, n) = if api == AppKind::Claude {
+        (
+            market_search::MESSAGES,
+            body["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| search(t))
+                .and_then(|t| t["max_uses"].as_u64())
+                .unwrap_or(5),
+        )
+    } else {
+        (
+            market_search::RESPONSES,
+            body["max_tool_calls"]
+                .as_u64()
+                .unwrap_or(codex_tools::MAX_CALLS),
+        )
+    };
+    plan.quantities.insert(key.into(), n);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,40 +273,4 @@ mod tests {
             ));
         }
     }
-}
-
-/// Value quotas use the same frozen resource dimensions as the market.
-/// OAuth Codex already activates its own verified plan in the quota transaction.
-pub(crate) fn bound(
-    plan: &mut crate::domain::usage::value_pricing::ResourcePlan,
-    body: &Value,
-    api: AppKind,
-) {
-    use crate::domain::usage::value_pricing::market_search;
-    if !active()
-        || plan.codex_tools.is_some()
-        || plan.quantities.remove("tool.web_search").is_none()
-    {
-        return;
-    }
-    let (key, n) = if api == AppKind::Claude {
-        (
-            market_search::MESSAGES,
-            body["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|t| search(t))
-                .and_then(|t| t["max_uses"].as_u64())
-                .unwrap_or(5),
-        )
-    } else {
-        (
-            market_search::RESPONSES,
-            body["max_tool_calls"]
-                .as_u64()
-                .unwrap_or(codex_tools::MAX_CALLS),
-        )
-    };
-    plan.quantities.insert(key.into(), n);
 }
