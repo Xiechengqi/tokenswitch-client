@@ -490,9 +490,18 @@ fn fast_credit_refusal(body: &[u8]) -> bool {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
-        .to_ascii_lowercase();
-    let message = message.trim();
+        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+    fast_credit_message(&message)
+}
+
+pub(crate) fn fast_credit_message(message: &str) -> bool {
+    let message = message.trim().to_ascii_lowercase();
+    if matches!(
+        message.strip_suffix('.').unwrap_or(&message),
+        "usage credits are required for fast mode" | "fast mode requires usage credits"
+    ) {
+        return true;
+    }
     !message.contains('?')
         && !message
             .split_whitespace()

@@ -123,10 +123,18 @@ fn haiku55_helper(
     ua: &str,
     entrypoint: &str,
 ) -> bool {
+    // CLI 2.1.355 uses the full output budget for its streaming search
+    // subrequest. Keep the small bound for titles and other helpers.
+    let measured_search = body["max_tokens"] == 128_000
+        && body["stream"] == true
+        && body["tool_choice"]["type"] == "auto"
+        && body["tools"][0]["type"] == "web_search_20250305"
+        && body["tools"][0]["max_uses"] == 8;
     if body["model"] != "claude-haiku-5-5"
-        || !body["max_tokens"]
-            .as_u64()
-            .is_some_and(|n| (1..=8192).contains(&n))
+        || !(measured_search
+            || body["max_tokens"]
+                .as_u64()
+                .is_some_and(|n| (1..=8192).contains(&n)))
         || body["messages"]
             .as_array()
             .is_none_or(|m| m.len() != 1 || m[0]["role"] != "user")
@@ -414,7 +422,7 @@ mod tests {
     #[test]
     fn claude_haiku55_helpers_require_agreeing_identity_headers_and_body() {
         let session = "11111111-2222-4333-8444-555555555555";
-        for entry in ["cli", "sdk-ts"] {
+        for entry in ["cli", "sdk-ts", "sdk-cli"] {
             let mut headers = native_headers(HELPER_CORE_WITHOUT_REDACTION, entry);
             for (name, value) in [
                 ("accept", "application/json"),
@@ -451,6 +459,26 @@ mod tests {
             assert_eq!(class(&input), ClaudeClientClass::ThirdPartyAnthropic);
             input["tools"] = json!([{"name":"web_search","type":"web_search_20250305"}]);
             assert_eq!(class(&input), ClaudeClientClass::NativeHelper);
+            input["max_tokens"] = json!(128000);
+            assert_eq!(class(&input), ClaudeClientClass::ThirdPartyAnthropic);
+            input["stream"] = json!(true);
+            input["tool_choice"] = json!({"type":"auto"});
+            input["tools"][0]["max_uses"] = json!(8);
+            input["system"][1]["text"] =
+                json!("You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+            assert_eq!(class(&input), ClaudeClientClass::NativeHelper);
+            for (path, value) in [
+                ("/max_tokens", json!(128001)),
+                ("/stream", json!(false)),
+                ("/tool_choice/type", json!("any")),
+                ("/tools/0/max_uses", json!(9)),
+                ("/tools/0/type", json!("web_search_20260101")),
+                ("/tools/0/name", json!("other")),
+            ] {
+                let mut bad = input.clone();
+                *bad.pointer_mut(path).unwrap() = value;
+                assert_eq!(class(&bad), ClaudeClientClass::ThirdPartyAnthropic);
+            }
             for field in ["cc_entrypoint", "session_id", "unexpected"] {
                 let mut bad = identity.clone();
                 bad[field] = json!("different");
