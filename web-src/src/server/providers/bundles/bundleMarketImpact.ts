@@ -33,6 +33,7 @@ export function bundleMarketImpacts(
   saved: ProviderBundleEditorDraft,
   draft: ProviderBundleEditorDraft,
   share?: SoldShare,
+  closing: CoreProviderApp[] = [],
 ): BundleMarketImpact[] {
   const impacts: BundleMarketImpact[] = [];
   const sale = share?.marketSale;
@@ -54,7 +55,8 @@ export function bundleMarketImpacts(
       if (!surface.enabled) continue;
       const { app } = surface;
       const current = draft.surfaces.find((s) => s.app === app);
-      if (!current?.enabled) {
+      // Closing a Share interface leaves the Provider and its credentials intact.
+      if (!current?.enabled || closing.includes(app)) {
         impacts.push({ kind: "disabled", app });
         continue;
       }

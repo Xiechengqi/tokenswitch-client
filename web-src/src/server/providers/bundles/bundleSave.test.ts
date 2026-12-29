@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProviderBundleView, ProviderBundleRebindPreview } from "@/lib/api/providers";
+import type { ProviderBundleRebindPreview } from "@/lib/api/providers";
 import { HttpResponseError } from "@/lib/runtime";
-import { familyById } from "@/server/providerRegistry";
+import { customBundleFixture } from "./editorTestUtils";
 import { editProviderBundleDraft } from "./bundleDraft";
 import { applyBundleProviderSave, BundleSaveUncertainError, prepareBundleProviderSave, reconcileBundleSaveDraft } from "./bundleSave";
 
@@ -9,29 +9,6 @@ const api = vi.hoisted(() => ({
   upsertBundle: vi.fn(), getBundle: vi.fn(), previewBundleRebind: vi.fn(), applyBundleRebind: vi.fn(),
 }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: api }));
-
-export function customBundleFixture(): ProviderBundleView {
-  const family = familyById("family.custom_http")!;
-  return {
-    id: "custom-bundle", familyId: family.familyId, name: "Custom", revision: 1,
-    modelPolicyScope: "global", testApp: "codex", surfaceTestModels: {}, transport: {},
-    supportedApps: ["claude", "codex", "gemini"], enabledApps: ["codex"],
-    credentialConfigured: true, credentialSlots: [],
-    surfaces: Object.fromEntries(family.surfaces.map(({app, profileId}) => [app, {
-      app, profileId, revision: 1, providerType: "custom", providerTypeId: "custom",
-      provider: { id: "custom-bundle", name: "Custom", settingsConfig: {
-        env: app === "codex" ? { OPENAI_BASE_URL: "https://example.invalid/v1" } : {},
-        modelMapping: { mode: "passthrough" },
-      } },
-      identity: { status: "bound" }, credentialConfigured: app === "codex",
-      credentialSlots: app === "codex" ? ["/settingsConfig/apiKey"] : [],
-      customBinding: {
-        upstreamProtocol: app === "codex" ? "open_ai_responses" : app === "claude" ? "anthropic_messages" : "gemini_native",
-        authScheme: app === "gemini" ? "api_key" : "bearer",
-      },
-    }])),
-  };
-}
 
 beforeEach(() => { vi.resetAllMocks(); });
 

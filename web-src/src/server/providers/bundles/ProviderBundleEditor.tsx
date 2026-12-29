@@ -107,6 +107,7 @@ import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/pr
 import { BundleClientSummary } from "./BundleClientSummary";
 import { BundleClientsPanel } from "./BundleClientsPanel";
 import { APP_LABELS } from "./bundleApps";
+import { bundleMarketText } from "./bundleMarketText";
 import { ConfigCard, FlatCardsProvider, SectionVisible } from "./ConfigCard";
 import { interfaceConflict } from "./customConnection";
 import {
@@ -280,33 +281,10 @@ function saveDialogText(confirmation: BundleSaveConfirmation | null, t: TFunctio
   ].join("\n\n") : "";
   if (!market) return { title: t("providerBundle.rebindTitle"), message: rebind };
 
-  const lines = market.impacts.map((impact) => {
-    switch (impact.kind) {
-      case "fixed":
-        return t("providerBundle.marketEdit.fixed", {
-          app: APP_LABELS[impact.app],
-          before: impact.before ?? t("providerBundle.marketEdit.choice"),
-          after: impact.after,
-        });
-      case "filter":
-        return t("providerBundle.marketEdit.filter", { app: APP_LABELS[impact.app] });
-      case "disabled":
-        return t("providerBundle.marketEdit.disabled", { app: APP_LABELS[impact.app] });
-      case "upstream":
-        return t("providerBundle.marketEdit.upstream");
-      case "metered":
-        return t("providerBundle.marketEdit.metered");
-    }
-  });
-  const timed = market.impacts.some(({ kind }) => kind === "fixed" || kind === "filter" || kind === "upstream");
-  const details = [
-    ...(timed ? [t(market.whole ? "providerBundle.marketEdit.whole" : "providerBundle.marketEdit.daily")] : []),
-    ...(preview ? [t("providerBundle.rebindTitle"), rebind] : []),
-  ];
+  const { title, lines, details } = bundleMarketText(market, t);
+  if (preview) details.push(t("providerBundle.rebindTitle"), rebind);
   return {
-    title: market.impacts.every(({ kind }) => kind === "metered")
-      ? t("providerBundle.marketEdit.pause")
-      : t("providerBundle.marketEdit.buyers", { count: market.buyers }),
+    title,
     message: lines.join("\n\n"),
     options: details.length > 0 && (
       <div className="min-h-0 overflow-y-auto whitespace-pre-line px-6 pt-3 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
