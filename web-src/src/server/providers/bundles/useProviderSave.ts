@@ -31,7 +31,7 @@ import {
   BundleSaveUncertainError,
   prepareBundleProviderSave,
   reconcileBundleSaveDraft,
-  type BundleRebindConfirmation,
+  type BundleSaveConfirmation,
 } from "./bundleSave";
 import { bundleCredentialConflict, isBundleRefreshConflict } from "./bundleErrors";
 import { firstBundleValidationIssue } from "./bundleValidation";
@@ -107,9 +107,9 @@ export function useProviderSave({
   useEffect(() => {
     setLocalShareError(null);
   }, [shareDraft]);
-  const [rebindConfirmation, setRebindConfirmation] = useState<BundleRebindConfirmation | null>(null);
+  const [saveConfirmation, setSaveConfirmation] = useState<BundleSaveConfirmation | null>(null);
   const [shareAccessError, setShareAccessError] = useState<string | null>(null);
-  const submit = async (confirmation?: BundleRebindConfirmation) => {
+  const submit = async (confirmation?: BundleSaveConfirmation) => {
     if (savingRef.current || mergingPolicies) return;
     setPublishError(undefined);
     setSaveError(null);
@@ -117,11 +117,12 @@ export function useProviderSave({
     const nextValidation = firstBundleValidationIssue(draft);
     setValidation(nextValidation);
     if (nextValidation) {
+      setSaveConfirmation(null);
       focusIssue(nextValidation);
       return;
     }
     if (shareUnavailable || shareConflict || (remoteChanged && attempt?.session !== readWebSessionToken())) {
-      setRebindConfirmation(null);
+      setSaveConfirmation(null);
       openShare();
       return;
     }
@@ -133,7 +134,7 @@ export function useProviderSave({
       prepareBundleShare(effectiveShare);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setRebindConfirmation(null);
+      setSaveConfirmation(null);
       setLocalShareError(message);
       toast.error(message);
       openShare(
@@ -154,7 +155,7 @@ export function useProviderSave({
     const session = readWebSessionToken();
     let providerSaved = false;
     try {
-      if (draft.familyId === "family.custom_http") {
+      if (draft.familyId === "family.custom_http" && (!confirmation || confirmation.preview)) {
         await providersApi.validateBundleDraft(toProviderBundleWriteDraft(draft), shareDraft.enabled);
       }
       const result = confirmation
@@ -162,16 +163,16 @@ export function useProviderSave({
             kind: "saved" as const,
             bundle: await applyBundleProviderSave(draft, confirmation),
           }
-        : await prepareBundleProviderSave(draft, savedBundle);
+        : await prepareBundleProviderSave(draft, savedBundle, existingShare);
       if (result.kind === "confirm") {
-        setRebindConfirmation(result.confirmation);
+        setSaveConfirmation(result.confirmation);
         return;
       }
       const saved = result.bundle;
       providerSaved = true;
       setSavedBundle(saved);
       setStage("share");
-      setRebindConfirmation(null);
+      setSaveConfirmation(null);
       resetProvider(editProviderBundleDraft(saved));
       setShareSavePending(true);
       const savedShare = await saveBundleShare(saved.id, effectiveShare, existingShare, {
@@ -226,7 +227,7 @@ export function useProviderSave({
         onSaved(saved);
       }
     } catch (error) {
-      setRebindConfirmation(null);
+      setSaveConfirmation(null);
       if (error instanceof BundleSaveUncertainError && error.latest) {
         const latest = error.latest;
         const recovered = reconcileBundleSaveDraft(draft, latest);
@@ -294,8 +295,8 @@ export function useProviderSave({
     tenant,
     publishError,
     setSaveError,
-    rebindConfirmation,
-    setRebindConfirmation,
+    saveConfirmation,
+    setSaveConfirmation,
     shareAccessError:
       matchingReceipt?.status === "rejected" && sync?.status === "synced" ? null : shareAccessError,
     setShareAccessError,

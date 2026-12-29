@@ -47,6 +47,30 @@ describe("Bundle Provider save orchestration", () => {
     expect(api.previewBundleRebind).not.toHaveBeenCalled();
   });
 
+  it("asks before changing a rented model and still treats a closed offer's renter as a whole rental", async () => {
+    const bundle = customBundleFixture();
+    const draft = editProviderBundleDraft(bundle);
+    draft.modelPolicy = "single";
+    draft.upstreamModel = "large";
+    const share = {
+      wholeRental: { countedUsd: 0, allowanceUsd: 5, windows: [] },
+      marketSale: {
+        affectedBuyers: 1, daily: { status: "unlisted" as const, canList: false },
+        token: { status: "unlisted" as const, canList: false }, dailyUrl: "", tokenUrl: "",
+      },
+    };
+    const result = await prepareBundleProviderSave(draft, bundle, share);
+    if (result.kind !== "confirm") throw new Error("expected a confirmation");
+    expect(result.confirmation.market).toEqual({
+      impacts: [{ kind: "fixed", app: "codex", after: "large" }], buyers: 1, whole: true,
+    });
+    expect(api.upsertBundle).not.toHaveBeenCalled();
+    api.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    await applyBundleProviderSave(draft, result.confirmation);
+    expect(api.upsertBundle).toHaveBeenCalledOnce();
+    expect(api.applyBundleRebind).not.toHaveBeenCalled();
+  });
+
   it("skips the Provider write when retrying Share after Provider was saved", async () => {
     const bundle = customBundleFixture();
     const draft = editProviderBundleDraft(bundle);

@@ -92,7 +92,7 @@ export function ConfirmDialog({
             <IconComponent className={iconClass} />
             {title}
           </DialogTitle>
-          <DialogDescription className="whitespace-pre-line text-sm leading-relaxed">
+          <DialogDescription className="whitespace-pre-line text-sm leading-relaxed [overflow-wrap:anywhere]">
             {message}
           </DialogDescription>
         </DialogHeader>

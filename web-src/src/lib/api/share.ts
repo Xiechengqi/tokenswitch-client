@@ -219,6 +219,8 @@ export interface ShareRecord {
   freeAccess: boolean;
   /** One to three entries, with at most one provider per app. */
   bindings: ShareBindings;
+  /** The main App. The Router checks what was sold against this one only. */
+  app?: keyof ShareBindings;
   enabledApps?: Array<keyof ShareBindings>;
   apiKey: string;
   settingsConfig?: string | null;
