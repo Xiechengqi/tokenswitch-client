@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-29 · Claude 搜索子请求和 Fast 额度
+
+只读核对 CLIProxyAPI `d7cf8b619` 中 `internal/runtime/executor/claude_executor_beta_policy_test.go` 的两种 Fast 额度拒绝。Server 使用本地请求级限流信号，保留真实窗口和模型限流的原有处理。
+
+Claude Code 2.1.355 使用临时目录、模拟身份及隔离网络回环，对 Haiku 5.5、Opus 5.5、Opus 5.6、Sonnet 5.6、Fable 5.2 模拟 WebSearch 工具调用。五种搜索子请求均为流式、自动选择单个 `web_search_20250305`、`max_uses=8`、`max_tokens=128000`。Haiku 5.5 子请求缺少常规 Claude Code beta，保留已有 SDK 身份、会话一致性和辅助请求头检查。回环只验证 CLI 请求结构和续轮，未验证账号权益或真实搜索结果。
+
 ## 2026-12-29 · OpenCode Zen 流式交付、工具一致性与 CLI 连接
 
 只读核对 `zen-gate@58fa1b7b` 的 `internal/gateway/openai.go`、`anthropic.go`、`stream_error_test.go`、`internal/lane/http.go` 与 `internal/store/store.go`。参考空开场延迟、计数别名及有界时延样本。Server 沿用自身的目录核价、流式转换、计量、冷却和取消边界。未引入外部运行依赖或上游替换。

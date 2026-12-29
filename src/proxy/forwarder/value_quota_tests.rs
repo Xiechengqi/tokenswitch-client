@@ -294,6 +294,25 @@ async fn value_quota_native_text_surfaces_admit_before_send_and_settle_exactly()
                             ProxyRoute::Gemini => hosted["tools"] = json!([{"googleSearch":{}}]),
                             _ => hosted["tools"] = json!([{"type":"web_search"}]),
                         }
+                        if matches!(route, ProxyRoute::ClaudeMessages) {
+                            let mut inline = request.clone();
+                            inline["messages"].as_array_mut().unwrap().push(json!({
+                                "role":"system","content":[{"type":"tool_addition","tool":{
+                                    "type":"tool_definition","definition":hosted["tools"][0]
+                                }}]
+                            }));
+                            let error = forward(
+                                state.clone(),
+                                route,
+                                gemini_path.clone(),
+                                headers.clone(),
+                                Bytes::from(serde_json::to_vec(&inline).unwrap()),
+                            )
+                            .await
+                            .expect_err("disabled inline search");
+                            assert!(error.status.is_client_error(), "{error:?}");
+                            assert_eq!(calls.load(Ordering::SeqCst), 0);
+                        }
                         let hosted = Bytes::from(serde_json::to_vec(&hosted).unwrap());
                         if matches!(route, ProxyRoute::CodexChatCompletions) {
                             // Public Chat maps web_search_options to a hosted

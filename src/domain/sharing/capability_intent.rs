@@ -72,6 +72,75 @@ pub(crate) fn declared_tools(body: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
+// Only system turns in Messages can change the executable tool set.
+// Use the union for admission: a removal cannot undo an earlier paid call.
+// References never grant capabilities by name. A continuation separately
+// inherits the admitted plan for the previous upstream message.
+fn claude_changes(body: &Value) -> impl Iterator<Item = &Value> {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|turn| turn["role"] == "system")
+        .flat_map(|turn| turn["content"].as_array().into_iter().flatten())
+        .filter(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("tool_addition" | "tool_removal")
+            )
+        })
+}
+
+fn claude_definitions(body: &Value) -> impl Iterator<Item = &Value> {
+    claude_changes(body)
+        .filter(|block| {
+            block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+        })
+        .filter_map(|block| block["tool"].get("definition"))
+}
+
+pub(crate) fn invalid_claude_changes(body: &Value) -> Option<&'static str> {
+    let mut names = None;
+    for block in claude_changes(body) {
+        let tool = &block["tool"];
+        match (block["type"].as_str(), tool["type"].as_str()) {
+            (Some("tool_addition"), Some("tool_definition")) => {
+                let definition = &tool["definition"];
+                if definition["name"]
+                    .as_str()
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    return Some("invalid inline tool name");
+                }
+                if let Some(reason) = check_tools(std::slice::from_ref(definition), false) {
+                    return Some(reason);
+                }
+            }
+            (_, Some("tool_reference")) => {
+                let Some(name) = tool["name"].as_str().filter(|v| !v.trim().is_empty()) else {
+                    return Some("invalid inline tool reference");
+                };
+                if block["type"] == "tool_addition" && body["thread"]["type"] != "continue" {
+                    let known = names.get_or_insert_with(|| {
+                        body["tools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .chain(claude_definitions(body))
+                            .filter_map(|t| t["name"].as_str())
+                            .collect::<BTreeSet<_>>()
+                    });
+                    if !known.contains(name) {
+                        return Some("unresolved inline tool reference");
+                    }
+                }
+            }
+            _ => return Some("invalid inline tool change"),
+        }
+    }
+    None
+}
+
 pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
     let mut out = BTreeSet::new();
     match operation {
@@ -115,7 +184,11 @@ pub fn operations(body: &Value, operation: InferenceOperation) -> Vec<Op> {
     if body.get("audio").is_some_and(Value::is_object) {
         out.insert(Op::AudioGenerate);
     }
-    for tool in declared_tools(body) {
+    let inline = matches!(operation, InferenceOperation::Messages)
+        .then(|| claude_definitions(body))
+        .into_iter()
+        .flatten();
+    for tool in declared_tools(body).chain(inline) {
         let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(kind, "namespace" | "allowed_tools") {
             out.extend(operations(tool, InferenceOperation::Unknown));
@@ -284,86 +357,90 @@ pub(crate) fn check_control(body: &Value, public: bool) -> Option<&'static str> 
         let Some(tools) = tools.as_array() else {
             return Some("invalid tools");
         };
-        for tool in tools {
-            let raw_tool = tool;
-            let Some(tool) = tool.as_object() else {
-                return Some("invalid tool");
-            };
-            let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
-            // Only top-level public controls are eligible. Nested tools and
-            // selectors do not implicitly inherit these exceptions.
-            if public && matches!(kind, "clock" | "video_read") {
-                continue;
+        return check_tools(tools, public);
+    }
+    None
+}
+
+fn check_tools(tools: &[Value], public: bool) -> Option<&'static str> {
+    for tool in tools {
+        let raw_tool = tool;
+        let Some(tool) = tool.as_object() else {
+            return Some("invalid tool");
+        };
+        let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
+        // Only top-level public controls are eligible. Nested tools and
+        // selectors do not implicitly inherit these exceptions.
+        if public && matches!(kind, "clock" | "video_read") {
+            continue;
+        }
+        if kind == "tool_search" && tool.get("execution").and_then(Value::as_str) == Some("client")
+        {
+            continue;
+        }
+        if kind == "namespace" {
+            if let Some(reason) = invalid_control(raw_tool) {
+                return Some(reason);
             }
-            if kind == "tool_search"
-                && tool.get("execution").and_then(Value::as_str) == Some("client")
-            {
-                continue;
-            }
-            if kind == "namespace" {
-                if let Some(reason) = invalid_control(raw_tool) {
-                    return Some(reason);
-                }
-            } else if !kind.is_empty()
-                && !matches!(
-                    kind,
-                    "function"
-                        | "custom"
-                        | "image_generation"
-                        | "web_search"
-                        | "web_fetch"
-                        | "file_search"
-                        | "code_interpreter"
-                        | "computer_use_preview"
-                        | "mcp"
-                        | "video_generation"
-                        | "local_shell"
-                        | "shell"
-                        | "apply_patch"
-                )
-                && ![
-                    "web_search_",
-                    "web_fetch_",
-                    "file_search_",
-                    "code_execution",
-                    "computer_",
-                    "bash_",
-                    "text_editor_",
-                ]
-                .iter()
-                .any(|prefix| kind.starts_with(prefix))
-            {
-                return Some("unsupported tool type");
-            } else if kind.is_empty() {
-                // Gemini tools are untagged objects and may combine fields.
-                // A known sibling must not authorize an unknown hosted tool.
-                let known = [
-                    "name",
-                    "description",
-                    "input_schema",
-                    "inputSchema",
-                    "cache_control",
-                    "strict",
-                    "allowed_callers",
-                    "input_examples",
-                    "defer_loading",
-                    "eager_input_streaming",
-                    "functionDeclarations",
-                    "function_declarations",
-                    "googleSearch",
-                    "google_search",
-                    "googleSearchRetrieval",
-                    "google_search_retrieval",
-                    "urlContext",
-                    "url_context",
-                    "fileSearch",
-                    "file_search",
-                    "codeExecution",
-                    "code_execution",
-                ];
-                if tool.is_empty() || tool.keys().any(|key| !known.contains(&key.as_str())) {
-                    return Some("unsupported tool declaration");
-                }
+        } else if !kind.is_empty()
+            && !matches!(
+                kind,
+                "function"
+                    | "custom"
+                    | "image_generation"
+                    | "web_search"
+                    | "web_fetch"
+                    | "file_search"
+                    | "code_interpreter"
+                    | "computer_use_preview"
+                    | "mcp"
+                    | "video_generation"
+                    | "local_shell"
+                    | "shell"
+                    | "apply_patch"
+            )
+            && ![
+                "web_search_",
+                "web_fetch_",
+                "file_search_",
+                "code_execution",
+                "computer_",
+                "bash_",
+                "text_editor_",
+            ]
+            .iter()
+            .any(|prefix| kind.starts_with(prefix))
+        {
+            return Some("unsupported tool type");
+        } else if kind.is_empty() {
+            // Gemini tools are untagged objects and may combine fields.
+            // A known sibling must not authorize an unknown hosted tool.
+            let known = [
+                "name",
+                "description",
+                "input_schema",
+                "inputSchema",
+                "cache_control",
+                "strict",
+                "allowed_callers",
+                "input_examples",
+                "defer_loading",
+                "eager_input_streaming",
+                "functionDeclarations",
+                "function_declarations",
+                "googleSearch",
+                "google_search",
+                "googleSearchRetrieval",
+                "google_search_retrieval",
+                "urlContext",
+                "url_context",
+                "fileSearch",
+                "file_search",
+                "codeExecution",
+                "code_execution",
+            ];
+            if tool.is_empty() || tool.keys().any(|key| !known.contains(&key.as_str())) {
+                return Some("unsupported tool declaration");
             }
         }
     }

@@ -6839,9 +6839,9 @@ async fn forward_with_attempt_inner(
                                 message: error.message,
                             })
                             .or(detected_error);
-                        let sse_error_outcome = sse_error
-                            .as_ref()
-                            .and_then(|error| claude_sse_error_outcome(&error.error_type));
+                        let sse_error_outcome = sse_error.as_ref().and_then(|error| {
+                            claude_sse_error_outcome(&error.error_type, error.message.as_deref())
+                        });
                         // Absence of output does not prove generation was free.
                         // Unknown protocol/transport outcomes retain the reservation.
                         if version_gate {
@@ -7735,9 +7735,10 @@ async fn forward_with_attempt_inner(
                                         );
                                         if let AnthropicObservation::Error(error) = observation {
                                             if !stream_state.sse_error_outcome_recorded {
-                                                if let Some(outcome) =
-                                                    claude_sse_error_outcome(&error.error_type)
-                                                {
+                                                if let Some(outcome) = claude_sse_error_outcome(
+                                                    &error.error_type,
+                                                    error.message.as_deref(),
+                                                ) {
                                                     record_provider_outcome(
                                                         &stream_state.state,
                                                         &stream_state.stored,
@@ -7776,8 +7777,12 @@ async fn forward_with_attempt_inner(
                                 if let Err(error) = stream_state.resize_claude_stream_memory() {
                                     return stream_state.terminate_transform_error(error).await;
                                 }
-                                let sse_error_outcome = detected_error
-                                    .and_then(|error| claude_sse_error_outcome(&error.error_type));
+                                let sse_error_outcome = detected_error.and_then(|error| {
+                                    claude_sse_error_outcome(
+                                        &error.error_type,
+                                        error.message.as_deref(),
+                                    )
+                                });
                                 if let Some(outcome) = sse_error_outcome {
                                     record_provider_outcome(
                                         &stream_state.state,
@@ -8669,6 +8674,12 @@ async fn forward_with_attempt_inner(
                 attempt_context.timing.get().as_ref(),
             );
         }
+        // A buffered error inside HTTP 200 is promoted to 429 below. Preserve
+        // request scope for the Router just like a direct upstream rejection.
+        let fast_credit_signal = stored.provider_type == ProviderType::ClaudeOAuth
+            && request_context.share_id.is_some()
+            && matches!(&anthropic_json_observation, Some(AnthropicJsonObservation::Error(error))
+                if error.error_type == "rate_limit_error" && error.message.as_deref().is_some_and(claude::fast_credit_message));
         if let Some(AnthropicJsonObservation::Error(error)) = &anthropic_json_observation {
             policy_signal = super::policy::Signal::failure(&error.error_type);
             status = claude_semantic_error_status(&error.error_type);
@@ -9153,7 +9164,7 @@ async fn forward_with_attempt_inner(
         match anthropic_json_observation {
             _ if policy_signal.is_some() => {}
             Some(AnthropicJsonObservation::Error(error)) => {
-                let outcome = claude_sse_error_outcome(&error.error_type)
+                let outcome = claude_sse_error_outcome(&error.error_type, error.message.as_deref())
                     .unwrap_or(ProviderOutcome::Failure { status_code: 502 });
                 record_provider_outcome(&state, &stored, outcome).await;
             }
@@ -9222,6 +9233,11 @@ async fn forward_with_attempt_inner(
         };
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = status;
+        if fast_credit_signal {
+            response
+                .extensions_mut()
+                .insert(crate::state::ClaudeLimitSignal("request".into()));
+        }
         if let Some(signal) = policy_signal {
             response.extensions_mut().insert(signal);
         }
@@ -33379,7 +33395,16 @@ fn claude_sse_error_detector_for(
     (route == ProxyRoute::ClaudeMessages).then(ClaudeSseErrorDetector::default)
 }
 
-fn claude_sse_error_outcome(error_type: &str) -> Option<ProviderOutcome> {
+fn claude_sse_error_outcome(error_type: &str, message: Option<&str>) -> Option<ProviderOutcome> {
+    // Provider outcomes are counters only. A live stream cannot change HTTP
+    // headers or retry generation. Track request scope just as for HTTP 429.
+    if error_type == "rate_limit_error" && message.is_some_and(claude::fast_credit_message) {
+        crate::metrics::record_claude_rate_limit_scope(
+            "request_entitlement",
+            "fast_credit_entitlement",
+            "complete",
+        );
+    }
     match error_type {
         "rate_limit_error" => Some(ProviderOutcome::RateLimited {
             status_code: StatusCode::TOO_MANY_REQUESTS.as_u16(),
@@ -39598,7 +39623,9 @@ pub(crate) mod tests {
             ClaudeRateLimitScope::FablePool
         );
 
-        let entitlement_cases: [(HeaderMap, &'static [u8]); 3] = [
+        let entitlement_cases: [(HeaderMap, &'static [u8]); 5] = [
+            (HeaderMap::new(), br#"{"error":{"type":"rate_limit_error","message":"Usage credits are required for fast mode."}}"#),
+            (HeaderMap::new(), br#"{"error":{"type":"rate_limit_error","message":"Fast mode requires usage credits"}}"#),
             (
                 build_headers(&[(
                     "anthropic-ratelimit-unified-overage-disabled-reason",
@@ -44823,6 +44850,91 @@ pub(crate) mod tests {
         assert_eq!(message_requests.load(Ordering::SeqCst), 2);
         assert_eq!(count_requests.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn claude_fast_credit_refusals_do_not_block_the_next_standard_request() {
+        use crate::state::ClaudeLimitSignal;
+        use axum::response::IntoResponse;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/v1/messages", axum::routing::post(move || {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let error = json!({"type":"error","error":{"type":"rate_limit_error","message":
+                    if index == 0 {"Usage credits are required for fast mode."} else {"Fast mode requires usage credits"}
+                }});
+                match index {
+                    0 => (StatusCode::TOO_MANY_REQUESTS, axum::Json(error)).into_response(),
+                    1 => axum::Json(error).into_response(),
+                    2 => Response::builder().header(CONTENT_TYPE,"text/event-stream")
+                        .body(Body::from(format!("event: error\ndata: {error}\n\n"))).unwrap(),
+                    _ => axum::Json(json!({"id":"msg_standard","type":"message","role":"assistant",
+                        "model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],
+                        "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}})).into_response(),
+                }
+            }
+        }));
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = forwarder_test_state("claude-fast-credit");
+        let id = install_claude_oauth_forwarder_test_provider(
+            &state,
+            "fast-credit",
+            format!("http://{address}"),
+        )
+        .await;
+        install_bound_test_share(
+            &state,
+            "fast-credit",
+            AppKind::Claude,
+            ProviderType::ClaudeOAuth,
+            &id,
+        )
+        .await;
+        for index in 0..4 {
+            let mut body = json!({"model":"claude-opus-4-6","max_tokens":4,"stream":index==2,
+                "messages":[{"role":"user","content":"ping"}]});
+            if index < 3 {
+                body["speed"] = json!("fast");
+            }
+            let response = forward(
+                state.clone(),
+                ProxyRoute::ClaudeMessages,
+                None,
+                test_share_headers("fast-credit"),
+                Bytes::from(body.to_string()),
+            )
+            .await
+            .unwrap();
+            if index < 2 {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(
+                    response.extensions().get::<ClaudeLimitSignal>().unwrap().0,
+                    "request"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                text.contains(
+                    [
+                        "Usage credits are required for fast mode.",
+                        "Fast mode requires usage credits",
+                        "Fast mode requires usage credits",
+                        "msg_standard"
+                    ][index]
+                ),
+                "{text}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), index + 1);
+        }
+        upstream.abort();
     }
 
     #[tokio::test]
@@ -53074,16 +53186,16 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     #[test]
     fn claude_sse_errors_map_to_provider_outcomes() {
         assert_eq!(
-            claude_sse_error_outcome("rate_limit_error"),
+            claude_sse_error_outcome("rate_limit_error", None),
             Some(ProviderOutcome::RateLimited {
                 status_code: StatusCode::TOO_MANY_REQUESTS.as_u16()
             })
         );
         assert_eq!(
-            claude_sse_error_outcome("overloaded_error"),
+            claude_sse_error_outcome("overloaded_error", None),
             Some(ProviderOutcome::Failure { status_code: 529 })
         );
-        assert_eq!(claude_sse_error_outcome("not_interesting"), None);
+        assert_eq!(claude_sse_error_outcome("not_interesting", None), None);
     }
 
     #[test]
