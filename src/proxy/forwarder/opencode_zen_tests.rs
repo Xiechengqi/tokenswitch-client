@@ -1132,6 +1132,8 @@ async fn opencode_zen_rejects_hosted_tools_and_history_before_generation() {
 
 #[tokio::test]
 async fn opencode_zen_reports_a_parent_as_lost_history() {
+    // The model catalog is shared by the whole test process.
+    let _lock = super::super::opencode_zen::CATALOG_TEST_LOCK.lock().await;
     for (fields, status) in [
         (json!({"previous_response_id":"resp_1"}), 409),
         (json!({"previous_response_id":7}), 400),
