@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { healthReason } from "@/components/providers/healthExplanation";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { providerBundleTestResource, providerBundlePrimaryResource } from "./bundleCard";
@@ -61,6 +62,7 @@ export function ProviderDiagnosticsSection({
       wrapSummary
       status={health && <ProviderHealthBadge health={health} />}
       summary={[
+        health && healthReason(health, t),
         diagnosticsSummary,
         healthError
           ? t("providerEdit.checkUnavailable")
@@ -82,17 +84,6 @@ export function ProviderDiagnosticsSection({
         {healthError && (
           <p role="status" className="text-xs text-muted-foreground">
             {t("providerEdit.checkUnavailable")}
-          </p>
-        )}
-        {health?.checked_at && (
-          <p className="break-all text-xs text-muted-foreground">
-            {[
-              new Date(Number(health.checked_at)).toLocaleString(),
-              health.model,
-              health.latency_ms != null && t("health.latency", { value: health.latency_ms }),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
           </p>
         )}
         <div className="flex flex-wrap items-center justify-between gap-3">

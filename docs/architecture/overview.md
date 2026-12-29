@@ -230,6 +230,10 @@ Router 主调度 UTC 半小时槽，Server 本地 scheduler 兜底：同一 App/
 
 检查结果、调度资格和隧道连通性是独立信号。Share runtime 保留真实的 Healthy／Degraded／Unhealthy 观测；即使首个瞬态失败仍暂时允许调度，HTTP 429 也不能显示为成功。Router 以当前代表 App 和当前配置的固定周期证据统一卡片颜色：检查异常先黄，最近三次全失败红，证据缺失或过期灰，恢复需逐步排出最近失败；不据此改动 Server 的瞬态容错或市场资金结算。
 
+Web 的 `get_provider_health` 只在 `unhealthy` 时返回 `failure_reason`，其他状态为 `null`。它优先按错误码解释，无法识别时用 HTTP 状态码兜底，不解析错误文字。此字段只用于展示，不写入快照，不参与可用性判断、复查或 Router 上报。
+
+首页优先提示账号需重新登录和真实请求连续失败。其余服务可从卡片查看检测原因、时间和建议，或用已保存的配置运行一次模型检测。检测结束或取消时，页面立即重新读取对应接口的健康状态。诊断按所选接口展示上次检测，只有所有者能在这里查看已脱敏的历史错误。
+
 ### 4.5 Antigravity OAuth 退役
 
 Server 对历史 Antigravity 类型保留退役响应。启动与备份恢复先清理 Share 引用，再清理供应商及账号凭据。多绑定 Share 保留可用接口并通过既有 descriptor 同步。单绑定 Share 通过已持久化的删除操作通知 Router。有 Market 权益或终止确认待处理的记录继续由现有结算路径管理，清理任务等待这些引用解除。[迁移与历史数据](../provider/antigravity-oauth.md)

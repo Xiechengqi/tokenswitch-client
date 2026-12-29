@@ -264,3 +264,16 @@ describe("i18n resources", () => {
     }
   });
 });
+
+it("keeps health explanations and service failure keys aligned in all four languages", () => {
+  for (const locale of Object.values(serverLocales)) {
+    for (const [actual, expected] of [
+      [locale.health, serverEn.health],
+      [locale.health.advice, serverEn.health.advice],
+      [locale.usage.serviceFailure, serverEn.usage.serviceFailure],
+    ]) {
+      expect(Object.keys(actual).sort()).toEqual(Object.keys(expected).sort());
+      for (const text of Object.values(actual)) if (typeof text === "string") expect(text.trim()).not.toBe("");
+    }
+  }
+});

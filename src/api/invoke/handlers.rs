@@ -97,7 +97,7 @@ fn web_current_health(
 }
 
 fn web_provider_health_value(health: &crate::domain::health::ProviderHealth) -> Value {
-    use crate::domain::health::ProviderHealthStatus;
+    use crate::domain::health::{probe_failure_reason, ProviderHealthStatus};
 
     let checked_at = health.checked_at_ms.map(|value| value.to_string());
     let successful = matches!(
@@ -126,6 +126,7 @@ fn web_provider_health_value(health: &crate::domain::health::ProviderHealth) -> 
         "model": health.model,
         "status_code": health.last_status_code,
         "error_category": health.error_category,
+        "failure_reason": failed.then(|| probe_failure_reason(health.error_category.as_deref(), health.last_status_code)),
     })
 }
 
@@ -160,6 +161,23 @@ mod provider_health_response_tests {
             consecutive_failures: 0,
             confirmation_pending: false,
             reason: None,
+        }
+    }
+
+    #[test]
+    fn failure_reason_is_only_set_for_unhealthy_probes() {
+        use ProviderHealthStatus::*;
+        for status in [Unknown, Healthy, Degraded, Unhealthy] {
+            let mut probe = health(status);
+            probe.error_category = Some("rateLimit".into());
+            probe.last_status_code = Some(400);
+            probe.confirmation_pending = status == Unhealthy;
+            let value = web_provider_health_value(&probe);
+            assert_eq!(
+                value.get("failure_reason"),
+                Some(&json!((status == Unhealthy).then_some("rate_limit")))
+            );
+            assert_eq!(value["error_category"], "rateLimit");
         }
     }
 

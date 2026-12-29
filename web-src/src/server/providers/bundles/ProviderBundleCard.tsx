@@ -25,6 +25,10 @@ import KiroOauthQuotaFooter from "@/components/KiroOauthQuotaFooter";
 import OllamaQuotaFooter from "@/components/OllamaQuotaFooter";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import CodingPlanQuotaFooter from "@/components/providers/CodingPlanQuotaFooter";
+import { useModelTest } from "@/hooks/useModelTest";
+import { healthAdvice, healthReason } from "@/components/providers/healthExplanation";
+import type { ProviderHealth } from "@/types/proxy";
+import { supportsModelTest } from "./bundleChecks";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
 import { ProviderShareStatusTag } from "@/components/providers/ProviderShareStatusTag";
 import { Button } from "@/components/ui/button";
@@ -56,20 +60,23 @@ function failingSurfaces(bundle: ProviderBundleView, usage?: ProviderBundleUsage
   );
 }
 
-export function BundleHealth({ bundle, usage, expired, onDiagnose }: {
-  bundle: ProviderBundleView;
-  usage?: ProviderBundleUsage;
-  expired?: boolean;
+function useBundleHealth(bundle: ProviderBundleView) {
+  const resource = providerBundleTestResource(bundle) ?? providerBundlePrimaryResource(bundle);
+  const { commands } = useWorkspaceScope();
+  const allowed = !isRetiredBundle(bundle) && (!commands || commands.has("get_provider_health"));
+  const { data: health } = useProviderHealth(
+    allowed ? resource?.provider.id ?? bundle.id : "",
+    resource?.app ?? bundle.testApp,
+  );
+  return { resource, health };
+}
+
+function HealthBadge({ failing, health, onDiagnose }: {
+  failing: boolean;
+  health?: ProviderHealth;
   onDiagnose?: () => void;
 }) {
   const { t } = useTranslation();
-  const healthResource = providerBundleTestResource(bundle) ?? providerBundlePrimaryResource(bundle);
-  const { data: health } = useProviderHealth(
-    healthResource?.provider.id ?? bundle.id,
-    healthResource?.app ?? bundle.testApp,
-  );
-  if (expired) return null;
-  const failing = failingSurfaces(bundle, usage).length > 0;
   if (!failing && !health) return null;
   const badge = failing ? (
     <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-medium text-destructive">
@@ -78,7 +85,60 @@ export function BundleHealth({ bundle, usage, expired, onDiagnose }: {
   ) : health && <ProviderHealthBadge health={health} />;
   return onDiagnose ? (
     <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>{badge}</button>
-  ) : badge;
+  ) : <>{badge}{!failing && health && healthReason(health, t)}</>;
+}
+
+export function BundleHealth({ bundle, usage, expired }: {
+  bundle: ProviderBundleView;
+  usage?: ProviderBundleUsage;
+  expired?: boolean;
+}) {
+  const { health } = useBundleHealth(bundle);
+  return expired ? null : <HealthBadge failing={!!failingSurfaces(bundle, usage).length} health={health} />;
+}
+
+function HealthNotice({ resource, health, name, onDiagnose }: {
+  resource: ProviderResource;
+  health: ProviderHealth;
+  name: string;
+  onDiagnose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { commands } = useWorkspaceScope();
+  const { testProvider, isTesting } = useModelTest(resource.app);
+  const id = resource.provider.id;
+  const busy = isTesting(id);
+  const pending = health.confirmation_pending;
+  const failed = health.status === "unhealthy";
+  const reason = healthReason(health, t);
+  const canRun = (!commands || commands.has("model_test_provider")) && supportsModelTest(resource);
+  return (
+    <div role="status" className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        {failed ? (
+          <>
+            <span className={cn("font-medium", pending ? "text-amber-700 dark:text-amber-400" : "text-destructive")}>
+              {pending ? t("health.waiting", { reason }) : health.failure_reason === "unknown"
+                ? reason : t("health.failed", { reason })}
+            </span>
+            {health.checked_at && <span>· {formatRelativeTime(Number(health.checked_at), Date.now(), t)}</span>}
+          </>
+        ) : <span>{t("health.notChecked")}</span>}
+        {canRun && (
+          <>·<button type="button" className="underline underline-offset-2 disabled:opacity-60"
+            title={t("health.cost")} disabled={busy} onClick={() => void testProvider(id, name)}>
+            {t(busy ? "health.running" : failed ? "health.retry" : "health.runNow")}
+          </button></>
+        )}
+        {failed && (
+          <>·<button type="button" className="underline underline-offset-2" onClick={onDiagnose}>
+            {t("health.details")}
+          </button></>
+        )}
+      </div>
+      {failed && <p>{healthAdvice(health, resource, t)}</p>}
+    </div>
+  );
 }
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
@@ -172,6 +232,7 @@ export function ProviderBundleCard({
   const canRepair = canEdit && onRepair && (!commands || commands.has("auth_start_login"));
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
+  const { resource, health } = useBundleHealth(bundle);
   const bound = savedManagedAccount(bundle, accounts);
   const expired = bound?.requiresReauthorization;
   const metrics = usage?.metrics;
@@ -278,7 +339,7 @@ export function ProviderBundleCard({
                   <ProviderShareStatusTag share={share} />
                 )
               ) : null}
-              <BundleHealth bundle={bundle} usage={usage} expired={expired} onDiagnose={onDiagnose} />
+              {!expired && <HealthBadge failing={!!failing.length} health={health} onDiagnose={onDiagnose} />}
             </div>
             {target.kind === "api_url" && target.value && /^https?:\/\//i.test(target.value) ? (
               <a
@@ -325,6 +386,10 @@ export function ProviderBundleCard({
                 </button>
               </p>
             ))}
+            {!expired && !failing.length && resource && health?.probe_support === "supported" &&
+              (health.status === "unhealthy" || health.status === "unknown") && (
+                <HealthNotice resource={resource} health={health} name={bundle.name} onDiagnose={onDiagnose} />
+              )}
             {expired && (
               <p role="status" className="text-sm font-semibold text-destructive">
                 {t("accountRepair.stopped")}

@@ -1,4 +1,6 @@
-import { useState, useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { providerHealthKeys } from "@/lib/query/providerHealth";
+import { useState, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { modelTestProvider, type StreamCheckResult, type ZenDiagnostic } from "@/lib/api/model-test";
@@ -12,6 +14,8 @@ import type { AppId } from "@/lib/api";
  */
 export function useModelTest(appId: AppId) {
   const { t } = useTranslation();
+  const client = useQueryClient();
+  const active = useRef(new Set<string>());
   const [testingIds, setTestingIds] = useState<Set<string>>(new Set());
 
   const testProvider = useCallback(
@@ -21,7 +25,9 @@ export function useModelTest(appId: AppId) {
       zenDiagnostic?: ZenDiagnostic,
       signal?: AbortSignal,
     ): Promise<StreamCheckResult | null> => {
-      setTestingIds((prev) => new Set(prev).add(providerId));
+      if (active.current.has(providerId)) return null;
+      active.current.add(providerId);
+      setTestingIds(new Set(active.current));
 
       try {
         const result = signal
@@ -181,14 +187,13 @@ export function useModelTest(appId: AppId) {
         );
         return null;
       } finally {
-        setTestingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(providerId);
-          return next;
-        });
+        // Cancellation may race with the server committing the observation.
+        void client.invalidateQueries({ queryKey: providerHealthKeys.app(appId) });
+        active.current.delete(providerId);
+        setTestingIds(new Set(active.current));
       }
     },
-    [appId, t],
+    [appId, client, t],
   );
 
   const isTesting = useCallback((providerId: string) => testingIds.has(providerId), [testingIds]);
