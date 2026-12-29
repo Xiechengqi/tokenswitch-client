@@ -336,6 +336,7 @@ impl DeepSeekWebClient {
             .timeout(COMPLETION_HEADER_TIMEOUT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .map_err(|error| DeepSeekClientError::Network {
                 operation: "completion",
                 message: error.to_string(),
@@ -376,6 +377,7 @@ impl DeepSeekWebClient {
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .map_err(|error| DeepSeekClientError::Network {
                 operation: control_operation(url),
                 message: error.to_string(),
@@ -571,7 +573,7 @@ pub(crate) async fn read_bounded_body(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| DeepSeekClientError::Network {
             operation,
-            message: error.to_string(),
+            message: error.without_url().to_string(),
         })?;
         if body.len().saturating_add(chunk.len()) > MAX_CONTROL_BODY_BYTES {
             return Err(DeepSeekClientError::Protocol {

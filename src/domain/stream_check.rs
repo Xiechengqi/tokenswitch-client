@@ -193,6 +193,7 @@ fn should_retry(message: &str) -> bool {
 }
 
 fn map_request_error(error: reqwest::Error) -> String {
+    let error = error.without_url();
     if error.is_timeout() {
         "Request timeout".to_string()
     } else if error.is_connect() {

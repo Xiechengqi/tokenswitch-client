@@ -1060,6 +1060,60 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
+    #[tokio::test]
+    async fn upstream_url_removal_preserves_all_inference_error_fields() {
+        let message = "proxy upstream request failed: error sending request";
+        let code = "tokenswitch_forward_failed";
+        for surface in [
+            InferenceSurface::Anthropic,
+            InferenceSurface::OpenAi,
+            InferenceSurface::Gemini,
+        ] {
+            let error = proxy::ProxyError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "{message} for url (https://supplier.invalid:43210/path(a)?key=FAKE-KEY)"
+                ),
+            };
+            let response =
+                InferenceApiError::proxy(surface, Some("fixture".into()), error).into_response();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(response.headers()["x-tokenswitch-error-code"], code);
+            assert_eq!(response.headers()["x-tokenswitch-request-id"], "fixture");
+            assert_eq!(response.headers()["x-request-id"], "fixture");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .map(|v| v.to_str().unwrap()),
+                (surface == InferenceSurface::Anthropic).then_some("true")
+            );
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+            let expected = match surface {
+                InferenceSurface::Anthropic => json!({"type":"error","request_id":"fixture",
+                    "error":{"message":message,"type":"upstream_error","code":code,"details":{"retryable":true}}}),
+                InferenceSurface::OpenAi => json!({"request_id":"fixture",
+                    "error":{"message":message,"type":"upstream_error","code":code,"param":null,"details":{"retryable":true}}}),
+                InferenceSurface::Gemini => {
+                    json!({"error":{"message":message,"code":502,"status":"UNAVAILABLE",
+                    "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOKENSWITCH_FORWARD_FAILED",
+                    "domain":"tokenswitch","metadata":{"code":code,"retryable":"true","requestId":"fixture"}}]}})
+                }
+            };
+            assert_eq!(json_body(response).await, expected);
+        }
+    }
+
+    #[test]
+    fn official_key_help_link_survives_proxy_error_rendering() {
+        let message = "Get an API key at https://aistudio.google.com/apikey";
+        let error = proxy::ProxyError {
+            status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        };
+        assert_eq!(error.client_message(), message);
+    }
+
     #[test]
     fn policy_errors_are_non_retryable_on_all_surfaces() {
         for surface in [

@@ -26791,6 +26791,7 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
         .get(url)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("connect router share edit event stream")?;
     if !response.status().is_success() {
         anyhow::bail!(
@@ -26803,7 +26804,9 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read router share edit event chunk")?;
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .context("read router share edit event chunk")?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(index) = buffer.find('\n') {
             let line = buffer[..index].trim().to_string();
@@ -37179,8 +37182,10 @@ mod tests {
         let accounts = state.accounts_snapshot().await;
         assert!(!account_quota_refresh_due(&accounts, &updated, i64::MAX));
         let diagnostic = updated.last_refresh_error.as_deref().unwrap();
-        assert!(diagnostic.contains("[REDACTED]"), "{diagnostic}");
-        assert!(!diagnostic.contains("background-threshold-refresh-token"));
+        assert_eq!(
+            diagnostic,
+            "OAuth refresh failed: refresh token was rejected"
+        );
 
         let persisted = AccountStore::load_or_default(&config_dir).unwrap();
         let persisted = persisted

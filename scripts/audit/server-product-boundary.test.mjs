@@ -187,3 +187,16 @@ test("Server Provider Bundle editor stays on Registry-owned boundaries", () => {
 test("checked-in Server product boundary is closed", () => {
   assert.deepEqual(auditServerProductBoundary(), []);
 });
+
+test("proxy errors must drop reqwest URLs before formatting", () => {
+  const check = (source) => sourceBoundaryViolations("src/proxy/example.rs", source);
+  for (const suffix of [
+    ".map_err(ProxyError::bad_gateway)?",
+    ".map_err(|e| ProxyError::bad_gateway(e))?",
+    ".map_err(|error| { ProxyError::bad_gateway(error.to_string()) })?",
+  ]) {
+    assert.match(check(`request.send().await\n ${suffix}`).join("\n"), /reqwest URL/);
+  }
+  assert.deepEqual(check("request.send().await.map_err(ProxyError::upstream_request)?"), []);
+  assert.deepEqual(check("response.chunk().await.map_err(|e| ProxyError::bad_gateway(e.without_url()))?"), []);
+});

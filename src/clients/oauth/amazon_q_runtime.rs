@@ -873,6 +873,7 @@ async fn send_operation(
         .json(body)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             DiscoveryFailure::transient(format!("Amazon Q {target} request failed: {error}"))
         })?;

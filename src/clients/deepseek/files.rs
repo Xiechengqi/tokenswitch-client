@@ -59,6 +59,7 @@ impl DeepSeekWebClient {
             .timeout(UPLOAD_TIMEOUT)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .map_err(|error| DeepSeekClientError::Network {
                 operation: "upload_file",
                 message: error.to_string(),
@@ -133,6 +134,7 @@ impl DeepSeekWebClient {
                 .timeout(FETCH_FILES_TIMEOUT)
                 .send()
                 .await
+                .map_err(reqwest::Error::without_url)
                 .map_err(|error| DeepSeekClientError::Network {
                     operation: "fetch_files",
                     message: error.to_string(),

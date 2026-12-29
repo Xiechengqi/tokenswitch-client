@@ -52,11 +52,9 @@ async fn fetch_remote_image_inner(
         let client = builder
             .build()
             .map_err(|error| remote_image_error(format!("build image client failed: {error}")))?;
-        let response = client
-            .get(current.clone())
-            .send()
-            .await
-            .map_err(|error| remote_image_error(format!("image download failed: {error}")))?;
+        let response = client.get(current.clone()).send().await.map_err(|error| {
+            remote_image_error(format!("image download failed: {}", error.without_url()))
+        })?;
 
         if response.status().is_redirection() {
             if redirect_count >= MAX_REDIRECTS {
@@ -95,8 +93,9 @@ async fn fetch_remote_image_inner(
         let mut stream = response.bytes_stream();
         let mut data = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|error| remote_image_error(format!("read image bytes failed: {error}")))?;
+            let chunk = chunk.map_err(|error| {
+                remote_image_error(format!("read image bytes failed: {}", error.without_url()))
+            })?;
             let next_len = data.len().saturating_add(chunk.len());
             if next_len > max_bytes {
                 return Err(image_too_large(max_bytes, next_len as u64));

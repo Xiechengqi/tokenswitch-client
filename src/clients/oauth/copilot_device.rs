@@ -173,6 +173,7 @@ pub async fn start_device_flow(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             let hint = if error.is_connect() || error.is_timeout() {
                 " (server cannot reach GitHub; configure upstream proxy in server settings)"
@@ -210,6 +211,7 @@ pub async fn poll_device_flow(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CopilotDeviceError::bad_gateway(format!("github device token poll failed: {error}"))
         })?;
@@ -362,6 +364,7 @@ async fn fetch_github_user(
         .header("User-Agent", COPILOT_USER_AGENT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CopilotDeviceError::bad_gateway(format!("github user request failed: {error}"))
         })?;
@@ -390,6 +393,7 @@ pub(crate) async fn fetch_copilot_token_from_url(
         .header("x-github-api-version", COPILOT_API_VERSION)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CopilotDeviceError::bad_gateway(format!("copilot token request failed: {error}"))
         })?;
@@ -436,6 +440,7 @@ async fn fetch_copilot_api_endpoint_from_url(
         .header("x-github-api-version", COPILOT_API_VERSION)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CopilotDeviceError::bad_gateway(format!("copilot endpoint request failed: {error}"))
         })?;
@@ -491,9 +496,13 @@ pub(crate) async fn fetch_copilot_usage_from_url_with_timeout(
     if let Some(timeout) = timeout {
         request = request.timeout(timeout);
     }
-    let response = request.send().await.map_err(|error| {
-        CopilotDeviceError::bad_gateway(format!("copilot usage request failed: {error}"))
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(|error| {
+            CopilotDeviceError::bad_gateway(format!("copilot usage request failed: {error}"))
+        })?;
     handle_json_response(response).await
 }
 

@@ -249,6 +249,7 @@ async fn fetch_discovery_document(
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| GrokJwtError::Discovery(error.to_string()))?;
     let status = response.status();
     if !status.is_success() {
@@ -275,6 +276,7 @@ async fn load_key(http: &reqwest::Client, jwks_uri: &Url, kid: &str) -> Result<J
         .timeout(FETCH_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| GrokJwtError::Fetch(error.to_string()))?;
     let status = response.status();
     if !status.is_success() {

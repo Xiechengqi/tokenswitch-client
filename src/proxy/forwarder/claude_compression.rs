@@ -83,7 +83,7 @@ fn decode_error(error: io::Error) -> StreamReadError {
             Err(cause) => cause,
         };
         if let Ok(error) = cause.downcast::<reqwest::Error>() {
-            return StreamReadError::Upstream(*error);
+            return StreamReadError::upstream(*error);
         }
     }
     StreamReadError::Normalization(ProxyError::bad_gateway(

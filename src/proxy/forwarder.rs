@@ -1807,7 +1807,7 @@ async fn fetch_codex_manifest(
             )?
             .send()
             .await
-            .map_err(ProxyError::bad_gateway)?;
+            .map_err(ProxyError::upstream_request)?;
             if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 drop(response);
                 force_refresh_codex_auth_context(state, execution).await?;
@@ -2120,7 +2120,7 @@ pub(crate) async fn forward_codex_models_manifest(
             &request_headers,
             &version,
         )?;
-        let mut upstream = request.send().await.map_err(ProxyError::bad_gateway)?;
+        let mut upstream = request.send().await.map_err(ProxyError::upstream_request)?;
         if upstream.status() == StatusCode::UNAUTHORIZED
             && !audit_attempt.auth_refresh_attempted()
             && advance_audited_attempt(
@@ -2395,7 +2395,7 @@ pub async fn forward_codex_alpha_search(
         )
         .await?;
         super::value_metering::mark_sent(&value_attempt);
-        let mut upstream = request.send().await.map_err(ProxyError::bad_gateway)?;
+        let mut upstream = request.send().await.map_err(ProxyError::upstream_request)?;
         if let Some(attempt) = &value_attempt {
             attempt.mark_upstream_status(upstream.status().as_u16());
         }
@@ -2782,7 +2782,10 @@ async fn summarize_codex_overflow(
         .map_err(|error| error.to_string())?
         .header("accept-encoding", "identity");
         super::value_metering::mark_sent(&value_attempt);
-        let mut response = request.send().await.map_err(|error| error.to_string())?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
         let status = response.status();
         if let Some(attempt) = &value_attempt {
             attempt.mark_upstream_status(status.as_u16());
@@ -5066,7 +5069,7 @@ async fn forward_with_attempt_inner(
                     drop(share_invocation_guard);
                     continue 'attempt;
                 }
-                return Err(ProxyError::bad_gateway(error));
+                return Err(ProxyError::upstream_request(error));
             }
         };
         // A failed stream may contain a 401 after the upstream already executed the request.
@@ -6236,7 +6239,7 @@ async fn forward_with_attempt_inner(
             } else {
                 upstream
                     .bytes_stream()
-                    .map_err(StreamReadError::Upstream)
+                    .map_err(StreamReadError::upstream)
                     .boxed()
             };
             let mut pending_chunk: Option<Bytes> = None;
@@ -11033,7 +11036,7 @@ async fn forward_grok_media_with_execution_inner(
                     ProviderOutcome::NetworkFailure,
                 )
                 .await;
-                return Err(ProxyError::bad_gateway(error));
+                return Err(ProxyError::upstream_request(error));
             }
         };
         if upstream.status() != StatusCode::UNAUTHORIZED {
@@ -11691,7 +11694,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                 }
                 GrokImageReadStep::Upstream(Err(error)) => {
                     let message = bounded_codex_image_message(format!(
-                        "Grok Images upstream body read failed: {error}"
+                        "Grok Images upstream body read failed: {}", error.without_url()
                     ));
                     lifecycle
                         .finish_failure(ProviderOutcome::NetworkFailure)
@@ -13090,7 +13093,7 @@ async fn send_codex_images_attempt(
                 header_timeout.as_millis()
             ),
         })?
-        .map_err(ProxyError::bad_gateway)?;
+        .map_err(ProxyError::upstream_request)?;
     Ok(CodexImagesAttempt {
         response,
         access_token,
@@ -13841,7 +13844,7 @@ fn codex_images_response_stream(
                     Err(CodexImagesFailure::timeout(saw_semantic_event, timeout))
                 }
                 CodexImagesReadStep::Upstream(Err(error)) => {
-                    Err(CodexImagesFailure::network(error.to_string()))
+                    Err(CodexImagesFailure::network(error.without_url().to_string()))
                 }
                 CodexImagesReadStep::Upstream(Ok(Some(chunk))) => {
                     lifecycle.usage_snapshot = lifecycle.usage.push(&chunk);
@@ -19706,7 +19709,8 @@ async fn connect_responses_websocket(
         let mut request = ws_url.clone().into_client_request().map_err(|error| {
             ResponsesWebsocketConnectFailure {
                 error: ProxyError::bad_gateway(format!(
-                    "build responses websocket request: {error}"
+                    "build responses websocket request: {}",
+                    websocket_connect_message(error)
                 )),
                 fallback_source: None,
             }
@@ -20400,7 +20404,7 @@ fn run_codex_websocket_http_fallback<'a>(
                         output_patcher,
                         source,
                         Vec::new(),
-                        ProxyError::bad_gateway(error),
+                        ProxyError::upstream_request(error),
                         "upstream_stream_transport_error",
                         Some("transport_error"),
                         active_usage_turn,
@@ -22377,11 +22381,11 @@ async fn relay_codex_http_fallback_stream(
                             })
                         })?
                         .map_err(|error| {
-                            CodexHttpRelayFailure::Upstream(ProxyError::bad_gateway(error))
+                            CodexHttpRelayFailure::Upstream(ProxyError::upstream_request(error))
                         })
                 } else {
                     upstream.try_next().await.map_err(|error| {
-                        CodexHttpRelayFailure::Upstream(ProxyError::bad_gateway(error))
+                        CodexHttpRelayFailure::Upstream(ProxyError::upstream_request(error))
                     })
                 }
             };
@@ -23757,6 +23761,19 @@ fn terminate_responses_websocket_with_error<'a>(
     })
 }
 
+fn websocket_connect_message(error: TungsteniteError) -> String {
+    use tokio_tungstenite::tungstenite::error::UrlError;
+    if matches!(error, TungsteniteError::Url(UrlError::UnableToConnect(_))) {
+        return "URL error: Unable to connect".into();
+    }
+    // rustls includes the requested DNS name and the certificate's alternative names.
+    let message = error.to_string();
+    if let Some((prefix, _)) = message.split_once("certificate not valid for name ") {
+        return format!("{prefix}certificate not valid for name");
+    }
+    message
+}
+
 async fn responses_websocket_connect_error(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -23765,7 +23782,10 @@ async fn responses_websocket_connect_error(
     model: Option<&str>,
 ) -> ProxyError {
     let Some((status, headers, body)) = responses_websocket_http_error(&error) else {
-        return ProxyError::bad_gateway(format!("responses websocket connect: {error}"));
+        return ProxyError::bad_gateway(format!(
+            "responses websocket connect: {}",
+            websocket_connect_message(error)
+        ));
     };
     let limit = maybe_mark_upstream_rate_limited(
         state, execution, status, &headers, &body, share_id, model,
@@ -25941,7 +25961,7 @@ async fn send_codebuddy_generation(
                 guard.mark_not_sent();
             }
         }
-        CodeBuddyForwardAttemptError::Proxy(ProxyError::bad_gateway(error))
+        CodeBuddyForwardAttemptError::Proxy(ProxyError::upstream_request(error))
     };
     let response = match execution.stream_first_byte_timeout() {
         Some(timeout) => tokio::time::timeout(timeout, request.send())
@@ -26180,7 +26200,7 @@ async fn codebuddy_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| CodeBuddyForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| CodeBuddyForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn recover_codebuddy_auth(
@@ -27353,7 +27373,7 @@ async fn send_trae_generation(
                 ),
             })
         })?
-        .map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))?;
+        .map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::upstream_request(error)))?;
     drop(header_wait);
     if let Some(timing) = &forward_timing {
         timing.mark(Milestone::Headers);
@@ -27513,7 +27533,7 @@ async fn trae_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn trae_runtime_is_current(
@@ -28865,7 +28885,7 @@ async fn send_qoder_generation(
                 ),
             })
         })?
-        .map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))?;
+        .map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::upstream_request(error)))?;
     drop(headers_wait);
     if let Some(timing) = &timing {
         timing.mark(Milestone::Headers);
@@ -29008,7 +29028,7 @@ async fn qoder_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn recover_qoder_auth(
@@ -31708,7 +31728,7 @@ async fn forward_claude_kiro_inner_metered(
             Ok(upstream) => upstream,
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-                return Err(ProxyError::bad_gateway(error));
+                return Err(ProxyError::upstream_request(error));
             }
         };
         let mut recovery_status = upstream.status();
@@ -35304,7 +35324,7 @@ async fn aggregate_openai_responses_upstream(
             Ok(Ok(chunk)) => chunk,
             Ok(Err(error)) => {
                 return Err(OpenAiResponsesAggregationFailure::interrupted(
-                    ProxyError::bad_gateway(error),
+                    ProxyError::upstream_request(error),
                     usage.finish(),
                     "interrupted",
                 ));
@@ -36809,7 +36829,7 @@ fn normalize_bedrock_stream(
                 return Ok(None);
             }
             loop {
-                match inner.try_next().await.map_err(StreamReadError::Upstream)? {
+                match inner.try_next().await.map_err(StreamReadError::upstream)? {
                     Some(chunk) => {
                         let output = decoder
                             .push(&chunk)
@@ -38666,7 +38686,7 @@ async fn prepare_claude_streaming_response(
                     .boxed()
             };
             return Ok(PreparedStreamingResponse {
-                inner: inner.map_err(StreamReadError::Upstream).boxed(),
+                inner: inner.map_err(StreamReadError::upstream).boxed(),
                 decoded: false,
             });
         }
@@ -38700,7 +38720,7 @@ async fn next_stream_chunk_for_preparation(
 ) -> Result<Option<Bytes>, StreamReadError> {
     if let Some(deadline) = first_event_deadline {
         return match tokio::time::timeout_at(deadline, inner.try_next()).await {
-            Ok(result) => result.map_err(StreamReadError::Upstream),
+            Ok(result) => result.map_err(StreamReadError::upstream),
             Err(_) => Err(StreamReadError::Timeout {
                 kind: StreamTimeoutKind::FirstByte,
                 timeout: timeouts
@@ -38716,10 +38736,10 @@ async fn next_stream_chunk_for_preparation(
     };
     match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, inner.try_next()).await {
-            Ok(result) => result.map_err(StreamReadError::Upstream),
+            Ok(result) => result.map_err(StreamReadError::upstream),
             Err(_) => Err(StreamReadError::Timeout { kind, timeout }),
         },
-        None => inner.try_next().await.map_err(StreamReadError::Upstream),
+        None => inner.try_next().await.map_err(StreamReadError::upstream),
     }
 }
 
@@ -38740,6 +38760,10 @@ enum StreamReadError {
 }
 
 impl StreamReadError {
+    fn upstream(error: reqwest::Error) -> Self {
+        Self::Upstream(error.without_url())
+    }
+
     fn status_code(&self) -> u16 {
         match self {
             Self::Upstream(_) => StatusCode::BAD_GATEWAY.as_u16(),
@@ -57754,6 +57778,38 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(headers.get("retry-after").unwrap(), "30");
         assert_eq!(body, br#"{"error":"rate_limited"}"#);
+    }
+
+    #[tokio::test]
+    async fn websocket_connect_failure_hides_upstream_target_in_event() {
+        use tokio_tungstenite::tungstenite::error::UrlError;
+        let state = forwarder_test_state("ws-url-error");
+        let execution = install_grok_test_execution(
+            &state,
+            "ws-url-error",
+            super::super::grok::default_base_url().to_string(),
+            None,
+            "FAKE-WS-ACCESS",
+            None,
+            &[GrokAccountCapability::Websocket],
+        )
+        .await;
+        let error = responses_websocket_connect_error(
+            &state,
+            &execution,
+            TungsteniteError::Url(UrlError::UnableToConnect(
+                "wss://supplier.invalid:43210/private?key=FAKE-WS-KEY".into(),
+            )),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.message, "proxy upstream request failed: responses websocket connect: URL error: Unable to connect");
+        assert_eq!(
+            serde_json::from_str::<Value>(&websocket_proxy_error_body(&error)).unwrap(),
+            json!({"type":"error","error":{"message":error.message,"type":"upstream_error","code":"tokenswitch_forward_failed"}})
+        );
     }
 
     #[tokio::test]

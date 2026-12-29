@@ -2409,9 +2409,16 @@ async fn execute_bounded_with_timeout_and_limit(
     timeout: Duration,
     response_body_limit: usize,
 ) -> Result<(StatusCode, Vec<u8>), CodeBuddyClientError> {
-    let mut response = request.timeout(timeout).send().await.map_err(|error| {
-        CodeBuddyClientError::bad_gateway(format!("CodeBuddy {operation} request failed: {error}"))
-    })?;
+    let mut response = request
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(|error| {
+            CodeBuddyClientError::bad_gateway(format!(
+                "CodeBuddy {operation} request failed: {error}"
+            ))
+        })?;
     let status = response.status();
     let body = crate::infra::http::read_response_body_limited(&mut response, response_body_limit)
         .await

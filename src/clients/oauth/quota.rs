@@ -4090,6 +4090,7 @@ async fn request_json(
     let mut response = request
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| QuotaRefreshFailure::network(provider_type, error, now_ms))?;
     let status = response.status();
     let retry_after = response
@@ -5168,6 +5169,7 @@ async fn fetch_chatgpt_account_lookup(
     )
     .send()
     .await
+    .map_err(reqwest::Error::without_url)
     {
         Ok(response) => response,
         Err(error) => {
@@ -5235,6 +5237,7 @@ async fn fetch_chatgpt_subscription_lookup(
     .query(&[("account_id", account_id)])
     .send()
     .await
+    .map_err(reqwest::Error::without_url)
     {
         Ok(response) => response,
         Err(error) => {

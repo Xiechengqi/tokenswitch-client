@@ -1693,8 +1693,10 @@ pub(crate) async fn get_market_sales(
         .query(&query)
         .timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT)
         .send()
-        .await?
-        .error_for_status()?
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?
         .json::<Response>()
         .await?
         .items)
@@ -1728,6 +1730,7 @@ pub async fn get_client_tunnel(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("send router client tunnel get")?;
     if response.status().is_success() {
         return Ok(response
@@ -1775,6 +1778,7 @@ pub async fn get_installation_owner_email_status(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(InstallationOwnerEmailStatusError::Request)?;
     if response.status().is_success() {
         let body = response

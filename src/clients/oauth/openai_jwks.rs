@@ -211,6 +211,7 @@ async fn refresh_jwks(http: &reqwest::Client) -> Result<(), OpenAiJwtError> {
         .timeout(Duration::from_secs(10))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| OpenAiJwtError::Fetch(error.to_string()))?;
     let status = response.status();
     if !status.is_success() {

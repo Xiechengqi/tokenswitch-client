@@ -282,3 +282,209 @@ async fn signed_fixed_gemini_model_controls_all_native_actions_and_ledger() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn signed_gemini_transport_failures_keep_supplier_credentials_private() {
+    use crate::domain::providers::credentials::ProviderWriteDraft;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    struct Events(Arc<Mutex<Vec<u8>>>);
+    impl<'a> MakeWriter<'a> for Events {
+        type Writer = <Mutex<Vec<u8>> as MakeWriter<'a>>::Writer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.0.as_ref().make_writer()
+        }
+    }
+
+    const KEY: &str = "FAKE-SUPPLIER-KEY-R7";
+    for scheme in ["query", "api_key"] {
+        for failure in ["refused", "disconnect", "body", "before_event", "mid_event"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let streaming = failure.ends_with("event");
+            let state = catalog_test_state("transport-privacy");
+            crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+            configure_test_router(&state).await;
+            let stored = state.upsert_provider_draft_command(ProviderWriteDraft {
+                app: AppKind::Gemini,
+                provider: Provider {
+                    id:"transport-test".into(), name:"Fixture".into(),
+                    settings_config:json!({"env":{"GOOGLE_GEMINI_BASE_URL":format!("http://{addr}/private-origin")},
+                        "modelMapping":{"mode":"single","upstreamModel":"relay-model"}}),
+                    meta:None, category:None, extra:Default::default()
+                },
+                profile_id:Some(ProfileId::parse("gemini.custom_http").unwrap()),
+                custom_binding:Some(serde_json::from_value(json!({
+                    "upstreamProtocol":"gemini_native","authScheme":scheme
+                })).unwrap()),
+                expected_revision:None, client_request_id:None,
+                credential_patches:std::collections::BTreeMap::from([
+                    ("/settingsConfig/apiKey".into(),CredentialPatch::Replace{value:KEY.into()})])
+            }).await.unwrap().unwrap();
+            configure_test_share_binding(
+                &state,
+                "transport-share",
+                AppKind::Gemini,
+                stored.provider.id,
+                stored.provider_type,
+            )
+            .await;
+
+            let peer = if failure == "refused" {
+                drop(listener);
+                None
+            } else {
+                Some(tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut data = Vec::new();
+                    loop {
+                        assert_ne!(socket.read_buf(&mut data).await.unwrap(), 0);
+                        let text = String::from_utf8_lossy(&data);
+                        if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                            let headers = headers.to_ascii_lowercase();
+                            let length = headers
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length: "))
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            if body.len() < length {
+                                continue;
+                            }
+                            let key = KEY.to_ascii_lowercase();
+                            assert_eq!(
+                                headers
+                                    .lines()
+                                    .next()
+                                    .unwrap()
+                                    .contains(&format!("key={key}")),
+                                scheme == "query"
+                            );
+                            assert_eq!(
+                                headers.contains(&format!("x-goog-api-key: {key}")),
+                                scheme == "api_key"
+                            );
+                            break;
+                        }
+                    }
+                    if failure == "disconnect" {
+                        return;
+                    }
+                    let mime = if streaming {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    let body = match failure {
+                        "body" => "{",
+                        "mid_event" => "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+                        _ => "",
+                    };
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: 4096\r\n\r\n{body}").as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }))
+            };
+            let action = if streaming {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            };
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1beta/models/input:{action}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"contents":[{"parts":[{"text":"hi"}]}]}).to_string(),
+                ))
+                .unwrap();
+            let request_id = unique_test_ingress_request_id("transport-privacy");
+            let req = router_ingress_request_with_version_at(
+                req,
+                &request_id,
+                Some("transport-share"),
+                crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
+            let events = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(Events(events.clone()))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let _capture = tracing::subscriber::set_default(subscriber);
+            let response = app_router(state.clone()).oneshot(req).await.unwrap();
+            let check = |value: &str| {
+                for forbidden in [
+                    KEY,
+                    "127.0.0.1",
+                    &format!(":{}", addr.port()),
+                    "private-origin",
+                    "/v1beta/models/relay-model",
+                    "?key=",
+                    " for url (",
+                ] {
+                    assert!(
+                        !value.contains(forbidden),
+                        "{scheme}/{failure}: leaked {forbidden}"
+                    );
+                }
+            };
+            for value in response.headers().values() {
+                check(value.to_str().unwrap());
+            }
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            check(body);
+            if failure == "mid_event" {
+                assert_eq!(status, StatusCode::OK);
+                assert!(body.contains("partial") && body.contains("upstream stream error"));
+            } else {
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{scheme}/{failure}");
+                if matches!(failure, "refused" | "disconnect") {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(body).unwrap()["error"]["message"],
+                        "proxy upstream request failed: error sending request"
+                    );
+                }
+            }
+            if let Some(peer) = peer {
+                peer.await.unwrap();
+            }
+            let log = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let id = request_id.clone();
+                    if let Some(log) = state
+                        .query_usage(move |usage| usage.find_request(&id))
+                        .await
+                        .unwrap()
+                    {
+                        if log.completed_at_ms > 0 {
+                            break log;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            check(log.error_message.as_deref().unwrap_or_default());
+            check(&serde_json::to_string(&log).unwrap());
+            let entry = crate::state::share_request_log_entry(&state, &log)
+                .await
+                .unwrap();
+            check(&serde_json::to_string(&entry).unwrap());
+            let captured = events.lock().unwrap();
+            let events = String::from_utf8_lossy(&captured);
+            assert!(events.contains(&request_id));
+            check(&events);
+        }
+    }
+}

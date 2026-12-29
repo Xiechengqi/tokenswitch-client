@@ -145,7 +145,7 @@ async fn status_at(
     if let Some(etag) = etag.filter(|etag| etag.len() <= 1024) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
-    let mut response = request.send().await?;
+    let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
     if response.status().as_u16() == 304 {
         return Ok(StatusFetch::NotModified);
     }
@@ -274,7 +274,7 @@ async fn history_at(
     if let Some(etag) = etag.filter(|etag| etag.len() <= 1024) {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
-    let mut response = request.send().await?;
+    let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
     match response.status().as_u16() {
         304 => return Ok(Fetch::NotModified),
         400 | 410 if cursor.is_some() => return Ok(Fetch::InvalidCursor),
