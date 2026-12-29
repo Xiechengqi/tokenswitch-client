@@ -43,6 +43,8 @@ export type ProviderHealthStatus =
 
 export type ProviderProbeSupport = "supported" | "unsupported";
 
+export type ProbeFailureReason = import("./usage").ServiceFailureReason | "model" | "incomplete" | "rejected" | "unknown";
+
 export interface ProviderHealth {
   provider_id: string;
   app_type: string;
@@ -64,6 +66,7 @@ export interface ProviderHealth {
   model: string | null;
   status_code: number | null;
   error_category: string | null;
+  failure_reason: ProbeFailureReason | null;
 }
 
 export interface ProxyUsageRecord {

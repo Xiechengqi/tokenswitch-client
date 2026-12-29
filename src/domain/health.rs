@@ -10,6 +10,7 @@ use crate::domain::providers::registry::{provider_registry, OperationSupport};
 use crate::domain::providers::runtime::ProviderRuntimePlan;
 use crate::domain::providers::store::StoredProvider;
 use crate::domain::usage::store::{UsageLog, UsageStore};
+use crate::domain::usage::traffic::{failure_reason_for_code, FailureReason};
 use crate::infra::time::now_ms;
 
 const PROVIDER_HEALTH_FILE_NAME: &str = "provider-health.json";
@@ -43,6 +44,70 @@ pub enum ProviderHealthStatus {
     Healthy,
     Degraded,
     Unhealthy,
+}
+
+/// Web explanation only. Never used to decide availability or schedule a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProbeFailureReason {
+    Model,
+    Incomplete,
+    Rejected,
+    Unknown,
+    #[serde(untagged)]
+    Service(FailureReason),
+}
+
+pub(crate) fn probe_failure_reason(
+    category: Option<&str>,
+    status: Option<u16>,
+) -> ProbeFailureReason {
+    use FailureReason::*;
+    use ProbeFailureReason::*;
+
+    if let Some(reason) = failure_reason_for_code(category) {
+        return Service(reason);
+    }
+    match category.unwrap_or_default() {
+        code if code.starts_with("zen") => Unknown,
+        "auth" | "tokenswitch_auth_error" | "tokenswitch_forbidden" => Service(Auth),
+        "tokenswitch_codex_inactive_account" => Service(Local),
+        // Every plain local 503 carries this code, so it names no cause.
+        "tokenswitch_no_available_provider" => Unknown,
+        "tokenswitch_rate_limited" | "model_at_capacity" | "model_is_at_capacity" => {
+            Service(RateLimit)
+        }
+        "upstream"
+        | "tokenswitch_forward_failed"
+        | "tokenswitch_internal_error"
+        | "tokenswitch_proxy_error" => Service(Upstream),
+        "modelNotFound" | "tokenswitch_not_found" | "tokenswitch_devin_model_access_denied" => {
+            Model
+        }
+        "streamIncomplete" => Incomplete,
+        "protocol"
+        | "invalidConfig"
+        | "invalidRequest"
+        | "unsupported"
+        | "unsupported_feature"
+        | "provider_requested_model_filtered"
+        | "tokenswitch_invalid_request"
+        | "tokenswitch_conflict"
+        | "tokenswitch_transform_error"
+        | "tokenswitch_protocol_incompatible"
+        | "tokenswitch_devin_content_policy_blocked"
+        | "tokenswitch_devin_tool_configuration_rejected" => Rejected,
+        _ => match status {
+            Some(401 | 403) => Service(Auth),
+            Some(402) => Service(Quota),
+            Some(408 | 504) => Service(Timeout),
+            Some(429) => Service(RateLimit),
+            Some(404) => Model,
+            Some(400..=499) => Rejected,
+            Some(500..=599) => Service(Upstream),
+            _ => Unknown,
+        },
+    }
 }
 
 impl ProviderHealthStatus {
@@ -551,6 +616,56 @@ mod tests {
     use crate::domain::usage::store::{UsageLog, UsageModelMetadata};
 
     use super::*;
+
+    #[test]
+    fn probe_failure_codes_take_precedence_over_http_status() {
+        for (expected, codes) in [
+            ("auth", "auth tokenswitch_auth_error tokenswitch_forbidden upstream_auth_rejected tokenswitch_devin_upstream_unauthenticated tokenswitch_devin_upstream_forbidden"),
+            ("local", "missingCredential account_requires_relogin no_available_account account_not_found tokenswitch_provider_account_identity_stale tokenswitch_codex_inactive_account"),
+            ("quota", "quotaBlocked quotaExceeded insufficient_quota credit_balance_exhausted upstream_quota_exhausted usage_limit_reached subscription_sharing_usage_limit_exceeded"),
+            ("rate_limit", "rateLimit upstream_rate_limited turn_rate_limit_exceeded tokenswitch_rate_limited model_at_capacity model_is_at_capacity"),
+            ("timeout", "timeout tokenswitch_timeout tokenswitch_upstream_timeout KIRO_EVENT_STREAM_TIMEOUT upstream_connect_timeout upstream_stream_timeout"),
+            ("network", "network network_error transport_error connect_error upstream_stream_transport_error upstream_connect_error"),
+            ("upstream", "upstream empty_incomplete_response upstream_error_no_output KIRO_UPSTREAM_STREAM_ERROR provider_failed upstream_stream_error tokenswitch_forward_failed tokenswitch_internal_error tokenswitch_proxy_error"),
+            ("model", "modelNotFound tokenswitch_not_found tokenswitch_devin_model_access_denied"),
+            ("incomplete", "streamIncomplete"),
+            ("rejected", "protocol invalidConfig invalidRequest unsupported unsupported_feature provider_requested_model_filtered tokenswitch_invalid_request tokenswitch_conflict tokenswitch_transform_error tokenswitch_protocol_incompatible tokenswitch_devin_content_policy_blocked tokenswitch_devin_tool_configuration_rejected"),
+            ("unknown", "tokenswitch_no_available_provider zenRequestGate zenLocalCooldown zenFuture"),
+        ] {
+            for code in codes.split_whitespace() {
+                let status = if expected == "rate_limit" { 400 } else { 429 };
+                assert_eq!(json!(probe_failure_reason(Some(code), Some(status))), expected, "{code}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_failure_uses_http_status_for_missing_or_unrecognized_codes() {
+        for (status, expected) in [
+            (200, "unknown"),
+            (400, "rejected"),
+            (401, "auth"),
+            (402, "quota"),
+            (403, "auth"),
+            (404, "model"),
+            (408, "timeout"),
+            (429, "rate_limit"),
+            (499, "rejected"),
+            (500, "upstream"),
+            (503, "upstream"),
+            (504, "timeout"),
+            (599, "upstream"),
+        ] {
+            for category in [None, Some("other")] {
+                assert_eq!(
+                    json!(probe_failure_reason(category, Some(status))),
+                    expected,
+                    "{status}"
+                );
+            }
+        }
+        assert_eq!(json!(probe_failure_reason(None, None)), "unknown");
+    }
 
     fn provider() -> StoredProvider {
         StoredProvider {

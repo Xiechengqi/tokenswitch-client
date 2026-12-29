@@ -21,6 +21,58 @@ pub enum Traffic {
     Ignore,
 }
 
+pub(crate) fn failure_reason_for_code(code: Option<&str>) -> Option<FailureReason> {
+    use FailureReason::*;
+    match code {
+        Some(
+            "missingCredential"
+            | "account_requires_relogin"
+            | "no_available_account"
+            | "tokenswitch_provider_account_identity_stale"
+            | "account_not_found",
+        ) => Some(Local),
+        Some(
+            "quotaBlocked"
+            | "quotaExceeded"
+            | "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "upstream_quota_exhausted"
+            | "usage_limit_reached"
+            | "subscription_sharing_usage_limit_exceeded",
+        ) => Some(Quota),
+        Some("upstream_rate_limited" | "rateLimit" | "turn_rate_limit_exceeded") => Some(RateLimit),
+        Some(
+            "upstream_auth_rejected"
+            | "tokenswitch_devin_upstream_unauthenticated"
+            | "tokenswitch_devin_upstream_forbidden",
+        ) => Some(Auth),
+        Some(
+            "timeout"
+            | "tokenswitch_timeout"
+            | "tokenswitch_upstream_timeout"
+            | "KIRO_EVENT_STREAM_TIMEOUT"
+            | "upstream_connect_timeout"
+            | "upstream_stream_timeout",
+        ) => Some(Timeout),
+        Some(
+            "network"
+            | "network_error"
+            | "transport_error"
+            | "connect_error"
+            | "upstream_stream_transport_error"
+            | "upstream_connect_error",
+        ) => Some(Network),
+        Some(
+            "empty_incomplete_response"
+            | "upstream_error_no_output"
+            | "KIRO_UPSTREAM_STREAM_ERROR"
+            | "provider_failed"
+            | "upstream_stream_error",
+        ) => Some(Upstream),
+        _ => None,
+    }
+}
+
 pub fn classify(log: &UsageLog) -> Traffic {
     use FailureReason::*;
     use Traffic::*;
@@ -61,6 +113,10 @@ pub fn classify(log: &UsageLog) -> Traffic {
         return Ignore;
     }
 
+    if let Some(reason) = failure_reason_for_code(log.failure_kind.as_deref()) {
+        return Failure(reason);
+    }
+
     // HTTP finalization may replace a driver's reason with a generic status
     // fallback. Only accept such codes on a projected Share invocation.
     // Neither attempt_count (defaults to 1) nor elapsed time proves a send.
@@ -72,53 +128,6 @@ pub fn classify(log: &UsageLog) -> Traffic {
         // Also used for local transformations. Only a typed transport error
         // distinguishes a failed connection from these other 502 responses.
         Some("tokenswitch_forward_failed") => Ignore,
-        Some(
-            "missingCredential"
-            | "account_requires_relogin"
-            | "no_available_account"
-            | "tokenswitch_provider_account_identity_stale"
-            | "account_not_found",
-        ) => Failure(Local),
-        Some(
-            "quotaBlocked"
-            | "quotaExceeded"
-            | "insufficient_quota"
-            | "credit_balance_exhausted"
-            | "upstream_quota_exhausted"
-            | "usage_limit_reached"
-            | "subscription_sharing_usage_limit_exceeded",
-        ) => Failure(Quota),
-        Some("upstream_rate_limited" | "rateLimit" | "turn_rate_limit_exceeded") => {
-            Failure(RateLimit)
-        }
-        Some(
-            "upstream_auth_rejected"
-            | "tokenswitch_devin_upstream_unauthenticated"
-            | "tokenswitch_devin_upstream_forbidden",
-        ) => Failure(Auth),
-        Some(
-            "timeout"
-            | "tokenswitch_timeout"
-            | "tokenswitch_upstream_timeout"
-            | "KIRO_EVENT_STREAM_TIMEOUT"
-            | "upstream_connect_timeout"
-            | "upstream_stream_timeout",
-        ) => Failure(Timeout),
-        Some(
-            "network"
-            | "network_error"
-            | "transport_error"
-            | "connect_error"
-            | "upstream_stream_transport_error"
-            | "upstream_connect_error",
-        ) => Failure(Network),
-        Some(
-            "empty_incomplete_response"
-            | "upstream_error_no_output"
-            | "KIRO_UPSTREAM_STREAM_ERROR"
-            | "provider_failed"
-            | "upstream_stream_error",
-        ) => Failure(Upstream),
         kind if matches!(
             kind,
             None | Some("upstream_error" | "upstream_declared_rejection")

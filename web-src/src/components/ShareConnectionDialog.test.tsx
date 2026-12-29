@@ -408,3 +408,9 @@ it("does not replace a configured Zen test model", async () => {
     action: "test", app: "codex", shareId: info.shareId, subdomain: host,
   });
 });
+
+it("opens diagnostics on the saved test interface", async () => {
+  auth.remote = false;
+  await render(false, { testApp: "claude", surfaces: {} } as ProviderBundleView, true);
+  expect(button("Claude Code").getAttribute("aria-pressed")).toBe("true");
+});

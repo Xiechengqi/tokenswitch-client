@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ProviderBundleView } from "@/lib/api/providers";
 import i18n from "@/i18n";
+import { providerHealthKeys } from "@/lib/query/providerHealth";
+import { WorkspaceScope, OWNER_SCOPE } from "@/lib/workspaceScope";
 import { SavedChecks } from "./SavedChecks";
 
 const mocks = vi.hoisted(() => ({
@@ -49,6 +51,7 @@ const bundle = {
 } as unknown as ProviderBundleView;
 
 let root: Root;
+let client: QueryClient;
 let container: HTMLElement;
 beforeEach(async () => {
   await i18n.changeLanguage("en");
@@ -57,18 +60,23 @@ beforeEach(async () => {
   mocks.networkApps.length = 0;
   mocks.testApps.length = 0;
   container = document.body.appendChild(document.createElement("div"));
+  client = new QueryClient();
+  for (const app of bundle.enabledApps) client.setQueryData(providerHealthKeys.app(app), {});
   root = createRoot(container);
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  client.clear();
   container.remove();
 });
 
-async function render(app?: "claude" | "codex" | "gemini") {
+async function render(app?: "claude" | "codex" | "gemini", scope = OWNER_SCOPE) {
   await act(async () =>
     root.render(
-      <QueryClientProvider client={new QueryClient()}>
-        <SavedChecks bundle={bundle} dirty={false} app={app} />
+      <QueryClientProvider client={client}>
+        <WorkspaceScope.Provider value={scope}>
+          <SavedChecks bundle={bundle} dirty={false} app={app} />
+        </WorkspaceScope.Provider>
       </QueryClientProvider>,
     ),
   );
@@ -92,7 +100,7 @@ it("scopes every check to the App shown by the connection dialog", async () => {
   expect(mocks.networkApps).toEqual(["claude"]);
   expect(mocks.testApps).toEqual(["claude"]);
   expect(container.textContent).toContain(i18n.t("bundleActions.reachable"));
-  expect(container.textContent).toContain(i18n.t("bundleActions.rateLimit"));
+  expect(container.textContent).toContain(i18n.t("usage.serviceFailure.rate_limit"));
   expect(container.textContent).toContain("HTTP 429");
 });
 
@@ -117,4 +125,42 @@ it("shows why a reachability check failed when there is no translated reason", a
   await act(async () => runButtons()[0].click());
   expect(container.textContent).toContain(i18n.t("connection.failed"));
   expect(container.textContent).toContain("Connection failed: dns error");
+});
+
+it("shows the saved check and selectable error for the selected interface only", async () => {
+  const last = {
+    status: "unhealthy", checked_at: "1710000000000", failure_reason: "incomplete",
+    last_error: "response ended early", model: "last-model", latency_ms: 317, status_code: 200,
+  };
+  client.setQueryData(providerHealthKeys.app("codex"), { "p-codex": last });
+  client.setQueryData(providerHealthKeys.app("claude"), {
+    "p-claude": { ...last, status: "healthy", last_error: null, model: "other-model" },
+  });
+  await render();
+  const detail = () => container.querySelector("section");
+  for (const expected of [i18n.t("health.lastCheck"), i18n.t("health.unavailable"),
+    i18n.t("usage.serviceFailure.incomplete"), i18n.t("health.advice.incomplete"),
+    new Date(Number(last.checked_at)).toLocaleString(), "last-model", "HTTP: 200", "317 ms", last.last_error]) {
+    expect(detail()?.textContent).toContain(expected);
+  }
+  expect(detail()?.querySelector("pre")?.classList.contains("select-text")).toBe(true);
+  for (const app of ["Claude", "Gemini"]) {
+    await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>('[aria-label="App"] button'))
+      .find(b => b.textContent === app)!.click());
+    expect(container.textContent).not.toContain(last.last_error);
+    if (app === "Claude") {
+      expect(detail()?.textContent).toContain("other-model");
+      expect(detail()?.textContent).toContain(i18n.t("health.operational"));
+    } else expect(detail()).toBeNull();
+  }
+});
+
+it("keeps historical errors and unauthorized actions out of tenant diagnostics", async () => {
+  client.setQueryData(providerHealthKeys.app("codex"), { "p-codex": {
+    checked_at: "1710000000000", status: "unhealthy", failure_reason: "quota", last_error: "private detail",
+  } });
+  await render("codex", { role: "tenant", commands: new Set(["get_provider_health"]) });
+  expect(container.textContent).toContain(i18n.t("usage.serviceFailure.quota"));
+  expect(container.innerHTML).not.toContain("private detail");
+  expect(runButtons()).toHaveLength(0);
 });
