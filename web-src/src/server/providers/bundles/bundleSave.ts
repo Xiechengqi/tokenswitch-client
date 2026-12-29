@@ -6,6 +6,7 @@ import {
 } from "@/lib/api/providers";
 import { HttpResponseError } from "@/lib/runtime";
 import { stableStringify } from "@/lib/stableStringify";
+import type { CoreProviderApp } from "@/server/providerRegistry";
 import { bundleMarketImpacts, type BundleMarketImpact, type SoldShare } from "./bundleMarketImpact";
 import {
   editProviderBundleDraft,
@@ -18,6 +19,20 @@ export interface BundleSaveConfirmation {
   writeDraft: ProviderBundleWriteDraft;
   preview?: ProviderBundleRebindPreview;
   market?: { impacts: BundleMarketImpact[]; buyers: number; whole?: boolean };
+}
+
+export function bundleMarketConfirmation(
+  saved: ProviderBundleEditorDraft,
+  draft: ProviderBundleEditorDraft,
+  share?: SoldShare,
+  closing?: CoreProviderApp[],
+): BundleSaveConfirmation["market"] {
+  const sale = share?.marketSale;
+  if (!sale) return;
+  const impacts = bundleMarketImpacts(saved, draft, share, closing);
+  if (!impacts.length) return;
+  // A closed offer no longer says so, but its renter may still be there.
+  return { impacts, buyers: sale.affectedBuyers, whole: sale.daily.whole || !!share.wholeRental };
 }
 
 export class BundleSaveUncertainError extends Error {
@@ -165,13 +180,7 @@ export async function prepareBundleProviderSave(
       );
     });
   const preview = changesBinding ? await providersApi.previewBundleRebind(writeDraft) : undefined;
-  const sale = share?.marketSale;
-  const impacts = saved ? bundleMarketImpacts(saved, draft, share) : [];
-  const market = sale && impacts.length
-    ? { impacts, buyers: sale.affectedBuyers,
-        // A closed offer no longer says so, but its renter may still be there.
-        whole: sale.daily.whole || !!share?.wholeRental }
-    : undefined;
+  const market = saved && bundleMarketConfirmation(saved, draft, share);
   if (preview || market) {
     return { kind: "confirm", confirmation: { writeDraft, preview, market } };
   }

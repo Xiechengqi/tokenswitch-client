@@ -2,9 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { providersApi, type ProviderBundleView } from "@/lib/api/providers";
+import { shareApi } from "@/lib/api/share";
 import { embeddedParentOrigin, embeddedSessionToken, initializeEmbeddedAuth } from "@/lib/embeddedAuth";
 import { useManagedAccountsQuery } from "@/lib/query";
-import { useWorkspaceCommand } from "@/lib/workspaceScope";
+import { useIsTenant, useWorkspaceCommand } from "@/lib/workspaceScope";
 import { familyById, isArchivedFamily, type CoreProviderApp, type ProviderFamilySpec } from "@/server/providerRegistry";
 import { normalizeLanguage } from "@/i18n";
 import { BundleModelPolicyFields, type ShareInterfaceState } from "./BundleModelPolicyFields";
@@ -12,7 +13,8 @@ import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 import { bundleModelPolicySignature, editProviderBundleDraft } from "./bundleDraft";
 import { firstBundleValidationIssue } from "./bundleValidation";
 import { isRetiredBundle } from "./bundleCard";
-import { BundleSaveUncertainError, prepareBundleProviderSave, reconcileBundleSaveDraft } from "./bundleSave";
+import { bundleMarketText } from "./bundleMarketText";
+import { bundleMarketConfirmation, BundleSaveUncertainError, prepareBundleProviderSave, reconcileBundleSaveDraft } from "./bundleSave";
 
 const channel = "cc-share-model-policy-v1";
 export function policyEmbedTarget() {
@@ -77,6 +79,7 @@ export function EmbeddedModelPolicy({ target, authorized }: { target: Target; au
 
 function PolicyForm({ target, family, initial }: { target: Target; family: ProviderFamilySpec; initial: ProviderBundleView }) {
   const { t } = useTranslation();
+  const tenant = useIsTenant();
   const [bundle, setBundle] = useState(initial);
   const [baseline, setBaseline] = useState(() => editProviderBundleDraft(bundle));
   const [draft, setDraft] = useState(baseline);
@@ -127,7 +130,7 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
       // A single-interface form can be shorter than one readable line of help.
       const minimum = detail ? 136 : 0;
       notify(target, {
-        type: "state", layout: target.interfaces ? "interfaces" : undefined, dirty, valid,
+        type: "state", layout: target.interfaces ? "interfaces" : undefined, dirty, valid, review: true,
         height: Math.ceil(Math.max(minimum, fieldsHeight + menuHeight)),
       });
     };
@@ -148,11 +151,25 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
   }, [target, dirty, valid, layoutReady]);
 
   useEffect(() => {
+    const review = async (closing: unknown) => {
+      if (tenant || !layoutReady || !embeddedSessionToken() || !Array.isArray(closing)) return;
+      const share = (await shareApi.list()).find(({ id }) => id === target.shareId);
+      if (!share?.marketSale?.affectedBuyers || !embeddedSessionToken()) return;
+      const bound = bundle.enabledApps.filter((app) => closing.includes(app) &&
+        share.bindings[app] && share.bindings[app] === bundle.surfaces[app]?.provider.id);
+      const market = bundleMarketConfirmation(baseline, draft, share, bound);
+      return market && bundleMarketText(market, t);
+    };
     const receive = async (event: MessageEvent) => {
       const msg = event.data;
       if (event.source !== window.parent || event.origin !== target.origin || msg?.channel !== channel
-        || msg.type !== "save" || msg.shareId !== target.shareId || msg.bundleId !== target.bundleId
-        || typeof msg.requestId !== "string" || pending.current) return;
+        || msg.shareId !== target.shareId || msg.bundleId !== target.bundleId || typeof msg.requestId !== "string") return;
+      if (msg.type === "review") {
+        const notice = await review(msg.closing).catch(() => undefined);
+        if (mounted.current) notify(target, { type: "review", requestId: msg.requestId, ...(notice && { notice }) });
+        return;
+      }
+      if (msg.type !== "save" || pending.current) return;
       pending.current = true;
       setSaving(true);
       try {
@@ -188,7 +205,7 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
     };
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);
-  }, [target, dirty, draft, bundle, error, merging, layoutReady, t]);
+  }, [target, dirty, draft, baseline, bundle, error, merging, layoutReady, tenant, t]);
 
   return <fieldset ref={container} disabled={saving} className="m-0 min-w-0 space-y-2 border-0 bg-background p-1">
     <BundleModelPolicyFields family={family} draft={draft} setDraft={setDraft} validation={validation} catalogs={catalogs}
