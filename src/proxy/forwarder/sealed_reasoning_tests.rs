@@ -156,10 +156,15 @@ async fn sealed_history_never_replays_late_or_twice_and_preserves_compaction() {
         ("late", SealedWire::Late, false, 1),
         ("twice", SealedWire::Always, false, 2),
         ("compact", SealedWire::Http, true, 2),
+        ("compact-only", SealedWire::Http, true, 1),
+        ("compact-stream", SealedWire::Stream, true, 1),
     ] {
         let f = CodexR6Fixture::with_behavior(name, CodexR6Behavior::Sealed(wire)).await;
         let mut body = sealed_fixture_body();
         body["stream"] = json!(true);
+        if compact && n == 1 {
+            body["input"].as_array_mut().unwrap().remove(0);
+        }
         if compact {
             body["input"]
                 .as_array_mut()
@@ -174,7 +179,9 @@ async fn sealed_history_never_replays_late_or_twice_and_preserves_compaction() {
             assert!(!error.retryable());
             assert!(error.client_message().contains("请新开一段对话。"));
             assert!(error.client_message().contains("Start a new conversation."));
-            sealed_assert_replay(&f);
+            if n == 2 {
+                sealed_assert_replay(&f);
+            }
         } else if let Ok(response) = response {
             let _ = collect_response_body(response).await;
         }

@@ -335,7 +335,9 @@ impl ForwardAttemptContext {
                 .iter()
                 .any(|item| item["type"] == "compaction" || !item["encrypted_content"].is_null())
         });
-        if count == 0 && self.history.removed == 0 {
+        // A compacted history without reasoning has nothing to remove, but the
+        // caller still needs to hear why this account cannot open it.
+        if count == 0 && self.history.removed == 0 && !unreadable {
             return Ok(None);
         }
         if let Some(attempt) = guard.as_ref() {
