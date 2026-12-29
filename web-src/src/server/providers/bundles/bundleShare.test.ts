@@ -283,13 +283,21 @@ describe("Provider Bundle sharing", () => {
       enabled: false,
       freeAccess: false,
       tokenLimit: "",
-      parallelLimit: "",
+      parallelLimit: "8",
       expiry: "permanent",
       userGrants: {},
       allowPersonalCredits: false,
       autoConsumeBankedReset: false,
       previousResponseCacheEnabled: true,
     });
+  });
+
+  it("leaves a saved unlimited Share unlimited and copies no total into its users", () => {
+    expect(createBundleShareDraft(share({ claude: "bundle-1" })).parallelLimit).toBe("");
+    const limited = { ...share({ claude: "bundle-1" }), parallelLimit: 5 };
+    const draft = createBundleShareDraft(limited);
+    expect(draft.parallelLimit).toBe("5");
+    expect(draft.userGrants[limited.ownerEmail.toLowerCase()].policy.parallelLimit).toBeUndefined();
   });
 
   it("uses canonical user grants", () => {

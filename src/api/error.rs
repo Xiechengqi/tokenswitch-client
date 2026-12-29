@@ -1530,7 +1530,7 @@ mod tests {
                         .headers()
                         .get("x-should-retry")
                         .and_then(|value| value.to_str().ok()),
-                    Some("false")
+                    Some("true")
                 );
             }
             let body = json_body(response).await;
@@ -1541,6 +1541,7 @@ mod tests {
             if surface != InferenceSurface::Gemini {
                 assert_eq!(body["error"]["details"]["current"], 2);
                 assert_eq!(body["error"]["details"]["limit"], 2);
+                assert_eq!(body["error"]["details"]["retryable"], true);
             }
         }
     }

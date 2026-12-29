@@ -39,7 +39,6 @@ function defaultBundleUserPolicy(draft: ProviderBundleShareDraft): ShareUserPoli
   const currentExpiry =
     draft.expiry === "current" && draft.baseline ? Date.parse(draft.baseline.expiresAt) : Number.NaN;
   return {
-    parallelLimit: positiveShareLimit(draft.parallelLimit),
     tokenLimit: positiveShareLimit(draft.tokenLimit),
     tokenPeriod: "lifetime",
     expiresAt: expiryPreset
@@ -170,7 +169,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   const normalizedOwnerEmail = ownerEmail.trim().toLowerCase();
   const defaultUserPolicy = useMemo(
     () => defaultBundleUserPolicy(draft),
-    [draft.expiry, draft.parallelLimit, draft.tokenLimit, draft.baseline],
+    [draft.expiry, draft.tokenLimit, draft.baseline],
   );
   const displayedUserGrants = useMemo(
     () =>
@@ -505,6 +504,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
             <ShareUserGrantsEditor
               grantCapabilities={draft.baseline?.grantCapabilityPolicy}
               shareTokenLimit={Number(draft.tokenLimit) || -1}
+              shareParallelLimit={positiveShareLimit(draft.parallelLimit)}
               shareId={draft.baseline?.shareId}
               configRevision={draft.baseline?.configRevision}
               disabled={disabled}

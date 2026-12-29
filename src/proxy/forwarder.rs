@@ -52748,7 +52748,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         );
         assert_eq!(parallel.error_scope(), Some("share"));
         assert_eq!(parallel.retry_after_seconds(), None);
-        assert!(!parallel.retryable());
+        assert!(parallel.retryable());
     }
 
     #[test]

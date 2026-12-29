@@ -1227,7 +1227,7 @@
       "stop": "點擊停止分享",
       "tokenLimit": "Token 上限",
       "limitsTitle": "Share 總上限",
-      "limitsHint": "總額度和總並行適用於所有人。累計 Token 用完後整個 Share 暫停，包含擁有者。新增使用者個人並行預設 10。",
+      "limitsHint": "總額度和總並行適用於所有人。累計 Token 用完後整個 Share 暫停，包含擁有者。新建 Share 總並行預設 8，新增使用者個人並行預設 10，以較小的為準。",
       "limitInvalid": "須為不小於 1 的整數；留空表示不限。",
       "limitLegacyZero": "目前儲存的值為 0，Share 會在第一次請求時停用。不變更可原樣儲存；建議改為不小於 1 的整數，或留空表示不限。",
       "tokenLimitHint": "按整數 Token 填寫。",
@@ -2255,6 +2255,7 @@
     "unlimited": "無上限",
     "userLimit": {
       "parallelDefault": "留空預設 10",
+      "parallelCeiling": "Share 總並行為 {{limit}}，此使用者實際最多同時 {{limit}} 個請求。",
       "parallelInvalid": "並行上限請輸入 1 到 4,294,967,295 之間的整數。",
       "valueQuota": {
         "rejectUnpriced": "拒絕缺價請求（文字與資源均適用）",

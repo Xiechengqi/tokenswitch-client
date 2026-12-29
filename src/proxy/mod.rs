@@ -117,7 +117,7 @@ pub(crate) async fn market_capacity(
         &accounts,
         &state.account_in_flight.snapshot(),
     )?;
-    Some((load.current, load.max_concurrent))
+    Some((load.current, load.max_concurrent?))
 }
 
 mod sse_transport;
@@ -972,8 +972,12 @@ impl ProxyError {
         if message.starts_with(Self::CURSOR_CONTINUATION_IN_PROGRESS_PREFIX) {
             return true;
         }
-        if self.concurrency_metadata().is_some()
-            || message.starts_with(Self::USER_IDENTITY_REQUIRED_PREFIX)
+        // Nothing was sent upstream and a slot frees up on its own. The status
+        // stays 409, so this must say that trying again helps.
+        if self.concurrency_metadata().is_some() {
+            return true;
+        }
+        if message.starts_with(Self::USER_IDENTITY_REQUIRED_PREFIX)
             || message.starts_with(Self::PROTOCOL_INCOMPATIBLE_PREFIX)
             || message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
             || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)

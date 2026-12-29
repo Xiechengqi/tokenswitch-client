@@ -18,6 +18,7 @@ import {
   sharePolicyKey,
 } from "@/utils/shareFormUtils";
 import {
+  DEFAULT_PARALLEL_LIMIT,
   PERMANENT_EXPIRES_AT,
   UNLIMITED_PARALLEL_LIMIT,
   UNLIMITED_TOKEN_LIMIT,
@@ -193,9 +194,9 @@ export function createBundleShareDraft(
       .filter((grant) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")))
       .map((grant) => grant.email),
   );
+  // The Share total already bounds everyone, so it is not copied into a user:
+  // a copy would stay behind when the total is raised later.
   const defaultPolicy: ShareUserPolicy = {
-    parallelLimit:
-      share && share.parallelLimit > 0 ? share.parallelLimit : undefined,
     tokenLimit: share && share.tokenLimit > 0 ? share.tokenLimit : undefined,
     tokenPeriod: "lifetime",
     expiresAt:
@@ -204,7 +205,9 @@ export function createBundleShareDraft(
         : undefined,
   };
   const tokenLimit = share && share.tokenLimit >= 0 ? String(share.tokenLimit) : "";
-  const parallelLimit = share && share.parallelLimit >= 0 ? String(share.parallelLimit) : "";
+  const parallelLimit = !share
+    ? String(DEFAULT_PARALLEL_LIMIT)
+    : share.parallelLimit >= 0 ? String(share.parallelLimit) : "";
   return {
     baseline: share ? {
       capabilityPolicy:share.capabilityPolicy,

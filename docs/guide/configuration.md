@@ -54,7 +54,7 @@
 
 | 领域 | 配置 |
 | --- | --- |
-| Managed OAuth 并发 | 每账号默认最多 8 个 in-flight 请求；provider 可设置 `ACCOUNT_MAX_CONCURRENT` / `MAX_CONCURRENT_REQUESTS`，全局可用 `TOKENSWITCH_ACCOUNT_MAX_CONCURRENT` 覆盖，设为 `0` 关闭 |
+| 并发上限 | 一个 Share 只绑定一个供应商，日常只需设置「Share 总并发」和「用户并发」，同时生效，以较小的为准。新建 Share 总并发默认 8，已有 Share 保持原值。账号默认只计数、不限流；只有 DeepSeek 网页账号默认限 2，超出会被平台禁言。确需额外的账号上限时，在 provider 设置 `ACCOUNT_MAX_CONCURRENT` / `MAX_CONCURRENT_REQUESTS`，或用 `TOKENSWITCH_ACCOUNT_MAX_CONCURRENT` 全局设置，`0` 表示不限。达到上限返回 409 且 `retryable: true`，请求没有发往上游，可以直接重试 |
 | OAuth 重登隔离 | 连续 20 次 `invalid_grant` 后账号自动标记为需重登并退出其固定 Provider 内的账号调度；`TOKENSWITCH_REFRESH_FAILURES_BEFORE_RELOGIN` 可调整阈值 |
 | 凭据根密钥 | `accounts.key` 文件，或 `TOKENSWITCH_CLIENT_ACCOUNTS_ENCRYPTION_KEY`（32 字节 base64） |
 

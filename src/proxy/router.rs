@@ -57,11 +57,22 @@ pub(super) struct ProviderRouteSelection {
 pub(super) struct AccountConcurrencySelection {
     pub provider_type: ProviderType,
     pub account_id: String,
-    pub max_concurrent: u32,
+    /// `None` counts requests without limiting them.
+    pub max_concurrent: Option<u32>,
     pub current: u32,
 }
 
-const DEFAULT_ACCOUNT_MAX_CONCURRENT: u32 = 8;
+impl AccountConcurrencySelection {
+    /// The reached limit, if there is one.
+    fn saturated(&self) -> Option<u32> {
+        self.max_concurrent.filter(|limit| self.current >= *limit)
+    }
+}
+
+/// A Share is bound to one provider, so the Share and user limits its owner
+/// can see are the ones that count. An account adds its own limit only when
+/// the platform enforces one or the operator configured it.
+///
 /// DeepSeek Web mutes accounts that run many parallel chats; coding agents fan
 /// out sub-agents, so the bound Web account defaults to two in-flight turns.
 const DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT: u32 = 2;
@@ -140,7 +151,7 @@ pub(super) fn select_failover_provider_matching(
             || ensure_provider_account_does_not_need_relogin(&provider, accounts).is_err()
             || ensure_provider_account_usage_available(&provider, accounts, now).is_err()
             || account_concurrency_for_provider(&provider, accounts, account_in_flight)
-                .is_some_and(|selection| selection.current >= selection.max_concurrent)
+                .is_some_and(|selection| selection.saturated().is_some())
         {
             continue;
         }
@@ -192,15 +203,11 @@ fn finalize_provider_selection(
     ensure_codex_oauth_binding(&provider, accounts)?;
     ensure_provider_account_does_not_need_relogin(&provider, accounts)?;
     ensure_provider_account_usage_available(&provider, accounts, now)?;
-    if let Some(selection) = account_in_flight
+    if let Some((current, limit)) = account_in_flight
         .and_then(|snapshot| account_concurrency_for_provider(&provider, accounts, snapshot))
-        .filter(|selection| selection.current >= selection.max_concurrent)
+        .and_then(|selection| Some((selection.current, selection.saturated()?)))
     {
-        return Err(account_concurrency_limit_error(
-            &provider,
-            selection.current,
-            selection.max_concurrent,
-        ));
+        return Err(account_concurrency_limit_error(&provider, current, limit));
     }
     let execution =
         ProviderExecution::from_store(store, provider)?.with_quota_source_fence(accounts);
@@ -242,7 +249,7 @@ pub(super) fn account_concurrency_for_provider(
     snapshot: &AccountInFlightSnapshot,
 ) -> Option<AccountConcurrencySelection> {
     let account = bound_account_for_provider(provider, accounts)?;
-    let max_concurrent = provider_account_concurrency_limit(provider, account)?;
+    let max_concurrent = provider_account_concurrency_limit(provider, account);
     Some(AccountConcurrencySelection {
         provider_type: provider.provider_type,
         account_id: account.id.clone(),
@@ -255,18 +262,19 @@ fn provider_account_concurrency_limit(
     provider: &StoredProvider,
     account: &crate::domain::accounts::store::Account,
 ) -> Option<u32> {
-    let limit = provider_concurrency_override(provider)
+    provider_concurrency_override(provider)
         .or_else(|| account_profile_concurrency_limit(account))
         .or_else(|| {
             std::env::var("TOKENSWITCH_ACCOUNT_MAX_CONCURRENT")
                 .ok()
                 .and_then(|value| value.trim().parse::<u32>().ok())
         })
-        .unwrap_or(match provider.provider_type {
-            ProviderType::DeepSeekAccount => DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT,
-            _ => DEFAULT_ACCOUNT_MAX_CONCURRENT,
-        });
-    (limit > 0).then_some(limit)
+        .or_else(|| {
+            (provider.provider_type == ProviderType::DeepSeekAccount)
+                .then_some(DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT)
+        })
+        // An explicit 0 turns the limit off.
+        .filter(|limit| *limit > 0)
 }
 
 fn bound_account_for_provider<'a>(
@@ -977,13 +985,39 @@ mod tests {
                 .expect("bound DeepSeek account");
             assert_eq!(
                 selection.max_concurrent,
-                DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT
+                Some(DEEPSEEK_WEB_ACCOUNT_MAX_CONCURRENT)
             );
         }
         stored.provider.settings_config = json!({"ACCOUNT_MAX_CONCURRENT": 5});
         let selection = account_concurrency_for_provider(&stored, &accounts, &snapshot)
             .expect("bound DeepSeek account");
-        assert_eq!(selection.max_concurrent, 5);
+        assert_eq!(selection.max_concurrent, Some(5));
+    }
+
+    #[test]
+    fn managed_accounts_are_counted_but_not_limited_by_default() {
+        if std::env::var_os("TOKENSWITCH_ACCOUNT_MAX_CONCURRENT").is_some() {
+            return;
+        }
+        let store = runtime_store(vec![claude_oauth_provider("p1", "acct-1", None)]);
+        let mut accounts = AccountStore::default();
+        accounts.upsert(claude_oauth_account("acct-1"));
+        let tracker = std::sync::Arc::new(AccountInFlightTracker::default());
+        let _guards: Vec<_> = (0..20)
+            .map(|_| {
+                tracker
+                    .try_acquire(ProviderType::ClaudeOAuth, "acct-1", None)
+                    .unwrap()
+            })
+            .collect();
+        let snapshot = tracker.snapshot();
+        let selected =
+            select_test_provider(&store, &accounts, AppKind::Claude, "p1", Some(&snapshot))
+                .unwrap();
+        let load =
+            account_concurrency_for_provider(&selected.execution.stored, &accounts, &snapshot)
+                .unwrap();
+        assert_eq!((load.current, load.max_concurrent), (20, None));
     }
 
     #[test]
@@ -1183,7 +1217,7 @@ mod tests {
             )
             .unwrap()
             .max_concurrent,
-            2
+            Some(2)
         );
     }
 

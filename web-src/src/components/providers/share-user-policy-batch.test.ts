@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ShareUserGrantMap } from "@/lib/api/share";
 
-import { applyShareUserPolicyBatch, parseUserParallelLimit, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
+import { applyShareUserPolicyBatch, parseUserParallelLimit, shareParallelCeiling, toggleUserParallelUnlimited, updateUserParallelInput, userParallelDraft } from "./share-user-policy-batch";
 
 function grants(): ShareUserGrantMap {
   return {
@@ -99,6 +99,15 @@ describe("Share user concurrency editing", () => {
     const unlimited = toggleUserParallelUnlimited(updateUserParallelInput(entered, "1.5"), true);
     expect(parseUserParallelLimit(unlimited)).toBeUndefined();
     expect(parseUserParallelLimit(toggleUserParallelUnlimited(unlimited, false))).toBe(19);
+  });
+
+  it("names the Share total only when it is the lower limit", () => {
+    expect(shareParallelCeiling(userParallelDraft(undefined, false), 8)).toBe(8);
+    expect(shareParallelCeiling(userParallelDraft(), 8)).toBe(8);
+    expect(shareParallelCeiling(userParallelDraft(9), 8)).toBe(8);
+    expect(shareParallelCeiling(userParallelDraft(8), 8)).toBeUndefined();
+    expect(shareParallelCeiling(userParallelDraft(50), undefined)).toBeUndefined();
+    expect(shareParallelCeiling(updateUserParallelInput(userParallelDraft(9), "x"), 8)).toBeUndefined();
   });
 
   it("clears the concurrency limit for a mixed batch and keeps each quota unit", () => {

@@ -1227,7 +1227,7 @@
       "stop": "点击停止分享",
       "tokenLimit": "Token 上限",
       "limitsTitle": "Share 总上限",
-      "limitsHint": "总额度和总并发适用于所有人。累计 Token 用完后整个 Share 暂停，包含所有者。新增用户个人并发默认 10。",
+      "limitsHint": "总额度和总并发适用于所有人。累计 Token 用完后整个 Share 暂停，包含所有者。新建 Share 总并发默认 8，新增用户个人并发默认 10，以较小的为准。",
       "limitInvalid": "须为不小于 1 的整数；留空表示不限。",
       "limitLegacyZero": "当前保存的值为 0，Share 会在第一次请求时停用。不改动可原样保存；建议改为不小于 1 的整数，或留空表示不限。",
       "tokenLimitHint": "按整数 Token 填写。",
@@ -2260,6 +2260,7 @@
     "unlimited": "无上限",
     "userLimit": {
       "parallelDefault": "留空默认 10",
+      "parallelCeiling": "Share 总并发为 {{limit}}，此用户实际最多同时 {{limit}} 个请求。",
       "parallelInvalid": "并发上限请输入 1 到 4,294,967,295 之间的整数。",
       "valueQuota": {
         "rejectUnpriced": "拒绝缺价请求（对文本与资源均生效）",

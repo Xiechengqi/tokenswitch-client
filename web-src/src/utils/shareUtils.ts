@@ -47,7 +47,8 @@ export function getProviderSharePhase(
 
 export const UNLIMITED_TOKEN_LIMIT = -1;
 export const UNLIMITED_PARALLEL_LIMIT = -1;
-export const DEFAULT_PARALLEL_LIMIT = 3;
+/** What a new Share starts with. Its owner can raise it or remove it. */
+export const DEFAULT_PARALLEL_LIMIT = 8;
 
 /** Legacy/client sentinel for "no limit" besides `-1`. */
 export const UNLIMITED_LIMIT_SENTINEL = Number.MAX_SAFE_INTEGER;

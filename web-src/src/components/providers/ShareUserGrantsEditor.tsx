@@ -50,6 +50,7 @@ import {
   applyShareUserPolicyBatch,
   parseUserParallelLimit,
   patchedSharePolicy,
+  shareParallelCeiling,
   toggleUserParallelUnlimited,
   updateUserParallelInput,
   userParallelDraft,
@@ -118,6 +119,8 @@ function fixedPeriodDurationMs(period: ShareTokenPeriod): number | undefined {
 type ShareUserGrantsEditorProps = {
   grantCapabilities?: boolean;
   shareTokenLimit?: number;
+  /** The Share's own concurrency total; unset when it has none. */
+  shareParallelLimit?: number;
   shareId?: string;
   configRevision?: number;
   value: ShareUserGrantMap;
@@ -337,9 +340,20 @@ function batchPatchFor(draft: BatchPolicyDraft): ShareUserPolicyBatchPatch {
   };
 }
 
+function ShareParallelCeiling({ draft, shareLimit }: { draft: UserParallelDraft; shareLimit?: number }) {
+  const { t } = useTranslation();
+  const limit = shareParallelCeiling(draft, shareLimit);
+  return limit === undefined ? null : (
+    <p role="status" data-parallel-ceiling className="text-xs text-muted-foreground">
+      {t("share.userLimit.parallelCeiling", { limit })}
+    </p>
+  );
+}
+
 export function ShareUserGrantsEditor({
   grantCapabilities,
   shareTokenLimit = -1,
+  shareParallelLimit,
   shareId,
   configRevision,
   value,
@@ -1409,6 +1423,7 @@ export function ShareUserGrantsEditor({
                     checked={draft.parallel.unlimited} onCheckedChange={(checked) => setDraft({ ...draft, parallel: toggleUserParallelUnlimited(draft.parallel, checked === true) })} />
                   <Label htmlFor="share-user-parallel-unlimited">{unlimited}</Label>
                 </div>
+                <ShareParallelCeiling draft={draft.parallel} shareLimit={shareParallelLimit} />
               </div>
               <div className="space-y-2">
                 <Label id="share-user-unit-label">{t("share.userLimit.valueQuota.unit")}</Label>
@@ -1647,6 +1662,9 @@ export function ShareUserGrantsEditor({
                     checked={batchDraft.parallel.unlimited} onCheckedChange={(checked) => setBatchDraft({ ...batchDraft, parallel: toggleUserParallelUnlimited(batchDraft.parallel, checked === true) })} />
                   <Label htmlFor="share-user-batch-parallel-unlimited">{unlimited}</Label>
                 </div>
+                {batchDraft.applyParallelLimit ? (
+                  <ShareParallelCeiling draft={batchDraft.parallel} shareLimit={shareParallelLimit} />
+                ) : null}
               </div>
               <div className="space-y-2">
                 <div className="flex items-center gap-2">

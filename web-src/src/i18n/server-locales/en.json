@@ -1227,7 +1227,7 @@
       "stop": "Click to stop sharing",
       "tokenLimit": "Token limit",
       "limitsTitle": "Share-wide limits",
-      "limitsHint": "Totals apply across all users. Exhausting the lifetime token quota pauses the Share for everyone, including the owner. New users default to 10 concurrent requests.",
+      "limitsHint": "Totals apply across all users. Exhausting the lifetime token quota pauses the Share for everyone, including the owner. New Shares start at 8 concurrent requests in total and new users at 10 each; the lower limit applies.",
       "limitInvalid": "Use a whole number from 1; leave empty for unlimited.",
       "limitLegacyZero": "The saved value is 0, which stops the Share at its first request. It saves unchanged if left alone; use a whole number from 1, or leave empty for unlimited.",
       "tokenLimitHint": "Enter whole Tokens.",
@@ -2263,6 +2263,7 @@
     "unlimited": "Unlimited",
     "userLimit": {
       "parallelDefault": "Default: 10",
+      "parallelCeiling": "The Share total is {{limit}}, so this user gets at most {{limit}} requests at once.",
       "parallelInvalid": "Enter a whole number from 1 to 4,294,967,295 for the concurrency limit.",
       "valueQuota": {
         "rejectUnpriced": "Reject unpriced requests (text and resources)",

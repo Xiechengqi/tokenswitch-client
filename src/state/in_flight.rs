@@ -139,11 +139,12 @@ impl AccountInFlightTracker {
         AccountInFlightSnapshot { counts }
     }
 
+    /// Counts one request for the account. Without a limit it only counts.
     pub fn try_acquire(
         self: &Arc<Self>,
         provider_type: ProviderType,
         account_id: &str,
-        max_concurrent: u32,
+        max_concurrent: impl Into<Option<u32>>,
     ) -> Result<AccountInFlightGuard, AccountInFlightAcquireError> {
         let key = account_in_flight_key(provider_type, account_id);
         let mut counts = self
@@ -151,12 +152,9 @@ impl AccountInFlightTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = *counts.by_account.get(&key).unwrap_or(&0);
-        if current >= max_concurrent {
+        if let Some(limit) = max_concurrent.into().filter(|limit| current >= *limit) {
             crate::metrics::record_account_lease(provider_type.as_str(), "rejected");
-            return Err(AccountInFlightAcquireError {
-                current,
-                limit: max_concurrent,
-            });
+            return Err(AccountInFlightAcquireError { current, limit });
         }
         let next = current.saturating_add(1);
         counts.by_account.insert(key.clone(), next);

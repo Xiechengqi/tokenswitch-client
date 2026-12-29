@@ -77,6 +77,16 @@ export function parseUserParallelLimit(draft: UserParallelDraft): number | undef
   return /^[0-9]+$/.test(input) && limit >= 1 && limit <= 0xffffffff ? limit : NaN;
 }
 
+/**
+ * The Share total, when this user's own limit is above it and so never applies.
+ * Both limits count at once and the lower one decides.
+ */
+export function shareParallelCeiling(draft: UserParallelDraft, shareLimit?: number): number | undefined {
+  if (!shareLimit) return undefined;
+  const limit = parseUserParallelLimit(draft);
+  return limit === undefined || limit > shareLimit ? shareLimit : undefined;
+}
+
 export function updateUserParallelInput(draft: UserParallelDraft, input: string): UserParallelDraft {
   const updated = { ...draft, input };
   return Number.isNaN(parseUserParallelLimit(updated)) ? updated : { ...updated, lastValidInput: input };
