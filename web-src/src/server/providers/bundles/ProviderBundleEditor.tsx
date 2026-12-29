@@ -87,6 +87,7 @@ import { createDraftForSelectedFamily } from "./bundleDefaults";
 import { bundleValidationFieldId } from "./bundleValidation";
 import { familyLabel, preferredManagedAccount, recommendedFamily } from "./familyCatalog";
 import { FamilyPicker } from "./FamilyPicker";
+import { TenantPublishError } from "./TenantPublishError";
 import {
   draftClientCoverage,
   isRetiredBundle,
@@ -369,6 +370,8 @@ function ActiveProviderBundleEditor({
     saving,
     savedBundle,
     sync,
+    tenant,
+    publishError,
     shareConflict,
     stage,
     saveError,
@@ -739,7 +742,10 @@ function ActiveProviderBundleEditor({
   );
   const accessCards = (
     <div className="min-w-0 space-y-3">
-      {(sync?.status === "pending" || sync?.status === "rejected") && (
+      {tenant && (publishError || sync?.status === "pending" || sync?.status === "rejected") ? (
+        <TenantPublishError detail={publishError || sync?.message || sync?.code}
+          disabled={saving || mergingPolicies || shareUnavailable || shareConflict} retry={() => void submit()} />
+      ) : (sync?.status === "pending" || sync?.status === "rejected") && (
         <div
           role="status"
           className="flex flex-wrap items-center gap-2 text-sm text-warning [overflow-wrap:anywhere]"
@@ -1072,12 +1078,12 @@ function ActiveProviderBundleEditor({
             className="scroll-mt-24 truncate text-lg font-semibold focus-visible:outline-none"
             title={draft.name}
           >
-            {persisted ? draft.name || title : t("providerBundle.create")}
+            {persisted ? draft.name || title : t(tenant ? "provider.tenantTitle" : "providerBundle.create")}
           </h1>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span className="truncate">
               {showFamilyStep
-                ? t("providerSetup.pickHint")
+                ? t(tenant ? "provider.tenantHint" : "providerSetup.pickHint")
                 : !persisted || draft.name !== title
                   ? title
                   : t("providerBundle.edit")}

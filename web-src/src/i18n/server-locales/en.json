@@ -1164,7 +1164,11 @@
     "inUse": "In Use",
     "noProviders": "No providers added yet",
     "noProvidersDescription": "Click \"Add Provider\" to create your first provider. Configuration is stored on the server for proxy and sharing.",
-    "noProvidersDescriptionSnippet": "Settings other than API key and endpoint (e.g. plugins) will be saved to a common config snippet for sharing across providers",
+    "tenantTitle": "Add your model account",
+    "tenantHint": "Saving creates an API URL that only you can use by default.",
+    "moreTypes": "More types",
+    "publishRetry": "Your API URL is not ready yet. We’re retrying. If this continues, contact the seller.",
+    "tenantSaved": "Account saved",
     "oauthAccountDisplay": "OAuth account: {{account}}",
     "oauthAccountResolving": "OAuth account",
     "ollama": {

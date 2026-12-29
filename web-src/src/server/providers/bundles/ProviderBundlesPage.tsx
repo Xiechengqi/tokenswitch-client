@@ -62,6 +62,38 @@ export const providerBundleKeys = {
   all: ["provider-bundles"] as const,
 };
 
+const commonFamilies = [
+  "family.claude_oauth", "family.openai_oauth", "family.gemini_api_key",
+  "family.openai_api_key", "family.anthropic_api_key", "family.custom_http",
+];
+
+function TenantAccounts({ add }: { add: (familyId?: string) => void }) {
+  const { t } = useTranslation();
+  return (
+    <section className="mx-auto w-full max-w-2xl rounded-lg border border-dashed border-input px-4 py-6 text-center">
+      <h2 className="text-lg font-semibold">{t("provider.tenantTitle")}</h2>
+      <p className="mt-1 text-sm text-muted-foreground">{t("provider.tenantHint")}</p>
+      <div className="mt-5 grid gap-2 sm:grid-cols-2">
+        {commonFamilies.map(id => {
+          const family = familyById(id);
+          if (!family) return null;
+          const name = familyLabel(family, t);
+          return (
+            <Button key={id} type="button" variant="outline" onClick={() => add(id)}
+              className="h-auto min-h-9 justify-start whitespace-normal text-left focus-visible:ring-inset">
+              <ProviderIcon icon={resolveBundleIcon(id)} name={name} size={16} showFallback />
+              {name}
+            </Button>
+          );
+        })}
+      </div>
+      <Button type="button" variant="ghost" className="mt-2 focus-visible:ring-inset" onClick={() => add()}>
+        {t("provider.moreTypes")}
+      </Button>
+    </section>
+  );
+}
+
 interface ProviderBundlesPageProps {
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
@@ -127,6 +159,7 @@ export function ProviderBundlesPage({
     );
   const checks = upstreamChecks();
   const [awaitingBundle, setAwaitingBundle] = useState<string>();
+  const [publishError, setPublishError] = useState<{ id: string; detail: string }>();
   const accountsQuery = useManagedAccountsQuery();
   const [editing, setEditing] = useState<BundleEditorRequest | null>(null);
   const [deleting, setDeleting] = useState<{bundle: ProviderBundleView; share?: ShareRecord} | null>(null);
@@ -135,9 +168,16 @@ export function ProviderBundlesPage({
   const [sharePendingBundleId, setSharePendingBundleId] = useState<
     string | null
   >(null);
+  const { role, leaseId, routerHome } = useWorkspaceScope();
+  const tenant = role === "tenant";
   useEffect(() => {
-    if (!bundlesQuery.data) return;
+    if (!bundlesQuery.isSuccess) return;
     const url = new URL(window.location.href);
+    if (tenant && url.searchParams.get("add") === "1") {
+      url.searchParams.delete("add");
+      window.history.replaceState(window.history.state, "", url);
+      if (!bundles.length) setEditing({ mode: "create" });
+    }
     const id = url.searchParams.get("editBundle");
     if (!id) return;
     const bundle = bundles.find((item) => item.id === id);
@@ -145,8 +185,7 @@ export function ProviderBundlesPage({
     setEditing({ mode: "edit", bundle, initialSection: "model" });
     url.searchParams.delete("editBundle");
     window.history.replaceState(window.history.state, "", url);
-  }, [bundlesQuery.data, bundles]);
-  const { role, leaseId, routerHome } = useWorkspaceScope();
+  }, [bundlesQuery.isSuccess, bundles, tenant]);
   // The Router tracks the first usable Provider independently of Share setup.
   useEffect(() => {
     if (role === "tenant" && leaseId && bundlesQuery.isSuccess &&
@@ -239,21 +278,28 @@ export function ProviderBundlesPage({
   const handlePrepareAccess = async (bundle: ProviderBundleView) => {
     if (sharePendingBundleId) return;
     const share = sharesByBundle.get(bundle.id);
-    if (share && share.status !== "paused") return;
+    const retry = tenant && share?.status === "active" &&
+      (share.routerSync?.status === "pending" || share.routerSync?.status === "rejected");
+    if (share && share.status !== "paused" && !retry) return;
     setSharePendingBundleId(bundle.id);
+    setPublishError(undefined);
     try {
       const saved = await enableBundleShare(bundle.id, share);
       await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
       if (!saved) throw new Error(t("connection.unavailable"));
       if (saved.routerSync?.status === "rejected") {
-        toast.error(saved.routerSync.message || t("connection.unavailable"));
+        const detail = saved.routerSync.message || saved.routerSync.code || t("connection.unavailable");
+        if (tenant) setPublishError({ id: bundle.id, detail });
+        else toast.error(detail);
         return;
       }
       setAwaitingBundle(bundle.id);
-      if (!canConnect(saved)) toast.warning(t("connection.wait"));
+      if (!tenant && !canConnect(saved)) toast.warning(t("connection.wait"));
     } catch (error) {
       void queryClient.invalidateQueries({ queryKey: shareKeys.list() });
-      toast.error(error instanceof Error ? error.message : t("connection.unavailable"));
+      const detail = error instanceof Error ? error.message : t("connection.unavailable");
+      if (tenant) setPublishError({ id: bundle.id, detail });
+      else toast.error(detail);
     } finally {
       setSharePendingBundleId(null);
     }
@@ -271,9 +317,9 @@ export function ProviderBundlesPage({
     }
     if (share?.routerSync?.status === "rejected") {
       setAwaitingBundle(undefined);
-      toast.error(t("connection.unavailable"));
+      if (!tenant) toast.error(t("connection.unavailable"));
     }
-  }, [awaitingBundle, editing, sharesQuery.data, t]);
+  }, [awaitingBundle, editing, sharesQuery.data, t, tenant]);
   useEffect(() => {
     if (!awaitingBundle) return;
     const timer = setTimeout(() => setAwaitingBundle(undefined), 30000);
@@ -371,8 +417,9 @@ export function ProviderBundlesPage({
             <Button
               type="button"
               size="icon"
-              className="h-8 w-8 shrink-0 rounded-full bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600"
-              title={t("providers.addProvider", { defaultValue: "添加供应商" })}
+              variant={bundles.length ? "default" : "outline"}
+              className={cn("h-8 w-8 shrink-0 rounded-full", bundles.length ? "bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600" : "focus-visible:ring-inset")}
+              title={tenant && !bundles.length ? t("provider.tenantTitle") : t("providers.addProvider", { defaultValue: "添加供应商" })}
               onClick={() => setEditing({ mode: "create" })}
             >
               <Plus className="h-5 w-5" />
@@ -432,6 +479,8 @@ export function ProviderBundlesPage({
             {t("common.retry")}
           </Button>
         </div>
+      ) : tenant && !bundles.length ? (
+        <TenantAccounts add={familyId => setEditing({ mode: "create", familyId })} />
       ) : bundles.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
           <div className="mb-4 flex items-center gap-3 opacity-70">
@@ -443,10 +492,7 @@ export function ProviderBundlesPage({
           <p className="mt-2 max-w-lg text-sm text-muted-foreground">
             {t("provider.noProvidersDescription")}
           </p>
-          <p className="mt-1 max-w-lg text-sm text-muted-foreground">
-            {t("provider.noProvidersDescriptionSnippet")}
-          </p>
-          <Button className="mt-6" onClick={() => setEditing({ mode: "create" })}>
+          <Button variant="outline" className="mt-6 focus-visible:ring-inset" onClick={() => setEditing({ mode: "create" })}>
             <Plus className="mr-2 h-4 w-4" />
             {t("providers.addProvider", { defaultValue: "添加供应商" })}
           </Button>
@@ -481,6 +527,7 @@ export function ProviderBundlesPage({
                   }
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}
+                  publishError={publishError?.id === bundle.id ? publishError.detail : undefined}
                   shareActionDisabled={
                     sharesQuery.isLoading || sharesQuery.isError || sharePendingBundleId !== null
                   }

@@ -1164,7 +1164,11 @@
     "inUse": "使用中",
     "noProviders": "まだプロバイダーがありません",
     "noProvidersDescription": "既存の設定がある場合は「現在の設定をインポート」をクリックしてください。すべてのデータが default プロバイダーに安全に保存されます",
-    "noProvidersDescriptionSnippet": "API キーとリクエスト URL 以外のデータ（プラグインなど）は共通設定スニペットに保存され、プロバイダー間で共有できます",
+    "tenantTitle": "モデルのアカウントを追加",
+    "tenantHint": "保存すると API URL が自動で作成されます。初期設定では自分だけが使えます。",
+    "moreTypes": "その他の種類",
+    "publishRetry": "API URL を作成できず、再試行しています。解決しない場合は販売者にご連絡ください。",
+    "tenantSaved": "アカウントを保存しました",
     "oauthAccountDisplay": "OAuth アカウント：{{account}}",
     "oauthAccountResolving": "OAuth アカウント",
     "ollama": {

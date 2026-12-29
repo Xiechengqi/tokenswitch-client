@@ -1164,7 +1164,11 @@
     "inUse": "使用中",
     "noProviders": "还没有添加任何供应商",
     "noProvidersDescription": "点击「添加供应商」创建第一个供应商，配置将保存在服务器侧供反代与分享使用",
-    "noProvidersDescriptionSnippet": "除 Key 和请求地址外的数据（如插件配置）会被保存到通用配置片段，用于在不同供应商之间共享",
+    "tenantTitle": "添加你的模型账号",
+    "tenantHint": "保存后自动生成 API 地址，默认只有你能用。",
+    "moreTypes": "更多类型",
+    "publishRetry": "API 地址还没生成，正在重试。一直不行请联系卖家。",
+    "tenantSaved": "账号已保存",
     "oauthAccountDisplay": "OAuth 账号：{{account}}",
     "oauthAccountResolving": "OAuth 账号",
     "ollama": {

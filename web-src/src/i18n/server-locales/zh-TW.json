@@ -1164,7 +1164,11 @@
     "inUse": "使用中",
     "noProviders": "尚未新增任何供應商",
     "noProvidersDescription": "如果您已有設定，請點擊「匯入目前設定」，所有資料將安全儲存在 default 供應商中",
-    "noProvidersDescriptionSnippet": "除 API Key 和請求位址外的資料（如外掛程式設定）會被儲存至通用設定片段，用於在不同供應商之間共用",
+    "tenantTitle": "新增你的模型帳號",
+    "tenantHint": "儲存後會自動產生 API 位址，預設只有你能使用。",
+    "moreTypes": "更多類型",
+    "publishRetry": "API 位址還沒產生，正在重試。如果一直失敗，請聯絡賣家。",
+    "tenantSaved": "帳號已儲存",
     "oauthAccountDisplay": "OAuth 帳號：{{account}}",
     "oauthAccountResolving": "OAuth 帳號",
     "ollama": {

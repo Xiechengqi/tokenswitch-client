@@ -1,4 +1,5 @@
 import type { ShareRouterSync } from "@/lib/api/share";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { GrantReviewCancelled } from "@/lib/grant-capability-preview";
 import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 import { useEffect, useRef, useState } from "react";
@@ -57,6 +58,7 @@ export function useProviderSave({
   shareUnavailable: boolean;
 }) {
   const { t } = useTranslation();
+  const tenant = useWorkspaceScope().role === "tenant";
   const queryClient = useQueryClient();
   const {
     draft,
@@ -100,6 +102,7 @@ export function useProviderSave({
       : reported;
   const [stage, setStage] = useState<"provider" | "share" | "sync" | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [publishError, setPublishError] = useState<string>();
   const [localShareError, setLocalShareError] = useState<string | null>(null);
   useEffect(() => {
     setLocalShareError(null);
@@ -108,6 +111,7 @@ export function useProviderSave({
   const [shareAccessError, setShareAccessError] = useState<string | null>(null);
   const submit = async (confirmation?: BundleRebindConfirmation) => {
     if (savingRef.current || mergingPolicies) return;
+    setPublishError(undefined);
     setSaveError(null);
     setLocalShareError(null);
     const nextValidation = firstBundleValidationIssue(draft);
@@ -202,11 +206,11 @@ export function useProviderSave({
             });
         if (notice.accessErrorKey) setShareAccessError(reason);
         openShare();
-        toast.error(reason, { duration: 15_000 });
+        if (!tenant) toast.error(reason, { duration: 15_000 });
         return;
       }
       if (notice.kind === "pending") {
-        toast.warning(t("providerBundle.shareRouterPending"), {
+        if (!tenant) toast.warning(t("providerBundle.shareRouterPending"), {
           description: notice.detail,
           duration: 15_000,
         });
@@ -214,7 +218,7 @@ export function useProviderSave({
         else openShare();
         return;
       } else {
-        toast.success(t("providerBundle.saved", { defaultValue: "供应商已保存" }));
+        toast.success(tenant ? t("provider.tenantSaved") : t("providerBundle.saved", { defaultValue: "供应商已保存" }));
       }
       if (effectiveShare.enabled && savedShare && (!existingShare || existingShare.status === "paused")) {
         onSaved(saved, true);
@@ -254,6 +258,11 @@ export function useProviderSave({
       if (accessError) setShareAccessError(accessError);
       const message =
         accessError ?? conflict?.message ?? (error instanceof Error ? error.message : String(error));
+      if (tenant && providerSaved && shareDraft.enabled && !conflict && !accessError) {
+        setPublishError(message);
+        openShare();
+        return;
+      }
       const failure =
         providerSaved && (providerDirty || !savedBundle)
           ? t("providerBundle.shareSaveFailed", { error: message })
@@ -282,6 +291,8 @@ export function useProviderSave({
     savedBundle,
     stage,
     saveError: localShareError ?? saveError,
+    tenant,
+    publishError,
     setSaveError,
     rebindConfirmation,
     setRebindConfirmation,

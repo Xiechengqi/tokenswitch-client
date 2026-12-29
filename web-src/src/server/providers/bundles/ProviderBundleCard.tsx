@@ -1,4 +1,6 @@
 import { OpenAiApiSummary } from "./OpenAiApiAccount";
+import { TenantPublishError } from "./TenantPublishError";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { savedModelSummary } from "./modelPolicySummary";
 import { GripVertical, Link, Pencil, Share2, Stethoscope, Ellipsis } from "lucide-react";
 import { useState } from "react";
@@ -97,6 +99,7 @@ interface ProviderBundleCardProps {
   onEditShare?: () => void;
   onDuplicate: () => void;
   sharePending?: boolean;
+  publishError?: string;
   shareActionDisabled?: boolean;
   onPrepareAccess: () => void;
   onDelete: () => void;
@@ -119,12 +122,14 @@ export function ProviderBundleCard({
   onEditShare,
   onDuplicate,
   sharePending = false,
+  publishError,
   shareActionDisabled = false,
   onPrepareAccess,
   onDelete,
   dragHandleProps,
 }: ProviderBundleCardProps) {
   const { t } = useTranslation();
+  const tenant = useWorkspaceScope().role === "tenant";
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
   const healthResource = providerBundleTestResource(bundle) ?? primaryResource;
@@ -268,7 +273,10 @@ export function ProviderBundleCard({
                 {targetText}
               </p>
             )}
-            {share?.routerSync?.status === "rejected" && (
+            {tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
+              <TenantPublishError detail={publishError || share?.routerSync?.message || share?.routerSync?.code}
+                disabled={disabled} retry={onPrepareAccess} />
+            ) : !tenant && share?.routerSync?.status === "rejected" && (
               <p className="break-words text-xs text-destructive">
                 {share.routerSync.message || share.routerSync.code || t("connection.unavailable")}
               </p>
