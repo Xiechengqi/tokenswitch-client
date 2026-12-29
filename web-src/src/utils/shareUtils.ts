@@ -159,7 +159,7 @@ export function formatShareTokenUsage(
   const format = (value?: number | null) =>
     language ? formatShareTokens(value, language) : formatCompactTokenCount(value);
   if (isUnlimitedTokenLimit(share.tokenLimit)) {
-    return `${format(share.tokensUsed)}/∞`;
+    return format(share.tokensUsed);
   }
   return `${format(share.tokensUsed)}/${format(share.tokenLimit)}`;
 }

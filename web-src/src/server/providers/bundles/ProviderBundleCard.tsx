@@ -36,8 +36,7 @@ import { fmtInt, getLocaleFromLanguage } from "@/components/usage/format";
 import type { ProviderBundleUsage, UsageEntry } from "@/types/usage";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
-import { MarketSaleLine } from "@/components/share/MarketSale";
-import { WholeRentalNote } from "./WholeRentalNote";
+import { ShareAccess } from "@/components/share/ShareAccess";
 import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
 import { getProviderSharePhase } from "@/utils/shareUtils";
 import {
@@ -50,6 +49,37 @@ import {
   savedManagedAccount,
 } from "./bundleCard";
 import { BuddyCheckinControl } from "@/components/providers/forms/BuddyCheckinControl";
+
+function failingSurfaces(bundle: ProviderBundleView, usage?: ProviderBundleUsage, expired?: boolean) {
+  return expired ? [] : (usage?.surfaces ?? []).filter(
+    row => row.failing && bundle.enabledApps.includes(row.app),
+  );
+}
+
+export function BundleHealth({ bundle, usage, expired, onDiagnose }: {
+  bundle: ProviderBundleView;
+  usage?: ProviderBundleUsage;
+  expired?: boolean;
+  onDiagnose?: () => void;
+}) {
+  const { t } = useTranslation();
+  const healthResource = providerBundleTestResource(bundle) ?? providerBundlePrimaryResource(bundle);
+  const { data: health } = useProviderHealth(
+    healthResource?.provider.id ?? bundle.id,
+    healthResource?.app ?? bundle.testApp,
+  );
+  if (expired) return null;
+  const failing = failingSurfaces(bundle, usage).length > 0;
+  if (!failing && !health) return null;
+  const badge = failing ? (
+    <span className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-medium text-destructive">
+      {t("usage.traffic.badge")}
+    </span>
+  ) : health && <ProviderHealthBadge health={health} />;
+  return onDiagnose ? (
+    <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>{badge}</button>
+  ) : badge;
+}
 
 function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
   if (!resource) return null;
@@ -142,17 +172,10 @@ export function ProviderBundleCard({
   const canRepair = canEdit && onRepair && (!commands || commands.has("auth_start_login"));
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
-  const healthResource = providerBundleTestResource(bundle) ?? primaryResource;
-  const { data: health } = useProviderHealth(
-    healthResource?.provider.id ?? bundle.id,
-    healthResource?.app ?? bundle.testApp,
-  );
   const bound = savedManagedAccount(bundle, accounts);
   const expired = bound?.requiresReauthorization;
   const metrics = usage?.metrics;
-  const failing = expired ? [] : (usage?.surfaces ?? []).filter(
-    row => row.failing && bundle.enabledApps.includes(row.app),
-  );
+  const failing = failingSurfaces(bundle, usage, expired);
   const count = (n: number) => fmtInt(n, getLocaleFromLanguage(i18n.language));
   const openUsage = () => onOpenUsage?.({ bundleId: bundle.id, outcome: metrics?.failureCount ? "failed" : undefined });
   const buddy = bound?.buddy ? bound : undefined;
@@ -175,21 +198,6 @@ export function ProviderBundleCard({
   }
   const sharePhase = getProviderSharePhase(share);
   const isSharing = sharePhase === "sharing";
-  const authorized = Object.values(share?.userGrants ?? {}).filter(
-    (grant) => (grant.role === "shareto" || grant.role?.startsWith("token_market")) && grant.active !== false,
-  );
-  const seats = authorized.filter(g => g.manager === "routerShareMarket").length;
-  const sale = share?.marketSale;
-  const listed = !!sale && [sale.daily, sale.token].some(({ status }) => status !== "unlisted");
-  // What is on the market is not "only me"; the sale line below says who else.
-  const accessNote = [
-    share?.freeAccess
-      ? t("share.freeAccess.public")
-      : authorized.length
-        ? t("providerEdit.grants", { count: authorized.length })
-        : !listed && t("bundleActions.onlyMe"),
-    seats > 0 && !share?.wholeRental && !sale && t("bundleActions.seats", { count: seats }),
-  ].filter(Boolean).join(" · ");
   const canPrepare = !share || share.status === "paused";
   const syncing = share?.routerSync?.status === "pending";
   const disabled = sharePending || shareActionDisabled;
@@ -270,16 +278,7 @@ export function ProviderBundleCard({
                   <ProviderShareStatusTag share={share} />
                 )
               ) : null}
-              {failing.length > 0 ? (
-                <button type="button" className="rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-medium text-destructive"
-                  onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
-                  {t("usage.traffic.badge")}
-                </button>
-              ) : !expired && health && (
-                <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
-                  <ProviderHealthBadge health={health} />
-                </button>
-              )}
+              <BundleHealth bundle={bundle} usage={usage} expired={expired} onDiagnose={onDiagnose} />
             </div>
             {target.kind === "api_url" && target.value && /^https?:\/\//i.test(target.value) ? (
               <a
@@ -340,13 +339,7 @@ export function ProviderBundleCard({
                 {compactModelSummary}
               </p>
             ) : null}
-            {share && accessNote && (!share.routerSync || share.routerSync.status === "synced") && (
-              <p className="text-xs text-muted-foreground">
-                {accessNote}
-              </p>
-            )}
-            {sale ? <MarketSaleLine sale={sale} /> : null}
-            {share?.wholeRental ? <WholeRentalNote rental={share.wholeRental} /> : null}
+            {share && <ShareAccess share={share} />}
             <AgentLogos coverage={bundleClientCoverage(bundle, accounts)} onOpen={onClients} />
           </div>
         </div>

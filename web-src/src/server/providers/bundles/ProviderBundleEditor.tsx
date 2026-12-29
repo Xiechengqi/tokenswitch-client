@@ -11,7 +11,7 @@ import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
 import { SurfaceRuntimeDetails } from "./SurfaceEditor";
 import { ProviderShareSection } from "./ProviderShareSection";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -117,6 +117,7 @@ import { connectionIssue, useDraftCheck } from "./useDraftCheck";
 import { bundleReadiness } from "./bundleReadiness";
 
 interface ProviderBundleEditorProps {
+  leaveRef?: React.Ref<(leave: () => void) => void>;
   initialFamilyId?: string;
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
@@ -287,6 +288,7 @@ export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
 }
 
 function ActiveProviderBundleEditor({
+  leaveRef,
   initialFamilyId,
   workspaceId,
   bundle,
@@ -407,6 +409,9 @@ function ActiveProviderBundleEditor({
     dirty: dirty && !saving,
     onClose: onCancel,
   });
+  useImperativeHandle(leaveRef, () => (leave) => {
+    if (!saving) closeGuard.requestLeave(leave);
+  }, [saving, closeGuard.requestLeave]);
   const accountsQuery = useManagedAccountsQuery();
   const credentialProfile = profileById(family.credentialProfileId);
 

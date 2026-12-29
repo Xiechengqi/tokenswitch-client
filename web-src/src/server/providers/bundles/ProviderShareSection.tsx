@@ -37,7 +37,7 @@ function positiveShareLimit(value: string): number | undefined {
 function defaultBundleUserPolicy(draft: ProviderBundleShareDraft): ShareUserPolicy {
   const expiryPreset = BUNDLE_SHARE_EXPIRY_PRESETS.find((preset) => preset.value === draft.expiry);
   const currentExpiry =
-    draft.expiry === "current" && draft.baseline ? Date.parse(draft.baseline.expiresAt) : Number.NaN;
+    draft.expiry === "current" && draft.baseline?.expiresAt ? Date.parse(draft.baseline.expiresAt) : Number.NaN;
   return {
     tokenLimit: positiveShareLimit(draft.tokenLimit),
     tokenPeriod: "lifetime",
@@ -199,7 +199,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   const tokenLimitLegacy = tokenLimitValue === "legacy";
   const parallelLimitLegacy = parallelLimitState === "legacy";
   const currentExpiryParsed =
-    draft.baseline && draft.baseline.expiry === "current" ? Date.parse(draft.baseline.expiresAt) : Number.NaN;
+    draft.baseline?.expiresAt && draft.baseline.expiry === "current" ? Date.parse(draft.baseline.expiresAt) : Number.NaN;
   const currentExpiryMs = Number.isFinite(currentExpiryParsed) ? currentExpiryParsed : undefined;
 
   return (
