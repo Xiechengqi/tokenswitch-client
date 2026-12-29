@@ -30,7 +30,11 @@ use crate::clients::router::client::{
 use crate::infra::time::now_ms;
 
 mod bridge;
+mod reconnect;
 pub(crate) use bridge::tunnel_http_reuse_available;
+pub use reconnect::LeaseIssueDeferred;
+use reconnect::Reconnect;
+pub(crate) use reconnect::Retry;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelLeaseRequest {
@@ -52,10 +56,6 @@ pub type ActivateTunnelFn =
 pub type TunnelStateFn = Arc<dyn Fn(NamespaceLeaseResponse) -> TunnelControlFuture + Send + Sync>;
 
 const TUNNELS_FILE_NAME: &str = "tunnels.json";
-
-#[derive(Debug, thiserror::Error)]
-#[error("waiting for the Client control tunnel before restoring Shares")]
-pub struct LeaseIssueDeferred;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -233,6 +233,7 @@ pub struct TunnelRuntimeStatus {
 }
 
 pub struct TunnelSupervisor {
+    web_activated: tokio::sync::watch::Sender<()>,
     slots: Mutex<BTreeMap<String, Arc<Mutex<TunnelTaskSlot>>>>,
     statuses: Arc<RwLock<BTreeMap<String, TunnelRuntimeStatus>>>,
     store_path: PathBuf,
@@ -264,6 +265,7 @@ impl TunnelSupervisor {
             BTreeMap::new()
         };
         Ok(Arc::new(Self {
+            web_activated: tokio::sync::watch::channel(()).0,
             slots: Mutex::new(BTreeMap::new()),
             statuses: Arc::new(RwLock::new(statuses)),
             store_path,
@@ -706,8 +708,10 @@ impl TunnelSupervisor {
     ) -> tokio::task::JoinHandle<()> {
         let statuses = self.statuses.clone();
         let store_path = self.store_path.clone();
+        let retry = Reconnect::new(&kind, self.web_activated.clone());
         tokio::spawn(async move {
-            run_tunnel_actor(
+            Box::pin(run_tunnel_actor(
+                retry,
                 statuses,
                 store_path,
                 key,
@@ -722,7 +726,7 @@ impl TunnelSupervisor {
                 router_active_generation,
                 reason,
                 spec_id,
-            )
+            ))
             .await;
         })
     }
@@ -759,6 +763,7 @@ pub fn local_forward_addr(bind_addr: SocketAddr) -> String {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_tunnel_actor(
+    mut retry: Reconnect,
     statuses: Arc<RwLock<BTreeMap<String, TunnelRuntimeStatus>>>,
     store_path: PathBuf,
     key: String,
@@ -774,28 +779,19 @@ async fn run_tunnel_actor(
     reason: String,
     spec_id: String,
 ) {
-    let mut retry_cap = INITIAL_RECONNECT_BACKOFF;
     let mut rotation_id = new_rotation_id();
     let mut consecutive_lease_failures: u32 = 0;
     let mut last_attempt_error = None;
     loop {
         // Queue heavy Share preparation outside the network timeout. Client
         // web recovery bypasses this queue and can reconnect immediately.
-        static SHARE_LEASE_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
+        static SLOTS: tokio::sync::Semaphore = reconnect::share_slots();
         let share_permit = if kind == "share-http" {
-            match SHARE_LEASE_SLOTS
-                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
-                .clone()
-                .acquire_owned()
-                .await
-            {
-                Ok(permit) => Some(permit),
-                Err(_) => return,
-            }
+            Some(SLOTS.acquire().await.expect("static lease queue"))
         } else {
             None
         };
+        retry.before_attempt();
         if actor_generation_is_stale(&statuses, &key, generation).await {
             tracing::debug!(
                 tunnel_key = %key,
@@ -826,7 +822,6 @@ async fn run_tunnel_actor(
         )
         .await;
 
-        let attempt_started = tokio::time::Instant::now();
         let lease_request = TunnelLeaseRequest {
             route_id: key.clone(),
             rotation_id: rotation_id.clone(),
@@ -864,7 +859,7 @@ async fn run_tunnel_actor(
                         "Client tunnel recovery is blocked; original identity and local data were preserved; administrator recovery is required");
                     break;
                 }
-                if error.downcast_ref::<LeaseIssueDeferred>().is_some() {
+                if let Some(deferred) = error.downcast_ref::<LeaseIssueDeferred>() {
                     set_status_for_generation(
                         &statuses,
                         &store_path,
@@ -883,8 +878,7 @@ async fn run_tunnel_actor(
                     )
                     .await;
                     drop(share_permit);
-                    sleep_with_full_jitter(retry_cap).await;
-                    retry_cap = next_backoff(retry_cap);
+                    Box::pin(retry.wait_for_web(&deferred.0)).await;
                     continue;
                 }
                 recover_lease_issue_state_after_error(
@@ -924,8 +918,9 @@ async fn run_tunnel_actor(
                     None,
                 );
                 drop(share_permit);
-                sleep_with_full_jitter(retry_cap).await;
-                retry_cap = next_backoff(retry_cap);
+                retry
+                    .lease_failed(Retry::classify(&error), full_jitter_delay)
+                    .await;
                 continue;
             }
             Err(_) => {
@@ -965,8 +960,9 @@ async fn run_tunnel_actor(
                     Some(LEASE_ISSUE_TIMEOUT.as_secs()),
                 );
                 drop(share_permit);
-                sleep_with_full_jitter(retry_cap).await;
-                retry_cap = next_backoff(retry_cap);
+                retry
+                    .lease_failed(Retry::network(), full_jitter_delay)
+                    .await;
                 continue;
             }
         };
@@ -990,7 +986,8 @@ async fn run_tunnel_actor(
         )
         .await;
 
-        let outcome = connect_and_forward(
+        let outcome = Box::pin(connect_and_forward(
+            &mut retry,
             &lease,
             &local_addr,
             &statuses,
@@ -1003,9 +1000,9 @@ async fn run_tunnel_actor(
             generation,
             &reason,
             &spec_id,
-        )
+        ))
         .await;
-        let active_long_enough = attempt_started.elapsed() >= STABLE_CONNECTION_WINDOW;
+        let delay = retry.connection_delay(&outcome);
         match outcome {
             Ok(TunnelConnectionEnd::Ended) => {
                 router_active_generation = lease.generation;
@@ -1122,15 +1119,10 @@ async fn run_tunnel_actor(
             }
         }
 
-        retry_cap = if active_long_enough {
-            INITIAL_RECONNECT_BACKOFF
-        } else {
-            next_backoff(retry_cap)
-        };
         if actor_generation_is_stale(&statuses, &key, generation).await {
             break;
         }
-        sleep_with_full_jitter(retry_cap).await;
+        retry.wait(delay).await;
     }
 }
 
@@ -1214,6 +1206,7 @@ fn status_from_lease(
 
 #[allow(clippy::too_many_arguments)] // Connection lifecycle inputs are intentionally explicit.
 async fn connect_and_forward(
+    retry: &mut Reconnect,
     lease: &NamespaceLeaseResponse,
     local_addr: &str,
     statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
@@ -1304,7 +1297,10 @@ async fn connect_and_forward(
                     error = %format!("{error:#}"),
                     "tunnel activation failed; checking authoritative state"
                 );
-                query_tunnel_activation_state(forward.as_mut(), tunnel_state_fn, lease).await?
+                reconnect::activation_result(
+                    error,
+                    query_tunnel_activation_state(forward.as_mut(), tunnel_state_fn, lease).await,
+                )?
             }
             Err(_) => {
                 tracing::warn!(
@@ -1316,7 +1312,10 @@ async fn connect_and_forward(
                     timeout_seconds = TUNNEL_CONTROL_TIMEOUT.as_secs(),
                     "tunnel activation timed out; checking authoritative state"
                 );
-                query_tunnel_activation_state(forward.as_mut(), tunnel_state_fn, lease).await?
+                reconnect::activation_result(
+                    Retry::network().error("tunnel activation timed out".into()),
+                    query_tunnel_activation_state(forward.as_mut(), tunnel_state_fn, lease).await,
+                )?
             }
         };
         if !activation_confirmed {
@@ -1362,6 +1361,7 @@ async fn connect_and_forward(
             "tunnel lease activated"
         );
 
+        retry.connected();
         maintain_forward_with_pump(
             forward.as_mut(),
             lease,
@@ -1378,6 +1378,7 @@ async fn connect_and_forward(
         .await
     }
     .await;
+    retry.forward_ended();
     let _ = tokio::time::timeout(
         SSH_DISCONNECT_TIMEOUT,
         handle.disconnect(Disconnect::ByApplication, "", "en"),
@@ -1419,7 +1420,7 @@ where
     tokio::select! {
         result = forward.as_mut() => {
             result?;
-            anyhow::bail!(forward_ended_message)
+            Err(Retry::network().error(forward_ended_message.into()))
         }
         result = &mut control => Ok(result),
     }
@@ -1830,10 +1831,6 @@ fn full_jitter_delay(cap: Duration) -> Duration {
     }
     let max_millis = cap.as_millis().min(u64::MAX as u128) as u64;
     Duration::from_millis(rand::thread_rng().gen_range(0..=max_millis))
-}
-
-async fn sleep_with_full_jitter(cap: Duration) {
-    tokio::time::sleep(full_jitter_delay(cap)).await;
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

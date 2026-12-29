@@ -145,6 +145,7 @@ pub enum ClientTunnelClaimError {
     #[error("router client tunnel claim failed: {status}: {body}")]
     Rejected {
         status: reqwest::StatusCode,
+        retry_after: Option<u64>,
         body: String,
     },
     #[error("router client tunnel claim timed out after {timeout_seconds}s")]
@@ -1519,12 +1520,14 @@ async fn claim_client_tunnel_with_timeout(
             return Ok(());
         }
         let status = response.status();
+        let retry_after = tunnel_retry_after(&response);
         let body = response
             .text()
             .await
             .map_err(ClientTunnelClaimError::Request)?;
         Err(ClientTunnelClaimError::Rejected {
             status,
+            retry_after,
             body: bounded_router_error_body(&body),
         })
     })
@@ -1700,6 +1703,17 @@ pub(crate) async fn get_market_sales(
         .items)
 }
 
+fn tunnel_retry_after(response: &reqwest::Response) -> Option<u64> {
+    parse_retry_after_ms(response.headers()).map(|ms| ms as u64 / 1000)
+}
+
+async fn tunnel_failure(response: reqwest::Response, operation: &str) -> anyhow::Error {
+    let status = response.status();
+    let retry = super::tunnel::Retry::http(status.as_u16(), tunnel_retry_after(&response));
+    let body = response.text().await.unwrap_or_default();
+    retry.error(format!("{operation} failed: {status}: {body}"))
+}
+
 pub async fn get_client_tunnel(
     http: &reqwest::Client,
     config: &ServerConfig,
@@ -1736,9 +1750,7 @@ pub async fn get_client_tunnel(
             .context("parse router client tunnel get response")?
             .tunnel);
     }
-    let status = response.status();
-    let body = response.text().await.unwrap_or_default();
-    bail!("router client tunnel get failed: {status}: {body}");
+    Err(tunnel_failure(response, "router client tunnel get").await)
 }
 
 pub async fn get_installation_owner_email_status(
@@ -1919,8 +1931,7 @@ pub async fn issue_namespace_lease(
         .context("send router namespace tunnel lease")?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("router namespace tunnel lease failed: {status}: {body}");
+        return Err(tunnel_failure(response, "router namespace tunnel lease").await);
     }
     let mut lease = response
         .json::<NamespaceLeaseResponse>()
@@ -2050,8 +2061,7 @@ async fn send_namespace_tunnel_control<T: Serialize + Clone>(
         .with_context(|| format!("send router tunnel control {action}"))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("router tunnel control {action} failed: {status}: {body}");
+        return Err(tunnel_failure(response, &format!("router tunnel control {action}")).await);
     }
     let state = response
         .json::<TunnelStateResponse>()

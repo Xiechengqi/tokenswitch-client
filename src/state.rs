@@ -27221,7 +27221,8 @@ async fn issue_client_tunnel_lease(
         )
         .into());
     }
-    config = match crate::client_tunnel_provision::claim_client_tunnel_config(&state).await {
+    let mut retry = tunnel::Retry::default();
+    config = match crate::client_tunnel_provision::claim_with_retry(&state, &mut retry).await {
         Ok(config) => config,
         Err(error) if error.code == Some("client_tunnel_subdomain_conflict") => {
             return Err(tunnel::LeaseIssueBlocked::new(
@@ -27230,7 +27231,7 @@ async fn issue_client_tunnel_lease(
             )
             .into());
         }
-        Err(error) => return Err(anyhow::anyhow!(error.message)),
+        Err(error) => return Err(retry.error(error.message)),
     };
     let intent = ClientTunnelClaimIntent::from_config(&config)?;
     let subdomain = intent.subdomain.clone();
@@ -27286,7 +27287,11 @@ async fn issue_share_tunnel_lease(
     request: TunnelLeaseRequest,
 ) -> anyhow::Result<NamespaceLeaseResponse> {
     if !client_control_tunnel_ready(&state).await {
-        return Err(tunnel::LeaseIssueDeferred.into());
+        return Err(tunnel::LeaseIssueDeferred(Box::new(move || {
+            let state = state.clone();
+            Box::pin(async move { client_control_tunnel_ready(&state).await })
+        }))
+        .into());
     }
     let config = state.config.read().await.clone();
     if !config.has_registered_router_identity() {

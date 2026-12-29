@@ -8,6 +8,7 @@ use crate::api::error::ApiError;
 use crate::clients::router::client::{
     self, ClientTunnelClaimError, ClientTunnelConfig, ClientTunnelView, SubdomainAvailability,
 };
+use crate::clients::router::tunnel::Retry;
 use crate::domain::settings::config::{ClientTunnelClaimIntent, ServerConfig};
 use crate::domain::subdomain_suggest::{
     self, generate_candidate, is_reserved_subdomain, SUGGEST_MAX_ATTEMPTS,
@@ -355,6 +356,14 @@ pub(crate) async fn provision_client_tunnel(
 pub(crate) async fn claim_client_tunnel_config(
     state: &ServerState,
 ) -> Result<ServerConfig, ApiError> {
+    claim_with_retry(state, &mut Retry::default()).await
+}
+
+// Keep the transport cause for the tunnel actor before mapping it to a UI error.
+pub(crate) async fn claim_with_retry(
+    state: &ServerState,
+    retry: &mut Retry,
+) -> Result<ServerConfig, ApiError> {
     let _claim = state.lock_client_tunnel_claim().await;
     let mut config = state.config_snapshot().await;
     if !config.has_registered_router_identity() {
@@ -368,7 +377,10 @@ pub(crate) async fn claim_client_tunnel_config(
     }
     let intent = ClientTunnelClaimIntent::from_config(&config).map_err(ApiError::bad_request)?;
     if config.client.claim_pending.as_ref() == Some(&intent) {
-        match reconcile_remote_client_tunnel(state, &config, &intent).await {
+        match reconcile_remote_client_tunnel(state, &config, &intent)
+            .await
+            .inspect_err(|e| *retry = Retry::classify(e))
+        {
             Ok(true) => return finish_reconciled_client_tunnel_claim(state, &intent).await,
             Ok(false) => {
                 commit_claim_failure(
@@ -397,7 +409,10 @@ pub(crate) async fn claim_client_tunnel_config(
             Some("claimed_remote" | "connected" | "active" | "running")
         )
     {
-        match reconcile_remote_client_tunnel(state, &config, &intent).await {
+        match reconcile_remote_client_tunnel(state, &config, &intent)
+            .await
+            .inspect_err(|e| *retry = Retry::classify(e))
+        {
             Ok(true) => return Ok(config),
             Ok(false) => {}
             Err(error) => {
@@ -415,6 +430,7 @@ pub(crate) async fn claim_client_tunnel_config(
         .map_err(ApiError::internal)?;
     if let Err(error) = crate::state::ensure_router_installation_owner_bound(state, &config).await {
         if is_router_unreachable_error(&error) {
+            *retry = Retry::classify(&error);
             state
                 .retain_client_tunnel_claim_pending(&intent, error.to_string())
                 .await
@@ -438,10 +454,13 @@ pub(crate) async fn claim_client_tunnel_config(
     )
     .await;
 
-    match result {
+    match result.inspect_err(|e| *retry = Retry::classify(e)) {
         Ok(()) => finish_client_tunnel_claim(state, &config, &intent).await,
         Err(error) if claim_outcome_is_uncertain(&error) => {
-            match reconcile_remote_client_tunnel(state, &config, &intent).await {
+            match reconcile_remote_client_tunnel(state, &config, &intent)
+                .await
+                .inspect_err(|e| *retry = Retry::classify(e))
+            {
                 Ok(true) => finish_reconciled_client_tunnel_claim(state, &intent).await,
                 Ok(false) => {
                     let conflict = is_typed_claim_conflict(&error);
@@ -499,12 +518,14 @@ mod transient_classification_tests {
     #[test]
     fn typed_client_tunnel_claim_statuses_distinguish_permanent_and_transient() {
         let permanent = anyhow::Error::new(ClientTunnelClaimError::Rejected {
+            retry_after: None,
             status: reqwest::StatusCode::CONFLICT,
             body: "connection already belongs to another owner".to_string(),
         });
         assert!(!is_router_unreachable_error(&permanent));
 
         let transient = anyhow::Error::new(ClientTunnelClaimError::Rejected {
+            retry_after: None,
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             body: "retry later".to_string(),
         });
@@ -818,6 +839,7 @@ mod tests {
     #[test]
     fn typed_claim_status_classification_does_not_depend_on_body() {
         let conflict = anyhow::Error::new(ClientTunnelClaimError::Rejected {
+            retry_after: None,
             status: reqwest::StatusCode::CONFLICT,
             body: "arbitrary router response".to_string(),
         });
@@ -826,6 +848,7 @@ mod tests {
         assert_eq!(map_claim_error(conflict).status, StatusCode::CONFLICT);
 
         let server_error = anyhow::Error::new(ClientTunnelClaimError::Rejected {
+            retry_after: None,
             status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             body: "arbitrary router response".to_string(),
         });

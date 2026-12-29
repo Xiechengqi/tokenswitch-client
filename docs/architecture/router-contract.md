@@ -37,6 +37,8 @@ Client Web 在嵌入窗口中根据 `routerOrigin` 与父窗口协商一次性�
 
 完整线格式与市场终端权限见 Router `docs/architecture/protocol.md` §3.3。两端 Web 升级后启用，Server 的本地身份设置继续走已有 `require_local_server_owner_session`。
 
+Client Web 隧道断开后，连接失败、超时或收到 502、503、504 时，前 5 分钟的随机指数退避上限为 5 秒，之后为 60 秒。明确拒绝和 429 仍按上限 60 秒退避，有 `Retry-After` 时按指定时间等待。连续连满 10 秒再断开，上限重置为 1 秒。不到 10 秒就断的不重新计算这 5 分钟。Share 等待 Client Web 可用时只在内存中每 5 秒复查一次。每次激活都会唤醒等待和退避中的 Share，重置退避上限，仍最多同时申请 2 份租约。
+
 ## 3. Router → Server 控制面
 
 Router 主动调用 Server 的 `/_ctl/*` 端点：
