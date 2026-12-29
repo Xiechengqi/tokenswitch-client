@@ -274,6 +274,7 @@ pub async fn poll_device_flow(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             AmazonQDeviceError::bad_gateway(format!("Amazon Q token poll failed: {error}"))
         })?;
@@ -382,6 +383,7 @@ pub async fn refresh_amazon_q_account(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             AccountRefreshFailure::bad_gateway(format!("Amazon Q refresh request failed: {error}"))
         })?;
@@ -525,6 +527,7 @@ async fn post_json<T: for<'de> Deserialize<'de>>(
         .json(&body)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| AmazonQDeviceError::bad_gateway(format!("{context} failed: {error}")))?;
     let status = response.status();
     let bytes =

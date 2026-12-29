@@ -223,6 +223,7 @@ async fn fetch_copilot_models_with_parent(
         .timeout(timeout)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| CopilotModelFetchError {
             capacity_rejected: false,
             status: None,

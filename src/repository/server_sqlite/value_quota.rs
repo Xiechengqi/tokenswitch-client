@@ -2825,6 +2825,7 @@ fn settle_log_in_tx(
     log: &crate::domain::usage::store::UsageLog,
     force_terminal: bool,
 ) -> anyhow::Result<bool> {
+    let log = &*log.settlement_view();
     if log.operation == crate::domain::usage::store::InferenceOperation::VideoStatus {
         return resource_tasks::observe_task_in_tx(tx, log);
     }

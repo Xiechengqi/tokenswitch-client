@@ -337,7 +337,7 @@ async fn fetch_kimi_models_with_parent(
         capacity_rejected: false,
         incomplete: false,
         status: None,
-        message: format!("Kimi model request failed: {error}"),
+        message: format!("Kimi model request failed: {}", error.without_url()),
     })?;
     let status = response.status();
     let body = crate::infra::http::read_response_body_limited(

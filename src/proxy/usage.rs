@@ -1,12 +1,51 @@
 use crate::domain::providers::store::StoredProvider;
 use crate::domain::usage::store::{
     ImageUsageMetadata, ResponseModelEvidence, TokenUsage, UsageLog, UsageLogContext,
-    UsageModelMetadata, UsageOutcome, UsageState,
+    UsageModelMetadata, UsageOutcome, UsageRoute, UsageState,
 };
 use crate::logging::{opaque_ref, AuditEvent, AuditRequestDetails};
 use crate::state::{ServerEvent, ServerState};
 
 use super::streaming::StreamUsageResult;
+
+pub(super) fn usage_route(
+    stored: &StoredProvider,
+    model: UsageModelMetadata,
+    context: &UsageLogContext,
+    streaming: bool,
+) -> UsageRoute {
+    use crate::domain::providers::bundle;
+    let binding = stored
+        .provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.auth_binding.as_ref());
+    UsageRoute {
+        provider_id: stored.provider.id.clone(),
+        provider_name: stored.provider.name.clone(),
+        provider_type: stored.provider_type,
+        bundle_id: bundle::bundle_id(&stored.provider)
+            .unwrap_or(&stored.provider.id)
+            .to_owned(),
+        family_id: bundle::bundle_family_id(&stored.provider).map(str::to_owned),
+        supported_apps: bundle::bundle_supported_apps(&stored.provider)
+            .unwrap_or_else(|| vec![stored.app]),
+        profile_id: stored
+            .resource
+            .profile_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        account_ref: binding
+            .and_then(|b| b.account_id.as_deref())
+            .map(|id| opaque_ref("account", id)),
+        auth_identity_generation: binding.and_then(|b| b.auth_identity_generation),
+        model,
+        session_id: context.session_id.clone(),
+        client: context.client.clone(),
+        streaming,
+        failure_kind: None,
+    }
+}
 
 pub(super) async fn prepare_usage_log(
     state: &ServerState,
@@ -17,37 +56,29 @@ pub(super) async fn prepare_usage_log(
     usage: TokenUsage,
     context: UsageLogContext,
 ) -> UsageLog {
+    let route = usage_route(stored, model, &context, context.is_streaming);
     let mut log = UsageLog::new(
         stored.app,
-        stored.provider.id.clone(),
-        stored.provider.name.clone(),
-        stored.provider_type,
+        route.provider_id,
+        route.provider_name,
+        route.provider_type,
         status_code,
         duration_ms,
-        model,
+        route.model,
         usage,
     );
-    log.bundle_id = crate::domain::providers::bundle::bundle_id(&stored.provider)
-        .unwrap_or(stored.provider.id.as_str())
-        .to_string();
-    log.family_id =
-        crate::domain::providers::bundle::bundle_family_id(&stored.provider).map(str::to_string);
-    log.supported_apps = crate::domain::providers::bundle::bundle_supported_apps(&stored.provider)
-        .unwrap_or_else(|| vec![stored.app]);
-    log.profile_id = stored
-        .resource
-        .profile_id
-        .as_ref()
-        .map(|profile_id| profile_id.as_str().to_string());
-    let auth_binding = stored
+    log.bundle_id = route.bundle_id;
+    log.family_id = route.family_id;
+    log.supported_apps = route.supported_apps;
+    log.profile_id = route.profile_id;
+    log.account_ref = route.account_ref;
+    log.auth_identity_generation = route.auth_identity_generation;
+    let account_id = stored
         .provider
         .meta
         .as_ref()
-        .and_then(|meta| meta.auth_binding.as_ref());
-    let account_id = auth_binding.and_then(|binding| binding.account_id.as_deref());
-    log.account_ref = account_id.map(|account_id| opaque_ref("account", account_id));
-    log.auth_identity_generation =
-        auth_binding.and_then(|binding| binding.auth_identity_generation);
+        .and_then(|meta| meta.auth_binding.as_ref())
+        .and_then(|binding| binding.account_id.as_deref());
     if let Some(account_id) = account_id {
         log.account_display = state
             .find_account_by_id(account_id)

@@ -528,6 +528,7 @@ pub async fn poll_device_flow(
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::temporary(format!("Qoder device poll failed: {error}"))
         })?;
@@ -663,6 +664,7 @@ pub async fn exchange_pat_job_token(
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::temporary(format!("Qoder PAT exchange failed: {error}"))
         })?;
@@ -710,6 +712,7 @@ pub async fn fetch_model_catalog(
         .header(ACCEPT, "application/json")
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::temporary(format!("Qoder model catalog failed: {error}"))
         })?;
@@ -874,6 +877,7 @@ async fn fetch_signed_quota_usage(
         .header("appcode", QODER_APP_CODE)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::temporary(format!("Qoder quota request failed: {error}"))
         })?;
@@ -1064,6 +1068,7 @@ async fn refresh_device_token(
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::refresh_outcome_unknown(format!(
                 "Qoder {} device refresh failed: {error}",
@@ -1283,6 +1288,7 @@ async fn fetch_user_info(
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| QoderClientError::temporary(format!("Qoder userinfo failed: {error}")))?;
     let status = response.status();
     let response_headers = response.headers().clone();
@@ -1400,6 +1406,7 @@ async fn complete_cn_auth_status(
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             QoderClientError::temporary(format!("Qoder CN auth status failed: {error}"))
         })?;

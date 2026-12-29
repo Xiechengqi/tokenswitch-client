@@ -31,10 +31,7 @@ import {
   type BuddyReauthorizationOptions,
 } from "@/lib/authBinding";
 import type { CodeBuddySite, ManagedAuthAccount, ManagedAuthProvider } from "@/lib/api";
-import {
-  logoutAccountsAndClearSelection,
-  removeAccountAndUpdateSelection,
-} from "./accountSelectionActions";
+import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAuthStatusNotice } from "./ManagedAuthStatusNotice";
 import { useManagedAuth } from "./hooks/useManagedAuth";
 
@@ -198,36 +195,10 @@ export const DeviceCodeManagedAccountSection: React.FC<
     }
   };
 
-  const handleRemoveAccount = async (
-    accountId: string,
-    event: React.MouseEvent,
-  ) => {
-    event.preventDefault();
-    event.stopPropagation();
-    setRowLogin(undefined);
-    try {
-      await removeAccountAndUpdateSelection({
-        accountId,
-        selectedAccountId,
-        removeAccount: removeAccountAsync,
-        onAccountSelect,
-      });
-    } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause));
-    }
-  };
-
-  const handleLogout = async () => {
-    setRowLogin(undefined);
-    try {
-      await logoutAccountsAndClearSelection({
-        logout: logoutAsync,
-        onAccountSelect,
-      });
-    } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause));
-    }
-  };
+  const removal = useAccountRemoval({
+    accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
+    beforeRemove: () => setRowLogin(undefined),
+  });
 
   if (!repair && (isLoadingStatus || isStatusError)) {
     return (
@@ -394,6 +365,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
+      {removal.dialog}
       {!reauthorizationOnly && <div className="flex items-center justify-between gap-3">
         <Label>{authStatusLabel}</Label>
         <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
@@ -455,9 +427,8 @@ export const DeviceCodeManagedAccountSection: React.FC<
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(event) =>
-                      void handleRemoveAccount(account.id, event)
-                    }
+                    aria-label={t("accountAuth.removeAccount")}
+                    onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount || loginBusy}
                     title={t("accountAuth.removeAccount")}
                   >
@@ -535,7 +506,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
           type="button"
           variant="outline"
           className="w-full"
-          onClick={() => void handleLogout()}
+          onClick={event => removal.confirm(event)}
           disabled={loginBlocked}
         >
           <LogOut className="mr-2 h-4 w-4" />

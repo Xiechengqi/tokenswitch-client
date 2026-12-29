@@ -71,3 +71,20 @@ Cursor 已于 2026-12-03 退役（`0141d00`），其 semantic retry 估算 usage
 
 
 2026-11-17 独立能力增量：Token/USD/无限额均受 Share 操作权限控制；切换额度单位不改变操作集合，也不重置历史用量。部分缺价仅标记缺价维度，已知费用继续记账；资源原生量不伪造 Token。核心 schema8 增加能力/续接/异常证据与永久能力设置回执，详见 [独立扩展能力](../share/extended-capabilities.md)。本轮已实际执行本地回归与组件/浏览器验证，原文历史仅编译记录不代表本轮验证范围；真实验收仍 live_pending。
+
+## 使用统计中的失败与用量记录
+
+所有统计查询都先按请求开始时间和其他条件取交集，再汇总或分页。请求列表和详情增加 `failureClass`，保留 `outcome`、`failureKind` 和 `serviceFailureReason`。成功和进行中的请求没有失败分类。内部调用只累加用量。下表按顺序匹配用户请求，每次失败只计一次。
+
+| `failure` | 计数 | 依据 |
+| --- | --- | --- |
+| `service` | `serviceFailureCount` | 与首页连续故障判断共用 `traffic::classify` 的 Failure。也可直接筛选 `auth`、`quota`、`rate_limit`、`timeout`、`network`、`upstream`、`local` |
+| `stopped` | `stoppedCount` | 送达失败、499、取消或中断标记，排除重启写入的中断 |
+| `rejected` | `rejectedCount` | 请求类 4xx、明确的授权拒绝、内容检查、并发、额度准入或内存保护等 |
+| `unknown` | `unknownFailureCount` | 其余失败。仅凭未选定服务、通用转发错误或尝试次数无法确定原因 |
+
+`failure` 的允许值见 `assets/contract/web-runtime-contract.json`，非法值返回 400。四项之和等于 `failureCount`。`outcome=failed` 仍选全部失败。接口的 `successRate` 和 `usageCoverage` 保持原计算方式。页面成功率为成功数除以成功、服务问题和未查明三项之和，分母为零显示短横线。
+
+`overview.serviceFailures` 按 `bundleId` 和原因合并，使用最近完成时的名称和时间，按次数、最近时间降序取前 50 组。`omittedServiceFailureCount` 是其余请求次数。此处累计整个查询范围内的服务问题，首页连续故障另有重置条件和三次门槛。
+
+`missingUsageOnSuccessCount` 和 `usageState=missing_on_success` 只统计成功且用量为 `missing` 或 `parse_error` 的用户请求。无需统计用量的媒体请求不算缺失。

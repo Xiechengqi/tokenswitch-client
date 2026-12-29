@@ -103,10 +103,11 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
 实现见 `src/infra/backup.rs`：
 
 - 目录 `backups/`，每个备份带 `manifest.json`
-- 自动备份策略来自 `ui-settings.json`：默认每 12 小时执行一次并保留 3 份；`backupIntervalHours = 0`
-  表示停用自动创建，但仍执行保留数清理。设置保存后运行时立即重新计算，无需重启
-- 手动与自动备份都按当前 `backupRetainCount` 裁剪；服务启动时会立即清理超额备份，以及历史版本
-  遗留的、符合 Server 生成 ID 格式但缺少 `manifest.json` 的不完整目录
+- 自动备份按最近一次成功的自动备份时间加上 `backupIntervalHours` 计算，默认间隔 12 小时。启动时从清单读取时间。没有记录、已经到期或记录在未来时，启动 2 分钟后备份。更改间隔会重新计算。手动备份和调整保留数量不影响计时。间隔设为 0 时停止自动备份，仍会清理旧备份。
+- 自动备份失败后按 1 小时和设置间隔中的较短者重试。失败时间和脱敏原因只保存在内存中，下次成功后清除。
+- `backupRetainCount` 默认是 3。未改名的自动备份单独保留最新 3 份，恢复前和其他程序创建的备份合计另留最新 3 份，包括工作区导出。手动备份和改过名的备份不会自动删除。
+- 备份改名只写清单的可选字段 `displayName`，原有 `reason` 不变。旧清单的 `label:` 后缀作为名字，按手动备份处理。改名后的自动备份仍参与计时。
+- 启动、策略变更和普通备份创建后执行清理，同时移除未完成的暂存目录和符合编号格式但缺少清单的目录。恢复前创建安全备份时不裁剪，下一次清理时计入限额。
 - 新备份先写入同文件系统的私有 staging 目录，文件与 manifest 落盘后再原子 rename；创建失败不会
   暴露新的 `backup-*` 目录。SQLite 权威模式同时包含 `server-store.sqlite3` 与 migration marker
 - 创建、列出、裁剪、删除、重命名与恢复由 `ServerState` 的备份协调器串行化，避免保留清理与
@@ -117,6 +118,10 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
 - 目录 `0700`、文件 `0600`
 
 对应 API：`GET/POST /api/backup`（别名 `/api/backups`）、`POST /api/backup/:id/restore`。
+
+列表沿用 `backups` 数组和各份清单的原有字段，增加 `kind`（`automatic`、`manual`、`preRestore`、`other`）、`displayName` 和 `sizeBytes`。顶层 `status` 包含上次成功时间 `lastAutomaticAtMs`、下次时间 `nextAutomaticAtMs` 和最近失败 `lastFailure`（`atMs` 和 `reason`）。时间均为毫秒，缺失值为 `null`，关闭时下次时间为 `null`。
+
+Web 命令 `list_db_backups` 默认仍返回数组，保留 `filename` 和毫秒数字串 `createdAt`。传入 `includeStatus: true` 时返回 `{ backups, status }`，没有备份时也能查看计划。
 
 ## 6. 写入规则
 

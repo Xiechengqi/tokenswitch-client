@@ -249,6 +249,7 @@ pub async fn start_device_flow(
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CodexDeviceError::bad_gateway(format!("codex device code request failed: {error}"))
         })?;
@@ -314,6 +315,7 @@ pub async fn poll_device_flow(
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CodexDeviceError::bad_gateway(format!("codex device poll request failed: {error}"))
         })?;
@@ -407,6 +409,7 @@ async fn exchange_code_for_tokens(
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             CodexDeviceError::bad_gateway(format!("codex oauth token exchange failed: {error}"))
         })?;

@@ -79,7 +79,7 @@ use crate::domain::sharing::shares::{ShareInvocationRejection, ShareRejectReason
 use crate::domain::usage::store::{
     usage_from_json_with_semantics, ImageUsageMetadata, InferenceOperation, InputTokenSemantics,
     RequestKind, ResponseModelEvidence, TokenUsage, UsageLogContext, UsageModelMetadata,
-    UsageOutcome, UsageRecordKind, UsageState,
+    UsageOutcome, UsageRecordKind, UsageRoute, UsageState,
 };
 use crate::infra::time::now_ms as current_time_ms;
 use crate::logging::{
@@ -1358,6 +1358,68 @@ fn retain_request_bytes(
     }
 }
 
+type SentRoute = Option<(String, Box<UsageRoute>)>;
+
+fn publish_failed_route(
+    state: &ServerState,
+    result: &Result<Response, ProxyError>,
+    sent_route: SentRoute,
+) {
+    if let (Err(error), Some((id, route))) = (result, sent_route) {
+        if error.status.is_server_error() {
+            state.enrich_audit_request(
+                &id,
+                AuditRequestDetails {
+                    usage_route: Some(route),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+fn observe_transport_error(sent: &mut SentRoute, error: &reqwest::Error) {
+    if let Some((_, route)) = sent {
+        // Connect timeouts can satisfy both predicates.
+        route.failure_kind = if error.is_timeout() {
+            Some("tokenswitch_upstream_timeout")
+        } else if error.is_connect() {
+            Some("upstream_connect_error")
+        } else if is_transport_failure(error) {
+            Some("transport_error")
+        } else {
+            None
+        };
+    }
+}
+
+fn is_transport_failure(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    if error.is_request() {
+        // hyper-util's local method, version and URI rejections have no underlying cause.
+        return error.source().and_then(|cause| cause.source()).is_some();
+    }
+    // reqwest 0.12.28 wraps chunk/bytes_stream failures in Decode, including
+    // Body from its timeout wrapper or a direct hyper I/O failure.
+    error.is_body()
+        || error.is_decode()
+            && anyhow::Chain::new(error).skip(1).any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_body)
+                    || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        )
+                    })
+            })
+}
+
 #[derive(Debug)]
 enum RequestMemoryResponseReadError {
     Upstream(crate::infra::http::BoundedResponseBodyError),
@@ -1365,6 +1427,14 @@ enum RequestMemoryResponseReadError {
 }
 
 impl RequestMemoryResponseReadError {
+    fn into_forward_error(self, sent: &mut SentRoute) -> ProxyError {
+        if let Self::Upstream(crate::infra::http::BoundedResponseBodyError::Request(error)) = &self
+        {
+            observe_transport_error(sent, error);
+        }
+        self.into_proxy_error()
+    }
+
     fn is_memory_exhausted(&self) -> bool {
         matches!(self, Self::Memory(error) if error.is_request_memory_exhausted())
     }
@@ -1807,7 +1877,7 @@ async fn fetch_codex_manifest(
             )?
             .send()
             .await
-            .map_err(ProxyError::bad_gateway)?;
+            .map_err(ProxyError::upstream_request)?;
             if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 drop(response);
                 force_refresh_codex_auth_context(state, execution).await?;
@@ -2120,7 +2190,7 @@ pub(crate) async fn forward_codex_models_manifest(
             &request_headers,
             &version,
         )?;
-        let mut upstream = request.send().await.map_err(ProxyError::bad_gateway)?;
+        let mut upstream = request.send().await.map_err(ProxyError::upstream_request)?;
         if upstream.status() == StatusCode::UNAUTHORIZED
             && !audit_attempt.auth_refresh_attempted()
             && advance_audited_attempt(
@@ -2395,7 +2465,7 @@ pub async fn forward_codex_alpha_search(
         )
         .await?;
         super::value_metering::mark_sent(&value_attempt);
-        let mut upstream = request.send().await.map_err(ProxyError::bad_gateway)?;
+        let mut upstream = request.send().await.map_err(ProxyError::upstream_request)?;
         if let Some(attempt) = &value_attempt {
             attempt.mark_upstream_status(upstream.status().as_u16());
         }
@@ -2782,7 +2852,10 @@ async fn summarize_codex_overflow(
         .map_err(|error| error.to_string())?
         .header("accept-encoding", "identity");
         super::value_metering::mark_sent(&value_attempt);
-        let mut response = request.send().await.map_err(|error| error.to_string())?;
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
         let status = response.status();
         if let Some(attempt) = &value_attempt {
             attempt.mark_upstream_status(status.as_u16());
@@ -2890,9 +2963,11 @@ async fn forward_with_attempt(
 ) -> Result<Response, ProxyError> {
     let slot = attempt_context.timing.clone();
     let _timing_owner = slot.owner_guard();
+    let mut sent_route = None;
     let result = slot
         .run(forward_with_attempt_inner(
-            state,
+            &mut sent_route,
+            state.clone(),
             route,
             gemini_path,
             headers,
@@ -2900,6 +2975,7 @@ async fn forward_with_attempt(
             attempt_context,
         ))
         .await;
+    publish_failed_route(&state, &result, sent_route);
     match (result, slot.get()) {
         (Ok(response), Some(_)) => Ok(slot.response(response)),
         (Err(error), Some(timing)) => {
@@ -3020,6 +3096,7 @@ async fn preflight_codex_effort(
 }
 
 async fn forward_with_attempt_inner(
+    sent_route: &mut SentRoute,
     state: ServerState,
     route: ProxyRoute,
     gemini_path: Option<String>,
@@ -3041,6 +3118,7 @@ async fn forward_with_attempt_inner(
     )?;
     let mut value_generation_count = 0u32;
     'attempt: loop {
+        *sent_route = None;
         if let Some(delay) = attempt_context.pending_capacity_retry_delay.take() {
             if delay.is_zero() {
                 attempt_context.skip_capacity_retry_delay = true;
@@ -4937,6 +5015,30 @@ async fn forward_with_attempt_inner(
         execution
             .ensure_kimi_catalog_current(&state, kimi_catalog.as_ref())
             .await?;
+        // Local validation, quota admission and account selection are complete.
+        // The final attempt alone may fill a missing HTTP usage record.
+        if !request_context.is_health_check
+            && request_context.share_id.is_some()
+            && background_scope.is_none()
+            && !matches!(
+                stored.provider_type,
+                ProviderType::MuseOAuth | ProviderType::MuseWeb | ProviderType::DeepSeekAccount
+            )
+            && !headers.contains_key("x-tokenswitch-responses-websocket")
+            && route != ProxyRoute::ClaudeCountTokens
+        {
+            *sent_route = request_context.request_id.clone().map(|id| {
+                (
+                    id,
+                    Box::new(super::usage::usage_route(
+                        &stored,
+                        model_metadata(&adapter_request),
+                        &request_context,
+                        adapter_request.stream_requested,
+                    )),
+                )
+            });
+        }
         let send_timing = attempt_context.timing.get();
         if let Some(timing) = &send_timing {
             timing.mark(Milestone::SendStarted);
@@ -5066,7 +5168,8 @@ async fn forward_with_attempt_inner(
                     drop(share_invocation_guard);
                     continue 'attempt;
                 }
-                return Err(ProxyError::bad_gateway(error));
+                observe_transport_error(sent_route, &error);
+                return Err(ProxyError::upstream_request(error));
             }
         };
         // A failed stream may contain a 401 after the upstream already executed the request.
@@ -5228,7 +5331,7 @@ async fn forward_with_attempt_inner(
                     attempt_context.request_memory(),
                 )
                 .await
-                .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                .map_err(|error| error.into_forward_error(sent_route))?;
             let decoded = decode_response_body_with_memory(
                 &response_headers,
                 response_bytes,
@@ -5280,7 +5383,7 @@ async fn forward_with_attempt_inner(
                     attempt_context.request_memory(),
                 )
                 .await
-                .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                .map_err(|error| error.into_forward_error(sent_route))?;
             let original_decoded = decode_response_body_with_memory(
                 &response_headers,
                 original_bytes,
@@ -5500,7 +5603,7 @@ async fn forward_with_attempt_inner(
                             attempt_context.request_memory(),
                         )
                         .await
-                        .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                        .map_err(|error| error.into_forward_error(sent_route))?;
                     decode_response_body_with_memory(
                         &response_headers,
                         bytes,
@@ -5598,7 +5701,7 @@ async fn forward_with_attempt_inner(
                             attempt_context.request_memory(),
                         )
                         .await
-                        .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                        .map_err(|error| error.into_forward_error(sent_route))?;
                     decode_response_body_with_memory(
                         &response_headers,
                         bytes,
@@ -5684,7 +5787,7 @@ async fn forward_with_attempt_inner(
                                         .await;
                                     continue 'attempt;
                                 }
-                                return Err(error.into_proxy_error());
+                                return Err(error.into_forward_error(sent_route));
                             }
                         };
                     decode_response_body_with_memory(
@@ -6202,6 +6305,9 @@ async fn forward_with_attempt_inner(
                             settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                             continue 'attempt;
                         }
+                        if let StreamReadError::Upstream(source) = &error {
+                            observe_transport_error(sent_route, source);
+                        }
                         return Err(ProxyError {
                             status: StatusCode::from_u16(error.status_code())
                                 .unwrap_or(StatusCode::BAD_GATEWAY),
@@ -6236,7 +6342,7 @@ async fn forward_with_attempt_inner(
             } else {
                 upstream
                     .bytes_stream()
-                    .map_err(StreamReadError::Upstream)
+                    .map_err(StreamReadError::upstream)
                     .boxed()
             };
             let mut pending_chunk: Option<Bytes> = None;
@@ -7130,6 +7236,9 @@ async fn forward_with_attempt_inner(
                             drop(account_in_flight_guard);
                             drop(share_invocation_guard);
                             continue 'attempt;
+                        }
+                        if let StreamReadError::Upstream(source) = &error {
+                            observe_transport_error(sent_route, source);
                         }
                         return Err(ProxyError {
                             status: StatusCode::from_u16(error.status_code())
@@ -8398,7 +8507,7 @@ async fn forward_with_attempt_inner(
                         settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                         continue 'attempt;
                     }
-                    return Err(error.into_proxy_error());
+                    return Err(error.into_forward_error(sent_route));
                 }
             };
             let decoding_required =
@@ -11033,7 +11142,7 @@ async fn forward_grok_media_with_execution_inner(
                     ProviderOutcome::NetworkFailure,
                 )
                 .await;
-                return Err(ProxyError::bad_gateway(error));
+                return Err(ProxyError::upstream_request(error));
             }
         };
         if upstream.status() != StatusCode::UNAUTHORIZED {
@@ -11691,7 +11800,7 @@ fn grok_image_heartbeat_response(args: GrokImageHeartbeatArgs) -> Response {
                 }
                 GrokImageReadStep::Upstream(Err(error)) => {
                     let message = bounded_codex_image_message(format!(
-                        "Grok Images upstream body read failed: {error}"
+                        "Grok Images upstream body read failed: {}", error.without_url()
                     ));
                     lifecycle
                         .finish_failure(ProviderOutcome::NetworkFailure)
@@ -13090,7 +13199,7 @@ async fn send_codex_images_attempt(
                 header_timeout.as_millis()
             ),
         })?
-        .map_err(ProxyError::bad_gateway)?;
+        .map_err(ProxyError::upstream_request)?;
     Ok(CodexImagesAttempt {
         response,
         access_token,
@@ -13841,7 +13950,7 @@ fn codex_images_response_stream(
                     Err(CodexImagesFailure::timeout(saw_semantic_event, timeout))
                 }
                 CodexImagesReadStep::Upstream(Err(error)) => {
-                    Err(CodexImagesFailure::network(error.to_string()))
+                    Err(CodexImagesFailure::network(error.without_url().to_string()))
                 }
                 CodexImagesReadStep::Upstream(Ok(Some(chunk))) => {
                     lifecycle.usage_snapshot = lifecycle.usage.push(&chunk);
@@ -19706,7 +19815,8 @@ async fn connect_responses_websocket(
         let mut request = ws_url.clone().into_client_request().map_err(|error| {
             ResponsesWebsocketConnectFailure {
                 error: ProxyError::bad_gateway(format!(
-                    "build responses websocket request: {error}"
+                    "build responses websocket request: {}",
+                    websocket_connect_message(error)
                 )),
                 fallback_source: None,
             }
@@ -20400,7 +20510,7 @@ fn run_codex_websocket_http_fallback<'a>(
                         output_patcher,
                         source,
                         Vec::new(),
-                        ProxyError::bad_gateway(error),
+                        ProxyError::upstream_request(error),
                         "upstream_stream_transport_error",
                         Some("transport_error"),
                         active_usage_turn,
@@ -22377,11 +22487,11 @@ async fn relay_codex_http_fallback_stream(
                             })
                         })?
                         .map_err(|error| {
-                            CodexHttpRelayFailure::Upstream(ProxyError::bad_gateway(error))
+                            CodexHttpRelayFailure::Upstream(ProxyError::upstream_request(error))
                         })
                 } else {
                     upstream.try_next().await.map_err(|error| {
-                        CodexHttpRelayFailure::Upstream(ProxyError::bad_gateway(error))
+                        CodexHttpRelayFailure::Upstream(ProxyError::upstream_request(error))
                     })
                 }
             };
@@ -23757,6 +23867,19 @@ fn terminate_responses_websocket_with_error<'a>(
     })
 }
 
+fn websocket_connect_message(error: TungsteniteError) -> String {
+    use tokio_tungstenite::tungstenite::error::UrlError;
+    if matches!(error, TungsteniteError::Url(UrlError::UnableToConnect(_))) {
+        return "URL error: Unable to connect".into();
+    }
+    // rustls includes the requested DNS name and the certificate's alternative names.
+    let message = error.to_string();
+    if let Some((prefix, _)) = message.split_once("certificate not valid for name ") {
+        return format!("{prefix}certificate not valid for name");
+    }
+    message
+}
+
 async fn responses_websocket_connect_error(
     state: &ServerState,
     execution: &ProviderExecution,
@@ -23765,7 +23888,10 @@ async fn responses_websocket_connect_error(
     model: Option<&str>,
 ) -> ProxyError {
     let Some((status, headers, body)) = responses_websocket_http_error(&error) else {
-        return ProxyError::bad_gateway(format!("responses websocket connect: {error}"));
+        return ProxyError::bad_gateway(format!(
+            "responses websocket connect: {}",
+            websocket_connect_message(error)
+        ));
     };
     let limit = maybe_mark_upstream_rate_limited(
         state, execution, status, &headers, &body, share_id, model,
@@ -25941,7 +26067,7 @@ async fn send_codebuddy_generation(
                 guard.mark_not_sent();
             }
         }
-        CodeBuddyForwardAttemptError::Proxy(ProxyError::bad_gateway(error))
+        CodeBuddyForwardAttemptError::Proxy(ProxyError::upstream_request(error))
     };
     let response = match execution.stream_first_byte_timeout() {
         Some(timeout) => tokio::time::timeout(timeout, request.send())
@@ -26180,7 +26306,7 @@ async fn codebuddy_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| CodeBuddyForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| CodeBuddyForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn recover_codebuddy_auth(
@@ -27353,7 +27479,7 @@ async fn send_trae_generation(
                 ),
             })
         })?
-        .map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))?;
+        .map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::upstream_request(error)))?;
     drop(header_wait);
     if let Some(timing) = &forward_timing {
         timing.mark(Milestone::Headers);
@@ -27513,7 +27639,7 @@ async fn trae_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| TraeForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn trae_runtime_is_current(
@@ -28865,7 +28991,7 @@ async fn send_qoder_generation(
                 ),
             })
         })?
-        .map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))?;
+        .map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::upstream_request(error)))?;
     drop(headers_wait);
     if let Some(timing) = &timing {
         timing.mark(Milestone::Headers);
@@ -29008,7 +29134,7 @@ async fn qoder_next_wire_chunk(
             })?,
         None => inner.try_next().await,
     };
-    next.map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::bad_gateway(error)))
+    next.map_err(|error| QoderForwardAttemptError::Proxy(ProxyError::upstream_request(error)))
 }
 
 async fn recover_qoder_auth(
@@ -31333,7 +31459,15 @@ async fn forward_claude_kiro_inner(
         receipt.begin_generation().await;
     }
     let mut value_attempt = None;
-    let result = forward_claude_kiro_inner_metered(options, &mut value_attempt, &mut receipt).await;
+    let mut sent_route = None;
+    let result = forward_claude_kiro_inner_metered(
+        options,
+        &mut value_attempt,
+        &mut receipt,
+        &mut sent_route,
+    )
+    .await;
+    publish_failed_route(&state, &result, sent_route);
     // The buffered receipt owns cancellation and every terminal path after admission.
     // Only pre-receipt failures need the standalone memory exhaustion record.
     if let Some(error) = result
@@ -31380,6 +31514,7 @@ async fn forward_claude_kiro_inner_metered(
     options: ClaudeKiroForwardOptions,
     value_attempt: &mut Option<crate::state::ValueAttemptGuard>,
     receipt: &mut Option<KiroFeatureReceipt>,
+    sent_route: &mut SentRoute,
 ) -> Result<Response, ProxyError> {
     let ClaudeKiroForwardOptions {
         state,
@@ -31485,6 +31620,7 @@ async fn forward_claude_kiro_inner_metered(
     let mut signature_replay: Option<kiro_provider::BoundPreparedRequest> = None;
     let mut predecoded_error = None;
     let (mut upstream, prepared, prepared_memory, first_frame_deadline) = loop {
+        *sent_route = None;
         let accounts = revalidate_execution_before_account_lease(
             &state,
             &execution,
@@ -31670,6 +31806,27 @@ async fn forward_claude_kiro_inner_metered(
         )
         .await?;
         super::value_metering::mark_sent(value_attempt);
+        if receipt.is_none()
+            && !request_context.is_health_check
+            && request_context.share_id.is_some()
+        {
+            *sent_route = request_context.request_id.clone().map(|id| {
+                (
+                    id,
+                    Box::new(super::usage::usage_route(
+                        &stored,
+                        routed_model_metadata(
+                            &response_model,
+                            &prepared.upstream_model_id,
+                            runtime_request.actual_model_source.as_deref(),
+                            "kiro_model_resolver",
+                        ),
+                        &request_context,
+                        stream_requested,
+                    )),
+                )
+            });
+        }
         observe_provider_test_model(&prepared.upstream_model_id);
         let upstream_result = if first_frame_timeout.is_some() {
             match (first_frame_timeout, first_frame_deadline) {
@@ -31708,7 +31865,8 @@ async fn forward_claude_kiro_inner_metered(
             Ok(upstream) => upstream,
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-                return Err(ProxyError::bad_gateway(error));
+                observe_transport_error(sent_route, &error);
+                return Err(ProxyError::upstream_request(error));
             }
         };
         let mut recovery_status = upstream.status();
@@ -31730,7 +31888,7 @@ async fn forward_claude_kiro_inner_metered(
                 request_memory.as_ref(),
             )
             .await
-            .map_err(|e| e.into_proxy_error())?;
+            .map_err(|e| e.into_forward_error(sent_route))?;
             let decoded = decode_response_body_with_memory(
                 &headers,
                 bytes,
@@ -31989,7 +32147,7 @@ async fn forward_claude_kiro_inner_metered(
             }
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-                return Err(error.into_proxy_error());
+                return Err(error.into_forward_error(sent_route));
             }
         };
         match decode_response_body_with_memory(
@@ -35304,7 +35462,7 @@ async fn aggregate_openai_responses_upstream(
             Ok(Ok(chunk)) => chunk,
             Ok(Err(error)) => {
                 return Err(OpenAiResponsesAggregationFailure::interrupted(
-                    ProxyError::bad_gateway(error),
+                    ProxyError::upstream_request(error),
                     usage.finish(),
                     "interrupted",
                 ));
@@ -36809,7 +36967,7 @@ fn normalize_bedrock_stream(
                 return Ok(None);
             }
             loop {
-                match inner.try_next().await.map_err(StreamReadError::Upstream)? {
+                match inner.try_next().await.map_err(StreamReadError::upstream)? {
                     Some(chunk) => {
                         let output = decoder
                             .push(&chunk)
@@ -38666,7 +38824,7 @@ async fn prepare_claude_streaming_response(
                     .boxed()
             };
             return Ok(PreparedStreamingResponse {
-                inner: inner.map_err(StreamReadError::Upstream).boxed(),
+                inner: inner.map_err(StreamReadError::upstream).boxed(),
                 decoded: false,
             });
         }
@@ -38700,7 +38858,7 @@ async fn next_stream_chunk_for_preparation(
 ) -> Result<Option<Bytes>, StreamReadError> {
     if let Some(deadline) = first_event_deadline {
         return match tokio::time::timeout_at(deadline, inner.try_next()).await {
-            Ok(result) => result.map_err(StreamReadError::Upstream),
+            Ok(result) => result.map_err(StreamReadError::upstream),
             Err(_) => Err(StreamReadError::Timeout {
                 kind: StreamTimeoutKind::FirstByte,
                 timeout: timeouts
@@ -38716,10 +38874,10 @@ async fn next_stream_chunk_for_preparation(
     };
     match timeout {
         Some(timeout) => match tokio::time::timeout(timeout, inner.try_next()).await {
-            Ok(result) => result.map_err(StreamReadError::Upstream),
+            Ok(result) => result.map_err(StreamReadError::upstream),
             Err(_) => Err(StreamReadError::Timeout { kind, timeout }),
         },
-        None => inner.try_next().await.map_err(StreamReadError::Upstream),
+        None => inner.try_next().await.map_err(StreamReadError::upstream),
     }
 }
 
@@ -38740,6 +38898,10 @@ enum StreamReadError {
 }
 
 impl StreamReadError {
+    fn upstream(error: reqwest::Error) -> Self {
+        Self::Upstream(error.without_url())
+    }
+
     fn status_code(&self) -> u16 {
         match self {
             Self::Upstream(_) => StatusCode::BAD_GATEWAY.as_u16(),
@@ -57754,6 +57916,38 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(headers.get("retry-after").unwrap(), "30");
         assert_eq!(body, br#"{"error":"rate_limited"}"#);
+    }
+
+    #[tokio::test]
+    async fn websocket_connect_failure_hides_upstream_target_in_event() {
+        use tokio_tungstenite::tungstenite::error::UrlError;
+        let state = forwarder_test_state("ws-url-error");
+        let execution = install_grok_test_execution(
+            &state,
+            "ws-url-error",
+            super::super::grok::default_base_url().to_string(),
+            None,
+            "FAKE-WS-ACCESS",
+            None,
+            &[GrokAccountCapability::Websocket],
+        )
+        .await;
+        let error = responses_websocket_connect_error(
+            &state,
+            &execution,
+            TungsteniteError::Url(UrlError::UnableToConnect(
+                "wss://supplier.invalid:43210/private?key=FAKE-WS-KEY".into(),
+            )),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.message, "proxy upstream request failed: responses websocket connect: URL error: Unable to connect");
+        assert_eq!(
+            serde_json::from_str::<Value>(&websocket_proxy_error_body(&error)).unwrap(),
+            json!({"type":"error","error":{"message":error.message,"type":"upstream_error","code":"tokenswitch_forward_failed"}})
+        );
     }
 
     #[tokio::test]

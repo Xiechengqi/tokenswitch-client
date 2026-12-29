@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
-import { CheckCircle2, CircleHelp, LoaderCircle, Plug, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, CircleHelp, LoaderCircle, Plug, XCircle } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import type { ProviderDraftProbe, ProviderDraftSurfaceCheck } from "@/lib/api/providers";
@@ -10,6 +10,7 @@ import { APP_LABELS } from "./bundleApps";
 import { checkVerdict, type CheckVerdict, type DraftCheckControl } from "./useDraftCheck";
 
 const VERDICT = {
+  warning: { icon: AlertTriangle, className: "text-amber-700 dark:text-amber-400" },
   ok: { icon: CheckCircle2, className: "text-emerald-700 dark:text-emerald-400" },
   unknown: { icon: CircleHelp, className: "text-muted-foreground" },
   failed: { icon: XCircle, className: "text-destructive" },
@@ -65,23 +66,36 @@ function describe(result: ProviderDraftSurfaceCheck, probe: ProviderDraftProbe, 
 }
 
 export function CheckLine({
+  check,
   result,
   probe,
   label,
 }: {
+  check: DraftCheckControl;
   result: ProviderDraftSurfaceCheck;
   probe: ProviderDraftProbe;
   label?: string;
 }) {
   const { t } = useTranslation();
   const verdict: CheckVerdict = checkVerdict(result, probe);
-  const { icon: Icon, className } = VERDICT[verdict];
+  const warning = check.warnings.find(({ app }) => app === result.app);
+  const { icon: Icon, className } = VERDICT[warning ? "warning" : verdict];
   return (
     <div className={cn("flex min-w-0 items-start gap-1.5 text-xs", className)}>
       <Icon aria-hidden className="mt-px h-3.5 w-3.5 shrink-0" />
       <div className="min-w-0 [overflow-wrap:anywhere]">
         {label && <span className="font-medium">{label} · </span>}
         {describe(result, probe, t)}
+        {warning && !warning.fixed && (
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
+            <span>{t(`providerSetup.missingModels.${result.app}`)}</span>
+            <Button type="button" size="sm" variant="outline"
+              className="h-auto max-w-full whitespace-normal py-1 text-xs [overflow-wrap:anywhere]"
+              onClick={() => check.fixModel(result.app)}>
+              {t("providerSetup.fixModel")}
+            </Button>
+          </div>
+        )}
         {verdict === "failed" && result.message && (
           <span className="mt-0.5 block text-muted-foreground">{result.message}</span>
         )}
@@ -112,20 +126,18 @@ export function CheckResults({
   check,
   onRequest,
   perInterface,
-  unlisted,
   onOpenModels,
 }: {
   check: DraftCheckControl;
   onRequest: () => void;
   /** The lines are shown on the interface cards instead. */
   perInterface?: boolean;
-  /** Fixed upstream models that the list just read does not contain. */
-  unlisted: string[];
   onOpenModels: () => void;
 }) {
   const { t } = useTranslation();
   const [listed, setListed] = useState(false);
-  const { state } = check;
+  const { state, warnings } = check;
+  const unlisted = [...new Set(warnings.flatMap(({ fixed }) => fixed ? [fixed] : []))];
   if (!state) return null;
   const { probe, results, running, error } = state;
   const models = [...new Set(results.flatMap((result) => result.models.map((model) => model.id)))];
@@ -146,18 +158,22 @@ export function CheckResults({
         <p
           className={cn(
             "text-xs font-medium",
-            passed === results.length
-              ? VERDICT.ok.className
+            warnings.length ? VERDICT.warning.className
+              : passed === results.length ? VERDICT.ok.className
               : verdicts.includes("failed")
                 ? VERDICT.failed.className
                 : VERDICT.unknown.className,
           )}
         >
-          {t("providerSetup.passed", { passed, total: results.length })}
+          {warnings.length
+            ? t(passed === results.length ? "providerSetup.needsModel" : "providerSetup.someNeedModel",
+                { passed, total: results.length, missing: warnings.length })
+            : t("providerSetup.passed", { passed, total: results.length })}
         </p>
       ) : (
         groups.map((group) => (
           <CheckLine
+            check={check}
             key={group[0].app}
             result={group[0]}
             probe={probe}

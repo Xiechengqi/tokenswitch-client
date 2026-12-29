@@ -1891,7 +1891,7 @@ pub(in crate::api) async fn test_provider_inner(
             .ensure_kimi_catalog_current(state, kimi_catalog.as_ref())
             .await
             .map_err(ApiError::proxy)?;
-        match request.send().await {
+        match request.send().await.map_err(reqwest::Error::without_url) {
             Ok(mut response) => {
                 let status = response.status().as_u16();
                 state.observe_openai_api(
@@ -3809,17 +3809,8 @@ fn redact_provider_endpoint(endpoint: &str) -> String {
     if url.password().is_some() {
         let _ = url.set_password(Some("[REDACTED]"));
     }
-    let query_names = url
-        .query_pairs()
-        .map(|(name, _)| name.into_owned())
-        .collect::<Vec<_>>();
-    if !query_names.is_empty() {
-        let mut query = url.query_pairs_mut();
-        query.clear();
-        for name in query_names {
-            query.append_pair(&name, "[REDACTED]");
-        }
-    }
+    url.set_query(None);
+    url.set_fragment(None);
     url.to_string()
 }
 
@@ -11297,8 +11288,7 @@ mod tests {
         assert!(!redacted.contains("password"));
         assert!(!redacted.contains("secret"));
         assert!(!redacted.contains("private"));
-        assert!(redacted.contains("api_key=%5BREDACTED%5D"));
-        assert!(redacted.contains("tenant=%5BREDACTED%5D"));
+        assert!(!redacted.contains('?'));
     }
 
     #[test]

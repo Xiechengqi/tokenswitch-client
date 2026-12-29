@@ -11,15 +11,17 @@ import {
 } from "@/components/ui/table";
 import { useShareUsage } from "@/lib/query/usage";
 import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage } from "./format";
+import { UsageRecord } from "./UsageRecord";
+import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
 
 interface ShareUsageTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
   refreshIntervalMs: number;
+  onRecords: (filters: UsageFilters) => void;
 }
 
-export function ShareUsageTable({ range, filters, refreshIntervalMs }: ShareUsageTableProps) {
+export function ShareUsageTable({ range, filters, refreshIntervalMs, onRecords }: ShareUsageTableProps) {
   const { t, i18n } = useTranslation();
   const response = useShareUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
   const rows = response.data?.data ?? [];
@@ -30,19 +32,19 @@ export function ShareUsageTable({ range, filters, refreshIntervalMs }: ShareUsag
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>{t("usage.share", "Share")}</TableHead>
+            <TableHead>{t("usage.share", "分享")}</TableHead>
             <TableHead>{t("usage.userEmail", "用户邮箱")}</TableHead>
             <TableHead className="text-right">{t("usage.requests", "请求数")}</TableHead>
             <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>
             <TableHead className="text-right">{t("usage.successRate", "成功率")}</TableHead>
-            <TableHead className="text-right">{t("usage.usageCoverage", "Usage 覆盖率")}</TableHead>
+            <TableHead className="text-right">{t("usage.usageCoverage", "用量记录")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {response.isLoading ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
           ) : response.isError ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : rows.map((share) => (
@@ -55,8 +57,8 @@ export function ShareUsageTable({ range, filters, refreshIntervalMs }: ShareUsag
                 <TableCell className="text-muted-foreground">{t("usage.allUsers", "所有用户")}</TableCell>
                 <TableCell className="text-right tabular-nums">{fmtInt(share.metrics.requestCount, locale)}</TableCell>
                 <TableCell className="text-right tabular-nums">{fmtInt(share.metrics.processedTokens, locale)}</TableCell>
-                <TableCell className="text-right tabular-nums">{share.metrics.successRate.toFixed(1)}%</TableCell>
-                <TableCell className="text-right tabular-nums">{share.metrics.usageCoverage.toFixed(1)}%</TableCell>
+                <TableCell className="text-right tabular-nums">{successRate(share.metrics)}</TableCell>
+                <TableCell className="text-right tabular-nums"><UsageRecord metrics={share.metrics} onRecords={onRecords} scope={{ shareId: share.shareId }} /></TableCell>
               </TableRow>
               {share.users.map((user) => (
                 <TableRow key={`${share.shareId}:${user.userEmail}`}>
@@ -64,8 +66,8 @@ export function ShareUsageTable({ range, filters, refreshIntervalMs }: ShareUsag
                   <TableCell className="font-mono text-xs">{user.userEmail}</TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(user.metrics.requestCount, locale)}</TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(user.metrics.processedTokens, locale)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{user.metrics.successRate.toFixed(1)}%</TableCell>
-                  <TableCell className="text-right tabular-nums">{user.metrics.usageCoverage.toFixed(1)}%</TableCell>
+                  <TableCell className="text-right tabular-nums">{successRate(user.metrics)}</TableCell>
+                  <TableCell className="text-right tabular-nums"><UsageRecord metrics={user.metrics} onRecords={onRecords} scope={{ shareId: share.shareId, userEmail: user.userEmail }} /></TableCell>
                 </TableRow>
               ))}
             </Fragment>

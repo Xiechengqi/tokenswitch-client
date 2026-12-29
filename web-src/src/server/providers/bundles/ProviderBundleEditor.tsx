@@ -72,6 +72,8 @@ import { createBundleShareDraft } from "./bundleShare";
 import {
   automaticBundleProbeApp,
   bundleValidationIssues,
+  changeModelPolicyScope,
+  updateSurfaceModel,
   effectiveSurfacePolicy,
   bundleProbeModel,
   BUNDLE_TEST_APP_ORDER,
@@ -113,7 +115,7 @@ import {
 } from "./EditorSectionNav";
 import { ProviderTimeoutsCard } from "./ProviderTimeoutsCard";
 import { StatusDot, readinessTone, type ReadinessTone } from "./StatusDot";
-import { connectionIssue, useDraftCheck } from "./useDraftCheck";
+import { connectionIssue, useDraftCheck, withCheckedTestModels } from "./useDraftCheck";
 import { bundleReadiness } from "./bundleReadiness";
 
 interface ProviderBundleEditorProps {
@@ -122,6 +124,7 @@ interface ProviderBundleEditorProps {
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
   duplicate?: boolean;
+  repairAccountId?: string;
   initialSection?: "share" | "model" | "clients" | "repair";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
@@ -294,6 +297,7 @@ function ActiveProviderBundleEditor({
   bundle,
   duplicate = false,
   initialSection,
+  repairAccountId,
   onCancel,
   onSaved,
 }: ProviderBundleEditorProps & { workspaceId: (string | null | undefined)[] }) {
@@ -366,6 +370,11 @@ function ActiveProviderBundleEditor({
   useEffect(() => {
     setMergingPolicies(false);
   }, [createStep, section]);
+  const [healthCheckConfig, setHealthCheckConfig] = useState<ProviderHealthCheckConfig | null>(null);
+  const check = useDraftCheck(draft, healthCheckConfig?.testModels);
+  const [copied, setCopied] = useState(Boolean(duplicate));
+  const saveDraft = persisted || copied ? draft
+    : withCheckedTestModels(draft, check.state?.results ?? [], healthCheckConfig?.testModels);
   const validationState = useProviderValidation(draft);
   const { issues, validation, setValidation, validationMessage } = validationState;
   const shareUnavailable = persisted && (!sharesQuery.data || Boolean(sharesQuery.isError));
@@ -385,7 +394,7 @@ function ActiveProviderBundleEditor({
     shareAccessError,
     setShareAccessError,
   } = useProviderSave({
-    state,
+    state: { ...state, draft: saveDraft },
     initial: duplicate ? undefined : bundle,
     validationState,
     focusIssue,
@@ -395,7 +404,6 @@ function ActiveProviderBundleEditor({
     shareUnavailable,
   });
   const [requestDefaults, setRequestDefaults] = useState<ProviderRequestDefaults | null>(null);
-  const [healthCheckConfig, setHealthCheckConfig] = useState<ProviderHealthCheckConfig | null>(null);
   const editorRef = useRef<HTMLFieldSetElement>(null);
   const healthResource =
     savedBundle && (providerBundleTestResource(savedBundle) ?? providerBundlePrimaryResource(savedBundle));
@@ -438,7 +446,6 @@ function ActiveProviderBundleEditor({
         surface.driverOptions.codexImageTransport !== "images" &&
         effectiveSurfacePolicy(draft, surface).modelPolicy !== "single",
     );
-  const check = useDraftCheck(draft, healthCheckConfig?.testModels);
   const [accountChecked, setAccountChecked] = useState(false);
   useEffect(() => setAccountChecked(false), [draft.id, draft.accountId, draft.accountGeneration]);
   const modelCatalogs = useBundleModelCatalogs(
@@ -540,7 +547,6 @@ function ActiveProviderBundleEditor({
     }
   }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
 
-  const [copied, setCopied] = useState(Boolean(duplicate));
   // A blank form is not a mistake: problems are named once the user tries it.
   const [attempted, setAttempted] = useState(false);
   useEffect(() => {
@@ -630,6 +636,14 @@ function ActiveProviderBundleEditor({
     if (blocked) focusIssue(blocked);
     else void check.run(probe);
   };
+  const fixModel = (app: CoreProviderApp) => {
+    const next = changeModelPolicyScope(draft, "per_app");
+    setDraft({
+      ...next,
+      surfaces: next.surfaces.map((s) => s.app === app ? updateSurfaceModel(s, "single", "") : s),
+    });
+    focusIssue({ field: "upstreamModel", surface: app });
+  };
   const openModels = () => {
     showSection("models");
     disclosures.reveal({
@@ -668,6 +682,11 @@ function ActiveProviderBundleEditor({
     selectedAccount
       ? savedManagedAccount(savedBundle, [selectedAccount])
       : undefined;
+  // A different enabled surface may use a second account. Never change the draft to repair it.
+  const repairTarget = repairAccountId && savedBundle?.id === draft.id &&
+    savedBundle.familyId === draft.familyId && !accountsQuery.isError
+    ? savedManagedAccount(savedBundle, accounts.filter(account => account.id === repairAccountId))
+    : boundAccount;
   const boundBuddy = boundAccount?.buddy ? boundAccount : undefined;
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
@@ -698,9 +717,9 @@ function ActiveProviderBundleEditor({
   const custom = family.endpointScope === "surface";
   const connectionCard = (
     <FlatCardsProvider value>
-      {boundAccount && (
-        <AccountRepair key={JSON.stringify([boundAccount.provider, boundAccount.id, boundAccount.authIdentityGeneration])}
-          bound={boundAccount} catalogError={boundBuddy && modelCatalogs.buddyCatalog.error} />
+      {repairTarget && (
+        <AccountRepair key={JSON.stringify([repairTarget.provider, repairTarget.id, repairTarget.authIdentityGeneration])}
+          bound={repairTarget} catalogError={repairTarget === boundBuddy && modelCatalogs.buddyCatalog.error} />
       )}
       <AccountLoginExpired.Provider value={loginExpired}>
         <ProviderConnectionSection
@@ -710,7 +729,7 @@ function ActiveProviderBundleEditor({
           validationState={validationState}
           persisted={persisted}
           savedBundle={savedBundle}
-          check={check}
+          check={{ ...check, fixModel }}
           onCheck={runCheck}
           onOpenModels={openModels}
           accountCheck={accountCheck}

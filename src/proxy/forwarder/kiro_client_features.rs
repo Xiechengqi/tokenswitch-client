@@ -777,7 +777,7 @@ async fn execute_kiro_hosted_search(
             options.execution.request_timeout(),
             false,
         )?;
-        let mut response = request.send().await.map_err(ProxyError::bad_gateway)?;
+        let mut response = request.send().await.map_err(ProxyError::upstream_request)?;
         let status = response.status();
         let response_headers = response.headers().clone();
         let (bytes, memory) = read_response_body_limited_with_memory(

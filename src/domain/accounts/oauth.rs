@@ -503,7 +503,7 @@ fn validate_oauth_endpoint_url(
         retryable: false,
         refresh_token_may_have_rotated: false,
         immediate_relogin: false,
-        message: format!("xAI OAuth endpoint is not allowed: {url}"),
+        message: "xAI OAuth endpoint is not allowed".to_string(),
     })
 }
 

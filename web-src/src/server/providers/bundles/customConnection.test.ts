@@ -5,6 +5,7 @@ import {
   bundleValidationIssues,
   createProviderBundleDraft,
   editProviderBundleDraft,
+  duplicateProviderBundleDraft,
   toProviderBundleWriteDraft,
   type ProviderBundleEditorDraft,
 } from "./bundleDraft";
@@ -20,7 +21,7 @@ import {
   updateInterface,
   updateSharedConnection,
 } from "./customConnection";
-import { checkableDraft, checkModel, checkVerdict, unlistedModels } from "./useDraftCheck";
+import { checkableDraft, checkModel, checkVerdict, modelWarnings, withCheckedTestModels } from "./useDraftCheck";
 
 const create = () => createProviderBundleDraft(familyById("family.custom_http")!);
 const connect = (draft = create(), endpoint = "https://relay.example/v1", value = "sk-one") =>
@@ -28,9 +29,9 @@ const connect = (draft = create(), endpoint = "https://relay.example/v1", value 
 const surface = (draft: ProviderBundleEditorDraft, app: string) => draft.surfaces.find((s) => s.app === app)!;
 
 /** The saved form of a draft, as the Server would return it. */
-function saved(draft: ProviderBundleEditorDraft) {
+function savedView(draft: ProviderBundleEditorDraft) {
   const write = toProviderBundleWriteDraft(draft);
-  return editProviderBundleDraft({
+  return {
     ...write,
     revision: 1,
     credentialConfigured: true,
@@ -42,15 +43,73 @@ function saved(draft: ProviderBundleEditorDraft) {
       const key = { claude: "ANTHROPIC_BASE_URL", codex: "OPENAI_BASE_URL", gemini: "GOOGLE_GEMINI_BASE_URL" }[s.app];
       return [s.app, {
         app: s.app, profileId: surface(draft, s.app).profileId, revision: 1, providerType: "custom", providerTypeId: "custom",
-        provider: { id: draft.id, name: draft.name, settingsConfig: { env: { [key]: s.endpoint ?? "" } } },
+        provider: { id: draft.id, name: draft.name, settingsConfig: {
+          env: { [key]: s.endpoint ?? "" },
+          modelMapping: { mode: s.modelPolicy ?? write.modelPolicy, upstreamModel: s.upstreamModel ?? write.upstreamModel },
+        } },
         customBinding: s.customBinding, identity: { status: "bound" },
         credentialConfigured: s.enabled, credentialSlots: s.enabled ? ["/settingsConfig/apiKey"] : [],
       }];
     })),
-  } as unknown as Parameters<typeof editProviderBundleDraft>[0]);
+  } as unknown as Parameters<typeof editProviderBundleDraft>[0];
 }
 
+const saved = (draft: ProviderBundleEditorDraft) => editProviderBundleDraft(savedView(draft));
+
 describe("Custom shared connection", () => {
+  it("writes unrestricted shared passthrough for all three new Custom interfaces", () => {
+    const draft = connect();
+    const write = toProviderBundleWriteDraft(draft);
+    expect(write.modelPolicyScope).toBe("global");
+    expect(write.modelPolicy).toBe("passthrough");
+    expect(write.surfaces.map((s) => s.app)).toEqual(["claude", "codex", "gemini"]);
+    for (const item of [write, ...write.surfaces]) {
+      expect(item.upstreamModel).toBeUndefined();
+      expect(item.requestFilter).toBeUndefined();
+    }
+    for (const item of write.surfaces) {
+      expect(item.enabled).toBe(true);
+      expect(item.modelPolicy).toBeUndefined();
+      expect(surface(draft, item.app)).toMatchObject({ modelPolicy: "passthrough", upstreamModel: "" });
+    }
+    expect(write.surfaceTestModels).toEqual({});
+  });
+
+  it("preserves saved fixed models on edit and copy", () => {
+    const draft = connect();
+    draft.modelPolicyScope = "per_app";
+    for (const item of draft.surfaces) {
+      item.modelPolicy = "single";
+      item.upstreamModel = "saved-" + item.app;
+    }
+    const view = savedView(draft);
+    for (const read of [editProviderBundleDraft, duplicateProviderBundleDraft]) {
+      const write = toProviderBundleWriteDraft(read(view));
+      expect(write.modelPolicyScope).toBe("per_app");
+      for (const item of write.surfaces) {
+        expect(item.modelPolicy).toBe("single");
+        expect(item.upstreamModel).toBe("saved-" + item.app);
+      }
+    }
+  });
+
+  it("keeps Copilot, OpenRouter and Bedrock creation defaults", () => {
+    const write = (id: string) => toProviderBundleWriteDraft(createProviderBundleDraft(familyById("family." + id)!));
+    for (const [id, claude, codex] of [
+      ["github_copilot", "claude-sonnet-5", "gpt-5.5"],
+      ["openrouter", "anthropic/claude-sonnet-4.6", "gpt-5.4"],
+    ]) {
+      const draft = write(id);
+      expect(draft.modelPolicyScope).toBe("per_app");
+      expect(draft.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel])).toEqual([
+        ["claude", "single", claude], ["codex", "single", codex],
+      ]);
+    }
+    expect(write("aws_bedrock_api_key")).toMatchObject({
+      modelPolicyScope: "global", modelPolicy: "single", upstreamModel: "global.anthropic.claude-opus-4-8",
+    });
+  });
+
   it("writes one address and Key to every interface, all sent the same way", () => {
     const draft = connect();
     expect([...bundleValidationIssues(draft)]).toEqual([]);
@@ -147,6 +206,45 @@ describe("Draft check", () => {
     app: "codex", outcome: "success", upstreamChecked: true, latencyMs: 5, models: [], ...patch,
   });
 
+  const directory = (...ids: string[]) => create().surfaces.map(({ app }) =>
+    result({ app, models: ids.map((id) => ({ id, upstreamModel: id })) }));
+
+  it("matches native client prefixes only on enabled interfaces with a live list", () => {
+    const draft = connect();
+    const missing = (...ids: string[]) => modelWarnings(draft, directory(...ids)).map((w) => w.app);
+    expect(missing("relay-model")).toEqual(["claude", "codex", "gemini"]);
+    expect(missing("claude-opus-5-6", "gpt-6.2-sol")).toEqual(["gemini"]);
+    expect(missing("anthropic/claude-opus-5-6", "other", "GEMINI-pro")).toEqual(["claude", "codex"]);
+    expect(missing("CLAUDE-opus", "O3", "Gemini-flash")).toEqual([]);
+    expect(missing("CodexMax")).toEqual(["claude", "gemini"]);
+    expect(missing()).toEqual([]);
+    const [row] = directory("relay-model");
+    expect(modelWarnings(draft, [{ ...row, upstreamChecked: false }])).toEqual([]);
+    expect(modelWarnings(draft, [{ ...row, outcome: "auth" }])).toEqual([]);
+    draft.surfaces[0].enabled = false;
+    expect(missing("relay-model")).toEqual(["codex", "gemini"]);
+  });
+
+  it("writes checked probe alternatives only for missing defaults without manual overrides", () => {
+    const draft = connect();
+    const defaults = { claude: "claude-default", codex: "gpt-current@low", gemini: "gemini-default" };
+    const write = (rows: ProviderDraftSurfaceCheck[]) =>
+      toProviderBundleWriteDraft(withCheckedTestModels(draft, rows, defaults));
+    expect(write([]).surfaceTestModels).toEqual({});
+    expect(write(directory("claude-default", "gpt-current", "gemini-default")).surfaceTestModels).toEqual({});
+    const rows = directory("embedding", "relay-model", "fixed");
+    expect(write(rows).surfaceTestModels).toEqual({ claude: "relay-model", codex: "relay-model", gemini: "relay-model" });
+    expect(write(rows.map((r) => ({ ...r, upstreamChecked: false }))).surfaceTestModels).toEqual({});
+    expect(write(rows.map((r) => ({ ...r, outcome: "network" }))).surfaceTestModels).toEqual({});
+    draft.surfaceTestModels.claude = "manual";
+    draft.testModel = "manual-codex";
+    draft.modelPolicy = "single";
+    draft.upstreamModel = "fixed";
+    expect(write(rows).surfaceTestModels).toEqual({ claude: "manual", gemini: "fixed" });
+    expect(write(rows).testModel).toBe("manual-codex");
+    expect(write(directory("other")).surfaceTestModels).toEqual({ claude: "manual" });
+  });
+
   it("does not blame a connection that merely has no model list", () => {
     expect(checkVerdict(result({}), "models")).toBe("ok");
     expect(checkVerdict(result({ upstreamChecked: false }), "models")).toBe("unknown");
@@ -160,12 +258,12 @@ describe("Draft check", () => {
     const fixed = { ...connect(), modelPolicyScope: "global" as const, modelPolicy: "single" as const, upstreamModel: "vendor-large@high" };
     const listed = (ids: string[]) => [result({ models: ids.map((id) => ({ id, upstreamModel: id })) })];
     expect(checkModel(fixed, "codex", ["other"])).toBe("vendor-large@high");
-    expect(unlistedModels(fixed, listed(["other"]))).toEqual(["vendor-large@high"]);
-    expect(unlistedModels(fixed, listed(["vendor-large"]))).toEqual([]);
-    expect(unlistedModels(fixed, listed([]))).toEqual([]);
+    expect(modelWarnings(fixed, listed(["other"]))).toEqual([{ app: "codex", fixed: "vendor-large@high" }]);
+    expect(modelWarnings(fixed, listed(["vendor-large"]))).toEqual([]);
+    expect(modelWarnings(fixed, listed([]))).toEqual([]);
     const open = { ...fixed, modelPolicy: "passthrough" as const };
     expect(checkModel(open, "codex", ["text-embedding-3", "chat-pro"])).toBe("chat-pro");
-    expect(unlistedModels(open, listed(["other"]))).toEqual([]);
+    expect(modelWarnings(open, listed(["gpt-custom"]))).toEqual([]);
   });
 
   it("is not blocked by settings the check does not use", () => {

@@ -218,7 +218,7 @@ pub async fn fetch_latest_release_meta(client: &reqwest::Client) -> LatestReleas
                 meta.error = Some(format!("binary probe HTTP {}", resp.status()));
             }
         }
-        Err(err) => meta.error = Some(format!("binary probe failed: {err}")),
+        Err(err) => meta.error = Some(format!("binary probe failed: {}", err.without_url())),
     }
 
     if meta.error.is_none() {
@@ -255,14 +255,14 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<GithubLatestRe
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!("HTTP {}", response.status()));
     }
     response
         .json::<GithubLatestRelease>()
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.without_url().to_string())
 }
 
 async fn resolve_release_tag_commit(
@@ -281,14 +281,14 @@ async fn resolve_release_tag_commit(
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!("resolve release tag HTTP {}", response.status()));
     }
     let git_ref = response
         .json::<GithubGitRef>()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     match git_ref.object.object_type.as_str() {
         "commit" => Ok(normalize_commit_id(&git_ref.object.sha)),
         "tag" => resolve_annotated_tag_commit(client, &git_ref.object.sha).await,
@@ -308,14 +308,14 @@ async fn resolve_annotated_tag_commit(
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!("resolve annotated tag HTTP {}", response.status()));
     }
     let tag = response
         .json::<GithubAnnotatedTag>()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if tag.object.object_type != "commit" {
         return Err(format!(
             "annotated tag does not point to commit: {}",
@@ -341,7 +341,7 @@ async fn resolve_branch_head_commit(
         .timeout(Duration::from_secs(8))
         .send()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if !response.status().is_success() {
         return Err(format!("resolve branch head HTTP {}", response.status()));
     }
@@ -352,7 +352,7 @@ async fn resolve_branch_head_commit(
     let commit = response
         .json::<GithubCommitHead>()
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.without_url().to_string())?;
     if commit.sha.trim().is_empty() {
         return Err("resolved branch head is empty".into());
     }
@@ -417,10 +417,9 @@ pub async fn fetch_release_checksum(
     );
     let response =
         request_release_asset(client, &url, Duration::from_secs(15), "checksum request").await?;
-    let body = response
-        .text()
-        .await
-        .map_err(|err| SelfUpdateError::Internal(format!("read checksum failed: {err}")))?;
+    let body = response.text().await.map_err(|err| {
+        SelfUpdateError::Internal(format!("read checksum failed: {}", err.without_url()))
+    })?;
     parse_release_checksum(&body)
 }
 
@@ -431,7 +430,13 @@ pub(crate) async fn request_release_asset(
     operation: &'static str,
 ) -> Result<reqwest::Response, SelfUpdateError> {
     for attempt in 1..=RELEASE_REQUEST_ATTEMPTS {
-        match client.get(url).timeout(timeout).send().await {
+        match client
+            .get(url)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+        {
             Ok(response) if response.status().is_success() => return Ok(response),
             Ok(response) => {
                 let status = response.status();

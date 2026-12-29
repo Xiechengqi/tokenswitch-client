@@ -1135,6 +1135,21 @@ pub(crate) struct KiroAuthorizedModel {
     pub refreshed: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupFailure {
+    at_ms: u128,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupStatus {
+    last_automatic_at_ms: Option<u128>,
+    next_automatic_at_ms: Option<u128>,
+    last_failure: Option<BackupFailure>,
+}
+
 #[derive(Debug)]
 pub struct ServerStateInner {
     self_weak: Weak<ServerStateInner>,
@@ -1262,6 +1277,8 @@ pub struct ServerStateInner {
     /// Next time the background loop re-projects idle Shares' account cycles.
     account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64,
     periodic_backup_wakeup: Notify,
+    backup_started_at_ms: u128,
+    periodic_backup_status: Mutex<BackupStatus>,
     setup_completion_notification_flight: AsyncMutex<()>,
     router_share_prune_retry_pending: std::sync::atomic::AtomicBool,
     router_registration_reconcile_pending: std::sync::atomic::AtomicBool,
@@ -6922,9 +6939,54 @@ impl ServerStateInner {
         .map(Some)
     }
 
-    async fn configured_backup_policy(&self) -> ui_settings::BackupPolicy {
+    pub(crate) async fn configured_backup_policy(&self) -> ui_settings::BackupPolicy {
         let ui_settings = self.ui_settings.read().await;
         ui_settings::backup_policy(&ui_settings)
+    }
+
+    pub(crate) fn backup_status(
+        &self,
+        backups: &[crate::infra::backup::BackupManifest],
+        policy: ui_settings::BackupPolicy,
+    ) -> BackupStatus {
+        let mut status = self.periodic_backup_status.lock().unwrap().clone();
+        // A successful run in this process supersedes even a future-dated
+        // manifest left by a clock rollback.
+        status.last_automatic_at_ms = status.last_automatic_at_ms.or_else(|| {
+            backups
+                .iter()
+                .find(|b| b.kind() == crate::infra::backup::BackupKind::Automatic)
+                .map(|b| b.created_at_ms)
+        });
+        status.next_automatic_at_ms = background::next_backup_ms(
+            crate::infra::time::now_ms(),
+            self.backup_started_at_ms,
+            status.last_automatic_at_ms,
+            Duration::from_secs(policy.interval_hours * 3600),
+            status.last_failure.as_ref().map(|f| f.at_ms),
+        );
+        status
+    }
+
+    pub(crate) fn record_periodic_backup(&self, result: anyhow::Result<u128>) {
+        let mut status = self.periodic_backup_status.lock().unwrap();
+        match result {
+            Ok(at_ms) => {
+                status.last_automatic_at_ms = Some(at_ms);
+                status.last_failure = None;
+            }
+            Err(error) => {
+                let reason: String = crate::logging::redact_sensitive_text(&error.to_string())
+                    .chars()
+                    .take(240)
+                    .collect();
+                tracing::warn!(%reason, "periodic backup failed");
+                status.last_failure = Some(BackupFailure {
+                    at_ms: crate::infra::time::now_ms(),
+                    reason,
+                });
+            }
+        }
     }
 
     async fn prune_backups_to_configured_retention(
@@ -8193,6 +8255,8 @@ impl ServerStateInner {
             router_provider_identity_sync_pending: std::sync::atomic::AtomicBool::new(false),
             account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64::new(0),
             periodic_backup_wakeup: Notify::new(),
+            backup_started_at_ms: crate::infra::time::now_ms(),
+            periodic_backup_status: Mutex::default(),
             setup_completion_notification_flight: AsyncMutex::new(()),
             router_share_prune_retry_pending: std::sync::atomic::AtomicBool::new(false),
             router_registration_reconcile_pending: std::sync::atomic::AtomicBool::new(false),
@@ -15239,6 +15303,16 @@ impl ServerStateInner {
         request_id: &str,
         update: impl FnOnce(&mut UsageLog),
     ) -> anyhow::Result<Option<UsageLog>> {
+        self.update_usage_log_when(request_id, |_| true, update)
+            .await
+    }
+
+    async fn update_usage_log_when(
+        &self,
+        request_id: &str,
+        should_update: impl FnOnce(&UsageLog) -> bool,
+        update: impl FnOnce(&mut UsageLog),
+    ) -> anyhow::Result<Option<UsageLog>> {
         let workspace = self
             .codex_workspace_rebind_transactions
             .clone()
@@ -15249,6 +15323,9 @@ impl ServerStateInner {
         let Some(mut updated) = self.usage_for_update(request_id).await? else {
             return Ok(None);
         };
+        if !should_update(&updated) {
+            return Ok(Some(updated));
+        }
         update(&mut updated);
         let append = self.prepare_usage_change(updated).await?;
         self.commit_usage_append(append, (workspace, commit))
@@ -15334,7 +15411,9 @@ impl ServerStateInner {
         attempt_count: u32,
         interrupted: bool,
         failure_kind: Option<String>,
+        route: Option<Box<crate::domain::usage::store::UsageRoute>>,
     ) {
+        let mut route = route.filter(|_| !interrupted && status_code >= 500);
         let outcome = if interrupted {
             UsageOutcome::Interrupted
         } else {
@@ -15342,8 +15421,19 @@ impl ServerStateInner {
         };
         let duration_ms = completed_at_ms.saturating_sub(started_at_ms);
         let update_failure_kind = failure_kind.clone();
+        let sent = route.is_some();
+        let mut skipped = false;
+        let should_update = |log: &UsageLog| {
+            skipped = log.fallback_receipt.is_some();
+            !skipped
+        };
         match self
-            .update_usage_log(&request_id, |log| {
+            .update_usage_log_when(&request_id, should_update, |log| {
+                let admission = log.provider_id == "pending-route"
+                    && log.failure_kind.as_deref() == Some("quota_admission")
+                    && log.usage_state == UsageState::Pending
+                    && log.share_counter_tokens.is_none()
+                    && log.quota_tokens() == 0;
                 // A media submission accepts a task. HTTP completion, late cancellation
                 // or a lost response must never replace the worker's durable outcome.
                 if log.openai_background.is_some()
@@ -15411,9 +15501,15 @@ impl ServerStateInner {
                 }
                 log.usage_revision = log.usage_revision.saturating_add(1);
                 log.reset_router_sync_state();
+                if admission {
+                    if let Some(route) = route.take() {
+                        log.attribute_failure(*route);
+                    }
+                }
             })
             .await
         {
+            Ok(Some(_)) if skipped => return,
             Ok(Some(log)) => {
                 self.notify_router_share_log_sync();
                 self.emit_event(
@@ -15422,7 +15518,9 @@ impl ServerStateInner {
                         .app(app)
                         .message("request_finalized"),
                 );
-                self.recover_provider_health_from_traffic(&log).await;
+                if log.fallback_receipt.is_none() {
+                    self.recover_provider_health_from_traffic(&log).await;
+                }
                 return;
             }
             Ok(None) => {}
@@ -15482,8 +15580,11 @@ impl ServerStateInner {
             failure_kind,
             ..UsageLogContext::default()
         });
+        if let Some(route) = route {
+            log.attribute_failure(*route);
+        }
         if let Err(error) = self.push_usage_log(log).await {
-            tracing::warn!(request_id, error = %error, "failed to persist unresolved Usage request");
+            tracing::warn!(request_id, error = %error, "failed to persist fallback Usage request");
             return;
         }
         self.notify_router_share_log_sync();
@@ -15491,7 +15592,11 @@ impl ServerStateInner {
             ServerEvent::new("usage.created", "usage")
                 .id(request_id)
                 .app(app)
-                .message("unresolved_route"),
+                .message(if sent {
+                    "request_finalized"
+                } else {
+                    "unresolved_route"
+                }),
         );
     }
 
@@ -26791,6 +26896,7 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
         .get(url)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("connect router share edit event stream")?;
     if !response.status().is_success() {
         anyhow::bail!(
@@ -26803,7 +26909,9 @@ async fn listen_for_share_edit_events_once(state: ServerState) -> anyhow::Result
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read router share edit event chunk")?;
+        let chunk = chunk
+            .map_err(reqwest::Error::without_url)
+            .context("read router share edit event chunk")?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(index) = buffer.find('\n') {
             let line = buffer[..index].trim().to_string();
@@ -26824,6 +26932,7 @@ pub(crate) async fn share_request_log_entry(
     state: &ServerState,
     log: &UsageLog,
 ) -> Option<ShareRequestLogEntry> {
+    let log = &*log.settlement_view();
     let share_id = log.share_id.clone()?;
     let share = state
         .shares
@@ -30128,6 +30237,7 @@ mod tests {
                 1,
                 false,
                 None,
+                None,
             )
             .await;
 
@@ -30150,6 +30260,7 @@ mod tests {
                 2,
                 false,
                 Some("upstream".to_string()),
+                None,
             )
             .await;
 
@@ -32778,9 +32889,18 @@ mod tests {
         state.enable_ollama_cloud_post_commit_refresh_for_test();
 
         install_ollama_bundle(&state, "ollama-post-commit", "post-commit-key").await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while mock.me_requests.load(AtomicOrdering::SeqCst) < 1
-                || mock.usage_requests.load(AtomicOrdering::SeqCst) < 1
+        let cache_key = {
+            let providers = state.providers.read().await;
+            let key = ProviderKey::new(AppKind::Claude, "ollama-post-commit").unwrap();
+            ollama_cloud_target_from_store(&providers, &key)
+                .unwrap()
+                .cache_key
+        };
+        // The mock counts a request before its answer reaches the cache.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state
+                .fresh_ollama_cloud_sections(&cache_key, now_ms_i64())
+                .is_none()
             {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -34373,6 +34493,7 @@ mod tests {
                     now + round * 10 + 5,
                     1,
                     false,
+                    None,
                     None,
                 )
                 .await;
@@ -37184,8 +37305,10 @@ mod tests {
         let accounts = state.accounts_snapshot().await;
         assert!(!account_quota_refresh_due(&accounts, &updated, i64::MAX));
         let diagnostic = updated.last_refresh_error.as_deref().unwrap();
-        assert!(diagnostic.contains("[REDACTED]"), "{diagnostic}");
-        assert!(!diagnostic.contains("background-threshold-refresh-token"));
+        assert_eq!(
+            diagnostic,
+            "OAuth refresh failed: refresh token was rejected"
+        );
 
         let persisted = AccountStore::load_or_default(&config_dir).unwrap();
         let persisted = persisted
@@ -37829,6 +37952,7 @@ mod tests {
         ] {
             fs::write(stage_dir.join(file_name), content).unwrap();
             let manifest = crate::infra::backup::BackupManifest {
+                display_name: None,
                 id: "backup-test".to_string(),
                 created_at_ms: 1,
                 reason: None,
@@ -37846,6 +37970,7 @@ mod tests {
 
         fs::write(stage_dir.join("accounts.key"), "AQI\n").unwrap();
         let manifest = crate::infra::backup::BackupManifest {
+            display_name: None,
             id: "backup-test".to_string(),
             created_at_ms: 1,
             reason: None,
@@ -38163,6 +38288,7 @@ mod tests {
             .unwrap()
             .len();
         let manifest = crate::infra::backup::BackupManifest {
+            display_name: None,
             id: "backup-subscription-composition".to_string(),
             created_at_ms: 1,
             reason: None,
@@ -38254,6 +38380,66 @@ mod tests {
         );
 
         fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_backup_deadlines_handle_startup_clock_changes_and_retries() {
+        let hour = 3_600_000;
+        let start = 24 * hour;
+        let next = |last, hours: u64, failure| {
+            background::next_backup_ms(
+                start,
+                start,
+                last,
+                Duration::from_secs(hours * 3600),
+                failure,
+            )
+        };
+        assert_eq!(next(None, 12, None), Some(start + 120_000));
+        let last = Some(start - 6 * hour);
+        assert_eq!(next(last, 12, None), Some(start + 6 * hour));
+        assert_eq!(next(last, 24, None), Some(start + 18 * hour));
+        assert_eq!(next(last, 6, None), Some(start + 120_000));
+        assert_eq!(next(Some(1), 12, None), Some(start + 120_000));
+        assert_eq!(next(Some(start + 1), 12, None), Some(start + 120_000));
+        assert_eq!(next(last, 0, Some(start)), None);
+        assert_eq!(next(None, 12, Some(start)), Some(start + hour));
+        assert_eq!(
+            background::next_backup_ms(start, start, None, Duration::from_secs(10), Some(start)),
+            Some(start + 10_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_backup_deadline_survives_restart_manual_backup_and_retention_change() {
+        let state = test_state();
+        let dir = state.config_dir.clone();
+        let backup = state
+            .create_consistent_backup(Some("periodic".into()))
+            .await
+            .unwrap();
+        state
+            .rename_backup_command(backup.id, "keep".into())
+            .await
+            .unwrap();
+        state.create_consistent_backup(None).await.unwrap();
+        drop(state);
+        let state = test_state_at(dir.clone());
+        let backups = state.list_backups_command().await.unwrap();
+        for retain_count in [3, 5] {
+            let policy = ui_settings::BackupPolicy {
+                interval_hours: 12,
+                retain_count,
+            };
+            let status = state.backup_status(&backups, policy);
+            assert_eq!(status.last_automatic_at_ms, Some(backup.created_at_ms));
+            assert_eq!(
+                status.next_automatic_at_ms,
+                Some(backup.created_at_ms + 43_200_000)
+            );
+        }
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

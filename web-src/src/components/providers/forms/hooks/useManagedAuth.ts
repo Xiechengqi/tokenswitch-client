@@ -335,11 +335,7 @@ export function useManagedAuth(
       });
       await invalidateManagedAccountViews();
     },
-    onError: async (e) => {
-      console.error("[ManagedAuth] Failed to logout:", e);
-      setError(e instanceof Error ? e.message : String(e));
-      await refetchStatus();
-    },
+    onError: async () => { await refetchStatus(); },
   });
 
   const removeAccountMutation = useMutation({
@@ -352,10 +348,6 @@ export function useManagedAuth(
       setError(null);
       await refetchStatus();
       await invalidateManagedAccountViews();
-    },
-    onError: (e) => {
-      console.error("[ManagedAuth] Failed to remove account:", e);
-      setError(e instanceof Error ? e.message : String(e));
     },
   });
 

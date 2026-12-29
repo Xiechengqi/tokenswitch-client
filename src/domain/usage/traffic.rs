@@ -2,7 +2,7 @@
 use super::store::{UsageLog, UsageOutcome, UsageState};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     Auth,
@@ -69,6 +69,9 @@ pub fn classify(log: &UsageLog) -> Traffic {
         && log.usage_state != UsageState::NotApplicable
         && log.error_message.is_none();
     match log.failure_kind.as_deref() {
+        // Also used for local transformations. Only a typed transport error
+        // distinguishes a failed connection from these other 502 responses.
+        Some("tokenswitch_forward_failed") => Ignore,
         Some(
             "missingCredential"
             | "account_requires_relogin"
@@ -164,11 +167,114 @@ pub fn classify(log: &UsageLog) -> Traffic {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    Service,
+    Stopped,
+    Rejected,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(untagged)]
+pub enum FailureFilter {
+    Class(FailureClass),
+    Reason(FailureReason),
+}
+
+impl FailureFilter {
+    pub fn matches(self, log: &UsageLog) -> bool {
+        match self {
+            Self::Class(class) => failure_class(log) == Some(class),
+            Self::Reason(reason) => is_failure(log) && classify(log) == Traffic::Failure(reason),
+        }
+    }
+}
+
+// Keep the terminal boundary identical to the existing failureCount, including
+// old rows whose outcome was settled but whose other fields are incomplete.
+pub fn is_failure(log: &UsageLog) -> bool {
+    log.is_user_inference() && !matches!(log.outcome, UsageOutcome::Success | UsageOutcome::Pending)
+}
+
+pub fn failure_class(log: &UsageLog) -> Option<FailureClass> {
+    use FailureClass::*;
+    if !is_failure(log) {
+        return None;
+    }
+    // Service evidence always wins, including projected HTTP errors and
+    // interrupted streams with a typed timeout or transport failure.
+    if matches!(classify(log), Traffic::Failure(_)) {
+        return Some(Service);
+    }
+    let stream = log.stream_status.as_deref();
+    let kind = log.failure_kind.as_deref();
+    // Delivery/cancellation takes precedence over a simultaneous rejection.
+    // Recovery also writes "interrupted" after a restart, without a caller stop.
+    if log.delivery_failure.is_some()
+        || log.status_code == 499
+        || matches!(stream, Some("client_cancelled" | "cancelled" | "canceled"))
+        || stream == Some("interrupted") && kind != Some("server_restarted")
+        || matches!(
+            kind,
+            Some("client_cancelled" | "request_cancelled" | "downstream_cancelled")
+        )
+    {
+        return Some(Stopped);
+    }
+    // Do not infer admission from a placeholder route alone. Generic auth
+    // codes on a resolved service may also come from HTTP finalization.
+    if (400..500).contains(&log.status_code) && !matches!(log.status_code, 401..=403 | 408 | 429)
+        || matches!(
+            log.provider_id.as_str(),
+            "pending-route" | "unresolved-route"
+        ) && matches!(
+            (log.status_code, kind),
+            (401, Some("tokenswitch_auth_error")) | (403, Some("tokenswitch_forbidden"))
+        )
+        || matches!(
+            stream,
+            Some("client_error" | "rejected" | "not_sent" | "memory_capacity")
+        )
+        || matches!(
+            kind,
+            Some(
+                "content_policy_violation"
+                    | "tokenswitch_devin_content_policy_blocked"
+                    | "provider_requested_model_filtered"
+                    | "tokenswitch_user_identity_required"
+                    | "tokenswitch_user_concurrency_limit_exceeded"
+                    | "tokenswitch_share_concurrency_limit_exceeded"
+                    | "tokenswitch_provider_account_concurrency_limit_exceeded"
+                    | "concurrency"
+                    | "value_quota_busy"
+                    | "value_quota_exhausted"
+                    | "quota_admission"
+                    | "quota_unavailable"
+                    | "price_unavailable"
+                    | "resource_policy_required"
+                    | "QUOTA_HISTORY_INCOMPLETE"
+                    | "QUOTA_LEDGER_UNAVAILABLE"
+                    | "QUOTA_LEDGER_CAPACITY_LIMIT"
+                    | "QUOTA_COVERAGE_REQUIRED"
+                    | "SHARE_CAPABILITY_DISABLED"
+                    | "tokenswitch_request_memory_exhausted"
+                    | "memory_capacity"
+            )
+        )
+    {
+        return Some(Rejected);
+    }
+    Some(Unknown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::providers::model::{AppKind, ProviderType};
     use crate::domain::usage::store::UsageRecordKind;
+    use FailureClass::{Rejected, Service, Stopped, Unknown};
 
     fn request(status: u16, kind: Option<&str>) -> UsageLog {
         let mut log = UsageLog::new(
@@ -186,9 +292,57 @@ mod tests {
     }
 
     #[test]
+    fn only_typed_transport_failures_count_before_response() {
+        for (status, kind, expected) in [
+            (
+                502,
+                "upstream_connect_error",
+                Traffic::Failure(FailureReason::Network),
+            ),
+            (
+                502,
+                "tokenswitch_upstream_timeout",
+                Traffic::Failure(FailureReason::Timeout),
+            ),
+            (
+                504,
+                "tokenswitch_timeout",
+                Traffic::Failure(FailureReason::Timeout),
+            ),
+            (502, "tokenswitch_forward_failed", Traffic::Ignore),
+            (502, "tokenswitch_request_memory_exhausted", Traffic::Ignore),
+            (400, "tokenswitch_invalid_request", Traffic::Ignore),
+        ] {
+            let mut log = request(status, Some(kind));
+            log.usage_state = UsageState::Missing;
+            log.upstream_duration_ms = 0;
+            log.error_message = Some("tokenswitch_forward_failed".into());
+            assert_eq!(classify(&log), expected, "{kind}");
+            let ignored = match kind {
+                "tokenswitch_request_memory_exhausted" | "tokenswitch_invalid_request" => Rejected,
+                _ => Unknown,
+            };
+            assert_eq!(
+                failure_class(&log),
+                Some(if expected == Traffic::Ignore {
+                    ignored
+                } else {
+                    Service
+                })
+            );
+            for id in ["unresolved-route", "pending-route"] {
+                log.provider_id = id.into();
+                assert_eq!(classify(&log), Traffic::Ignore);
+                assert_eq!(failure_class(&log), Some(ignored));
+            }
+        }
+    }
+
+    #[test]
     fn service_reasons_and_projected_http_fallbacks() {
         use FailureReason::*;
         assert_eq!(classify(&request(200, None)), Traffic::Success);
+        assert_eq!(failure_class(&request(200, None)), None);
         for (code, kind, reason) in [
             (401, Some("upstream_auth_rejected"), Auth),
             (403, None, Auth),
@@ -203,6 +357,7 @@ mod tests {
             (503, Some("no_available_account"), Local),
         ] {
             assert_eq!(classify(&request(code, kind)), Traffic::Failure(reason));
+            assert_eq!(failure_class(&request(code, kind)), Some(Service));
         }
         for (status, kind, reason) in [
             (401, "tokenswitch_auth_error", Auth),
@@ -213,8 +368,10 @@ mod tests {
             let mut log = request(status, Some(kind));
             log.share_id = Some("share".into());
             assert_eq!(classify(&log), Traffic::Ignore);
+            assert_eq!(failure_class(&log), Some(Unknown));
             log.include_in_share_counters();
             assert_eq!(classify(&log), Traffic::Failure(reason));
+            assert_eq!(failure_class(&log), Some(Service));
         }
         for (stream, reason) in [("timeout", Timeout), ("upstream_error", Upstream)] {
             let mut log = request(200, Some(stream));
@@ -222,6 +379,7 @@ mod tests {
             log.usage_state = UsageState::Interrupted;
             log.outcome = UsageOutcome::Interrupted;
             assert_eq!(classify(&log), Traffic::Failure(reason));
+            assert_eq!(failure_class(&log), Some(Service));
         }
     }
 
@@ -229,6 +387,10 @@ mod tests {
     fn ignores_admission_policy_clients_protection_and_incomplete_evidence() {
         for code in [400, 404, 413, 422, 499] {
             assert_eq!(classify(&request(code, None)), Traffic::Ignore);
+            assert_eq!(
+                failure_class(&request(code, None)),
+                Some(if code == 499 { Stopped } else { Rejected })
+            );
         }
         for (code, kind) in [
             (403, "content_policy_violation"),
@@ -248,6 +410,18 @@ mod tests {
             (500, "unknown"),
         ] {
             assert_eq!(classify(&request(code, Some(kind))), Traffic::Ignore);
+            let class = match kind {
+                "downstream_cancelled" | "request_cancelled" => Stopped,
+                "tokenswitch_no_available_provider" | "upstream_outcome_unknown" | "unknown" => {
+                    Unknown
+                }
+                _ => Rejected,
+            };
+            assert_eq!(
+                failure_class(&request(code, Some(kind))),
+                Some(class),
+                "{kind}"
+            );
         }
         for stream in [
             "pending",
@@ -262,6 +436,12 @@ mod tests {
             let mut log = request(500, None);
             log.stream_status = Some(stream.into());
             assert_eq!(classify(&log), Traffic::Ignore);
+            let class = match stream {
+                "pending" | "streaming" => Unknown,
+                "client_cancelled" | "cancelled" | "interrupted" => Stopped,
+                _ => Rejected,
+            };
+            assert_eq!(failure_class(&log), Some(class));
         }
         let log = request(500, None);
         for ignored in [
@@ -303,6 +483,57 @@ mod tests {
             },
         ] {
             assert_eq!(classify(&ignored), Traffic::Ignore);
+            let expected =
+                if !ignored.is_user_inference() || ignored.outcome == UsageOutcome::Pending {
+                    None
+                } else if ignored.delivery_failure.is_some() {
+                    Some(Stopped)
+                } else {
+                    Some(Unknown)
+                };
+            assert_eq!(failure_class(&ignored), expected);
         }
+    }
+
+    #[test]
+    fn failure_filters_partition_legacy_and_admission_rows() {
+        for (code, kind, expected) in [
+            (403, Some("tokenswitch_forbidden"), Rejected),
+            (401, Some("tokenswitch_auth_error"), Rejected),
+            (
+                429,
+                Some("tokenswitch_user_concurrency_limit_exceeded"),
+                Rejected,
+            ),
+            (
+                409,
+                Some("tokenswitch_share_concurrency_limit_exceeded"),
+                Rejected,
+            ),
+            (
+                429,
+                Some("tokenswitch_provider_account_concurrency_limit_exceeded"),
+                Rejected,
+            ),
+            (502, None, Unknown),
+            (403, None, Unknown),
+            (429, None, Unknown),
+            (404, None, Rejected),
+            (499, None, Stopped),
+        ] {
+            let mut log = request(code, kind);
+            log.provider_id = "unresolved-route".into();
+            let matches: Vec<_> = [Service, Stopped, Rejected, Unknown]
+                .into_iter()
+                .filter(|c| FailureFilter::Class(*c).matches(&log))
+                .collect();
+            assert_eq!(matches, [expected]);
+        }
+        let mut log = request(502, Some("server_restarted"));
+        log.stream_status = Some("interrupted".into());
+        assert_eq!(failure_class(&log), Some(Unknown));
+        log.delivery_failure = Some("downstream_cancelled".into());
+        log.status_code = 404;
+        assert_eq!(failure_class(&log), Some(Stopped));
     }
 }

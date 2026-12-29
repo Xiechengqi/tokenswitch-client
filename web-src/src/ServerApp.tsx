@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next";
 import { ArrowUp, Settings, Share2, ShieldCheck, Terminal, X } from "lucide-react";
 
+import { OpenAccountService, type EditAccountService } from "@/components/providers/forms/useAccountRemoval";
 import { AuthCenterPanel } from "@/components/settings/AuthCenterPanel";
 import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -107,7 +108,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
   };
 
   const titles = {
-    auth: t("settings.tabAuth", { defaultValue: "认证" }),
+    auth: t("settings.tabAuth", { defaultValue: "账号" }),
     shares: t("share.title"),
     settings: t("settings.title"),
   };
@@ -119,7 +120,11 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       </Suspense>
     );
 
-  const renderPanel = (resolveService?: ResolveShareService) => panel && (
+  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService) => panel && (
+    <OpenAccountService.Provider value={(bundle, repair) => {
+      closePanel();
+      editService(bundle, repair);
+    }}>
     <Dialog
       open
       onOpenChange={(open) => {
@@ -149,7 +154,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
           </DialogClose>
         </DialogHeader>
         {panel === "auth" && (
-          <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 overflow-y-auto py-4")}>
+          <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 min-w-0 overflow-y-auto py-4")}>
             <AuthCenterPanel serverMode />
           </div>
         )}
@@ -176,6 +181,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         )}
       </DialogContent>
     </Dialog>
+    </OpenAccountService.Provider>
   );
 
   return (
@@ -187,7 +193,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       >
         <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
           <ProviderBundlesPage
-            renderShareOverview={panel === "shares" ? renderPanel : undefined}
+            renderOverview={panel ? renderPanel : undefined}
             onOpenUsage={entry => openPanel("settings", "usage", entry)}
             onOpenShareSettings={() => openPanel("settings", "share")}
             backToTop={showBackToTop && !panel && (
@@ -259,7 +265,6 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
           />
         </div>
       </main>
-      {panel !== "shares" && renderPanel()}
       {enableWebTerminal && terminal !== "closed" && (
         <Suspense fallback={null}>
           <TerminalPage

@@ -43,12 +43,13 @@ async fn probe_endpoint(
     raw_url: String,
     timeout: Duration,
 ) -> EndpointLatency {
-    let url = raw_url.trim().to_string();
-    let parsed_url = match parse_endpoint_url(&url) {
+    let raw = raw_url.trim();
+    let url = raw.split(['?', '#']).next().unwrap_or_default().to_owned();
+    let parsed_url = match parse_endpoint_url(raw) {
         Ok(parsed_url) => parsed_url,
         Err(error) => {
             return EndpointLatency {
-                url,
+                url: String::new(),
                 latency: None,
                 status: None,
                 error: Some(error),
@@ -81,7 +82,7 @@ async fn probe_endpoint(
             } else if error.is_connect() {
                 "connection failed".to_string()
             } else {
-                error.to_string()
+                error.without_url().to_string()
             }),
         },
     }

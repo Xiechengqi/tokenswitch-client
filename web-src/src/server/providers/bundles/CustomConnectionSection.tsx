@@ -217,7 +217,7 @@ export function CustomConnectionSection({
                 )}
                 {result && check.state && check.state.results.length > 1 && (
                   <div className="px-3 pb-2.5">
-                    <CheckLine result={result} probe={check.state.probe} />
+                    <CheckLine check={check} result={result} probe={check.state.probe} />
                   </div>
                 )}
                 {open && (

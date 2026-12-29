@@ -501,7 +501,7 @@ where
             };
             let eof = item.is_none();
             let lines = if let Some(chunk) = item {
-                let bytes = chunk.map_err(|e| DeepSeekStreamError::Protocol(format!("DeepSeek upstream stream failed: {e}")))?;
+                let bytes = chunk.map_err(|e| DeepSeekStreamError::Protocol(format!("DeepSeek upstream stream failed: {}",e.without_url())))?;
                 received = received.saturating_add(bytes.len());
                 if received > MAX_STREAM_BYTES {
                     Err(DeepSeekStreamError::Protocol("DeepSeek stream exceeds 64 MiB".to_string()))?;

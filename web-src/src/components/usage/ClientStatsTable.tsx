@@ -12,7 +12,7 @@ import { AgentClientName } from "@/components/AgentClientName";
 import { agentClientLabel } from "@/lib/agentClients";
 import { useClientUsage } from "@/lib/query/usage";
 import type { ClientUsage, UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage } from "./format";
+import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
 
 interface ClientStatsTableProps {
   range: UsageRangeSelection;
@@ -56,14 +56,14 @@ export function ClientStatsTable({ range, filters, refreshIntervalMs, compact = 
           {response.isLoading ? (
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
           ) : response.isError ? (
-            <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : rows.map((row) => (
             <TableRow key={`${row.clientFamily}:${row.clientVersion ?? ""}`}>
               <TableCell className="whitespace-nowrap font-medium"><AgentClientName family={row.clientFamily ?? ""} label={agentClientLabel(row.clientFamily, row.clientVersion, names)} /></TableCell>
               <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
-              <TableCell className="text-right tabular-nums">{row.metrics.successCount + row.metrics.failureCount > 0 ? `${row.metrics.successRate.toFixed(1)}%` : "-"}</TableCell>
+              <TableCell className="text-right tabular-nums">{successRate(row.metrics)}</TableCell>
               <TableCell className="max-w-[320px] text-xs text-muted-foreground"><FailureSummary row={row} locale={locale} /></TableCell>
               {!compact && <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{time(row.lastSuccessAtMs)}</TableCell>}
               {!compact && <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{time(row.lastFailureAtMs)}</TableCell>}

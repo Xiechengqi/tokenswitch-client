@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useModelUsage } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage } from "./format";
+import { successRate, fmtInt, usageModel, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
@@ -44,19 +44,22 @@ export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStat
           {response.isLoading ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
           ) : response.isError ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
-          ) : rows.map((row) => (
-            <TableRow key={`${row.app}:${row.actualModel}`}>
-              <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={18} /><span>{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
-              <TableCell className="font-mono text-xs">{row.actualModel}</TableCell>
-              <TableCell className="max-w-[280px] truncate font-mono text-xs text-muted-foreground" title={row.requestedModels.join(", ")}>{row.requestedModels.join(", ") || "-"}</TableCell>
-              <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
-              <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
-              <TableCell className="text-right tabular-nums">{row.metrics.successRate.toFixed(1)}%</TableCell>
-            </TableRow>
-          ))}
+          ) : rows.map((row) => {
+            const requested = row.requestedModels.map((model) => usageModel(t, model)).join(", ");
+            return (
+              <TableRow key={`${row.app}:${row.actualModel}`}>
+                <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={18} /><span>{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
+                <TableCell className="font-mono text-xs">{usageModel(t, row.actualModel)}</TableCell>
+                <TableCell className="max-w-[280px] truncate font-mono text-xs text-muted-foreground" title={requested}>{requested || "-"}</TableCell>
+                <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
+                <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
+                <TableCell className="text-right tabular-nums">{successRate(row.metrics)}</TableCell>
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
     </div>

@@ -465,6 +465,7 @@ fn usage_query(params: UsageQueryParams) -> Result<(UsageQuery, UsageResponseMet
                 .map(|email| email.to_ascii_lowercase()),
             actual_model: normalized_optional(params.actual_model),
             outcome: params.outcome,
+            failure: params.failure,
             usage_state: params.usage_state,
             client_family: normalized_optional(params.client_family),
         },
@@ -722,6 +723,40 @@ mod tests {
             parse("/?outcome=client_error"),
             OutcomeFilter::Exact(UsageOutcome::ClientError)
         ));
+    }
+
+    #[test]
+    fn usage_failure_filters_accept_only_classes_and_reasons() {
+        for value in [
+            "service",
+            "stopped",
+            "rejected",
+            "unknown",
+            "auth",
+            "quota",
+            "rate_limit",
+            "timeout",
+            "network",
+            "upstream",
+            "local",
+        ] {
+            let url = format!("/?failure={value}");
+            let Query(params) =
+                Query::<UsageQueryParams>::try_from_uri(&url.parse().unwrap()).unwrap();
+            assert!(usage_query(params).unwrap().0.failure.is_some());
+        }
+        for value in ["", "failed", "rate_limited", "other"] {
+            let url = format!("/?failure={value}");
+            let rejection =
+                Query::<UsageQueryParams>::try_from_uri(&url.parse().unwrap()).unwrap_err();
+            assert_eq!(rejection.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+        for state in ["missing_on_success", "missing", "not_applicable"] {
+            let url = format!("/?usageState={state}");
+            let Query(params) =
+                Query::<UsageQueryParams>::try_from_uri(&url.parse().unwrap()).unwrap();
+            assert!(usage_query(params).unwrap().0.usage_state.is_some());
+        }
     }
 
     fn account_provider() -> StoredProvider {

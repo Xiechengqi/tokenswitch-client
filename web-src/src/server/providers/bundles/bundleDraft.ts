@@ -622,7 +622,9 @@ function surfaceFromResource(
       ? runtime.modelPolicy.upstreamModel
       : profile.compatibilityProviderType === "devin_oauth" && modelPolicy === "passthrough"
         ? profile.defaultUpstreamModel ?? ""
-        : readUpstreamModel(settings) ?? profile.defaultUpstreamModel ?? "";
+        : family.familyId === "family.custom_http" && modelPolicy === "passthrough"
+          ? "" // Never offer the Registry's dated model as a choice.
+          : readUpstreamModel(settings) ?? profile.defaultUpstreamModel ?? "";
   return {
     app,
     enabled,
@@ -736,6 +738,15 @@ export function createProviderBundleDraft(
       surface.defaultEnabled,
     ),
   );
+  // The Registry's fixed defaults still apply when reading legacy records.
+  const custom = family.familyId === "family.custom_http";
+  if (custom) {
+    for (const surface of surfaces) {
+      surface.modelPolicy = "passthrough";
+      surface.upstreamModel = "";
+      surface.requestFilter = undefined;
+    }
+  }
   const source = sourceSurface(family, surfaces);
   const sourceProfile = profileById(source.profileId)!;
   const sourcePreset = createDraftForProfile(sourceProfile);
@@ -764,7 +775,7 @@ export function createProviderBundleDraft(
     awsRegion: readAwsRegion(
       sourcePreset.settingsConfig as Record<string, unknown>,
     ),
-    modelPolicyScope: defaultsToPerAppModelPolicy(family)
+    modelPolicyScope: !custom && defaultsToPerAppModelPolicy(family)
       ? "per_app"
       : "global",
     modelPolicy: model.policy,
@@ -991,9 +1002,7 @@ export function changeModelPolicyScope(
         policy,
         policy === "single"
           ? draft.upstreamModel.trim() ||
-              surface.upstreamModel ||
-              profile.defaultUpstreamModel ||
-              ""
+              (draft.familyId === "family.custom_http" ? "" : surface.upstreamModel || profile.defaultUpstreamModel || "")
           : surface.upstreamModel,
       );
     }),

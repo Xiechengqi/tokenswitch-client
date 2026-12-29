@@ -30,10 +30,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { authApi } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { useManagedAuth } from "./hooks/useManagedAuth";
-import {
-  logoutAccountsAndClearSelection,
-  removeAccountAndUpdateSelection,
-} from "./accountSelectionActions";
+import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAuthStatusNotice } from "./ManagedAuthStatusNotice";
 
 interface GrokOAuthSectionProps {
@@ -84,34 +81,9 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
     onAccountSelect?.(value === "none" ? null : value);
   };
 
-  const handleRemoveAccount = async (
-    accountId: string,
-    e: React.MouseEvent,
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    try {
-      await removeAccountAndUpdateSelection({
-        accountId,
-        selectedAccountId,
-        removeAccount: removeAccountAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await logoutAccountsAndClearSelection({
-        logout: logoutAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
+  const removal = useAccountRemoval({
+    accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
+  });
 
   const copyVerificationUrl = async () => {
     if (!loginRequest?.verification_uri) return;
@@ -209,6 +181,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
+      {removal.dialog}
       <div className="flex items-center justify-between">
         <Label>
           {t("grokOauth.authStatus", {
@@ -280,7 +253,8 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(e) => handleRemoveAccount(account.id, e)}
+                    aria-label={t("accountAuth.removeAccount")}
+                    onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
                     title={t("grokOauth.removeAccount", {
                       defaultValue: "移除账号",
@@ -482,7 +456,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
           type="button"
           variant="outline"
           className="w-full"
-          onClick={() => void handleLogout()}
+          onClick={event => removal.confirm(event)}
           disabled={isStartingLogin || isSubmittingCode || isImporting}
         >
           <LogOut className="mr-2 h-4 w-4" />

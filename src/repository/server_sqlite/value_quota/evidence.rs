@@ -250,6 +250,7 @@ pub(crate) fn capture_log(
     log: &UsageLog,
     identity: Option<&Scope>,
 ) -> anyhow::Result<()> {
+    let log = &*log.settlement_view();
     if log.is_health_check || log.record_kind == UsageRecordKind::HealthProbe {
         return Ok(());
     }

@@ -237,6 +237,7 @@ pub async fn start_device_flow(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             GrokDeviceError::bad_gateway(format!("grok device code request failed: {error}"))
         })?;
@@ -334,6 +335,7 @@ pub async fn poll_device_flow(
         ])
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             GrokDeviceError::bad_gateway(format!("grok device poll request failed: {error}"))
         })?;

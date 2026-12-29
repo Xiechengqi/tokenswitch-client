@@ -245,6 +245,30 @@ impl std::fmt::Display for ProxyError {
 
 impl std::error::Error for ProxyError {}
 
+fn without_request_url(message: &str) -> &str {
+    let Some((prefix, target)) = message.split_once(" for url (") else {
+        return message;
+    };
+    if target.ends_with(')')
+        && (target.starts_with("https://") || target.starts_with("http://"))
+        && !target.contains(char::is_whitespace)
+        && [
+            "error sending request",
+            "builder error",
+            "request or response body error",
+            "error decoding response body",
+            "error following redirect",
+            "error upgrading connection",
+        ]
+        .iter()
+        .any(|kind| prefix.ends_with(kind))
+    {
+        prefix
+    } else {
+        message
+    }
+}
+
 impl ProxyError {
     pub(crate) const ANTIGRAVITY_RETIRED_CODE: &'static str =
         "tokenswitch_antigravity_oauth_retired";
@@ -448,6 +472,10 @@ impl ProxyError {
         }
     }
 
+    pub(super) fn upstream_request(error: reqwest::Error) -> Self {
+        Self::bad_gateway(error.without_url())
+    }
+
     pub(super) fn bad_gateway(error: impl std::fmt::Display) -> Self {
         Self {
             status: axum::http::StatusCode::BAD_GATEWAY,
@@ -565,6 +593,8 @@ impl ProxyError {
             .concurrency_metadata_and_message()
             .map(|(_, message)| message)
             .unwrap_or_else(|| self.message_without_retry_metadata());
+        // Only strip reqwest's trailing request URL. User-facing help links are intentional.
+        let message = without_request_url(message);
         if let Some((_, readable)) = message
             .strip_prefix("price_unavailable: ")
             .and_then(|s| s.split_once('\n'))

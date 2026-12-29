@@ -1577,6 +1577,7 @@ async fn execute_bounded_with(
         )
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             TraeClientError::bad_gateway(format!("Trae {operation} request failed: {error}"))
         })?;

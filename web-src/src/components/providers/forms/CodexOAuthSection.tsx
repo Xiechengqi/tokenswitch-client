@@ -1,7 +1,6 @@
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
@@ -35,7 +34,7 @@ import { canUseOpenAiCliOAuth, isRemoteWebMode } from "@/lib/api/auth";
 import { useClientTunnelQuery } from "@/lib/query/share";
 import CodexBankedResetPanel from "./CodexBankedResetPanel";
 import { AccountSubscriptionExpiryControl } from "@/components/settings/AccountSubscriptionExpiryControl";
-import { logoutAccountsAndClearSelection } from "./accountSelectionActions";
+import { useAccountRemoval } from "./useAccountRemoval";
 
 interface CodexOAuthSectionProps {
   className?: string;
@@ -213,35 +212,10 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
     );
   };
 
-  const handleRemoveAccount = async (
-    accountId: string,
-    e: React.MouseEvent,
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    try {
-      await removeAccountAsync(accountId);
-      if (
-        selectedAccountId === accountId ||
-        effectiveActiveAccountId === accountId
-      ) {
-        onAccountSelect?.(null);
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await logoutAccountsAndClearSelection({
-        logout: logoutAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
+  const removal = useAccountRemoval({
+    accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
+    activeAccountId: effectiveActiveAccountId,
+  });
 
   if (isLoadingStatus || isStatusError) {
     return (
@@ -291,6 +265,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
+      {removal.dialog}
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("codexOauth.authStatus", "认证状态")}</Label>
@@ -326,7 +301,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
               {selectionRequired && (
                 <TriangleAlert className="h-4 w-4 text-amber-600" />
               )}
-              {t("codexOauth.activeProxyAccount", "Active proxy account")}
+              {t("codexOauth.activeProxyAccount", "Default account")}
             </Label>
             <Select
               value={effectiveActiveAccountId ?? undefined}
@@ -356,7 +331,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
               <p className="text-xs text-amber-700 dark:text-amber-400">
                 {t(
                   "codexOauth.selectionRequired",
-                  "Select the ChatGPT account used for proxying.",
+                  "Choose the default ChatGPT account.",
                 )}
               </p>
             )}
@@ -487,7 +462,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                   </span>
                   {defaultProxyAccountId === account.id && (
                     <Badge variant="secondary" className="text-xs">
-                      {t("codexOauth.defaultAccount", "Active proxy")}
+                      {t("codexOauth.defaultAccount", "Default")}
                     </Badge>
                   )}
                 </div>
@@ -501,7 +476,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                       onClick={() => handleActiveAccountSelect(account.id)}
                       disabled={isSettingDefaultAccount}
                     >
-                      {t("codexOauth.setAsDefault", "Use for proxy")}
+                      {t("codexOauth.setAsDefault", "Set as default")}
                     </Button>
                   )}
                   <Button
@@ -509,7 +484,8 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(e) => handleRemoveAccount(account.id, e)}
+                    aria-label={t("accountAuth.removeAccount")}
+                    onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
                     title={t("codexOauth.removeAccount", "移除账号")}
                   >
@@ -779,7 +755,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
         <Button
           type="button"
           variant="outline"
-          onClick={() => void handleLogout()}
+          onClick={event => removal.confirm(event)}
           disabled={isAddingAccount || isSubmittingOauthCallback}
           className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
         >

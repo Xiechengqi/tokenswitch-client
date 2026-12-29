@@ -78,9 +78,15 @@ pub(crate) async fn connect_zen_tcp(host: &str, port: u16) -> anyhow::Result<Tcp
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BoundedResponseBodyError {
     #[error("read upstream response body: {0}")]
-    Request(#[from] reqwest::Error),
+    Request(#[source] reqwest::Error),
     #[error("upstream response body exceeds the {limit} byte limit")]
     TooLarge { limit: usize },
+}
+
+impl From<reqwest::Error> for BoundedResponseBodyError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Request(error.without_url())
+    }
 }
 
 impl BoundedResponseBodyError {

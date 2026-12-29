@@ -562,10 +562,8 @@ where
         let response = match execute_oauth_request(refresh_http, &request).await {
             Ok(response) => response,
             Err(error) => {
-                let failure = AccountRefreshFailure::request_failed(
-                    format!("OAuth refresh request failed at {token_url}"),
-                    error,
-                );
+                let failure =
+                    AccountRefreshFailure::request_failed("OAuth refresh request failed", error);
                 let try_fallback =
                     guarded_client.is_none() && oauth_endpoint_fallback_allowed(&failure);
                 last_error = Some(failure);
@@ -580,7 +578,6 @@ where
                 account.provider_type,
                 response.status.as_u16(),
                 &response.body,
-                token_url,
             )
             .with_retry_after(response.retry_after_ms());
             let try_fallback =
@@ -1099,7 +1096,7 @@ pub async fn execute_oauth_json_request(
         return Err(AccountRefreshFailure::from_classification(
             Some(response.status.as_u16()),
             classified,
-            format!("{context} failed at {}", request.url),
+            format!("{context} failed"),
         )
         .with_retry_after(response.retry_after_ms()));
     }
@@ -1125,7 +1122,7 @@ async fn execute_single_oauth_token_request(
         return Err(AccountRefreshFailure::from_classification(
             Some(response.status.as_u16()),
             classified,
-            format!("{context} failed at {}", request.url),
+            format!("{context} failed"),
         )
         .with_retry_after(response.retry_after_ms()));
     }
@@ -1265,7 +1262,6 @@ fn classify_refresh_rejection(
     provider: ProviderType,
     status: u16,
     body: &str,
-    token_url: &str,
 ) -> AccountRefreshFailure {
     use crate::domain::accounts::oauth::CLAUDE_ACCOUNT_ON_HOLD;
     let mut classified = classify_oauth_error(Some(status), body);
@@ -1285,11 +1281,7 @@ fn classify_refresh_rejection(
         classified.message = CLAUDE_ACCOUNT_ON_HOLD.to_owned();
         return AccountRefreshFailure::from_classification(Some(status), classified, "");
     }
-    AccountRefreshFailure::from_classification(
-        Some(status),
-        classified,
-        format!("OAuth refresh failed at {token_url}"),
-    )
+    AccountRefreshFailure::from_classification(Some(status), classified, "OAuth refresh failed")
 }
 
 fn oauth_endpoint_fallback_allowed(error: &AccountRefreshFailure) -> bool {
@@ -1977,8 +1969,7 @@ mod tests {
             (ProviderType::CodexOAuth, 400, hold, false),
         ] {
             assert_eq!(
-                classify_refresh_rejection(provider, status, body, "https://example.test/token")
-                    .immediate_relogin,
+                classify_refresh_rejection(provider, status, body).immediate_relogin,
                 expected
             );
         }

@@ -23,7 +23,40 @@ pub struct BackupManifest {
     pub created_at_ms: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub files: Vec<BackupFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupKind {
+    Automatic,
+    Manual,
+    PreRestore,
+    Other,
+}
+
+impl BackupManifest {
+    pub fn kind(&self) -> BackupKind {
+        match self.reason.as_deref() {
+            Some("periodic") => BackupKind::Automatic,
+            None | Some("manual") => BackupKind::Manual,
+            Some(reason) if reason.starts_with("label:") => BackupKind::Manual,
+            Some(reason) if reason.starts_with("pre-restore ") => BackupKind::PreRestore,
+            _ => BackupKind::Other,
+        }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.display_name
+            .as_deref()
+            .or_else(|| self.reason.as_deref()?.strip_prefix("label:"))
+    }
+
+    pub fn size_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.size_bytes).sum()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +164,7 @@ fn create_backup_inner(
         let manifest = BackupManifest {
             id,
             created_at_ms: now_ms(),
+            display_name: None,
             reason: reason.filter(|value| !value.trim().is_empty()),
             files,
         };
@@ -333,10 +367,21 @@ fn prune_incomplete_backup_dirs(config_dir: &Path) -> anyhow::Result<usize> {
 pub fn prune_backups(config_dir: &Path, keep: usize) -> anyhow::Result<usize> {
     let mut pruned = prune_incomplete_backup_dirs(config_dir)?;
     let backups = list_backups(config_dir)?;
-    if backups.len() <= keep {
-        return Ok(pruned);
-    }
-    for backup in backups.into_iter().skip(keep) {
+    let mut automatic = 0;
+    let mut other = 0;
+    for backup in backups {
+        if backup.name().is_some() {
+            continue;
+        }
+        let count = match backup.kind() {
+            BackupKind::Manual => continue,
+            BackupKind::Automatic => &mut automatic,
+            BackupKind::PreRestore | BackupKind::Other => &mut other,
+        };
+        *count += 1;
+        if *count <= keep {
+            continue;
+        }
         let dir = backup_dir(config_dir, &backup.id)?;
         if dir.exists() {
             fs::remove_dir_all(&dir)
@@ -367,7 +412,7 @@ pub fn rename_backup(
         anyhow::bail!("backup display name is required");
     }
     let mut manifest = read_manifest(config_dir, backup_id)?;
-    manifest.reason = Some(format!("label:{trimmed}"));
+    manifest.display_name = Some(trimmed.to_owned());
     let path = backup_dir(config_dir, backup_id)?.join(BACKUP_MANIFEST_FILE_NAME);
     crate::infra::storage::write_json_pretty(&path, &manifest)
         .with_context(|| format!("write backup manifest {}", path.display()))?;
@@ -375,17 +420,14 @@ pub fn rename_backup(
 }
 
 pub fn backup_entry_for_frontend(manifest: &BackupManifest) -> Value {
-    let size_bytes: u64 = manifest.files.iter().map(|file| file.size_bytes).sum();
     let created_at = manifest.created_at_ms.to_string();
     json!({
         "filename": manifest.id,
-        "sizeBytes": size_bytes,
+        "sizeBytes": manifest.size_bytes(),
+        "kind": manifest.kind(),
+        "displayName": manifest.name(),
         "createdAt": created_at,
     })
-}
-
-pub fn backup_entries_for_frontend(manifests: &[BackupManifest]) -> Vec<Value> {
-    manifests.iter().map(backup_entry_for_frontend).collect()
 }
 
 fn read_manifest(config_dir: &Path, backup_id: &str) -> anyhow::Result<BackupManifest> {
@@ -624,12 +666,109 @@ mod tests {
 
         for revision in 0..6 {
             fs::write(&source, format!(r#"{{"revision":{revision}}}"#)).unwrap();
-            create_backup(&dir, std::slice::from_ref(&source), None, 3).unwrap();
+            create_backup(
+                &dir,
+                std::slice::from_ref(&source),
+                Some("periodic".into()),
+                3,
+            )
+            .unwrap();
         }
 
         assert_eq!(list_backups(&dir).unwrap().len(), 3);
         assert!(create_backup(&dir, std::slice::from_ref(&source), None, 0).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn retention_protects_user_backups_and_limits_each_group() {
+        let dir = std::env::temp_dir().join(generate_backup_id());
+        let source = dir.join("custom.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&source, b"{}").unwrap();
+        let create = |reason: Option<&str>| {
+            create_backup(
+                &dir,
+                std::slice::from_ref(&source),
+                reason.map(str::to_owned),
+                20,
+            )
+            .unwrap()
+        };
+        for _ in 0..3 {
+            create(None);
+        }
+        let named = create(Some("periodic"));
+        rename_backup(&dir, &named.id, "keep").unwrap();
+        for _ in 0..5 {
+            create(Some("periodic"));
+        }
+        for reason in [
+            "pre-restore a",
+            "Tenant workspace export",
+            "pre-restore b",
+            "cloud-sync-upload",
+        ] {
+            create(Some(reason));
+        }
+        let before = list_backups(&dir).unwrap();
+        let newest = |automatic: bool| {
+            before
+                .iter()
+                .filter(|b| {
+                    b.name().is_none()
+                        && b.kind() != BackupKind::Manual
+                        && (b.kind() == BackupKind::Automatic) == automatic
+                })
+                .take(3)
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(prune_backups(&dir, 3).unwrap(), 3);
+        let after = list_backups(&dir).unwrap();
+        assert_eq!(after.len(), 10);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|b| b.kind() == BackupKind::Manual)
+                .count(),
+            3
+        );
+        for id in newest(true)
+            .into_iter()
+            .chain(newest(false))
+            .chain([named.id])
+        {
+            assert!(after.iter().any(|b| b.id == id));
+        }
+        assert!(delete_backup(&dir, "../invalid").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_preserves_reason_restore_and_legacy_labels() {
+        let dir = std::env::temp_dir().join(generate_backup_id());
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("custom.json");
+        fs::write(&source, b"{}").unwrap();
+        let create = |reason: &str| {
+            create_backup(&dir, std::slice::from_ref(&source), Some(reason.into()), 3).unwrap()
+        };
+        let legacy = create("label:old");
+        let automatic = create("periodic");
+        rename_backup(&dir, &automatic.id, " new ").unwrap();
+        prune_backups(&dir, 0).unwrap();
+        let old = read_manifest(&dir, &legacy.id).unwrap();
+        assert_eq!(old.kind(), BackupKind::Manual);
+        assert_eq!(backup_entry_for_frontend(&old)["displayName"], "old");
+        let renamed = read_manifest(&dir, &automatic.id).unwrap();
+        assert_eq!(renamed.reason.as_deref(), Some("periodic"));
+        assert_eq!(renamed.name(), Some("new"));
+        fs::write(&source, b"null").unwrap();
+        let result = restore_backup(&dir, &automatic.id).unwrap();
+        assert_eq!(result.pre_restore.unwrap().kind(), BackupKind::PreRestore);
+        assert_eq!(fs::read(&source).unwrap(), b"{}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

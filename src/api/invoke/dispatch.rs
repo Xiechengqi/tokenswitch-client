@@ -1306,9 +1306,16 @@ async fn web_invoke_dispatch(
         "is_live_takeover_active" => Ok(json!(web_is_live_takeover_active(state).await)),
         "list_db_backups" => {
             let response = list_backups(State(state.clone()), headers.clone()).await?.0;
-            Ok(json!(crate::infra::backup::backup_entries_for_frontend(
-                &response.backups
-            )))
+            let backups = response
+                .backups
+                .iter()
+                .map(|item| crate::infra::backup::backup_entry_for_frontend(&item.manifest))
+                .collect::<Vec<_>>();
+            if web_optional_bool(&args, &["includeStatus"]) == Some(true) {
+                Ok(json!({ "backups": backups, "status": response.status }))
+            } else {
+                Ok(json!(backups))
+            }
         }
         "create_db_backup" => {
             let body = web_create_backup_request(&args)?;

@@ -321,11 +321,12 @@ impl RequestAuditLifecycle {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
-        let details = self
+        let mut details = self
             .request_id
             .as_deref()
             .map(|request_id| self.audit.take_request_details(request_id))
             .unwrap_or_default();
+        let usage_route = details.usage_route.take();
         let stream_error = if self.streaming && self.status.is_success() {
             terminal_stream_error(&details)
         } else {
@@ -471,6 +472,7 @@ impl RequestAuditLifecycle {
                                 attempt_count,
                                 interrupted,
                                 failure_kind,
+                                usage_route,
                             )
                             .await;
                     }));

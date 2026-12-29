@@ -1,9 +1,28 @@
-import type { UsageRequest } from "@/types/usage";
+import type { TFunction } from "i18next";
+import type { UsageMetrics, UsageRequest } from "@/types/usage";
+
+export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName">) {
+  if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
+    return { name: t("usage.noService", "未选定服务"), id: undefined };
+  }
+  return { name: row.providerName, id: row.bundleId };
+}
+
+export function usageModel(t: TFunction, model?: string | null) {
+  return !model || model === "unknown" ? t("usage.unknownModel", "未知") : model;
+}
 
 export function outcomeLabelKey(row: UsageRequest) {
-  return row.serviceFailureReason && [401, 402, 403].includes(row.statusCode)
+  if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
+  return row.serviceFailureReason
     ? `usage.serviceFailure.${row.serviceFailureReason}`
-    : `usage.outcomeValue.${row.outcome}`;
+    : `usage.failureClass.${row.failureClass ?? "unknown"}`;
+}
+
+export function successRate(metrics?: UsageMetrics) {
+  if (!metrics) return "-";
+  const total = metrics.successCount + metrics.serviceFailureCount + metrics.unknownFailureCount;
+  return total ? `${(100 * metrics.successCount / total).toFixed(1)}%` : "-";
 }
 
 export function parseFiniteNumber(value: unknown): number | null {

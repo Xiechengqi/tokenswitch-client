@@ -638,7 +638,7 @@ async fn fetch_catalog_attempt(
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
 
-    let response = match request.send().await {
+    let response = match request.send().await.map_err(reqwest::Error::without_url) {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(error = %error, "fetch Grok model catalog failed");

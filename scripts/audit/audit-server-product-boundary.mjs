@@ -248,6 +248,16 @@ export function sourceBoundaryViolations(relativePath, source, { testOnly = fals
   const extension = path.extname(relativePath);
   if (extension === ".rs") {
     const production = testOnly ? "" : stripCfgTestModules(source);
+    // reqwest Display includes the full request URL, including query credentials.
+    if (relativePath.startsWith("src/proxy/")) {
+      const compact = production.replace(/\s+/g, "");
+      const directError = /\.(?:send|chunk)\(\)\.await\.map_err\((?:ProxyError::bad_gateway\b|\|(\w+)\|\{?ProxyError::bad_gateway\(\1(?:\)|\.to_string\())/;
+      if (directError.test(compact)) {
+        violations.push(
+          `${relativePath}: remove the reqwest URL before constructing ProxyError`,
+        );
+      }
+    }
     for (const [label, pattern] of rustRemovedFeaturePatterns) {
       if (pattern.test(production))
         violations.push(`${relativePath}: ${label} symbol`);

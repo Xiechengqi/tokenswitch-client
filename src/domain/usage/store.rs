@@ -337,9 +337,39 @@ pub struct UsageProviderHealthResult {
     pub http_status: Option<u16>,
 }
 
+/// Only the display fields known at the HTTP send boundary. No credentials,
+/// request bodies, quota reservations or usage estimates travel with this.
+#[derive(Debug, Clone)]
+pub(crate) struct UsageRoute {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub provider_type: ProviderType,
+    pub bundle_id: String,
+    pub family_id: Option<String>,
+    pub supported_apps: Vec<AppKind>,
+    pub profile_id: Option<String>,
+    pub account_ref: Option<String>,
+    pub auth_identity_generation: Option<u64>,
+    pub model: UsageModelMetadata,
+    pub session_id: Option<String>,
+    pub client: Option<super::agent_client::AgentClient>,
+    pub streaming: bool,
+    pub failure_kind: Option<&'static str>,
+}
+
+/// Preserve the pre-attribution inputs to signed exports and accounting across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FallbackReceipt {
+    admission: bool,
+    failure_kind: Option<String>,
+    session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageLog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fallback_receipt: Option<Box<FallbackReceipt>>,
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_attribution: Option<super::quota_ledger::QuotaAttribution>,
@@ -552,6 +582,78 @@ fn router_log_sync_backoff_ms(attempt_count: u32, request_id: &str) -> u128 {
 }
 
 impl UsageLog {
+    pub(crate) fn attribute_failure(&mut self, route: UsageRoute) {
+        self.fallback_receipt = Some(Box::new(FallbackReceipt {
+            admission: self.provider_id == "pending-route",
+            failure_kind: self.failure_kind.clone(),
+            session_id: self.session_id.take(),
+        }));
+        if self.failure_kind.as_deref() == Some("tokenswitch_forward_failed") {
+            if let Some(kind) = route.failure_kind {
+                self.failure_kind = Some(kind.into());
+            }
+        }
+        self.provider_id = route.provider_id;
+        self.provider_name = route.provider_name;
+        self.provider_type = route.provider_type;
+        self.bundle_id = route.bundle_id;
+        self.family_id = route.family_id;
+        self.supported_apps = route.supported_apps;
+        self.profile_id = route.profile_id;
+        self.account_ref = route.account_ref;
+        self.auth_identity_generation = route.auth_identity_generation;
+        self.model = route.model.model;
+        self.requested_model = route.model.requested_model;
+        self.actual_model = route.model.actual_model;
+        self.actual_model_source = route.model.actual_model_source;
+        self.session_id = route.session_id;
+        self.is_streaming = route.streaming;
+        self.apply_client(route.client);
+    }
+
+    pub(crate) fn settlement_view(&self) -> std::borrow::Cow<'_, Self> {
+        let Some(original) = &self.fallback_receipt else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut log = self.clone();
+        log.fallback_receipt = None;
+        let (id, name) = if original.admission {
+            ("pending-route", "Pending route")
+        } else {
+            log.client_family = None;
+            log.client_version = None;
+            ("unresolved-route", "Unresolved route")
+        };
+        log.provider_id = id.into();
+        log.provider_name = name.into();
+        log.provider_type = match log.app {
+            AppKind::Claude => ProviderType::Claude,
+            AppKind::Codex => ProviderType::Codex,
+            AppKind::Gemini => ProviderType::Gemini,
+        };
+        log.bundle_id = id.into();
+        log.family_id = None;
+        log.supported_apps = vec![log.app];
+        log.profile_id = None;
+        log.account_ref = None;
+        log.auth_identity_generation = None;
+        log.model = None;
+        log.requested_model = None;
+        log.actual_model = None;
+        log.actual_model_source = None;
+        log.session_id.clone_from(&original.session_id);
+        log.is_streaming = false;
+        log.failure_kind.clone_from(&original.failure_kind);
+        std::borrow::Cow::Owned(log)
+    }
+
+    fn apply_client(&mut self, client: Option<super::agent_client::AgentClient>) {
+        if let Some(client) = client {
+            self.client_family = Some(client.family.as_str().to_string());
+            self.client_version = client.version;
+        }
+    }
+
     /// Mirrors the Router's successful service terminal: a user request (local
     /// answers such as count_tokens are never logged) whose 2xx response finished
     /// normally, with no interrupted, cancelled, failed or undelivered stream.
@@ -576,6 +678,10 @@ impl UsageLog {
     /// local projection metadata and Router ACKs. A cache hit and a fresh
     /// input token must never compare equal simply because totals match.
     pub(crate) fn metering_digest(&self) -> anyhow::Result<String> {
+        self.settlement_view().settlement_digest()
+    }
+
+    fn settlement_digest(&self) -> anyhow::Result<String> {
         use sha2::{Digest, Sha256};
         let data = serde_json::to_vec(&(
             (
@@ -1608,6 +1714,10 @@ impl UsageStore {
         log: UsageLog,
     ) -> anyhow::Result<Option<PreparedUsageAppend>> {
         let previous = self.find_request(&log.request_id)?;
+        // A concurrent writer may have finished after the lifecycle lookup.
+        if log.fallback_receipt.is_some() && previous.is_some() {
+            return Ok(None);
+        }
         if let Some(saved) = previous.as_ref().filter(|s| {
             s.usage_revision >= log.usage_revision
                 && (s.share_counter_tokens.is_some() || s.quota_attribution.is_some())
@@ -1878,6 +1988,7 @@ impl UsageLog {
         let started_at_ms = completed_at_ms.saturating_sub(duration_ms);
         let outcome = UsageOutcome::from_status(status_code);
         Self {
+            fallback_receipt: None,
             request_id: generate_request_id(),
             quota_attribution: None,
             record_kind: UsageRecordKind::UserInference,
@@ -2012,10 +2123,7 @@ impl UsageLog {
             .map(|email| email.trim().to_ascii_lowercase())
             .filter(|email| !email.is_empty());
         self.session_id = context.session_id;
-        if let Some(client) = context.client.filter(|_| !context.is_health_check) {
-            self.client_family = Some(client.family.as_str().to_string());
-            self.client_version = client.version;
-        }
+        self.apply_client(context.client.filter(|_| !context.is_health_check));
         self.data_source = context.data_source;
         self.is_health_check = context.is_health_check;
         self.user_country = context.user_country;

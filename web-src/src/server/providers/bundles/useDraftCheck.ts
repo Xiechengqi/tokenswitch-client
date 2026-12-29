@@ -70,21 +70,55 @@ export function checkModel(
   return listed.find((id) => !NOT_CHAT.test(id)) ?? listed[0];
 }
 
-/** A fixed model missing from the list just read fails on every request. */
-export function unlistedModels(
+const CLIENT_MODELS = {
+  claude: /^claude-/i,
+  codex: /^(gpt-|o\d|codex)/i,
+  gemini: /^gemini-/i,
+};
+
+function hasUpstreamList(result: ProviderDraftSurfaceCheck) {
+  return result.outcome === "success" && result.upstreamChecked && result.models.length > 0;
+}
+
+export function modelWarnings(draft: ProviderBundleEditorDraft, results: ProviderDraftSurfaceCheck[]) {
+  const warnings: { app: CoreProviderApp; fixed?: string }[] = [];
+  for (const result of results) {
+    const { app, models } = result;
+    const surface = draft.surfaces.find((item) => item.app === app);
+    if (!surface?.enabled || !hasUpstreamList(result)) continue;
+    const policy = effectiveSurfacePolicy(draft, surface);
+    if (policy.modelPolicy === "single") {
+      const fixed = policy.upstreamModel.trim();
+      const id = fixed.replace(/[@#].+$/, "");
+      if (fixed && !models.some((model) => model.id === id || model.upstreamModel === id))
+        warnings.push({ app, fixed });
+    } else if (draft.familyId === "family.custom_http" && !models.some((model) => CLIENT_MODELS[app].test(model.upstreamModel))) {
+      warnings.push({ app });
+    }
+  }
+  return warnings;
+}
+
+/** Derive overrides for the write only, so changing the connection drops them too. */
+export function withCheckedTestModels(
   draft: ProviderBundleEditorDraft,
   results: ProviderDraftSurfaceCheck[],
-): string[] {
-  const missing = results.flatMap(({ app, models, upstreamChecked, outcome }) => {
-    const surface = draft.surfaces.find((item) => item.app === app);
-    const policy = surface && effectiveSurfacePolicy(draft, surface);
-    const fixed = policy?.modelPolicy === "single" ? policy.upstreamModel.trim() : "";
-    if (!fixed || !models.length || !upstreamChecked || outcome !== "success") return [];
-    // Effort and tier suffixes belong to the Client, not to the upstream's IDs.
-    const id = fixed.replace(/[@#].+$/, "");
-    return models.some((model) => model.id === id || model.upstreamModel === id) ? [] : [fixed];
-  });
-  return [...new Set(missing)];
+  defaults?: Partial<Record<CoreProviderApp, string>>,
+) {
+  if (draft.familyId !== "family.custom_http" || !results.length) return draft;
+  const surfaceTestModels = { ...draft.surfaceTestModels };
+  for (const result of results) {
+    const { app } = result;
+    if (!hasUpstreamList(result) || !draft.surfaces.some((s) => s.enabled && s.app === app)) continue;
+    if (surfaceTestModels[app].trim() || (draft.testApp === app && draft.testModel.trim())) continue;
+    const listed = result.models.map((model) => model.upstreamModel);
+    const current = bundleProbeModel(draft, app, defaults?.[app]).defaultModel;
+    if (current && listed.includes(current.replace(/[@#].+$/, ""))) continue;
+    const model = checkModel(draft, app, listed, defaults?.[app]);
+    // A missing fixed model cannot be repaired by changing the probe.
+    if (model && listed.includes(model.replace(/[@#].+$/, ""))) surfaceTestModels[app] = model;
+  }
+  return { ...draft, surfaceTestModels };
 }
 
 export interface DraftCheckState {
@@ -176,7 +210,10 @@ export function useDraftCheck(
         probe,
         running: false,
         // A test message returns no list; keep the one already found.
-        results: results.map((item) => (item.models.length ? item : { ...item, models: models(item.app) })),
+        results: probe === "models" ? results : results.map((item) => {
+          const previous = known.find((entry) => entry.app === item.app);
+          return previous && hasUpstreamList(previous) ? { ...item, models: previous.models } : item;
+        }),
       });
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -190,10 +227,13 @@ export function useDraftCheck(
       if (request.current === controller) request.current = null;
     }
   };
-  return { state, run, reset };
+  const warnings = state && !state.running ? modelWarnings(draft, state.results) : [];
+  return { state, run, reset, warnings };
 }
 
-export type DraftCheckControl = ReturnType<typeof useDraftCheck>;
+export type DraftCheckControl = ReturnType<typeof useDraftCheck> & {
+  fixModel: (app: CoreProviderApp) => void;
+};
 
 export type CheckVerdict = "ok" | "unknown" | "failed";
 

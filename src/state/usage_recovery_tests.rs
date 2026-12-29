@@ -859,3 +859,157 @@ async fn traffic_report_respects_binding_and_probe_without_changing_health_or_ro
         assert_eq!(failing(&usage, &providers.runtime_index), expected);
     }
 }
+
+fn failed_usage_route() -> crate::domain::usage::store::UsageRoute {
+    crate::domain::usage::store::UsageRoute {
+        provider_id: "cap-provider".into(),
+        provider_name: "G".into(),
+        provider_type: ProviderType::CodexOAuth,
+        bundle_id: "test-bundle".into(),
+        family_id: None,
+        supported_apps: vec![AppKind::Codex],
+        profile_id: Some("codex.openai_oauth".into()),
+        account_ref: Some(opaque_ref("account", "first")),
+        auth_identity_generation: Some(1),
+        model: UsageModelMetadata {
+            model: Some("text-a".into()),
+            ..Default::default()
+        },
+        session_id: Some("s".into()),
+        client: None,
+        streaming: true,
+        failure_kind: Some("upstream_connect_error"),
+    }
+}
+
+#[tokio::test]
+async fn completed_usage_finalizes_identically_with_or_without_failed_route() {
+    let mut initial = router_share_usage_log("req_completed_502", "completed-share");
+    initial.acknowledge_router_revision(initial.completed_at_ms);
+    let completed = initial.completed_at_ms + 50;
+    let mut results = Vec::new();
+    for route in [None, Some(Box::new(failed_usage_route()))] {
+        let state = test_state();
+        state.push_usage_log(initial.clone()).await.unwrap();
+        state
+            .finalize_usage_request_lifecycle(
+                initial.app,
+                initial.request_id.clone(),
+                initial.share_id.clone(),
+                initial.user_email.clone(),
+                502,
+                initial.started_at_ms,
+                completed,
+                2,
+                false,
+                Some("tokenswitch_forward_failed".into()),
+                route,
+            )
+            .await;
+        let log = state
+            .usage_snapshot()
+            .await
+            .find_request(&initial.request_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(log.provider_id, initial.provider_id);
+        assert_eq!(log.status_code, 502);
+        assert_eq!(log.outcome, UsageOutcome::UpstreamError);
+        assert_eq!(
+            log.failure_kind.as_deref(),
+            Some("tokenswitch_forward_failed")
+        );
+        assert_eq!(log.completed_at_ms, completed);
+        assert_eq!(
+            log.end_to_end_duration_ms,
+            completed - initial.started_at_ms
+        );
+        assert_eq!(log.attempt_count, 2);
+        assert_eq!(log.usage_revision, initial.usage_revision + 1);
+        assert!(log.router_synced_usage_revision.is_none());
+        assert!(log.router_last_synced_at_ms.is_none());
+        assert!(log.fallback_receipt.is_none());
+        results.push(serde_json::to_value(log).unwrap());
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[tokio::test]
+async fn routed_failure_keeps_admission_receipt_and_cannot_replace_retry_success() {
+    let state = capability_test_state().await;
+    let first = failed_usage_route();
+    for (id, retry) in [
+        ("req_failed_admission", false),
+        ("req_second_account", true),
+    ] {
+        let (mut admission, mut winner) = admission_and_opening(id);
+        admission.provider_name = "Pending route".into();
+        admission.bundle_id = "pending-route".into();
+        let started = admission.started_at_ms;
+        state.push_usage_log(admission.clone()).await.unwrap();
+        if retry {
+            winner.account_ref = Some(opaque_ref("account", "second"));
+            winner.attempt_count = 2;
+            complete_opening(&mut winner);
+            state.push_usage_log(winner.clone()).await.unwrap();
+        }
+        // HTTP completion reflects the final attempt, not the failed first account.
+        state
+            .finalize_usage_request_lifecycle(
+                AppKind::Codex,
+                id.into(),
+                admission.share_id.clone(),
+                admission.user_email.clone(),
+                if retry { 200 } else { 502 },
+                started,
+                started + 50,
+                if retry { 2 } else { 1 },
+                false,
+                (!retry).then(|| "tokenswitch_forward_failed".into()),
+                (!retry).then(|| Box::new(first.clone())),
+            )
+            .await;
+        let log = state
+            .usage_snapshot()
+            .await
+            .find_request(id)
+            .unwrap()
+            .unwrap();
+        if retry {
+            assert_eq!(log.account_ref, winner.account_ref);
+            assert_eq!(log.usage_revision, winner.usage_revision + 1);
+            assert_eq!(log.outcome, UsageOutcome::Success);
+            assert_eq!(log.attempt_count, 2);
+            assert!(log.failure_kind.is_none());
+        } else {
+            assert_eq!(log.account_ref, first.account_ref);
+            assert_eq!(log.auth_identity_generation, Some(1));
+            assert_eq!(log.usage_state, UsageState::Missing);
+            assert_eq!(log.quota_attribution, admission.quota_attribution);
+            assert_eq!(log.share_counter_tokens, None);
+            assert!(log.stream_opening_digest().is_err());
+            admission.usage_revision += 1;
+            admission.status_code = 502;
+            admission.usage_state = UsageState::Missing;
+            admission.outcome = UsageOutcome::from_status(502);
+            admission.completed_at_ms = started + 50;
+            admission.end_to_end_duration_ms = 50;
+            admission.failure_kind = Some("tokenswitch_forward_failed".into());
+            admission.router_export_sequence = log.router_export_sequence;
+            assert_eq!(
+                log.metering_digest().unwrap(),
+                admission.metering_digest().unwrap()
+            );
+            let before = share_request_log_entry(&state, &admission).await.unwrap();
+            let after = share_request_log_entry(&state, &log).await.unwrap();
+            assert!(serde_json::to_vec(&before).unwrap() == serde_json::to_vec(&after).unwrap());
+        }
+        let shares = state.shares.read().await;
+        let share = shares.get("cap-share").unwrap();
+        assert_eq!(
+            (share.tokens_used, share.requests_count),
+            if retry { (57, 1) } else { (42, 0) }
+        );
+        assert!(!state.usage_recovery.has_issues("cap-share"));
+    }
+}

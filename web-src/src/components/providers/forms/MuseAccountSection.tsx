@@ -1,3 +1,4 @@
+import { useAccountRemoval } from "./useAccountRemoval";
 import { AccountLoginExpired, ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -90,7 +91,7 @@ export function MuseAccountSection({ provider, ...props }: Props) {
 
 function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "provider">) {
   const { t } = useTranslation();
-  const { accounts, refetchStatus, removeAccountAsync } = useManagedAuth("muse_web");
+  const { accounts, refetchStatus, removeAccountAsync, invalidateAccountViews } = useManagedAuth("muse_web");
   const expired = useContext(AccountLoginExpired);
   const [cookie, setCookie] = useState("");
   const [busy, setBusy] = useState(false);
@@ -116,7 +117,7 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
   async function importSession() {
     const account = await invokeCommand<ManagedAuthAccount>("muse_import_session", { cookie: cookie.trim() });
     setCookie("");
-    await refetchStatus();
+    await invalidateAccountViews();
     choose(account.id);
   }
 
@@ -129,13 +130,13 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
     toast.info([result.plan, usage].filter(Boolean).join(" · "));
   }
 
-  async function remove() {
-    await removeAccountAsync(id);
-    choose("");
-  }
+  const removal = useAccountRemoval({
+    accounts, removeAccountAsync, selectedAccountId: id, onAccountSelect: () => choose(""),
+  });
 
   return (
     <div className="space-y-2">
+      {removal.dialog}
       <ManagedAccountBadge />
       <select className="w-full rounded border p-2" aria-label={t("muse.web")} value={id}
         onChange={(event) => choose(event.target.value)}>
@@ -160,8 +161,8 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
           <Button type="button" variant="outline" disabled={busy} onClick={() => void perform(readQuota)}>
             {t("muse.quota")}
           </Button>
-          <Button type="button" variant="outline" disabled={busy} onClick={() => void perform(remove)}>
-            {t("common.delete")}
+          <Button type="button" variant="outline" disabled={busy} onClick={event => removal.confirm(event, id)}>
+            {t("accountAuth.removeAccount")}
           </Button>
         </>}
       </div>

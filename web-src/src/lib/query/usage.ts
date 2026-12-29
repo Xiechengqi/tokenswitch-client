@@ -51,6 +51,7 @@ function filterKey(filters: UsageFilters = {}) {
     filters.userEmail ?? null,
     filters.actualModel ?? null,
     filters.outcome ?? null,
+    filters.failure ?? null,
     filters.usageState ?? null,
     filters.clientFamily ?? null,
   ] as const;

@@ -136,6 +136,25 @@ fn spawn_quota_retention(state: ServerState) {
     });
 }
 
+pub(super) fn next_backup_ms(
+    now: u128,
+    started: u128,
+    last: Option<u128>,
+    interval: Duration,
+    failed: Option<u128>,
+) -> Option<u128> {
+    if interval.is_zero() {
+        return None;
+    }
+    if let Some(at) = failed {
+        return Some(at + interval.min(Duration::from_secs(3600)).as_millis());
+    }
+    let due = last
+        .filter(|at| *at <= now)
+        .map(|at| at + interval.as_millis());
+    Some(due.filter(|at| *at > started).unwrap_or(started + 120_000))
+}
+
 pub fn spawn_periodic_backups(state: ServerState) {
     spawn_quota_retention(state.clone());
     spawn_usage_retention(state.clone());
@@ -155,7 +174,7 @@ pub fn spawn_periodic_backups(state: ServerState) {
                 Err(error) => {
                     let policy = state.configured_backup_policy().await;
                     tracing::warn!(
-                        error = %error,
+                        error = %crate::logging::redact_sensitive_text(&error.to_string()),
                         retain_count = policy.retain_count,
                         "failed to enforce configured backup retention"
                     );
@@ -168,13 +187,20 @@ pub fn spawn_periodic_backups(state: ServerState) {
                 continue;
             }
 
-            let interval = Duration::from_secs(policy.interval_hours * 60 * 60);
-            let elapsed = tokio::select! {
-                _ = sleep(interval) => true,
-                _ = state.periodic_backup_wakeup.notified() => false,
+            let status = match state.list_backups_command().await {
+                Ok(backups) => state.backup_status(&backups, policy),
+                Err(error) => {
+                    state.record_periodic_backup(Err(error));
+                    state.backup_status(&[], policy)
+                }
             };
-            if !elapsed {
+            let Some(next) = status.next_automatic_at_ms else {
                 continue;
+            };
+            let wait = next.saturating_sub(crate::infra::time::now_ms());
+            tokio::select! {
+                _ = sleep(Duration::from_millis(wait as u64)) => {}
+                _ = state.periodic_backup_wakeup.notified() => continue,
             }
 
             let _background = crate::infra::resources::background().await;
@@ -186,6 +212,7 @@ pub fn spawn_periodic_backups(state: ServerState) {
                 .await
             {
                 Ok(Some(manifest)) => {
+                    state.record_periodic_backup(Ok(manifest.created_at_ms));
                     state.emit_event(
                         ServerEvent::new("backup.created", "backup")
                             .id(manifest.id)
@@ -193,9 +220,7 @@ pub fn spawn_periodic_backups(state: ServerState) {
                     );
                 }
                 Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(error = %error, "periodic backup failed");
-                }
+                Err(error) => state.record_periodic_backup(Err(error)),
             }
         }
     });

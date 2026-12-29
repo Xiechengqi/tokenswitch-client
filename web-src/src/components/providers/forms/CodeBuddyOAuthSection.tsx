@@ -204,13 +204,13 @@ export const CodeBuddyOAuthSection: React.FC<CodeBuddyOAuthSectionProps> = ({
             defaultValue:
               context === "auth-center"
                 ? "This selection is kept on this page for new logins and imports only. Existing accounts keep their actual site."
-                : "Save the provider to remember this preference for new logins and imports. Existing accounts keep their actual site.",
+                : "Save the service to remember this preference for new logins and imports. Existing accounts keep their actual site.",
           })}
         </p>
       </div>
       <details className="space-y-2" open={importPanel.open}>
         <summary className="cursor-pointer text-sm" onClick={importPanel.toggle}>{t(`${locale}.importTitle`, { defaultValue: "Import credentials" })}</summary>
-        <p className="text-xs text-muted-foreground">{t(`${locale}.importHint`, { defaultValue: "The selected product and site apply to every entry. Paste a token pair with UID/domain or an account/auth export. Preview validates locally; it does not contact the provider." })}</p>
+        <p className="text-xs text-muted-foreground">{t(`${locale}.importHint`, { defaultValue: "The selected product and site apply to every entry. Paste a token pair with UID/domain or an account/auth export. Preview validates locally; it does not contact the service." })}</p>
         <Textarea
           value={credentials} disabled={importBusy || loginBusy}
           autoComplete="off" spellCheck={false}

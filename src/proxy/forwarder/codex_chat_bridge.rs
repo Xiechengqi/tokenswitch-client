@@ -875,7 +875,7 @@ pub(super) fn wrap_http(
         }
         let mut decoder=ResponsesTransportDecoder::default();
         loop{
-            let chunk=upstream.chunk().await.map_err(std::io::Error::other)?;
+            let chunk=upstream.chunk().await.map_err(reqwest::Error::without_url).map_err(std::io::Error::other)?;
             let items=match &chunk{Some(bytes)=>decoder.push(bytes),None=>decoder.finish()}.map_err(std::io::Error::other)?;
             for item in items{
                 match item{

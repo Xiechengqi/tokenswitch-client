@@ -5,11 +5,13 @@ export function useBackupManager() {
   const queryClient = useQueryClient();
 
   const {
-    data: backups = [],
+    data,
+    isError,
     isLoading,
     refetch,
   } = useQuery({
     queryKey: ["db-backups"],
+    refetchInterval: 30_000,
     queryFn: () => backupsApi.listDbBackups(),
   });
 
@@ -45,7 +47,10 @@ export function useBackupManager() {
   });
 
   return {
-    backups,
+    backups: data?.backups ?? [],
+    status: data?.status,
+    refetch,
+    isError,
     isLoading,
     create: createMutation.mutateAsync,
     isCreating: createMutation.isPending,

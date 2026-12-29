@@ -325,6 +325,7 @@ pub async fn start_social_device_flow(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             KiroDeviceError::bad_gateway(format!(
                 "kiro social device authorization failed: {error}"
@@ -442,6 +443,7 @@ pub async fn poll_social_device_flow(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             KiroDeviceError::bad_gateway(format!("kiro social device poll failed: {error}"))
         })?;
@@ -616,6 +618,7 @@ pub(crate) async fn register_client_with_issuer(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             KiroDeviceError::bad_gateway(format!("kiro client registration failed: {error}"))
         })?;
@@ -641,6 +644,7 @@ async fn request_device_authorization(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             KiroDeviceError::bad_gateway(format!("kiro device authorization failed: {error}"))
         })?;
@@ -664,6 +668,7 @@ async fn poll_builder_id_token(
         }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .map_err(|error| {
             KiroDeviceError::bad_gateway(format!("kiro token poll failed: {error}"))
         })?;
@@ -982,9 +987,13 @@ async fn send_usage_limits_get(
     if let Some(token_type) = token_type {
         request = request.header("tokentype", token_type);
     }
-    let response = request.send().await.map_err(|error| {
-        KiroDeviceError::bad_gateway(format!("kiro usage limits request failed: {error}"))
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(|error| {
+            KiroDeviceError::bad_gateway(format!("kiro usage limits request failed: {error}"))
+        })?;
     handle_json_response(response, "kiro usage limits").await
 }
 
@@ -1020,9 +1029,13 @@ pub(crate) async fn fetch_available_profile_arn(
     if let Some(token_type) = token_type {
         request = request.header("tokentype", token_type);
     }
-    let response = request.send().await.map_err(|error| {
-        KiroDeviceError::bad_gateway(format!("kiro profile discovery failed: {error}"))
-    })?;
+    let response = request
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(|error| {
+            KiroDeviceError::bad_gateway(format!("kiro profile discovery failed: {error}"))
+        })?;
     let body: Value = handle_json_response(response, "kiro profile discovery").await?;
     let profiles = body
         .get("profiles")

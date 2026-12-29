@@ -831,8 +831,9 @@ async fn download_with_progress(
     let mut next_percent = DOWNLOAD_PROGRESS_PERCENT_STEP;
     let mut next_unknown_bytes = DOWNLOAD_PROGRESS_UNKNOWN_BYTES;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|err| SelfUpdateError::Internal(format!("download chunk failed: {err}")))?;
+        let chunk = chunk.map_err(|err| {
+            SelfUpdateError::Internal(format!("download chunk failed: {}", err.without_url()))
+        })?;
         file.write_all(&chunk)
             .await
             .map_err(|err| SelfUpdateError::Internal(format!("write staged file failed: {err}")))?;
