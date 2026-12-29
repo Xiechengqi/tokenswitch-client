@@ -1,4 +1,5 @@
 import { invokeCommand } from "@/lib/runtime";
+import type { BackupManifest, BackupRestoreResult } from "@/lib/server-legacy-api";
 import type { Settings } from "@/types";
 
 export const settingsApi = {
@@ -80,18 +81,29 @@ export interface BackupEntry {
   filename: string;
   sizeBytes: number;
   createdAt: string;
+  kind: "automatic" | "manual" | "preRestore" | "other";
+  displayName?: string | null;
+}
+
+export interface BackupList {
+  backups: BackupEntry[];
+  status: {
+    lastAutomaticAtMs: number | null;
+    nextAutomaticAtMs: number | null;
+    lastFailure: { atMs: number; reason: string } | null;
+  };
 }
 
 export const backupsApi = {
-  async createDbBackup(): Promise<string> {
+  async createDbBackup(): Promise<BackupManifest> {
     return await invokeCommand("create_db_backup");
   },
 
-  async listDbBackups(): Promise<BackupEntry[]> {
-    return await invokeCommand("list_db_backups");
+  async listDbBackups(): Promise<BackupList> {
+    return await invokeCommand("list_db_backups", { includeStatus: true });
   },
 
-  async restoreDbBackup(filename: string): Promise<string> {
+  async restoreDbBackup(filename: string): Promise<BackupRestoreResult> {
     return await invokeCommand("restore_db_backup", { filename });
   },
 

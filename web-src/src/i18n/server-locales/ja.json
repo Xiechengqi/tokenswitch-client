@@ -1831,14 +1831,14 @@
       "title": "使用量の更新設定"
     },
     "backupManager": {
-      "confirmMessage": "このバックアップを復元すると現在のデータベースが上書きされます。安全バックアップが先に作成されます。",
+      "confirmMessage": "「{{name}}」（{{time}}）を復元しますか？それ以降の変更はすべて失われます。復元前に現在のデータをバックアップします。",
       "confirmTitle": "バックアップの復元を確認",
       "createBackup": "今すぐバックアップ",
       "createFailed": "バックアップに失敗しました",
       "createSuccess": "バックアップが作成されました",
       "creating": "バックアップ中...",
       "delete": "削除",
-      "deleteConfirmMessage": "このバックアップは完全に削除されます。この操作は取り消せません。",
+      "deleteConfirmMessage": "「{{name}}」（{{time}}）を削除しますか？削除すると元に戻せません。",
       "deleteConfirmTitle": "バックアップの削除を確認",
       "deleteFailed": "削除に失敗しました",
       "deleteSuccess": "バックアップを削除しました",
@@ -1856,9 +1856,21 @@
       "restoreFailed": "復元に失敗しました",
       "restoreSuccess": "復元成功！安全バックアップが作成されました",
       "restoring": "復元中...",
-      "retainLabel": "バックアップ保持数",
+      "retainLabel": "自動バックアップの保存数",
       "safetyBackupId": "安全バックアップID",
-      "title": "Server 状態バックアップ"
+      "title": "バックアップ一覧",
+      "kind": {
+        "automatic": "自動バックアップ",
+        "manual": "手動バックアップ",
+        "preRestore": "復元前のバックアップ",
+        "other": "その他のバックアップ"
+      },
+      "schedule": "前回の自動バックアップ：{{last}} · 次回：{{next}}",
+      "first": "自動バックアップはまだありません。次回：{{next}}",
+      "disabled": "自動バックアップはオフです",
+      "failed": "自動バックアップに失敗しました：{{reason}} · {{time}}。後で再試行します。",
+      "listFailed": "バックアップ一覧を読み込めません。",
+      "retainHint": "手動で作成したバックアップと名前を変更したバックアップは自動削除されません。"
     },
     "checkForUpdates": "アップデートを確認",
     "checkUpdateFailed": "更新の確認に失敗しました。時間をおいて再試行してください。",
@@ -2664,6 +2676,9 @@
     "routerNode": "Router"
   },
   "streamCheck": {
+    "claudeModel": "Claude のテストモデル",
+    "codexModel": "Codex のテストモデル",
+    "geminiModel": "Gemini のテストモデル",
     "testedModel": "テストしたモデル：{{model}}",
     "checkParams": "チェックパラメーター",
     "codexOauthTokenInvalidated": "{{providerName}} の OAuth token はサーバー側で無効化されています",

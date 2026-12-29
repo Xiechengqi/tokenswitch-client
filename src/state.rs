@@ -1135,6 +1135,21 @@ pub(crate) struct KiroAuthorizedModel {
     pub refreshed: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupFailure {
+    at_ms: u128,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackupStatus {
+    last_automatic_at_ms: Option<u128>,
+    next_automatic_at_ms: Option<u128>,
+    last_failure: Option<BackupFailure>,
+}
+
 #[derive(Debug)]
 pub struct ServerStateInner {
     self_weak: Weak<ServerStateInner>,
@@ -1262,6 +1277,8 @@ pub struct ServerStateInner {
     /// Next time the background loop re-projects idle Shares' account cycles.
     account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64,
     periodic_backup_wakeup: Notify,
+    backup_started_at_ms: u128,
+    periodic_backup_status: Mutex<BackupStatus>,
     setup_completion_notification_flight: AsyncMutex<()>,
     router_share_prune_retry_pending: std::sync::atomic::AtomicBool,
     router_registration_reconcile_pending: std::sync::atomic::AtomicBool,
@@ -6922,9 +6939,54 @@ impl ServerStateInner {
         .map(Some)
     }
 
-    async fn configured_backup_policy(&self) -> ui_settings::BackupPolicy {
+    pub(crate) async fn configured_backup_policy(&self) -> ui_settings::BackupPolicy {
         let ui_settings = self.ui_settings.read().await;
         ui_settings::backup_policy(&ui_settings)
+    }
+
+    pub(crate) fn backup_status(
+        &self,
+        backups: &[crate::infra::backup::BackupManifest],
+        policy: ui_settings::BackupPolicy,
+    ) -> BackupStatus {
+        let mut status = self.periodic_backup_status.lock().unwrap().clone();
+        // A successful run in this process supersedes even a future-dated
+        // manifest left by a clock rollback.
+        status.last_automatic_at_ms = status.last_automatic_at_ms.or_else(|| {
+            backups
+                .iter()
+                .find(|b| b.kind() == crate::infra::backup::BackupKind::Automatic)
+                .map(|b| b.created_at_ms)
+        });
+        status.next_automatic_at_ms = background::next_backup_ms(
+            crate::infra::time::now_ms(),
+            self.backup_started_at_ms,
+            status.last_automatic_at_ms,
+            Duration::from_secs(policy.interval_hours * 3600),
+            status.last_failure.as_ref().map(|f| f.at_ms),
+        );
+        status
+    }
+
+    pub(crate) fn record_periodic_backup(&self, result: anyhow::Result<u128>) {
+        let mut status = self.periodic_backup_status.lock().unwrap();
+        match result {
+            Ok(at_ms) => {
+                status.last_automatic_at_ms = Some(at_ms);
+                status.last_failure = None;
+            }
+            Err(error) => {
+                let reason: String = crate::logging::redact_sensitive_text(&error.to_string())
+                    .chars()
+                    .take(240)
+                    .collect();
+                tracing::warn!(%reason, "periodic backup failed");
+                status.last_failure = Some(BackupFailure {
+                    at_ms: crate::infra::time::now_ms(),
+                    reason,
+                });
+            }
+        }
     }
 
     async fn prune_backups_to_configured_retention(
@@ -8193,6 +8255,8 @@ impl ServerStateInner {
             router_provider_identity_sync_pending: std::sync::atomic::AtomicBool::new(false),
             account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64::new(0),
             periodic_backup_wakeup: Notify::new(),
+            backup_started_at_ms: crate::infra::time::now_ms(),
+            periodic_backup_status: Mutex::default(),
             setup_completion_notification_flight: AsyncMutex::new(()),
             router_share_prune_retry_pending: std::sync::atomic::AtomicBool::new(false),
             router_registration_reconcile_pending: std::sync::atomic::AtomicBool::new(false),
@@ -37874,6 +37938,7 @@ mod tests {
         ] {
             fs::write(stage_dir.join(file_name), content).unwrap();
             let manifest = crate::infra::backup::BackupManifest {
+                display_name: None,
                 id: "backup-test".to_string(),
                 created_at_ms: 1,
                 reason: None,
@@ -37891,6 +37956,7 @@ mod tests {
 
         fs::write(stage_dir.join("accounts.key"), "AQI\n").unwrap();
         let manifest = crate::infra::backup::BackupManifest {
+            display_name: None,
             id: "backup-test".to_string(),
             created_at_ms: 1,
             reason: None,
@@ -38208,6 +38274,7 @@ mod tests {
             .unwrap()
             .len();
         let manifest = crate::infra::backup::BackupManifest {
+            display_name: None,
             id: "backup-subscription-composition".to_string(),
             created_at_ms: 1,
             reason: None,
@@ -38299,6 +38366,66 @@ mod tests {
         );
 
         fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_backup_deadlines_handle_startup_clock_changes_and_retries() {
+        let hour = 3_600_000;
+        let start = 24 * hour;
+        let next = |last, hours: u64, failure| {
+            background::next_backup_ms(
+                start,
+                start,
+                last,
+                Duration::from_secs(hours * 3600),
+                failure,
+            )
+        };
+        assert_eq!(next(None, 12, None), Some(start + 120_000));
+        let last = Some(start - 6 * hour);
+        assert_eq!(next(last, 12, None), Some(start + 6 * hour));
+        assert_eq!(next(last, 24, None), Some(start + 18 * hour));
+        assert_eq!(next(last, 6, None), Some(start + 120_000));
+        assert_eq!(next(Some(1), 12, None), Some(start + 120_000));
+        assert_eq!(next(Some(start + 1), 12, None), Some(start + 120_000));
+        assert_eq!(next(last, 0, Some(start)), None);
+        assert_eq!(next(None, 12, Some(start)), Some(start + hour));
+        assert_eq!(
+            background::next_backup_ms(start, start, None, Duration::from_secs(10), Some(start)),
+            Some(start + 10_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_backup_deadline_survives_restart_manual_backup_and_retention_change() {
+        let state = test_state();
+        let dir = state.config_dir.clone();
+        let backup = state
+            .create_consistent_backup(Some("periodic".into()))
+            .await
+            .unwrap();
+        state
+            .rename_backup_command(backup.id, "keep".into())
+            .await
+            .unwrap();
+        state.create_consistent_backup(None).await.unwrap();
+        drop(state);
+        let state = test_state_at(dir.clone());
+        let backups = state.list_backups_command().await.unwrap();
+        for retain_count in [3, 5] {
+            let policy = ui_settings::BackupPolicy {
+                interval_hours: 12,
+                retain_count,
+            };
+            let status = state.backup_status(&backups, policy);
+            assert_eq!(status.last_automatic_at_ms, Some(backup.created_at_ms));
+            assert_eq!(
+                status.next_automatic_at_ms,
+                Some(backup.created_at_ms + 43_200_000)
+            );
+        }
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

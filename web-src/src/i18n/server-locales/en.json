@@ -1832,14 +1832,14 @@
       "title": "Usage refresh settings"
     },
     "backupManager": {
-      "confirmMessage": "Restoring this backup will overwrite the current database. A safety backup will be created first.",
+      "confirmMessage": "Restore “{{name}}” ({{time}})? All later changes will be lost. Your current data will be backed up first.",
       "confirmTitle": "Confirm Restore",
       "createBackup": "Backup Now",
       "createFailed": "Backup failed",
       "createSuccess": "Backup created successfully",
       "creating": "Backing up...",
       "delete": "Delete",
-      "deleteConfirmMessage": "This backup will be permanently deleted. This action cannot be undone.",
+      "deleteConfirmMessage": "Delete “{{name}}” ({{time}})? This cannot be undone.",
       "deleteConfirmTitle": "Confirm Delete",
       "deleteFailed": "Delete failed",
       "deleteSuccess": "Backup deleted",
@@ -1857,9 +1857,21 @@
       "restoreFailed": "Restore failed",
       "restoreSuccess": "Restore successful! Safety backup created",
       "restoring": "Restoring...",
-      "retainLabel": "Backup Retention",
+      "retainLabel": "Automatic backups to keep",
       "safetyBackupId": "Safety Backup ID",
-      "title": "Server State Backups"
+      "title": "Backups",
+      "kind": {
+        "automatic": "Automatic backup",
+        "manual": "Manual backup",
+        "preRestore": "Pre-restore backup",
+        "other": "Other backup"
+      },
+      "schedule": "Last automatic backup: {{last}} · Next: {{next}}",
+      "first": "No automatic backups yet. Next: {{next}}",
+      "disabled": "Automatic backups are off",
+      "failed": "Automatic backup failed: {{reason}} · {{time}}. Will retry later.",
+      "listFailed": "Could not load backups.",
+      "retainHint": "Manual and renamed backups are never deleted automatically."
     },
     "checkForUpdates": "Check for Updates",
     "checkUpdateFailed": "Failed to check for updates, please try again later.",
@@ -2673,6 +2685,9 @@
     "routerNode": "Router"
   },
   "streamCheck": {
+    "claudeModel": "Claude test model",
+    "codexModel": "Codex test model",
+    "geminiModel": "Gemini test model",
     "testedModel": "Tested model: {{model}}",
     "checkParams": "Check Parameters",
     "codexOauthTokenInvalidated": "{{providerName}} OAuth token has been invalidated",

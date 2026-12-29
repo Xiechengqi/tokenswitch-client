@@ -2182,7 +2182,7 @@
       "implemented": true,
       "feature": "settings",
       "endpoint": "GET /api/backup",
-      "notes": "Server-native Web compatibility command."
+      "notes": "Returns entries with filename, createdAt (milliseconds as text), sizeBytes, kind and displayName. With includeStatus=true returns {backups, status} including lastAutomaticAtMs, nextAutomaticAtMs and lastFailure ({atMs, reason} or null)."
     },
     {
       "name": "list_shares",

@@ -20,6 +20,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { BackupEntry } from "@/lib/api/settings";
 import { useBackupManager } from "@/hooks/useBackupManager";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
@@ -29,7 +30,7 @@ interface BackupListSectionProps {
   onSettingsChange: (updates: {
     backupIntervalHours?: number;
     backupRetainCount?: number;
-  }) => void;
+  }) => Promise<boolean>;
 }
 
 function formatBytes(bytes: number): string {
@@ -38,37 +39,28 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatBackupDate(isoString: string): string {
-  try {
-    const date = new Date(isoString);
-    return date.toLocaleString();
-  } catch {
-    return isoString;
-  }
-}
-
-/** Parse display name from backup filename */
-function getDisplayName(filename: string): string {
-  // Try to parse db_backup_YYYYMMDD_HHMMSS format
-  const match = filename.match(
-    /^db_backup_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_\d+)?\.db$/,
-  );
-  if (match) {
-    const [, y, m, d, hh, mm, ss] = match;
-    return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
-  }
-  // Otherwise show filename without .db suffix
-  return filename.replace(/\.db$/, "");
-}
-
 export function BackupListSection({
   backupIntervalHours,
   backupRetainCount,
   onSettingsChange,
 }: BackupListSectionProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const formatDate = (value: string | number) => {
+    const date = new Date(typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value);
+    return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString(i18n.language);
+  };
+  const displayName = (entry: BackupEntry) =>
+    entry.displayName || t(`settings.backupManager.kind.${entry.kind}`);
+  const selection = (entry: BackupEntry) => ({
+    name: displayName(entry),
+    time: formatDate(entry.createdAt),
+  });
+
   const {
     backups,
+    status,
+    refetch,
+    isError,
     isLoading,
     create,
     isCreating,
@@ -79,16 +71,16 @@ export function BackupListSection({
     remove,
     isDeleting,
   } = useBackupManager();
-  const [confirmFilename, setConfirmFilename] = useState<string | null>(null);
-  const [deleteFilename, setDeleteFilename] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<BackupEntry | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BackupEntry | null>(null);
   const [editingFilename, setEditingFilename] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
 
   const handleRestore = async () => {
-    if (!confirmFilename) return;
+    if (!restoreTarget) return;
     try {
-      const safetyId = await restore(confirmFilename);
-      setConfirmFilename(null);
+      const safetyId = (await restore(restoreTarget.filename)).preRestore?.id;
+      setRestoreTarget(null);
       toast.success(
         t("settings.backupManager.restoreSuccess", {
           defaultValue: "Restore successful! Safety backup created",
@@ -111,9 +103,9 @@ export function BackupListSection({
     }
   };
 
-  const handleStartRename = (filename: string) => {
-    setEditingFilename(filename);
-    setEditValue(getDisplayName(filename));
+  const handleStartRename = (entry: BackupEntry) => {
+    setEditingFilename(entry.filename);
+    setEditValue(entry.displayName ?? "");
   };
 
   const handleCancelRename = () => {
@@ -122,10 +114,10 @@ export function BackupListSection({
   };
 
   const handleDelete = async () => {
-    if (!deleteFilename) return;
+    if (!deleteTarget) return;
     try {
-      await remove(deleteFilename);
-      setDeleteFilename(null);
+      await remove(deleteTarget.filename);
+      setDeleteTarget(null);
       toast.success(
         t("settings.backupManager.deleteSuccess", {
           defaultValue: "Backup deleted",
@@ -162,13 +154,16 @@ export function BackupListSection({
     }
   };
 
+  const savePolicy = async (updates: Parameters<typeof onSettingsChange>[0]) => {
+    if (await onSettingsChange(updates)) await refetch();
+  };
   const intervalValue = String(backupIntervalHours ?? 12);
   const retainValue = String(backupRetainCount ?? 3);
 
   return (
     <div className="space-y-4">
       {/* Backup policy settings */}
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid gap-4 sm:grid-cols-2">
         <div className="space-y-2">
           <Label className="text-sm">
             {t("settings.backupManager.intervalLabel", {
@@ -178,7 +173,7 @@ export function BackupListSection({
           <Select
             value={intervalValue}
             onValueChange={(v) =>
-              onSettingsChange({ backupIntervalHours: Number(v) })
+              savePolicy({ backupIntervalHours: Number(v) })
             }
           >
             <SelectTrigger className="h-9">
@@ -227,13 +222,13 @@ export function BackupListSection({
         <div className="space-y-2">
           <Label className="text-sm">
             {t("settings.backupManager.retainLabel", {
-              defaultValue: "Backup Retention",
+              defaultValue: "Automatic backups to keep",
             })}
           </Label>
           <Select
             value={retainValue}
             onValueChange={(v) =>
-              onSettingsChange({ backupRetainCount: Number(v) })
+              savePolicy({ backupRetainCount: Number(v) })
             }
           >
             <SelectTrigger className="h-9">
@@ -247,12 +242,37 @@ export function BackupListSection({
               ))}
             </SelectContent>
           </Select>
+          <p className="text-xs text-muted-foreground">
+            {t("settings.backupManager.retainHint")}
+          </p>
         </div>
       </div>
 
+      {status && (
+        <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]" role="status">
+          {status.nextAutomaticAtMs == null
+            ? t("settings.backupManager.disabled")
+            : status.lastAutomaticAtMs == null
+              ? t("settings.backupManager.first", { next: formatDate(status.nextAutomaticAtMs) })
+              : t("settings.backupManager.schedule", {
+                  last: formatDate(status.lastAutomaticAtMs),
+                  next: formatDate(status.nextAutomaticAtMs),
+                })}
+          {status.nextAutomaticAtMs != null && status.lastFailure && (
+            <p className="text-destructive">
+              {t("settings.backupManager.failed", {
+                reason: status.lastFailure.reason,
+                time: formatDate(status.lastFailure.atMs),
+              })}
+            </p>
+          )}
+        </div>
+      )}
+      {isError && <p className="text-sm text-destructive">{t("settings.backupManager.listFailed")}</p>}
+
       {/* Backup list */}
       <div>
-        <div className="flex items-center justify-between mb-2">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-sm font-medium">
             {t("settings.backupManager.title", {
               defaultValue: "Database Backups",
@@ -296,7 +316,7 @@ export function BackupListSection({
           <div className="text-sm text-muted-foreground py-2">
             {t("common.loading")}
           </div>
-        ) : backups.length === 0 ? (
+        ) : !isError && backups.length === 0 ? (
           <div className="text-sm text-muted-foreground py-2">
             {t("settings.backupManager.empty", {
               defaultValue: "No backups yet",
@@ -307,9 +327,9 @@ export function BackupListSection({
             {backups.map((backup) => (
               <div
                 key={backup.filename}
-                className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors text-sm"
+                className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between px-3 py-2 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors text-sm"
               >
-                <div className="flex-1 min-w-0">
+                <div className="min-w-0 sm:flex-1">
                   {editingFilename === backup.filename ? (
                     <div className="flex items-center gap-1.5">
                       <Input
@@ -319,7 +339,7 @@ export function BackupListSection({
                           if (e.key === "Enter") handleConfirmRename();
                           if (e.key === "Escape") handleCancelRename();
                         }}
-                        className="h-7 text-xs"
+                        className="h-7 min-w-0 text-xs"
                         placeholder={t(
                           "settings.backupManager.namePlaceholder",
                           { defaultValue: "Enter new name" },
@@ -348,23 +368,24 @@ export function BackupListSection({
                     </div>
                   ) : (
                     <>
-                      <div className="font-mono text-xs truncate">
-                        {getDisplayName(backup.filename)}
+                      <div className="font-medium [overflow-wrap:anywhere]" title={backup.filename}>
+                        {displayName(backup)}
                       </div>
                       <div className="text-xs text-muted-foreground">
-                        {formatBackupDate(backup.createdAt)} &middot;{" "}
+                        {backup.displayName && `${t(`settings.backupManager.kind.${backup.kind}`)} · `}
+                        {formatDate(backup.createdAt)} &middot;{" "}
                         {formatBytes(backup.sizeBytes)}
                       </div>
                     </>
                   )}
                 </div>
                 {editingFilename !== backup.filename && (
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
                     <Button
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7"
-                      onClick={() => handleStartRename(backup.filename)}
+                      onClick={() => handleStartRename(backup)}
                       disabled={isRestoring || isRenaming || isDeleting}
                       title={t("settings.backupManager.rename", {
                         defaultValue: "Rename",
@@ -376,7 +397,7 @@ export function BackupListSection({
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7 text-destructive hover:text-destructive"
-                      onClick={() => setDeleteFilename(backup.filename)}
+                      onClick={() => setDeleteTarget(backup)}
                       disabled={isRestoring || isDeleting}
                       title={t("settings.backupManager.delete", {
                         defaultValue: "Delete",
@@ -389,7 +410,7 @@ export function BackupListSection({
                       size="sm"
                       className="h-7 px-2 text-xs"
                       disabled={isRestoring || isDeleting}
-                      onClick={() => setConfirmFilename(backup.filename)}
+                      onClick={() => setRestoreTarget(backup)}
                     >
                       <RotateCcw className="h-3 w-3 mr-1" />
                       {isRestoring
@@ -410,8 +431,8 @@ export function BackupListSection({
 
       {/* Restore Confirmation Dialog */}
       <Dialog
-        open={!!confirmFilename}
-        onOpenChange={(open) => !open && setConfirmFilename(null)}
+        open={!!restoreTarget}
+        onOpenChange={(open) => !open && setRestoreTarget(null)}
       >
         <DialogContent className="max-w-md" zIndex="alert">
           <DialogHeader>
@@ -420,17 +441,14 @@ export function BackupListSection({
                 defaultValue: "Confirm Restore",
               })}
             </DialogTitle>
-            <DialogDescription>
-              {t("settings.backupManager.confirmMessage", {
-                defaultValue:
-                  "Restoring this backup will overwrite the current database. A safety backup will be created first.",
-              })}
+            <DialogDescription className="[overflow-wrap:anywhere]">
+              {restoreTarget && t("settings.backupManager.confirmMessage", selection(restoreTarget))}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setConfirmFilename(null)}
+              onClick={() => setRestoreTarget(null)}
               disabled={isRestoring}
             >
               {t("common.cancel", { defaultValue: "Cancel" })}
@@ -450,8 +468,8 @@ export function BackupListSection({
 
       {/* Delete Confirmation Dialog */}
       <Dialog
-        open={!!deleteFilename}
-        onOpenChange={(open) => !open && setDeleteFilename(null)}
+        open={!!deleteTarget}
+        onOpenChange={(open) => !open && setDeleteTarget(null)}
       >
         <DialogContent className="max-w-md" zIndex="alert">
           <DialogHeader>
@@ -460,17 +478,14 @@ export function BackupListSection({
                 defaultValue: "Confirm Delete",
               })}
             </DialogTitle>
-            <DialogDescription>
-              {t("settings.backupManager.deleteConfirmMessage", {
-                defaultValue:
-                  "This backup will be permanently deleted. This action cannot be undone.",
-              })}
+            <DialogDescription className="[overflow-wrap:anywhere]">
+              {deleteTarget && t("settings.backupManager.deleteConfirmMessage", selection(deleteTarget))}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button
               variant="outline"
-              onClick={() => setDeleteFilename(null)}
+              onClick={() => setDeleteTarget(null)}
               disabled={isDeleting}
             >
               {t("common.cancel", { defaultValue: "Cancel" })}

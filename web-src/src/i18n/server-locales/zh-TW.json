@@ -1831,14 +1831,14 @@
       "title": "用量更新設定"
     },
     "backupManager": {
-      "confirmMessage": "還原至此備份將覆寫目前資料庫。還原前會自動建立安全備份。",
+      "confirmMessage": "還原「{{name}}」（{{time}}）？這之後的變更都會遺失。還原前會先備份目前的資料。",
       "confirmTitle": "確認還原備份",
       "createBackup": "立即備份",
       "createFailed": "備份建立失敗",
       "createSuccess": "備份建立成功",
       "creating": "備份中...",
       "delete": "刪除",
-      "deleteConfirmMessage": "此備份將被永久刪除，此操作無法復原。",
+      "deleteConfirmMessage": "刪除「{{name}}」（{{time}}）？刪除後無法復原。",
       "deleteConfirmTitle": "確認刪除備份",
       "deleteFailed": "刪除失敗",
       "deleteSuccess": "備份已刪除",
@@ -1856,9 +1856,21 @@
       "restoreFailed": "還原失敗",
       "restoreSuccess": "還原成功！安全備份已建立",
       "restoring": "還原中...",
-      "retainLabel": "備份保留數量",
+      "retainLabel": "自動備份保留數量",
       "safetyBackupId": "安全備份 ID",
-      "title": "Server 狀態備份"
+      "title": "備份清單",
+      "kind": {
+        "automatic": "自動備份",
+        "manual": "手動備份",
+        "preRestore": "還原前的備份",
+        "other": "其他備份"
+      },
+      "schedule": "上次自動備份：{{last}} · 下次：{{next}}",
+      "first": "還沒有自動備份過，下次：{{next}}",
+      "disabled": "自動備份已關閉",
+      "failed": "自動備份失敗：{{reason}} · {{time}}，稍後會重試",
+      "listFailed": "無法讀取備份清單。",
+      "retainHint": "手動備份和改過名稱的備份不會自動刪除。"
     },
     "checkForUpdates": "檢查更新",
     "checkUpdateFailed": "檢查更新失敗，請稍後重試。",
@@ -2664,6 +2676,9 @@
     "routerNode": "Router"
   },
   "streamCheck": {
+    "claudeModel": "Claude 測試模型",
+    "codexModel": "Codex 測試模型",
+    "geminiModel": "Gemini 測試模型",
     "testedModel": "本次測試模型：{{model}}",
     "checkParams": "檢查參數",
     "codexOauthTokenInvalidated": "{{providerName}} OAuth token 已被服務端廢止",

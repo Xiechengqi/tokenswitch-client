@@ -850,6 +850,7 @@ export interface BackupManifest {
   id: string;
   createdAtMs: number;
   reason?: string | null;
+  displayName?: string | null;
   files: BackupFile[];
 }
 
