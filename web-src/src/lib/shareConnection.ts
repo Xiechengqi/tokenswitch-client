@@ -1,4 +1,6 @@
 import { readRouterAccessToken, routerAuthFetch } from "./routerAuth";
+import { familyById } from "@/server/providerRegistry";
+import type { ProviderBundleView } from "./api/providers";
 import type { ConnectInfo, ShareRecord } from "./api/share";
 
 export type App = "codex" | "claude" | "gemini";
@@ -32,39 +34,77 @@ export function shareLink(info: ConnectInfo) {
   return url.href;
 }
 
-function quote(value: string) {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
+// Compatible services can use the same protocol and provider type.
+const officialProfiles: Record<App, string[]> = {
+  claude: ["claude.official_oauth", "claude.anthropic_api_key"],
+  codex: ["codex.openai_oauth", "codex.openai_api_key"],
+  gemini: ["gemini.google_api_key"],
+};
+
+function setupModel(app: App, bundle?: ProviderBundleView) {
+  const runtime = bundle?.surfaces[app]?.runtime;
+  const policy = runtime?.modelPolicy;
+  if (policy?.mode === "single") return {};
+  const filter = policy?.requestFilter;
+  if (filter?.mode === "allowlist") {
+    const test = runtime?.testModel;
+    return { model: test && filter.models.includes(test) ? test : filter.models[0] };
+  }
+  const profile = bundle && familyById(bundle.familyId)?.credentialProfileId;
+  if (profile && officialProfiles[app].includes(profile)) return {};
+  // Runtime probes may use a default that the user never saved.
+  const model = bundle?.surfaceTestModels?.[app] ||
+    (bundle?.testApp === app ? bundle.testModel : undefined);
+  return model && !filter?.models.includes(model) ? { model } : { modelHint: true };
 }
+
+export type SetupStep = { target: "toml" | "shell"; content: string };
 
 export function configuration(
   info: ConnectInfo,
-  snippet: Snippet,
-  key = "••••••••",
+  { app, env }: Snippet,
+  { bundle, windows = false, key = "••••••••" }: {
+    bundle?: ProviderBundleView;
+    windows?: boolean;
+    key?: string;
+  } = {},
 ) {
-  const env = Object.entries(snippet.env);
-  const base =
-    env.find(([name]) => name.endsWith("_BASE_URL"))?.[1] ?? info.tunnelUrl;
-  const shell = env
-    .map(
-      ([name, value]) =>
-        `export ${name}=${quote(value === "<user_api_token>" ? key : value)}`,
-    )
-    .join("\n");
-  const toml =
-    snippet.app === "codex"
-      ? [
-          'model_provider = "tokenswitch"',
-          "",
-          "[model_providers.tokenswitch]",
-          'name = "TokenSwitch"',
-          'wire_api = "responses"',
-          'env_key = "OPENAI_API_KEY"',
-          `base_url = ${JSON.stringify(base)}`,
-          `model_catalog_url = ${JSON.stringify(base + "/models")}`,
-        ].join("\n")
-      : null;
-  const curl = `curl -fsS ${quote(info.tunnelUrl + "/v1/models")} -H ${quote("Authorization: Bearer " + key)}`;
-  return { base, shell, toml, curl };
+  const { model, modelHint } = setupModel(app, bundle);
+  const base = env.GOOGLE_GEMINI_BASE_URL ??
+    Object.entries(env).find(([name]) => name.endsWith("_BASE_URL"))?.[1] ?? info.tunnelUrl;
+  const quote = (value: string) => "'" + value.replace(/'/g, windows ? "''" : "'\\''") + "'";
+  const set = (name: string, value: string) =>
+    (windows ? "$env:" : "export ") + name + "=" + quote(value);
+  const steps: SetupStep[] = [];
+  const commands: string[] = [];
+  if (app === "codex") {
+    const variable = "TOKENSWITCH_API_KEY";
+    steps.push({
+      target: "toml",
+      content: [
+        ...(model ? [`model = ${JSON.stringify(model)}`] : []),
+        'model_provider = "tokenswitch"',
+        "",
+        "[model_providers.tokenswitch]",
+        'name = "TokenSwitch"',
+        'wire_api = "responses"',
+        `env_key = "${variable}"`,
+        `base_url = ${JSON.stringify(base)}`,
+        `model_catalog_url = ${JSON.stringify(base + "/models")}`,
+      ].join("\n"),
+    });
+    commands.push(set(variable, key), "codex");
+  } else if (app === "claude") {
+    commands.push(set("ANTHROPIC_BASE_URL", base), set("ANTHROPIC_AUTH_TOKEN", key));
+    if (model) commands.push(set("ANTHROPIC_MODEL", model), set("ANTHROPIC_DEFAULT_HAIKU_MODEL", model));
+    commands.push("claude");
+  } else {
+    commands.push(set("GOOGLE_GEMINI_BASE_URL", base), set("GEMINI_API_KEY", key),
+      model ? "gemini -m " + quote(model) : "gemini");
+  }
+  steps.push({ target: "shell", content: commands.join("\n") });
+  const curl = `${windows ? "curl.exe" : "curl"} -fsS ${quote(info.tunnelUrl + "/v1/models")} -H ${quote("Authorization: Bearer " + key)}`;
+  return { base, steps, curl, modelHint };
 }
 
 export class ConnectionActionError extends Error {
