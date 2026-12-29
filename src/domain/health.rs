@@ -139,6 +139,25 @@ impl Default for ProviderHealthStore {
 }
 
 impl ProviderHealthStore {
+    pub(crate) fn snapshot_for_plan(
+        &self,
+        provider: &StoredProvider,
+        plan: Option<&ProviderRuntimePlan>,
+    ) -> ProviderHealth {
+        let probe_support = plan
+            .map(provider_probe_support)
+            .unwrap_or(ProviderProbeSupport::Supported);
+        let fingerprint = plan.map(ProviderRuntimePlan::health_fingerprint);
+        health_from_logs(
+            provider,
+            std::iter::empty(),
+            self,
+            probe_support,
+            fingerprint.as_deref(),
+            now_ms(),
+        )
+    }
+
     pub fn load_or_default(config_dir: &Path) -> anyhow::Result<Self> {
         let path = provider_health_path(config_dir);
         if !path.exists() {
@@ -376,18 +395,7 @@ pub fn provider_health_snapshot_for_plan(
     usage: &UsageStore,
     plan: Option<&ProviderRuntimePlan>,
 ) -> ProviderHealth {
-    let probe_support = plan
-        .map(provider_probe_support)
-        .unwrap_or(ProviderProbeSupport::Supported);
-    let fingerprint = plan.map(ProviderRuntimePlan::health_fingerprint);
-    health_from_logs(
-        provider,
-        std::iter::empty(),
-        &usage.provider_health,
-        probe_support,
-        fingerprint.as_deref(),
-        now_ms(),
-    )
+    usage.provider_health.snapshot_for_plan(provider, plan)
 }
 
 fn provider_health_with_runtime(

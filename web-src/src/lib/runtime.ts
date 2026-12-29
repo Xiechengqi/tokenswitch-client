@@ -1,6 +1,6 @@
 import { confirmTenantWindow, isTenantWindow } from "@/lib/embeddedAuth";
 import i18n from "@/i18n";
-import { isProviderUnauthorized } from "./providerErrors";
+import { isProviderUnauthorized, workspaceMessages } from "./providerErrors";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import {
   clientRequestUrl,
@@ -141,19 +141,6 @@ function httpResponseError(data: unknown, status: number): HttpResponseError {
     },
   );
 }
-
-const workspaceMessages = new Map([
-  ["provider_reauthorization_required", "buddyAuth.required"],
-  ["provider_reauthorization_mismatch", "buddyAuth.mismatch"],
-  ["provider_oauth_flow_expired", "buddyAuth.expired"],
-  ["provider_access_denied", "buddyAuth.accessDenied"],
-  ["provider_rate_limited", "buddyAuth.rateLimited"],
-  ["provider_upstream_unavailable", "buddyAuth.unavailable"],
-  ["workspace_leased", "lease.locked"],
-  ["unlist_first", "lease.unlistFirst"],
-  ["tenant_session_required", "lease.routerHelp"],
-  ["lease_ended", "lease.endedHelp"],
-]);
 
 const TOKEN_KEY = "tokenswitch_client_token";
 export const PROVIDER_CONTRACT_VERSION = 2;

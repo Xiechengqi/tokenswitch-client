@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { useTranslation } from "react-i18next";
@@ -214,10 +215,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
             defaultValue: "Grok OAuth 认证",
           })}
         </Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
           {hasAnyAccount
             ? t("grokOauth.accountCount", {
                 count: accounts.length,
@@ -226,7 +224,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
             : t("grokOauth.notAuthenticated", {
                 defaultValue: "未认证",
               })}
-        </Badge>
+        </ManagedAccountBadge>
       </div>
 
       {hasAnyAccount && showLoggedInAccounts && (

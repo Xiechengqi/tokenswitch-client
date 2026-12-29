@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { useId, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -13,6 +14,7 @@ import { authImportDevinSession, type ManagedAuthAccount } from "@/lib/api/auth"
 import { useManagedAuth } from "./hooks/useManagedAuth";
 
 interface DevinOAuthSectionProps {
+  repair?: ManagedAuthAccount;
   selectedAccountId?: string | null;
   onAccountSelect?: (id: string, authIdentityGeneration: number) => void;
   showLoggedInAccounts?: boolean;
@@ -33,15 +35,16 @@ function authorizationLink(value: string): string | undefined {
 }
 
 export function DevinOAuthSection({
+  repair,
   selectedAccountId,
   onAccountSelect,
   showLoggedInAccounts,
 }: DevinOAuthSectionProps) {
   const { t } = useTranslation();
   const id = useId();
-  const auth = useManagedAuth("devin_oauth");
+  const auth = useManagedAuth("devin_oauth", undefined, repair);
   const importPanel = useProviderPanel("devin.import");
-  const session = auth.deviceCode;
+  const session = repair && !auth.isPolling ? null : auth.deviceCode;
   const link = session && authorizationLink(session.verification_uri);
   const available = auth.accounts.filter((account) => !account.requiresReauthorization);
   const name = (account: ManagedAuthAccount) => account.displayName || account.email || account.login || account.id;
@@ -77,6 +80,7 @@ export function DevinOAuthSection({
 
   return (
     <div className="space-y-3">
+      <ManagedAccountBadge />
       {showLoggedInAccounts && auth.accounts.map((account) => (
         <div key={account.id} className="space-y-2 rounded-md border p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -129,15 +133,15 @@ export function DevinOAuthSection({
       )}
 
       <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline"
-          disabled={(!session && auth.isAddingAccount) || auth.isSubmittingOauthCallback || importSession.isPending}
+        <Button type="button" variant={repair ? "default" : "outline"}
+          disabled={((!session || !!repair) && auth.isAddingAccount) || auth.isSubmittingOauthCallback || importSession.isPending}
           onClick={() => {
             importPanel.show(false);
-            auth.addAccountWithMode("web_paste", { accountId: selectedAccountId });
+            auth.addAccountWithMode("web_paste", { accountId: repair?.id ?? selectedAccountId, authIdentityGeneration: repair?.authIdentityGeneration });
           }}>
-          {t(session ? "devinOauth.restart" : "devinOauth.start")}
+          {t(repair ? "accountRepair.login" : session ? "devinOauth.restart" : "devinOauth.start")}
         </Button>
-        {!session && <Button type="button" variant="ghost" disabled={importSession.isPending}
+        {!repair && !session && <Button type="button" variant="ghost" disabled={importSession.isPending}
           aria-expanded={importPanel.open} onClick={() => importPanel.setOpen(!importPanel.open)}>{t("devinOauth.import")}</Button>}
       </div>
       {session && !link && <p role="alert" className="text-sm text-destructive">{t("devinOauth.invalidLink")}</p>}
@@ -156,7 +160,7 @@ export function DevinOAuthSection({
           </div>
         </form>
       )}
-      {importPanel.open && !session && (
+      {!repair && importPanel.open && !session && (
         <form onSubmit={submitSession} className="space-y-2 rounded-md border p-3">
           <Label htmlFor={`${id}-session`}>{t("devinOauth.session")}</Label>
           <Input id={`${id}-session`} name="sessionToken" type="password" required maxLength={8192}

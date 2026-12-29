@@ -543,6 +543,12 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", 
     mocks.poll.mockRejectedValue(new HttpResponseError("Different account", 409, { code: "provider_reauthorization_mismatch" }));
     const view = await mount(fixture(product, "intl"));
     try {
+      const connection = view.container.querySelector("section[aria-labelledby=bundle-card-connection]")!;
+      expect(connection.textContent).toContain(i18n.t("accountRepair.invalid"));
+      expect(connection.querySelector(".bg-green-500")).toBeNull();
+      const add = Array.from(connection.querySelectorAll("button"))
+        .find(button => button.textContent === i18n.t("accountAuth.addAnotherAccount"));
+      expect(add?.classList.contains("border-input")).toBe(true);
       await visitSection(view.container, "models");
       expect(mocks.models).not.toHaveBeenCalled();
       if (product === "workbuddy_oauth") {
@@ -551,19 +557,19 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", 
         expect(ops.textContent).toContain(i18n.t("workBuddyCheckin.pausedAuth"));
       }
       const repair = Array.from(view.container.querySelectorAll("button"))
-        .find((button) => button.textContent === i18n.t("buddyAuth.reauthorize"))!;
+        .find((button) => button.textContent === i18n.t("accountRepair.login"))!;
       await act(async () => repair.click());
       expect(mocks.start.mock.lastCall?.[0]).toBe(product);
       expect(mocks.start.mock.lastCall?.slice(5)).toEqual(["cn", "buddy-account", 1]);
       expect(mocks.poll).toHaveBeenCalled();
       expect(view.selector().value).toBe("intl");
-      expect(view.container.textContent).toContain("Different account");
+      expect(view.container.textContent).toContain(i18n.t("accountRepair.mismatch", { account: "Fixture Account" }));
       expect(view.save().disabled).toBe(true);
       expect(mocks.upsert).not.toHaveBeenCalled();
       mocks.accounts = [account(product, "cn")];
       await view.render();
       expect(mocks.models).toHaveBeenCalledTimes(1);
-      expect(view.container.textContent).not.toContain(i18n.t("buddyAuth.reauthorize"));
+      expect(view.container.textContent).not.toContain(i18n.t("accountRepair.login"));
       expect(view.selector().value).toBe("intl");
     } finally { await view.close(); }
   });

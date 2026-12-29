@@ -1,5 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import i18n from "i18next";
+import { repairError } from "@/lib/authBinding";
+import { type QueryClient, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi } from "@/lib/api";
 import type {
   ManagedAuthProvider,
@@ -33,10 +35,21 @@ interface ManagedAuthCallbackParams {
   inFlightPoll: Promise<ManagedAuthAccount | null> | null;
 }
 
+export function refreshAccountViews(client: QueryClient, provider: ManagedAuthProvider) {
+  const keys = [
+    ["managed-auth-status", provider], ["managed-auth-accounts"], ["account-checkin"],
+    ["subscription"], oauthQuotaRootKey(provider), ["providers"], ["provider-bundles"],
+    ["providerHealth"], ["share"],
+  ];
+  return Promise.all(keys.map(queryKey => client.invalidateQueries({ queryKey })));
+}
+
 export function useManagedAuth(
   authProvider: ManagedAuthProvider,
   githubDomain?: string,
+  repair?: ManagedAuthAccount,
 ) {
+  const loginError = (e: unknown) => repair ? repairError(e, repair) : e instanceof Error ? e.message : String(e);
   const queryClient = useQueryClient();
   const queryKey = ["managed-auth-status", authProvider];
 
@@ -53,7 +66,7 @@ export function useManagedAuth(
   const pollingGenerationRef = useRef(0);
   const resumePollingRef = useRef<(() => void) | null>(null);
   const pollRequestRef = useRef<Promise<ManagedAuthAccount | null> | null>(null);
-  const buddyRepairFlowRef = useRef<string | null>(null);
+  const repairFlowRef = useRef<string | null>(null);
 
   const {
     data: authStatus,
@@ -69,24 +82,13 @@ export function useManagedAuth(
   });
 
   const invalidateManagedAccountViews = useCallback(
-    () =>
-      Promise.all([
-        queryClient.invalidateQueries({ queryKey }),
-        queryClient.invalidateQueries({ queryKey: ["managed-auth-accounts"] }),
-        queryClient.invalidateQueries({ queryKey: ["account-checkin"] }),
-        queryClient.invalidateQueries({ queryKey: ["subscription"] }),
-        queryClient.invalidateQueries({
-          queryKey: oauthQuotaRootKey(authProvider),
-        }),
-        queryClient.invalidateQueries({ queryKey: ["providers"] }),
-        queryClient.invalidateQueries({ queryKey: ["share"] }),
-      ]),
+    () => refreshAccountViews(queryClient, authProvider),
     [authProvider, queryClient],
   );
 
   const stopPolling = useCallback(() => {
     pollingGenerationRef.current += 1;
-    buddyRepairFlowRef.current = null;
+    repairFlowRef.current = null;
     resumePollingRef.current = null;
     pollRequestRef.current = null;
     if (pollingIntervalRef.current) {
@@ -119,8 +121,8 @@ export function useManagedAuth(
     async (activeDeviceCode: string) => {
       try {
         await authApi.authCancelLogin(authProvider, activeDeviceCode);
-      } catch (e) {
-        console.warn("[ManagedAuth] Failed to cancel remote auth session:", e);
+      } catch {
+        // The server also expires abandoned flows.
       }
     },
     [authProvider],
@@ -129,7 +131,7 @@ export function useManagedAuth(
   useEffect(() => {
     return () => {
       operationGenerationRef.current += 1;
-      const repairFlow = buddyRepairFlowRef.current;
+      const repairFlow = repairFlowRef.current;
       stopPolling();
       if (repairFlow) void cancelRemoteLogin(repairFlow);
     };
@@ -151,19 +153,19 @@ export function useManagedAuth(
         void cancelRemoteLogin(response.device_code);
         return;
       }
-      if (params.codeBuddySite && params.accountId) {
-        buddyRepairFlowRef.current = response.device_code;
+      if (params.accountId) {
+        repairFlowRef.current = response.device_code;
       }
       setDeviceCode(response);
       setPollingState("polling");
       setError(null);
 
-      if (response.flow === "cli_manual" || response.flow === "web_paste") {
+      if ((repair && params.oauthFlowMode === "web_paste") || response.flow === "cli_manual" || response.flow === "web_paste") {
         pollingTimeoutRef.current = setTimeout(() => {
           if (retireOperation(generation) === null) return;
           stopPolling();
           setPollingState("error");
-          setError("OAuth session expired. Please try again.");
+          setError(repair ? i18n.t("accountRepair.expired") : "OAuth session expired. Please try again.");
         }, response.expires_in * 1000);
         return;
       }
@@ -183,7 +185,7 @@ export function useManagedAuth(
           if (retireOperation(generation) === null) return;
           stopPolling();
           setPollingState("error");
-          setError("Device code expired. Please try again.");
+          setError(repair ? i18n.t("accountRepair.expired") : "Device code expired. Please try again.");
           return;
         }
 
@@ -230,7 +232,7 @@ export function useManagedAuth(
             if (retireOperation(generation) === null) return;
             stopPolling();
             setPollingState("error");
-            setError(errorMessage);
+            setError(loginError(e));
             return;
           }
         }
@@ -247,14 +249,14 @@ export function useManagedAuth(
         if (retireOperation(generation) === null) return;
         stopPolling();
         setPollingState("error");
-        setError("Device code expired. Please try again.");
+        setError(repair ? i18n.t("accountRepair.expired") : "Device code expired. Please try again.");
       }, response.expires_in * 1000);
     },
     onError: (e, params) => {
       if (retireOperation(params.operationGeneration) === null) return;
       stopPolling();
       setPollingState("error");
-      setError(e instanceof Error ? e.message : String(e));
+      setError(loginError(e));
     },
   });
 
@@ -262,12 +264,15 @@ export function useManagedAuth(
     mutationFn: async (params: ManagedAuthCallbackParams) => {
       // A poll may already have persisted the automatic callback's account.
       // Wait for that result before manually consuming the same flow.
-      const polledAccount = await params.inFlightPoll?.catch(() => null);
+      const polledAccount = await params.inFlightPoll?.catch((error) => {
+        if (repair) throw error;
+        return null;
+      });
       if (!isCurrentOperation(params.operationGeneration)) {
         throw new Error("OAuth session is not active.");
       }
       if (polledAccount) return polledAccount;
-      if (authProvider === "devin_oauth") {
+      if (authProvider === "devin_oauth" || authProvider === "claude_oauth") {
         return authApi.authSubmitOauthCode(
           authProvider,
           params.deviceCode,
@@ -295,8 +300,8 @@ export function useManagedAuth(
     },
     onError: (e, params) => {
       if (!isCurrentOperation(params.operationGeneration)) return;
-      setError(e instanceof Error ? e.message : String(e));
-      if (authProvider === "devin_oauth") {
+      setError(loginError(e));
+      if (repair || authProvider === "devin_oauth") {
         retireOperation(params.operationGeneration);
         stopPolling();
         setDeviceCode(null);
@@ -438,11 +443,11 @@ export function useManagedAuth(
     stopPolling();
     setPollingState("idle");
     setDeviceCode(null);
-    setError(null);
+    setError(repair ? i18n.t("accountRepair.cancelled") : null);
     if (activeDeviceCode) {
       void cancelRemoteLogin(activeDeviceCode);
     }
-  }, [beginOperation, cancelRemoteLogin, deviceCode?.device_code, stopPolling]);
+  }, [repair, beginOperation, cancelRemoteLogin, deviceCode?.device_code, stopPolling]);
 
   const submitOauthCallback = useCallback(
     (callbackUrl: string) => {

@@ -556,7 +556,18 @@ pub(in crate::api) struct ImportKiroCredentialsResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(in crate::api) struct ReauthorizationRequest {
+    #[serde(alias = "account_id")]
+    pub(in crate::api) account_id: Option<String>,
+    #[serde(alias = "auth_identity_generation")]
+    pub(in crate::api) auth_identity_generation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartAccountLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     pub(in crate::api) provider_type: crate::domain::providers::model::ProviderType,
     #[serde(default)]
     pub(in crate::api) redirect_uri: Option<String>,
@@ -572,6 +583,8 @@ pub(in crate::api) struct StartAccountLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartCopilotDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     #[serde(default)]
     pub(in crate::api) github_domain: Option<String>,
 }
@@ -606,6 +619,8 @@ pub(in crate::api) struct PollCopilotDeviceLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartKiroDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     #[serde(default)]
     pub(in crate::api) region: Option<String>,
     #[serde(default)]
@@ -631,7 +646,10 @@ pub(in crate::api) struct PollKiroDeviceLoginRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::api) struct StartAmazonQDeviceLoginRequest {}
+pub(in crate::api) struct StartAmazonQDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -648,7 +666,10 @@ pub(in crate::api) struct PollAmazonQDeviceLoginRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::api) struct StartCodexDeviceLoginRequest {}
+pub(in crate::api) struct StartCodexDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -690,7 +711,10 @@ pub(in crate::api) struct PollCodexDeviceLoginResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::api) struct StartGrokDeviceLoginRequest {}
+pub(in crate::api) struct StartGrokDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -732,7 +756,10 @@ pub(in crate::api) struct PollGrokDeviceLoginResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::api) struct StartMuseDeviceLoginRequest {}
+pub(in crate::api) struct StartMuseDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -776,7 +803,10 @@ pub(in crate::api) struct PollMuseDeviceLoginResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::api) struct StartKimiDeviceLoginRequest {}
+pub(in crate::api) struct StartKimiDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -819,6 +849,8 @@ pub(in crate::api) struct PollKimiDeviceLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartQoderDeviceLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     #[serde(default)]
     pub(in crate::api) site: Option<String>,
 }
@@ -865,8 +897,8 @@ pub(in crate::api) struct CancelQoderDeviceLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartCodeBuddyLoginRequest {
-    pub(in crate::api) account_id: Option<String>,
-    pub(in crate::api) auth_identity_generation: Option<u64>,
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     pub(in crate::api) site: String,
 }
 
@@ -912,10 +944,10 @@ pub(in crate::api) struct CancelCodeBuddyLoginResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api) struct StartTraeLoginRequest {
+    #[serde(flatten)]
+    pub(in crate::api) target: ReauthorizationRequest,
     #[serde(default)]
     pub(in crate::api) provider_type: Option<ProviderType>,
-    #[serde(default)]
-    pub(in crate::api) account_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

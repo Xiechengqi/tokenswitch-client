@@ -44,7 +44,7 @@ import {
   providerBundleDisplayTarget,
   providerBundlePrimaryResource,
   providerBundleTestResource,
-  savedBuddyAccount,
+  savedManagedAccount,
 } from "./bundleCard";
 import { BuddyCheckinControl } from "@/components/providers/forms/BuddyCheckinControl";
 
@@ -92,10 +92,10 @@ interface ProviderBundleCardProps {
   share?: ShareRecord;
   accounts: ManagedAuthAccount[];
   onDiagnose: () => void;
-  onRepair: () => void;
+  onRepair?: () => void;
   onClients: () => void;
   onConnect?: () => void;
-  onEdit: () => void;
+  onEdit?: () => void;
   onEditShare?: () => void;
   onDuplicate: () => void;
   sharePending?: boolean;
@@ -129,7 +129,10 @@ export function ProviderBundleCard({
   dragHandleProps,
 }: ProviderBundleCardProps) {
   const { t } = useTranslation();
-  const tenant = useWorkspaceScope().role === "tenant";
+  const { role, commands } = useWorkspaceScope();
+  const tenant = role === "tenant";
+  const canEdit = onEdit && (!commands || commands.has("upsert_provider_bundle"));
+  const canRepair = canEdit && onRepair && (!commands || commands.has("auth_start_login"));
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
   const healthResource = providerBundleTestResource(bundle) ?? primaryResource;
@@ -137,7 +140,9 @@ export function ProviderBundleCard({
     healthResource?.provider.id ?? bundle.id,
     healthResource?.app ?? bundle.testApp,
   );
-  const buddy = savedBuddyAccount(bundle, accounts);
+  const bound = savedManagedAccount(bundle, accounts);
+  const expired = bound?.requiresReauthorization;
+  const buddy = bound?.buddy ? bound : undefined;
   const target = providerBundleDisplayTarget(bundle, accounts);
   let targetText =
     target.value ||
@@ -252,7 +257,7 @@ export function ProviderBundleCard({
                   <ProviderShareStatusTag share={share} />
                 )
               ) : null}
-              {health && (
+              {!expired && health && (
                 <button type="button" onClick={onDiagnose} title={t("bundleActions.diagnostics")}>
                   <ProviderHealthBadge health={health} />
                 </button>
@@ -281,14 +286,10 @@ export function ProviderBundleCard({
                 {share.routerSync.message || share.routerSync.code || t("connection.unavailable")}
               </p>
             )}
-            {buddy?.requiresReauthorization && (
-              <button
-                type="button"
-                className="text-xs font-medium text-amber-700 underline dark:text-amber-400"
-                onClick={onRepair}
-              >
-                {t("buddyAuth.reauthorize")}
-              </button>
+            {expired && (
+              <p role="status" className="text-sm font-semibold text-destructive">
+                {t("accountRepair.stopped")}
+              </p>
             )}
             {((buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn")
               || (buddy?.provider === "codebuddy_oauth" && buddy.buddy?.site === "intl" && buddy.buddy.checkinSupported)) && (
@@ -312,11 +313,13 @@ export function ProviderBundleCard({
 
         <div className="flex w-full min-w-0 flex-col gap-2 md:ml-auto md:w-auto md:max-w-[48%]">
           <div className="flex empty:hidden min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 gap-y-1">
-            <BundleQuotaSummary resource={primaryResource} />
+            {!expired && <BundleQuotaSummary resource={primaryResource} />}
           </div>
 
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 [&>button:not(:last-child)]:max-md:flex-1">
-            {isSharing && onConnect ? (
+            {expired ? (
+              canRepair && <Button size="sm" onClick={onRepair}>{t("accountRepair.login")}</Button>
+            ) : isSharing && onConnect ? (
               <Button size="sm" disabled={disabled} onClick={onConnect}>
                 <Link className="size-4" />
                 {t("connection.connect")}
@@ -347,10 +350,10 @@ export function ProviderBundleCard({
                 </Button>
               </>
             )}
-            <Button size="sm" variant="outline" onClick={onEdit}>
+            {onEdit && (!expired || canEdit) && <Button size="sm" variant="outline" onClick={onEdit}>
               <Pencil className="size-4" />
               {t("common.edit")}
-            </Button>
+            </Button>}
             <MoreActions
               {...{ share, disabled, onEditShare, onDuplicate, onDelete }}
               connected={!!onConnect}

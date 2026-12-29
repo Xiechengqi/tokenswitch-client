@@ -2722,7 +2722,7 @@
     "cursorCredits": "用量",
     "cursorSubscriptionUnavailable": "訂閱資訊暫時無法取得",
     "expired": "工作階段已過期",
-    "expiredHint": "請執行 {{tool}} 命令重新整理登入",
+    "expiredHint": "請重新登入。",
     "expiresIn": "{{time}}後到期",
     "expiryCached": "（快取）",
     "expiryManualNotSet": "到期時間未設定",
@@ -3195,6 +3195,20 @@
     "lastError": "最近錯誤 {{code}}",
     "due": "已到排程時間，等待執行",
     "exhausted": "今日已達 6 次嘗試上限，請明天再試。"
+  },
+  "accountRepair": {
+    "invalid": "登入已失效",
+    "stopped": "登入已失效，服務已停止",
+    "login": "重新登入",
+    "hint": "請用這個帳號登入。服務、分享和設定都會保留。",
+    "amazon": "無法自動核對帳號，請確認登入的是原帳號。",
+    "credentials": "請新增憑證，再在下方選用。",
+    "connection": "前往連線設定",
+    "mismatch": "登入的不是原帳號，未做任何變更。請用 {{account}} 重新登入。",
+    "expired": "登入已過期，請重試。",
+    "cancelled": "已取消登入，請重試。",
+    "failedWithReason": "登入失敗：{{reason}}",
+    "failed": "登入失敗，請重試。"
   },
   "buddyAuth": {
     "required": "供應商帳號需要重新授權",

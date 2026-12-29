@@ -202,7 +202,7 @@ fn map_request_error(error: reqwest::Error) -> String {
     }
 }
 
-fn failed_result(message: impl Into<String>, retry_count: u32) -> StreamCheckResult {
+pub(crate) fn failed_result(message: impl Into<String>, retry_count: u32) -> StreamCheckResult {
     StreamCheckResult {
         status: HealthStatus::Failed,
         success: false,

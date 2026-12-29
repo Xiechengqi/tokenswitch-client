@@ -448,19 +448,28 @@ pub fn start_device_flow(
     site: QoderSite,
     now_ms: i64,
 ) -> Result<(QoderDeviceCodeResponse, PendingQoderDeviceFlow), QoderClientError> {
-    start_device_flow_with_endpoints(QoderEndpoints::for_site(site), now_ms)
+    start_device_login(site, now_ms, None)
+}
+
+pub(crate) fn start_device_login(
+    site: QoderSite,
+    now_ms: i64,
+    machine: Option<QoderMachineIdentity>,
+) -> Result<(QoderDeviceCodeResponse, PendingQoderDeviceFlow), QoderClientError> {
+    start_device_flow_with_endpoints(QoderEndpoints::for_site(site), now_ms, machine)
 }
 
 fn start_device_flow_with_endpoints(
     endpoints: QoderEndpoints,
     now_ms: i64,
+    machine: Option<QoderMachineIdentity>,
 ) -> Result<(QoderDeviceCodeResponse, PendingQoderDeviceFlow), QoderClientError> {
     let code_verifier = random_qoder_token(32);
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
     let nonce = crate::domain::qoder::random_qoder_uuid();
     let state = random_qoder_token(32);
     let device_code = random_qoder_hex(16);
-    let machine = random_qoder_machine(endpoints.site);
+    let machine = machine.unwrap_or_else(|| random_qoder_machine(endpoints.site));
     let mut authorization_url =
         Url::parse(&endpoints.device_authorization_url).map_err(|error| {
             QoderClientError::bad_gateway(format!("invalid Qoder auth URL: {error}"))
@@ -2227,7 +2236,7 @@ mod tests {
         let oracle = qoder_oracle_fixture();
         for site in [QoderSite::Global, QoderSite::Cn] {
             let endpoints = qoder_test_endpoints(site, "http://127.0.0.1:12345");
-            let (device, flow) = start_device_flow_with_endpoints(endpoints, 1_000).unwrap();
+            let (device, flow) = start_device_flow_with_endpoints(endpoints, 1_000, None).unwrap();
             assert_eq!(device.site, site);
             assert_eq!(device.state, flow.state);
             assert_eq!(device.expires_in, 300);
@@ -2325,7 +2334,7 @@ mod tests {
         for site in [QoderSite::Global, QoderSite::Cn] {
             let server = serve_qoder_lifecycle(site).await;
             let endpoints = qoder_test_endpoints(site, &server.base_url);
-            let (device, flow) = start_device_flow_with_endpoints(endpoints, 1_000).unwrap();
+            let (device, flow) = start_device_flow_with_endpoints(endpoints, 1_000, None).unwrap();
             assert_eq!(
                 flow.endpoints.oauth_client_id,
                 site.profile().oauth_client_id

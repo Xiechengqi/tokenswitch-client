@@ -2731,7 +2731,7 @@
     "cursorCredits": "Usage",
     "cursorSubscriptionUnavailable": "Subscription information is temporarily unavailable",
     "expired": "Session expired",
-    "expiredHint": "Run the {{tool}} command to refresh your login",
+    "expiredHint": "Please sign in again.",
     "expiresIn": "Expires in {{time}}",
     "expiryCached": "(cached)",
     "expiryManualNotSet": "Subscription expiry not set",
@@ -3204,6 +3204,20 @@
     "lastError": "Last error {{code}}",
     "due": "Due now, waiting for the scheduler",
     "exhausted": "Daily limit of six attempts reached. Try again tomorrow."
+  },
+  "accountRepair": {
+    "invalid": "Sign-in expired",
+    "stopped": "Sign-in expired. Service stopped.",
+    "login": "Sign in again",
+    "hint": "Use this account to keep your service, shares and settings.",
+    "amazon": "We can’t verify the account automatically. Make sure you use the original account.",
+    "credentials": "Add new credentials, then select them below.",
+    "connection": "Go to connection settings",
+    "mismatch": "You signed in with a different account. Nothing changed. Sign in again with {{account}}.",
+    "expired": "Sign-in expired. Try again.",
+    "cancelled": "Sign-in canceled. Try again.",
+    "failedWithReason": "Sign-in failed: {{reason}}",
+    "failed": "Sign-in failed. Try again."
   },
   "buddyAuth": {
     "required": "Provider account needs reauthorization",

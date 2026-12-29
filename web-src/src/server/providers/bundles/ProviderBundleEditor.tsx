@@ -4,7 +4,8 @@ import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary"
 import { ProviderDiagnosticsSection } from "./ProviderDiagnosticsSection";
 import { ProviderFeaturesSection } from "./ProviderFeaturesSection";
 import { ProviderConnectionSection } from "./ProviderConnectionSection";
-import { BuddyReauthorization, CodeBuddyAccountOps, WorkBuddyAccountOps } from "./BuddyAccountSettings";
+import { AccountRepair } from "./AccountRepair";
+import { CodeBuddyAccountOps, WorkBuddyAccountOps } from "./BuddyAccountSettings";
 import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
@@ -35,6 +36,7 @@ import {
   useDisclosurePreferences,
   type ProviderDisclosureValues,
 } from "@/components/providers/providerDisclosures";
+import { AccountLoginExpired } from "@/components/providers/forms/ManagedAccountBadge";
 import { ClaudeLimitResetPanel } from "@/components/providers/forms/ClaudeLimitResetPanel";
 import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedResetPanel";
 import { CodexReferralPanel } from "@/components/providers/forms/CodexReferralPanel";
@@ -94,7 +96,7 @@ import {
   isRetiredCursorBundle,
   providerBundlePrimaryResource,
   providerBundleTestResource,
-  savedBuddyAccount,
+  savedManagedAccount,
 } from "./bundleCard";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
@@ -654,24 +656,26 @@ function ActiveProviderBundleEditor({
         account.authIdentityGeneration === draft.accountGeneration),
   );
   // Both reauthorization and check-in must target the persisted account, never a draft rebind.
-  const boundBuddy =
+  const boundAccount =
     savedBundle?.id === draft.id &&
     savedBundle.familyId === draft.familyId &&
     !accountsQuery.isError &&
     selectedAccount
-      ? savedBuddyAccount(savedBundle, [selectedAccount])
+      ? savedManagedAccount(savedBundle, [selectedAccount])
       : undefined;
+  const boundBuddy = boundAccount?.buddy ? boundAccount : undefined;
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
   const syncStatus = sync ? t("providerEdit." + sync.status) : "";
   const dismissAccessError = useCallback(() => setShareAccessError(null), [setShareAccessError]);
   const title = familyLabel(family, t);
+  const loginExpired = selectedAccount?.requiresReauthorization === true;
   const accountLabel = selectedAccount
     ? [
         managedAuthAccountLabel(selectedAccount),
         // WorkBuddy reports the first billing package here, even after it is spent.
         selectedAccount.provider !== "workbuddy_oauth" && selectedAccount.subscriptionLevel,
-        selectedAccount.requiresReauthorization && t("providerEdit.reauth"),
+        loginExpired && t("providerEdit.reauth"),
       ]
         .filter(Boolean)
         .join(" · ")
@@ -689,24 +693,27 @@ function ActiveProviderBundleEditor({
   const custom = family.endpointScope === "surface";
   const connectionCard = (
     <FlatCardsProvider value>
-      <ProviderConnectionSection
-        state={state}
-        family={family}
-        accounts={accounts}
-        validationState={validationState}
-        persisted={persisted}
-        savedBundle={savedBundle}
-        check={check}
-        onCheck={runCheck}
-        onOpenModels={openModels}
-        accountCheck={accountCheck}
-        onCheckAccount={checkAccount}
-        surfaceTone={(surface) => surfaceTone(surface.app)}
-        gap={reportIssues ? readiness.connection : null}
-      />
-      {boundBuddy && (
-        <BuddyReauthorization bound={boundBuddy} catalogError={modelCatalogs.buddyCatalog.error} />
+      {boundAccount && (
+        <AccountRepair key={JSON.stringify([boundAccount.provider, boundAccount.id, boundAccount.authIdentityGeneration])}
+          bound={boundAccount} catalogError={boundBuddy && modelCatalogs.buddyCatalog.error} />
       )}
+      <AccountLoginExpired.Provider value={loginExpired}>
+        <ProviderConnectionSection
+          state={state}
+          family={family}
+          accounts={accounts}
+          validationState={validationState}
+          persisted={persisted}
+          savedBundle={savedBundle}
+          check={check}
+          onCheck={runCheck}
+          onOpenModels={openModels}
+          accountCheck={accountCheck}
+          onCheckAccount={checkAccount}
+          surfaceTone={(surface) => surfaceTone(surface.app)}
+          gap={reportIssues ? readiness.connection : null}
+        />
+      </AccountLoginExpired.Provider>
     </FlatCardsProvider>
   );
   const modelsCard = (
@@ -998,7 +1005,7 @@ function ActiveProviderBundleEditor({
   );
   const sections: Record<EditorSection, EditorSectionState> = {
     connection: {
-      tone: issueTone("connection") ?? (interfaceConflict(draft) ? "warn" : "ready"),
+      tone: issueTone("connection") ?? (loginExpired || interfaceConflict(draft) ? "warn" : "ready"),
       summary: accountLabel || endpointHost((draft.shared ?? draft).endpoint) || undefined,
     },
     models: { tone: issueTone("models") ?? "ready", summary: surfacesSummary },

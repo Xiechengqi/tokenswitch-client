@@ -2728,7 +2728,7 @@
     "cursorCredits": "用量",
     "cursorSubscriptionUnavailable": "订阅信息暂不可用",
     "expired": "会话已过期",
-    "expiredHint": "请运行 {{tool}} 命令刷新登录",
+    "expiredHint": "请重新登录。",
     "expiresIn": "{{time}}后到期",
     "expiryCached": "（缓存）",
     "expiryManualNotSet": "到期时间未设置",
@@ -3201,6 +3201,20 @@
     "lastError": "最近错误 {{code}}",
     "due": "已到计划时间，等待调度",
     "exhausted": "今日已达 6 次尝试上限，请明天再试。"
+  },
+  "accountRepair": {
+    "invalid": "登录已失效",
+    "stopped": "登录已失效，服务已停止",
+    "login": "重新登录",
+    "hint": "请用这个账号登录。服务、分享和设置都会保留。",
+    "amazon": "无法自动核对账号，请确认登录的是原账号。",
+    "credentials": "请添加新的凭据，再在下方选用。",
+    "connection": "前往连接设置",
+    "mismatch": "登录的不是原账号，没有做任何更改。请用 {{account}} 重新登录。",
+    "expired": "登录已过期，请重试。",
+    "cancelled": "已取消登录，请重试。",
+    "failedWithReason": "登录失败：{{reason}}",
+    "failed": "登录失败，请重试。"
   },
   "buddyAuth": {
     "required": "供应商账号需要重新授权",

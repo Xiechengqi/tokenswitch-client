@@ -84,6 +84,8 @@ export interface DeepSeekAccountStatus {
 export interface ManagedAuthAccount {
   limitResetsSupported?: boolean;
   kiroOrganization?: boolean;
+  kiroLoginProvider?: "google" | "github";
+  canReauthorize?: boolean;
   entitlementStatus?: string | null;
   museCredentials?: {
     canInfer: boolean;
@@ -369,9 +371,9 @@ export type KiroOrganizationStep =
   | { stage: "portal" | "organization"; device_code: string; verification_uri: string; expires_in: number }
   | { stage: "complete"; accountId: string };
 
-export function startKiroOrganization(accountId?: string) {
+export function startKiroOrganization(accountId?: string, authIdentityGeneration?: number) {
   return invokeCommand<KiroOrganizationStep>("auth_start_login", {
-    authProvider: "kiro_oauth", kiroLoginProvider: "organization", accountId,
+    authProvider: "kiro_oauth", kiroLoginProvider: "organization", accountId, authIdentityGeneration,
   });
 }
 

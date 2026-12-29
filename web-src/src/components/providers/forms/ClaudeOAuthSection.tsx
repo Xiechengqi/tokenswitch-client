@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -243,17 +244,14 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("claudeOauth.authStatus", "Claude 订阅认证")}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
           {hasAnyAccount
             ? t("claudeOauth.accountCount", {
                 count: accounts.length,
                 defaultValue: `${accounts.length} 个账号`,
               })
             : t("claudeOauth.notAuthenticated", "未认证")}
-        </Badge>
+        </ManagedAccountBadge>
       </div>
 
       {/* 已登录账号列表 */}

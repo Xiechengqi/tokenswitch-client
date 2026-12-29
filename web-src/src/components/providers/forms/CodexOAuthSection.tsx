@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -293,20 +294,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("codexOauth.authStatus", "认证状态")}</Label>
-        <Badge
-          variant={
-            selectionRequired
-              ? "destructive"
-              : hasAnyAccount
-                ? "default"
-                : "secondary"
-          }
-          className={
-            hasAnyAccount && !selectionRequired
-              ? "bg-green-500 hover:bg-green-600"
-              : ""
-          }
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount} selectionRequired={selectionRequired}>
           {selectionRequired
             ? t("codexOauth.selectionRequiredBadge", "Selection required")
             : activeAccount
@@ -320,7 +308,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                     defaultValue: `${accounts.length} 个账号`,
                   })
                 : t("codexOauth.notAuthenticated", "未认证")}
-        </Badge>
+        </ManagedAccountBadge>
       </div>
 
       {hasAnyAccount &&

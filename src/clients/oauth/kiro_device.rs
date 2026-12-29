@@ -543,6 +543,9 @@ pub async fn poll_social_device_flow(
             error.message,
         )
     })?;
+    if let Some(profile) = input.profile.as_mut() {
+        profile["provider"] = json!(social_provider_label(&flow.provider));
+    }
     if let Some(profile_provenance) = profile_provenance {
         for value in [&mut input.profile, &mut input.raw]
             .into_iter()

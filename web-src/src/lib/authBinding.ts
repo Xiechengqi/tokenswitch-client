@@ -1,3 +1,5 @@
+import i18n from "i18next";
+import { workspaceMessages } from "./providerErrors";
 import type { ProviderMeta } from "@/types";
 import type { CodeBuddySite, ManagedAuthAccount } from "@/lib/api/auth";
 
@@ -97,4 +99,28 @@ export function resolveManagedAccountIdentity(
     accountId: binding.accountId,
     authIdentityGeneration: binding.authIdentityGeneration!,
   };
+}
+
+export function repairError(error: unknown, account: ManagedAuthAccount) {
+  const { code, message } = (error ?? {}) as { code?: string; message?: unknown };
+  if (code === "provider_reauthorization_mismatch") {
+    return i18n.t("accountRepair.mismatch", { account: managedAuthAccountLabel(account) });
+  }
+  if (code === "provider_oauth_flow_expired") return i18n.t("accountRepair.expired");
+  const translation = code && workspaceMessages.get(code);
+  if (translation) return i18n.t(translation);
+
+  const detail = typeof error === "string" ? error : message;
+  const reason = typeof detail === "string" ? detail.trim() : "";
+  if (!code) {
+    if (/\bcancell?ed\b/i.test(reason)) return i18n.t("accountRepair.cancelled");
+    if (/\b(expired|already submitted|login session not found)\b/i.test(reason)) {
+      return i18n.t("accountRepair.expired");
+    }
+  }
+  // Never echo credentials or callback parameters from an upstream error.
+  if (!reason || /\bbearer\s+\S|(?:token|secret|password|api[_-]?key)["']?\s*[:=]|[?&](?:code|state)=|state mismatch: expected/i.test(reason)) {
+    return i18n.t("accountRepair.failed");
+  }
+  return i18n.t("accountRepair.failedWithReason", { reason });
 }

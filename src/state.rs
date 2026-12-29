@@ -839,8 +839,11 @@ struct RebindCustomProviderInput {
     credential_patches: BTreeMap<String, CredentialPatch>,
 }
 
+use crate::domain::accounts::login::{login_owner_matches, ReauthorizationTarget};
+
 #[derive(Debug, Clone)]
 struct DeviceFlowPrincipalBinding {
+    target: Option<ReauthorizationTarget>,
     principal_id: String,
     expires_at_ms: i64,
 }
@@ -881,7 +884,8 @@ impl DeviceFlowPrincipalStore {
             .bindings
             .iter()
             .filter(|((candidate_provider, _), binding)| {
-                candidate_provider == provider && binding.principal_id == principal_id
+                candidate_provider == provider
+                    && login_owner_matches(&binding.principal_id, principal_id.as_ref())
             })
             .count();
         if principal_count >= limits.max_for_principal || self.bindings.len() >= limits.max_total {
@@ -890,6 +894,7 @@ impl DeviceFlowPrincipalStore {
         self.bindings.insert(
             (provider.to_string(), device_code),
             DeviceFlowPrincipalBinding {
+                target: None,
                 principal_id,
                 expires_at_ms,
             },
@@ -897,6 +902,7 @@ impl DeviceFlowPrincipalStore {
         true
     }
 
+    #[cfg(test)]
     fn insert(
         &mut self,
         provider_type: ProviderType,
@@ -905,10 +911,30 @@ impl DeviceFlowPrincipalStore {
         expires_at_ms: i64,
         now_ms: i64,
     ) {
+        self.insert_login(
+            provider_type,
+            device_code,
+            principal_id,
+            expires_at_ms,
+            now_ms,
+            None,
+        )
+    }
+
+    fn insert_login(
+        &mut self,
+        provider_type: ProviderType,
+        device_code: String,
+        principal_id: String,
+        expires_at_ms: i64,
+        now_ms: i64,
+        target: Option<ReauthorizationTarget>,
+    ) {
         self.cleanup(now_ms);
         self.bindings.insert(
             (provider_type.as_str().to_string(), device_code),
             DeviceFlowPrincipalBinding {
+                target,
                 principal_id,
                 expires_at_ms,
             },
@@ -925,7 +951,9 @@ impl DeviceFlowPrincipalStore {
         self.cleanup(now_ms);
         self.bindings
             .get(&(provider_type.as_str().to_string(), device_code.to_string()))
-            .is_some_and(|binding| binding.principal_id == principal_id)
+            .is_some_and(|binding| {
+                login_owner_matches(&binding.principal_id, principal_id.as_ref())
+            })
     }
 
     fn remove_for_principal(
@@ -940,7 +968,7 @@ impl DeviceFlowPrincipalStore {
         if self
             .bindings
             .get(&key)
-            .is_none_or(|binding| binding.principal_id != principal_id)
+            .is_none_or(|binding| !login_owner_matches(&binding.principal_id, principal_id))
         {
             return false;
         }
@@ -960,7 +988,7 @@ impl DeviceFlowPrincipalStore {
             .iter()
             .filter(|((binding_provider_type, _), binding)| {
                 binding_provider_type.as_str() == provider_type
-                    && binding.principal_id == principal_id
+                    && login_owner_matches(&binding.principal_id, principal_id.as_ref())
             })
             .map(|((_, device_code), _)| device_code.clone())
             .collect::<Vec<_>>();
@@ -17497,13 +17525,52 @@ impl ServerStateInner {
         expires_at_ms: i64,
         now_ms: i64,
     ) {
-        self.device_flow_principals.write().await.insert(
+        self.bind_device_login(
             provider_type,
             device_code,
             principal_id,
             expires_at_ms,
             now_ms,
+            None,
+        )
+        .await;
+    }
+
+    pub(crate) async fn bind_device_login(
+        &self,
+        provider_type: ProviderType,
+        device_code: String,
+        principal_id: String,
+        expires_at_ms: i64,
+        now_ms: i64,
+        target: Option<ReauthorizationTarget>,
+    ) {
+        self.device_flow_principals.write().await.insert_login(
+            provider_type,
+            device_code,
+            principal_id,
+            expires_at_ms,
+            now_ms,
+            target,
         );
+    }
+
+    pub(crate) async fn device_login_target(
+        &self,
+        product: ProviderType,
+        code: &str,
+        principal: &str,
+        now: i64,
+    ) -> Option<Option<ReauthorizationTarget>> {
+        self.device_flow_principals
+            .read()
+            .await
+            .bindings
+            .get(&(product.as_str().to_owned(), code.to_owned()))
+            .filter(|binding| {
+                login_owner_matches(&binding.principal_id, principal) && binding.expires_at_ms > now
+            })
+            .map(|binding| binding.target.clone())
     }
 
     pub(crate) async fn try_bind_device_flow_principal_bounded(
@@ -17885,6 +17952,7 @@ impl ServerStateInner {
         principal_id: String,
         expires_at_ms: i64,
         now_ms: i64,
+        target: Option<ReauthorizationTarget>,
     ) {
         // Follow ServerState field order (Qoder flows before principal
         // bindings) while the managed-auth guard makes the two-store replace
@@ -17900,12 +17968,13 @@ impl ServerStateInner {
         let active_codes = flows.active_codes(now_ms);
         principals.remove_codes(ProviderType::QoderCosy, &evicted, now_ms);
         principals.retain_provider_codes(ProviderType::QoderCosy, &active_codes, now_ms);
-        principals.insert(
+        principals.insert_login(
             ProviderType::QoderCosy,
             device_code,
             principal_id,
             expires_at_ms,
             now_ms,
+            target,
         );
     }
 
@@ -18045,7 +18114,11 @@ impl ServerStateInner {
         now_ms: i64,
     ) -> Option<crate::clients::oauth::devin::DevinAuthorization> {
         let mut flows = self.devin_login_flows.lock().await;
-        let flow = flows.get_mut(principal)?;
+        let owner = flows
+            .keys()
+            .find(|owner| login_owner_matches(owner, principal) && flows[*owner].id == flow_id)?
+            .clone();
+        let flow = flows.get_mut(&owner)?;
         if flow.id != flow_id || flow.expires_at_ms <= now_ms {
             return None;
         }
@@ -18059,11 +18132,12 @@ impl ServerStateInner {
         now_ms: i64,
     ) -> Option<Option<DevinAccountVersion>> {
         let mut flows = self.devin_login_flows.lock().await;
-        let flow = flows.get(principal)?;
-        if flow.id != flow_id {
-            return None;
-        }
-        let flow = flows.remove(principal)?;
+        let owner = flows
+            .iter()
+            .find(|(owner, flow)| login_owner_matches(owner, principal) && flow.id == flow_id)?
+            .0
+            .clone();
+        let flow = flows.remove(&owner)?;
         (flow.expires_at_ms > now_ms).then_some(flow.expected)
     }
 
@@ -18333,6 +18407,10 @@ impl ServerStateInner {
             .write()
             .await
             .finish_completion(flow_id, account_input, now_ms)
+    }
+
+    pub(crate) async fn mark_trae_login_mismatch(&self, id: &str) {
+        self.trae_login_flows.write().await.mark_mismatch(id);
     }
 
     pub async fn fail_trae_login_completion(&self, flow_id: &str) -> bool {
@@ -42246,6 +42324,7 @@ mod tests {
                 principal_id.clone(),
                 now_ms.saturating_add(5 * 60 * 1_000),
                 now_ms,
+                None,
             )
             .await;
         drop(operation);

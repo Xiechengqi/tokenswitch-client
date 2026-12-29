@@ -22,8 +22,18 @@ pub struct OAuthLoginStore {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ReauthorizationTarget {
+    pub id: String,
+    pub generation: u64,
+    pub incarnation: u64,
+    pub token_generation: u64,
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct OAuthLoginSession {
+    target: Option<ReauthorizationTarget>,
+    mismatched: bool,
     session_id: String,
     provider_type: ProviderType,
     state: String,
@@ -118,6 +128,7 @@ pub struct OAuthLoginCancellation {
 
 #[derive(Debug, Clone)]
 pub enum OAuthLoginError {
+    ReauthorizationMismatch,
     Unsupported(String),
     NotFound,
     Expired,
@@ -134,6 +145,9 @@ pub enum OAuthLoginError {
 impl std::fmt::Display for OAuthLoginError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ReauthorizationMismatch => {
+                formatter.write_str("Login does not match the original account")
+            }
             Self::Unsupported(message) => formatter.write_str(message),
             Self::NotFound => formatter.write_str("oauth login session not found"),
             Self::Expired => formatter.write_str("oauth login session expired"),
@@ -164,7 +178,7 @@ impl OAuthLoginStore {
         redirect_uri: Option<String>,
         now_ms: i64,
     ) -> Result<OAuthLoginStart, OAuthLoginError> {
-        self.start_internal(provider_type, redirect_uri, None, now_ms)
+        self.start_internal(provider_type, redirect_uri, None, None, now_ms)
     }
 
     pub fn start_for_principal(
@@ -174,14 +188,21 @@ impl OAuthLoginStore {
         principal_id: String,
         now_ms: i64,
     ) -> Result<OAuthLoginStart, OAuthLoginError> {
-        self.start_internal(provider_type, redirect_uri, Some(principal_id), now_ms)
+        self.start_internal(
+            provider_type,
+            redirect_uri,
+            Some(principal_id),
+            None,
+            now_ms,
+        )
     }
 
-    fn start_internal(
+    pub(crate) fn start_internal(
         &mut self,
         provider_type: ProviderType,
         redirect_uri: Option<String>,
         principal_id: Option<String>,
+        target: Option<ReauthorizationTarget>,
         now_ms: i64,
     ) -> Result<OAuthLoginStart, OAuthLoginError> {
         self.cleanup_expired(now_ms);
@@ -211,6 +232,8 @@ impl OAuthLoginStore {
         .map_err(|error| OAuthLoginError::RequestShape(error.message))?;
         let expires_at_ms = now_ms.saturating_add(LOGIN_SESSION_TTL_MS);
         let session = OAuthLoginSession {
+            target,
+            mismatched: false,
             session_id: session_id.clone(),
             provider_type,
             state: state.clone(),
@@ -523,6 +546,17 @@ impl OAuthLoginStore {
         expected_provider_type: ProviderType,
         now_ms: i64,
     ) -> Result<(), OAuthLoginError> {
+        self.exchange_target(session_id, principal_id, expected_provider_type, now_ms)
+            .map(|_| ())
+    }
+
+    pub(crate) fn exchange_target(
+        &mut self,
+        session_id: &str,
+        principal_id: Option<&str>,
+        expected_provider_type: ProviderType,
+        now_ms: i64,
+    ) -> Result<Option<ReauthorizationTarget>, OAuthLoginError> {
         self.cleanup_expired(now_ms);
         let session = self
             .sessions
@@ -538,13 +572,21 @@ impl OAuthLoginStore {
             return Err(OAuthLoginError::ProviderMismatch);
         }
         match session.status {
-            OAuthLoginStatus::TokenExchangeStarted => Ok(()),
+            OAuthLoginStatus::TokenExchangeStarted => Ok(session.target.clone()),
             OAuthLoginStatus::Cancelled => Err(OAuthLoginError::Cancelled),
             OAuthLoginStatus::Expired => Err(OAuthLoginError::Expired),
             OAuthLoginStatus::TokenExchanged => Err(OAuthLoginError::AlreadyConsumed),
             OAuthLoginStatus::Pending | OAuthLoginStatus::TokenRequestPreviewed => {
                 Err(OAuthLoginError::InvalidTransition)
             }
+        }
+    }
+
+    pub(crate) fn mark_reauthorization_mismatch(&mut self, id: &str) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.mismatched = true;
+            session.status = OAuthLoginStatus::Cancelled;
+            clear_session_secrets(session);
         }
     }
 
@@ -669,7 +711,10 @@ impl OAuthLoginStore {
         let mut cancelled = 0;
         for session in self.sessions.values_mut().filter(|session| {
             session.provider_type == provider_type
-                && session.principal_id.as_deref() == Some(principal_id)
+                && session
+                    .principal_id
+                    .as_deref()
+                    .is_some_and(|s| login_owner_matches(s, principal_id))
         }) {
             if matches!(
                 session.status,
@@ -743,6 +788,9 @@ impl OAuthLoginStore {
                 .map(OAuthLoginAccess::Principal)
                 .unwrap_or(OAuthLoginAccess::Unbound),
         )?;
+        if session.mismatched {
+            return Err(OAuthLoginError::ReauthorizationMismatch);
+        }
         if session.status == OAuthLoginStatus::TokenExchanged {
             return Ok(OAuthSessionPollState::Completed);
         }
@@ -827,6 +875,15 @@ enum OAuthLoginAccess<'a> {
     Callback,
 }
 
+// Add-account flows retain their owner-wide binding. A targeted local flow
+// additionally binds the starting session, which cannot be supplied by Router headers.
+pub(crate) fn login_owner_matches(expected: &str, actual: &str) -> bool {
+    expected == actual
+        || actual
+            .split_once('\0')
+            .is_some_and(|(owner, _)| expected == owner)
+}
+
 fn ensure_principal(
     session: &OAuthLoginSession,
     access: OAuthLoginAccess<'_>,
@@ -836,7 +893,7 @@ fn ensure_principal(
     };
     match access {
         OAuthLoginAccess::Callback => Ok(()),
-        OAuthLoginAccess::Principal(actual) if actual == expected => Ok(()),
+        OAuthLoginAccess::Principal(actual) if login_owner_matches(expected, actual) => Ok(()),
         OAuthLoginAccess::Unbound | OAuthLoginAccess::Principal(_) => {
             Err(OAuthLoginError::PrincipalMismatch)
         }

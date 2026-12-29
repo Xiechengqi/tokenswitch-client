@@ -1,5 +1,5 @@
 use super::*;
-use crate::clients::oauth::codebuddy::BuddyReauthorizationTarget;
+use crate::domain::accounts::login::ReauthorizationTarget;
 use axum::response::Html;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -390,14 +390,20 @@ pub(in crate::api) async fn start_account_login(
             .redirect_uri
             .or_else(|| Some(default_account_login_redirect_uri(&state))),
     };
-    let principal_id = principal.oauth_binding_id();
+    let target = input
+        .target
+        .resolve(&state, input.provider_type)
+        .await?
+        .map(|(t, _)| t);
+    let principal_id = principal.login_owner(target.is_some());
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let login = state
         .mutate_oauth_logins(|store| {
-            store.start_for_principal(
+            store.start_internal(
                 input.provider_type,
                 redirect_uri,
-                principal_id,
+                Some(principal_id),
+                target,
                 now_ms() as i64,
             )
         })
@@ -1148,6 +1154,11 @@ pub(in crate::api) async fn start_copilot_device_login(
     Json(input): Json<StartCopilotDeviceLoginRequest>,
 ) -> Result<Json<StartCopilotDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::GitHubCopilot)
+        .await?
+        .unzip();
     let http_client = state.http_client().await;
     let device = crate::clients::oauth::copilot_device::start_device_flow(
         &http_client,
@@ -1158,12 +1169,13 @@ pub(in crate::api) async fn start_copilot_device_login(
     let now = now_ms() as i64;
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::GitHubCopilot,
             device.device_code.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -1252,7 +1264,12 @@ pub(in crate::api) async fn start_kiro_device_login(
     Json(input): Json<StartKiroDeviceLoginRequest>,
 ) -> Result<Json<StartKiroDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let principal_id = principal.oauth_binding_id();
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::KiroOAuth)
+        .await?
+        .unzip();
+    let principal_id = principal.login_owner(target.is_some());
     let http_client = state.http_client().await;
     let now = now_ms() as i64;
     if let Some(login_provider) = input
@@ -1274,12 +1291,13 @@ pub(in crate::api) async fn start_kiro_device_login(
             .insert_kiro_social_device_flow(device.device_code.clone(), flow, now)
             .await;
         state
-            .bind_device_flow_principal(
+            .bind_device_login(
                 ProviderType::KiroOAuth,
                 device.device_code.clone(),
                 principal_id,
                 device_flow_expires_at(now, device.expires_in),
                 now,
+                target,
             )
             .await;
         drop(managed_auth_operation);
@@ -1299,12 +1317,13 @@ pub(in crate::api) async fn start_kiro_device_login(
         .insert_kiro_device_flow(device.device_code.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::KiroOAuth,
             device.device_code.clone(),
             principal_id,
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -1384,9 +1403,51 @@ pub(in crate::api) async fn poll_kiro_device_login(
             account: None,
         }));
     }
-    let account_input = result
+    let mut account_input = result
         .account_input
         .ok_or_else(|| ApiError::bad_gateway("kiro device flow completed without account"))?;
+    if account_input
+        .profile
+        .as_ref()
+        .is_some_and(|p| p["authMethod"] == "social")
+        && state
+            .device_login_target(
+                ProviderType::KiroOAuth,
+                &input.device_code,
+                &principal_id,
+                now,
+            )
+            .await
+            .flatten()
+            .is_some()
+    {
+        let profile = account_input
+            .profile
+            .as_ref()
+            .ok_or_else(reauthorization_mismatch)?;
+        let usage = crate::clients::oauth::kiro_device::fetch_usage_limits(
+            &http_client,
+            profile["runtimeRegion"]
+                .as_str()
+                .ok_or_else(reauthorization_mismatch)?,
+            profile["profileArn"].as_str(),
+            profile["machineId"]
+                .as_str()
+                .ok_or_else(reauthorization_mismatch)?,
+            account_input
+                .access_token
+                .as_deref()
+                .ok_or_else(reauthorization_mismatch)?,
+            None,
+        )
+        .await
+        .map_err(map_kiro_device_error)?;
+        account_input.email =
+            crate::clients::oauth::kiro_device::find_email_in_value(&usage).map(str::to_owned);
+        if let Some(raw) = account_input.raw.as_mut() {
+            raw["kiroUsageLimits"] = usage;
+        }
+    }
     let account = persist_completed_device_login(
         &state,
         ProviderType::KiroOAuth,
@@ -1407,10 +1468,15 @@ pub(in crate::api) async fn poll_kiro_device_login(
 pub(in crate::api) async fn start_amazon_q_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(_input): Json<StartAmazonQDeviceLoginRequest>,
+    Json(input): Json<StartAmazonQDeviceLoginRequest>,
 ) -> Result<Json<StartAmazonQDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let principal_id = principal.oauth_binding_id();
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::AmazonQOAuth)
+        .await?
+        .unzip();
+    let principal_id = principal.login_owner(target.is_some());
     let http_client = state.http_client().await;
     let now = now_ms() as i64;
     let (device, flow) =
@@ -1422,12 +1488,13 @@ pub(in crate::api) async fn start_amazon_q_device_login(
         .insert_amazon_q_device_flow(device.device_code.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::AmazonQOAuth,
             device.device_code.clone(),
             principal_id,
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -1517,9 +1584,14 @@ pub(in crate::api) async fn poll_amazon_q_device_login(
 pub(in crate::api) async fn start_codex_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(_input): Json<StartCodexDeviceLoginRequest>,
+    Json(input): Json<StartCodexDeviceLoginRequest>,
 ) -> Result<Json<StartCodexDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::CodexOAuth)
+        .await?
+        .unzip();
     let http_client = state.http_client().await;
     let now = now_ms() as i64;
     let (device, flow) = crate::clients::oauth::codex_device::start_device_flow(&http_client, now)
@@ -1530,12 +1602,13 @@ pub(in crate::api) async fn start_codex_device_login(
         .insert_codex_device_flow(device.device_code.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::CodexOAuth,
             device.device_code.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -1703,9 +1776,14 @@ pub(in crate::api) async fn cancel_codex_device_login(
 pub(in crate::api) async fn start_grok_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(_input): Json<StartGrokDeviceLoginRequest>,
+    Json(input): Json<StartGrokDeviceLoginRequest>,
 ) -> Result<Json<StartGrokDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::GrokOAuth)
+        .await?
+        .unzip();
     let http_client = state.http_client().await;
     let now = now_ms() as i64;
     let (device, flow) = crate::clients::oauth::grok_device::start_device_flow(&http_client, now)
@@ -1716,12 +1794,13 @@ pub(in crate::api) async fn start_grok_device_login(
         .insert_grok_device_flow(device.device_code.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::GrokOAuth,
             device.device_code.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -1885,7 +1964,41 @@ pub(in crate::api) async fn persist_completed_device_login(
     .await
 }
 
-fn buddy_reauthorization_mismatch() -> ApiError {
+impl ReauthorizationRequest {
+    async fn resolve(
+        self,
+        state: &ServerState,
+        product: ProviderType,
+    ) -> Result<Option<(ReauthorizationTarget, Account)>, ApiError> {
+        let Some(id) = self.account_id else {
+            if self.auth_identity_generation.is_some() {
+                return Err(reauthorization_mismatch());
+            }
+            return Ok(None);
+        };
+        let (account, incarnation) = state
+            .find_account_for_provider_with_incarnation(product, &id)
+            .await
+            .filter(|(a, _)| {
+                a.id == id
+                    && self
+                        .auth_identity_generation
+                        .is_none_or(|g| g == a.auth_identity_generation)
+            })
+            .ok_or_else(reauthorization_mismatch)?;
+        Ok(Some((
+            ReauthorizationTarget {
+                id,
+                incarnation,
+                generation: account.auth_identity_generation,
+                token_generation: account.token_refresh_generation,
+            },
+            account,
+        )))
+    }
+}
+
+pub(super) fn reauthorization_mismatch() -> ApiError {
     ApiError::conflict_code(
         "provider_reauthorization_mismatch",
         "Authorization must match the original account, site and current credentials",
@@ -1895,7 +2008,7 @@ fn buddy_reauthorization_mismatch() -> ApiError {
 fn bind_buddy_reauthorization(
     store: &crate::domain::accounts::store::AccountStore,
     input: &mut UpsertAccountInput,
-    target: &BuddyReauthorizationTarget,
+    target: &ReauthorizationTarget,
 ) -> Result<(), ApiError> {
     use crate::domain::codebuddy::CodeBuddyAccountProfile;
     let account = store
@@ -1905,19 +2018,120 @@ fn bind_buddy_reauthorization(
                 && a.token_refresh_generation == target.token_generation
                 && store.account_incarnation(&a.id) == Some(target.incarnation)
         })
-        .ok_or_else(buddy_reauthorization_mismatch)?;
+        .ok_or_else(reauthorization_mismatch)?;
     let current = CodeBuddyAccountProfile::parse_for(input.provider_type, account.profile.as_ref())
-        .map_err(|_| buddy_reauthorization_mismatch())?;
+        .map_err(|_| reauthorization_mismatch())?;
     let returned = CodeBuddyAccountProfile::parse_for(input.provider_type, input.profile.as_ref())
-        .map_err(|_| buddy_reauthorization_mismatch())?;
+        .map_err(|_| reauthorization_mismatch())?;
     if current.site != returned.site
         || current.uid != returned.uid
         || current.enterprise_id != returned.enterprise_id
     {
-        return Err(buddy_reauthorization_mismatch());
+        return Err(reauthorization_mismatch());
     }
     input.id = Some(target.id.clone());
     Ok(())
+}
+
+pub(in crate::api) fn kiro_personal_ids(
+    raw: Option<&Value>,
+) -> impl Iterator<Item = (&'static str, &str)> {
+    [
+        "/kiroUsageLimits/userInfo/userId",
+        "/tokenResponse/sub",
+        "/tokenResponse/userId",
+        "/tokenResponse/user_id",
+    ]
+    .into_iter()
+    .filter_map(move |path| {
+        let id = raw?.pointer(path)?.as_str()?.trim();
+        (!id.is_empty()).then_some((path, id))
+    })
+}
+
+// The state transaction passes a private candidate and discards it on any error.
+fn finish_bound_login(
+    store: &mut crate::domain::accounts::store::AccountStore,
+    mut input: UpsertAccountInput,
+    target: Option<&ReauthorizationTarget>,
+    browser: bool,
+) -> Result<Account, ApiError> {
+    let product = input.provider_type;
+    if let Some(t) = target {
+        let old = store
+            .find_for_provider(product, Some(&t.id))
+            .filter(|a| {
+                a.auth_identity_generation == t.generation
+                    && store.account_incarnation(&t.id) == Some(t.incarnation)
+            })
+            .ok_or_else(reauthorization_mismatch)?;
+        if product.is_buddy_oauth() {
+            bind_buddy_reauthorization(store, &mut input, t)?;
+        } else if matches!(
+            product,
+            ProviderType::AmazonQOAuth | ProviderType::KiroOAuth | ProviderType::MuseOAuth
+        ) {
+            // These device flows allocate a new local ID on every login.
+            if product != ProviderType::AmazonQOAuth {
+                let unavailable = || {
+                    ApiError::bad_gateway("Sign-in returned incomplete account information")
+                        .provider_operation()
+                };
+                let mut ids = kiro_personal_ids(old.raw.as_ref()).peekable();
+                if product == ProviderType::KiroOAuth && ids.peek().is_some() {
+                    // A conflicting ID is conclusive even if another ID was omitted.
+                    let mut missing = false;
+                    for (path, expected) in ids {
+                        match kiro_personal_ids(input.raw.as_ref()).find(|(key, _)| *key == path) {
+                            Some((_, value)) if value != expected => {
+                                return Err(reauthorization_mismatch())
+                            }
+                            Some(_) => {}
+                            None => missing = true,
+                        }
+                    }
+                    if missing {
+                        return Err(unavailable());
+                    }
+                } else {
+                    let expected = old.email.as_deref().unwrap_or_default().trim();
+                    let actual = input.email.as_deref().unwrap_or_default().trim();
+                    if !expected.is_empty() && actual.is_empty() {
+                        return Err(unavailable());
+                    }
+                    if expected.is_empty() || !expected.eq_ignore_ascii_case(actual) {
+                        return Err(reauthorization_mismatch());
+                    }
+                }
+            }
+            input.id = Some(t.id.clone());
+            if product != ProviderType::MuseOAuth {
+                if let Some(profile) = input.profile.as_mut() {
+                    profile["accountId"] = json!(t.id);
+                }
+            }
+        }
+        if input.id.as_deref() != Some(&t.id) {
+            return Err(reauthorization_mismatch());
+        }
+    }
+    let manager = manager_for(product);
+    let account = if browser {
+        manager.finish_browser_login(store, input)
+    } else if product == ProviderType::MuseOAuth && target.is_some() {
+        manager.finish_muse_reauthorization(store, input)
+    } else {
+        manager.finish_login(store, input)
+    }
+    .map_err(ApiError::bad_request)?;
+    if target.is_some_and(|t| {
+        account.id != t.id
+            || account.auth_identity_generation != t.generation
+            || store.account_incarnation(&t.id) != Some(t.incarnation)
+    }) {
+        return Err(reauthorization_mismatch());
+    }
+    Ok(account)
 }
 
 async fn persist_device_login(
@@ -1926,7 +2140,7 @@ async fn persist_device_login(
     device_code: &str,
     principal_id: &str,
     mut account_input: UpsertAccountInput,
-    target: Option<BuddyReauthorizationTarget>,
+    target: Option<ReauthorizationTarget>,
 ) -> Result<Account, ApiError> {
     if account_input.provider_type != provider_type {
         return Err(ApiError::bad_gateway(format!(
@@ -1940,31 +2154,23 @@ async fn persist_device_login(
         .flatten();
     let completed_at = now_ms() as i64;
     let managed_auth_operation = state.lock_managed_auth_operations().await;
-    if !state
-        .device_flow_is_owned_by(provider_type, device_code, principal_id, completed_at)
+    let bound = state
+        .device_login_target(provider_type, device_code, principal_id, completed_at)
         .await
-    {
-        return Err(ApiError::unauthorized(format!(
-            "{} device flow was cancelled before account import",
-            provider_type.as_str()
-        )));
-    }
+        .ok_or_else(|| ApiError::unauthorized("Login expired or cancelled"))?;
+    let target = bound.or(target);
     let account = state
         .try_mutate_accounts_immediate(|store| {
             if let Some(subject) = verified_codex_subject.as_deref() {
                 reuse_existing_codex_subject_account(store, &mut account_input, subject);
             }
-            if let Some(target) = &target {
-                bind_buddy_reauthorization(store, &mut account_input, target)?;
-            } else if provider_type.is_buddy_oauth() {
+            if provider_type.is_buddy_oauth() && target.is_none() {
                 reuse_existing_codebuddy_identity_account(store, &mut account_input);
             }
             if provider_type.is_trae() {
                 preserve_trae_login_device_proof(store, &mut account_input);
             }
-            manager_for(provider_type)
-                .finish_login(store, account_input)
-                .map_err(ApiError::bad_request)
+            finish_bound_login(store, account_input, target.as_ref(), false)
         })
         .await
         .map_err(map_account_write_error)??;
@@ -2087,9 +2293,14 @@ fn muse_login_error(error: crate::clients::oauth::refresh::AccountRefreshFailure
 pub(in crate::api) async fn start_muse_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(_input): Json<StartMuseDeviceLoginRequest>,
+    Json(input): Json<StartMuseDeviceLoginRequest>,
 ) -> Result<Json<StartMuseDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::MuseOAuth)
+        .await?
+        .unzip();
     let now = now_ms() as i64;
     let (device, flow) =
         crate::clients::oauth::muse::start(&state.web_session_http_client().await, now)
@@ -2107,12 +2318,13 @@ pub(in crate::api) async fn start_muse_device_login(
         ));
     }
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::MuseOAuth,
             device.device_code.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             expiry,
             now,
+            target,
         )
         .await;
     Ok(Json(StartMuseDeviceLoginResponse { ok: true, device }))
@@ -2226,9 +2438,14 @@ pub(in crate::api) async fn cancel_muse_device_login(
 pub(in crate::api) async fn start_kimi_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(_input): Json<StartKimiDeviceLoginRequest>,
+    Json(input): Json<StartKimiDeviceLoginRequest>,
 ) -> Result<Json<StartKimiDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
+    let (target, _) = input
+        .target
+        .resolve(&state, ProviderType::KimiCode)
+        .await?
+        .unzip();
     let http_client = state.http_client().await;
     let now = now_ms() as i64;
     let (device, flow) = crate::clients::oauth::kimi_device::start_device_flow(&http_client, now)
@@ -2239,12 +2456,13 @@ pub(in crate::api) async fn start_kimi_device_login(
         .insert_kimi_device_flow(device.device_code.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             ProviderType::KimiCode,
             device.device_code.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -2420,16 +2638,52 @@ pub(in crate::api) async fn cancel_kimi_device_login(
     }))
 }
 
+pub(in crate::api) fn qoder_reauthorization_machine(
+    account: &Account,
+) -> Option<(
+    crate::domain::qoder::QoderSite,
+    crate::domain::qoder::QoderMachineIdentity,
+)> {
+    use crate::domain::qoder::*;
+    let profile = QoderAccountProfile::parse(account.profile.as_ref()).ok()?;
+    let token = match profile.credential_rail {
+        QoderCredentialRail::PatJobToken => return None,
+        QoderCredentialRail::GlobalOauth => machine_token_from_raw(account.raw.as_ref())?,
+        QoderCredentialRail::CnOauth => String::new(),
+    };
+    Some((profile.site, profile.machine(&token)))
+}
+
 pub(in crate::api) async fn start_qoder_device_login(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Json(input): Json<StartQoderDeviceLoginRequest>,
 ) -> Result<Json<StartQoderDeviceLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let site = crate::domain::qoder::QoderSite::parse(input.site.as_deref().unwrap_or_default())
+    let (target, expected) = input
+        .target
+        .resolve(&state, ProviderType::QoderCosy)
+        .await?
+        .unzip();
+    let requested = input
+        .site
+        .as_deref()
+        .map(crate::domain::qoder::QoderSite::parse)
+        .transpose()
         .map_err(ApiError::bad_request)?;
+    let (site, machine) = if let Some(account) = expected {
+        let (site, machine) = qoder_reauthorization_machine(&account)
+            .filter(|(site, _)| requested.is_none_or(|value| value == *site))
+            .ok_or_else(reauthorization_mismatch)?;
+        (site, Some(machine))
+    } else {
+        (
+            requested.unwrap_or(crate::domain::qoder::QoderSite::Global),
+            None,
+        )
+    };
     let now = now_ms() as i64;
-    let (device, flow) = crate::clients::oauth::qoder::start_device_flow(site, now)
+    let (device, flow) = crate::clients::oauth::qoder::start_device_login(site, now, machine)
         .map_err(map_qoder_client_error)?;
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     state
@@ -2437,9 +2691,10 @@ pub(in crate::api) async fn start_qoder_device_login(
             &managed_auth_operation,
             device.device_code.clone(),
             flow,
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             device_flow_expires_at(now, device.expires_in),
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -2634,37 +2889,22 @@ pub(in crate::api) async fn start_buddy_login(
     let principal = require_web_admin_session(&state, &headers).await?;
     let site = crate::domain::codebuddy::CodeBuddySite::parse(&input.site)
         .map_err(ApiError::bad_request)?;
-    let reauthorization = match (input.account_id, input.auth_identity_generation) {
-        (Some(id), Some(generation)) => {
-            let accounts = state.accounts.read().await;
-            let account = accounts
-                .find_for_provider(provider_type, Some(&id))
-                .filter(|a| a.auth_identity_generation == generation)
-                .ok_or_else(buddy_reauthorization_mismatch)?;
+    let reauthorization = input
+        .target
+        .resolve(&state, provider_type)
+        .await?
+        .map(|(target, account)| {
             let profile = crate::domain::codebuddy::CodeBuddyAccountProfile::parse_for(
                 provider_type,
                 account.profile.as_ref(),
             )
-            .map_err(|_| buddy_reauthorization_mismatch())?;
+            .map_err(|_| reauthorization_mismatch())?;
             if profile.site != site {
-                return Err(buddy_reauthorization_mismatch());
+                return Err(reauthorization_mismatch());
             }
-            Some(BuddyReauthorizationTarget {
-                incarnation: accounts
-                    .account_incarnation(&id)
-                    .ok_or_else(buddy_reauthorization_mismatch)?,
-                token_generation: account.token_refresh_generation,
-                id,
-                generation,
-            })
-        }
-        (None, None) => None,
-        _ => {
-            return Err(ApiError::bad_request(
-                "reauthorization requires accountId and authIdentityGeneration",
-            ))
-        }
-    };
+            Ok(target)
+        })
+        .transpose()?;
     let now = now_ms() as i64;
     let (login, mut flow) =
         crate::clients::oauth::codebuddy::start_login_for_product(provider_type, site, now)
@@ -2677,7 +2917,7 @@ pub(in crate::api) async fn start_buddy_login(
         .try_bind_device_flow_principal_bounded(
             provider_type,
             login.flow_id.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(flow.reauthorization.is_some()),
             login.expires_at,
             now,
             crate::state::DeviceFlowPrincipalLimits::new(4, 256),
@@ -2959,20 +3199,7 @@ pub(in crate::api) async fn start_trae_login(
     if !provider_type.is_trae() {
         return Err(ApiError::bad_request("expected a Trae providerType"));
     }
-    let expected_account = match input
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(account_id) => Some(
-            state
-                .find_account_for_provider(provider_type, account_id)
-                .await
-                .ok_or_else(|| ApiError::not_found("Trae target account was not found"))?,
-        ),
-        None => None,
-    };
+    let (target, expected_account) = input.target.resolve(&state, provider_type).await?.unzip();
     let callback_base_url = format!("http://127.0.0.1:{}/authorize", state.bind_addr.port());
     let now = now_ms() as i64;
     let (login, flow) = crate::clients::oauth::trae::start_login_for_provider(
@@ -2987,12 +3214,13 @@ pub(in crate::api) async fn start_trae_login(
         .insert_trae_login_flow(login.flow_id.clone(), flow, now)
         .await;
     state
-        .bind_device_flow_principal(
+        .bind_device_login(
             provider_type,
             login.flow_id.clone(),
-            principal.oauth_binding_id(),
+            principal.login_owner(target.is_some()),
             login.expires_at,
             now,
+            target,
         )
         .await;
     drop(managed_auth_operation);
@@ -3022,6 +3250,7 @@ pub(in crate::api) async fn trae_login_status(
         .await
         .ok_or_else(|| ApiError::unauthorized("Trae login flow is expired or unknown"))?;
     match status {
+        crate::clients::oauth::trae::TraeLoginStatus::Mismatched => Err(reauthorization_mismatch()),
         crate::clients::oauth::trae::TraeLoginStatus::Pending => {
             Ok(Json(TraeLoginStatusResponse {
                 ok: true,
@@ -3215,6 +3444,10 @@ async fn execute_trae_login_completion(
         match crate::clients::oauth::trae::complete_login(&http, &flow, callback, now).await {
             Ok(account_input) => account_input,
             Err(error) => {
+                if error.status == StatusCode::CONFLICT && flow.is_reauthorization() {
+                    state.mark_trae_login_mismatch(&callback.flow_id).await;
+                    return Err(reauthorization_mismatch());
+                }
                 state.fail_trae_login_completion(&callback.flow_id).await;
                 return Err(map_trae_client_error(error));
             }
@@ -3399,9 +3632,9 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
     }
 
     let managed_auth_operation = state.lock_managed_auth_operations().await;
-    state
+    let target = state
         .mutate_oauth_logins(|store| {
-            store.ensure_exchange_commit_allowed(
+            store.exchange_target(
                 &finish.session_id,
                 owner,
                 finish.provider_type,
@@ -3415,7 +3648,7 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
             if let Some(subject) = verified_openai_subject.as_deref() {
                 reuse_existing_codex_subject_account(store, &mut input, subject);
             }
-            manager_for(input.provider_type).finish_browser_login(store, input)
+            finish_bound_login(store, input, target.as_ref(), true)
         })
         .await
     {
@@ -3429,9 +3662,17 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
     let account = match account_result {
         Ok(account) => account,
         Err(error) => {
-            drop(managed_auth_operation);
-            mark_account_login_exchange_failed(state, &finish.session_id).await;
-            return Err(ApiError::bad_request(error));
+            if error.code == Some("provider_reauthorization_mismatch") {
+                state
+                    .mutate_oauth_logins(|store| {
+                        store.mark_reauthorization_mismatch(&finish.session_id)
+                    })
+                    .await;
+            } else {
+                drop(managed_auth_operation);
+                mark_account_login_exchange_failed(state, &finish.session_id).await;
+            }
+            return Err(error);
         }
     };
     state
@@ -4512,6 +4753,497 @@ mod tests {
     use super::*;
     use crate::domain::accounts::oauth::{OAuthHttpRequest, OAuthRequestBodyFormat};
 
+    fn login_fixture(product: ProviderType, id: &str) -> UpsertAccountInput {
+        serde_json::from_value(
+            json!({"providerType":product,"id":id,"accessToken":"fixture",
+            "profile":{"accountId":id}}),
+        )
+        .unwrap()
+    }
+
+    async fn expired_target(
+        state: &ServerState,
+        input: UpsertAccountInput,
+    ) -> ReauthorizationTarget {
+        let account = state
+            .mutate_accounts_immediate(|store| {
+                let account = store.upsert(input);
+                store.accounts[0].needs_relogin = true;
+                account
+            })
+            .await
+            .unwrap();
+        let request = ReauthorizationRequest {
+            account_id: Some(account.id),
+            auth_identity_generation: Some(account.auth_identity_generation),
+        };
+        request
+            .resolve(state, account.provider_type)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    #[tokio::test]
+    async fn targeted_device_login_checks_session_identity_and_account_instance() {
+        let state = account_api_test_state("device-repair");
+        let product = ProviderType::KimiCode;
+        let input = login_fixture(product, "original");
+        let target = expired_target(&state, input.clone()).await;
+        let bind = |code: &str| {
+            state.bind_device_login(
+                product,
+                code.to_owned(),
+                "admin\0one".into(),
+                i64::MAX,
+                0,
+                Some(target.clone()),
+            )
+        };
+        bind("repair").await;
+        let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+        let wrong =
+            persist_completed_device_login(&state, product, "repair", "admin\0two", input.clone())
+                .await;
+        assert!(matches!(wrong,Err(e) if e.status==StatusCode::UNAUTHORIZED));
+        let wrong = persist_completed_device_login(
+            &state,
+            product,
+            "repair",
+            "admin\0one",
+            login_fixture(product, "other"),
+        )
+        .await;
+        assert!(
+            matches!(wrong,Err(e) if e.status==StatusCode::CONFLICT && e.code==Some("provider_reauthorization_mismatch"))
+        );
+        assert!(before == serde_json::to_vec(&state.accounts_snapshot().await).unwrap());
+        bind("correct").await;
+        let saved =
+            persist_completed_device_login(&state, product, "correct", "admin\0one", input.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            (
+                saved.id.as_str(),
+                saved.auth_identity_generation,
+                saved.needs_relogin
+            ),
+            ("original", target.generation, false)
+        );
+        assert_eq!(state.accounts_snapshot().await.accounts.len(), 1);
+        bind("stale").await;
+        for change in 0..3 {
+            state
+                .mutate_accounts_immediate(|store| match change {
+                    0 => store.accounts[0].auth_identity_generation += 1,
+                    1 => {
+                        store.delete("original");
+                    }
+                    _ => {
+                        store.upsert(input.clone());
+                    }
+                })
+                .await
+                .unwrap();
+            let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+            let result = persist_completed_device_login(
+                &state,
+                product,
+                "stale",
+                "admin\0one",
+                input.clone(),
+            )
+            .await;
+            assert!(matches!(result,Err(e) if e.code==Some("provider_reauthorization_mismatch")));
+            assert!(before == serde_json::to_vec(&state.accounts_snapshot().await).unwrap());
+        }
+        state
+            .bind_device_flow_principal(product, "add".into(), "admin".into(), i64::MAX, 0)
+            .await;
+        persist_completed_device_login(
+            &state,
+            product,
+            "add",
+            "admin",
+            login_fixture(product, "new"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.accounts_snapshot().await.accounts.len(), 2);
+    }
+
+    async fn assert_rejected<T>(state: &ServerState, before: &[u8], result: Result<T, ApiError>) {
+        assert!(
+            matches!(result, Err(e) if e.status == StatusCode::CONFLICT && e.code == Some("provider_reauthorization_mismatch"))
+        );
+        assert!(before == serde_json::to_vec(&state.accounts_snapshot().await).unwrap());
+    }
+
+    async fn assert_repaired(state: &ServerState, target: &ReauthorizationTarget) {
+        let store = state.accounts_snapshot().await;
+        assert_eq!(store.accounts.len(), 1);
+        let saved = &store.accounts[0];
+        assert_eq!(saved.id, target.id);
+        assert_eq!(saved.auth_identity_generation, target.generation);
+        assert!(!saved.needs_relogin);
+    }
+
+    async fn device_login(
+        state: &ServerState,
+        target: Option<&ReauthorizationTarget>,
+        input: UpsertAccountInput,
+    ) -> Result<Account, ApiError> {
+        let product = input.provider_type;
+        state
+            .bind_device_login(
+                product,
+                "flow".into(),
+                "admin".into(),
+                i64::MAX,
+                0,
+                target.cloned(),
+            )
+            .await;
+        persist_completed_device_login(state, product, "flow", "admin", input).await
+    }
+
+    #[tokio::test]
+    async fn kiro_personal_repair_requires_matching_identity_for_builder_google_and_github() {
+        let product = ProviderType::KiroOAuth;
+        for (method, provider) in [
+            ("builder_id", "BuilderId"),
+            ("social", "Google"),
+            ("social", "Github"),
+        ] {
+            let fixture = |id: &str, user: Option<&str>, email: Option<&str>| {
+                let mut input = login_fixture(product, id);
+                input.profile =
+                    Some(json!({"accountId":id,"authMethod":method,"provider":provider}));
+                input.raw = Some(json!({"kiroUsageLimits":{"userInfo":{"userId":user}}}));
+                input.email = email.map(str::to_owned);
+                input
+            };
+            let email = Some("original@example.com");
+            for (user, address) in [(Some("original"), email), (None, email), (None, None)] {
+                let state = account_api_test_state("kiro-personal");
+                let target = expired_target(&state, fixture("old", user, address)).await;
+                let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+                let wrong = fixture(
+                    "new",
+                    Some("other"),
+                    if user.is_some() {
+                        email
+                    } else {
+                        Some("other@example.com")
+                    },
+                );
+                assert_rejected(
+                    &state,
+                    &before,
+                    device_login(&state, Some(&target), wrong).await,
+                )
+                .await;
+                let same = fixture("new", Some("original"), email);
+                let result = device_login(&state, Some(&target), same).await;
+                if address.is_none() {
+                    assert_rejected(&state, &before, result).await;
+                } else {
+                    result.unwrap();
+                    assert_repaired(&state, &target).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kiro_and_muse_repair_distinguishes_missing_login_identity_from_mismatch() {
+        let mismatch = (StatusCode::CONFLICT, "provider_reauthorization_mismatch");
+        let unavailable = (StatusCode::BAD_GATEWAY, "provider_upstream_unavailable");
+        for (product, by_id) in [
+            (ProviderType::KiroOAuth, true),
+            (ProviderType::KiroOAuth, false),
+            (ProviderType::MuseOAuth, false),
+        ] {
+            let fixture = |id: &str, identity: Option<&str>| {
+                let mut input = login_fixture(product, id);
+                if by_id {
+                    input.raw = Some(json!({"kiroUsageLimits":{"userInfo":{"userId":identity}}}));
+                } else {
+                    input.email = identity.map(str::to_owned);
+                }
+                input
+            };
+            let owner = Some("owner@example.com");
+            for (old, new, (status, code)) in [
+                (owner, Some("other@example.com"), mismatch),
+                (owner, None, unavailable),
+                (owner, Some("  "), unavailable),
+                (None, owner, mismatch),
+                (None, None, mismatch),
+            ] {
+                let state = account_api_test_state("repair-missing-identity");
+                let target = expired_target(&state, fixture("original", old)).await;
+                let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+                let result = device_login(&state, Some(&target), fixture("new", new)).await;
+                assert!(matches!(result, Err(e) if e.status == status && e.code == Some(code)));
+                assert!(before == serde_json::to_vec(&state.accounts_snapshot().await).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_repair_preserves_scope_only_for_matching_target_email() {
+        let state = account_api_test_state("muse-repair");
+        let fixture = |id: &str, email: &str| {
+            let mut input = login_fixture(ProviderType::MuseOAuth, id);
+            input.email = Some(email.into());
+            input.raw = Some(json!({"museDeviceAccessToken":"dca:fixture"}));
+            input
+        };
+        let mut original = fixture("original", "owner@example.com");
+        let first = device_login(&state, None, original.clone()).await.unwrap();
+        let scope = |a: &Account| {
+            a.raw.as_ref().unwrap()["museScopePrivateKey"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let owner = scope(&first);
+        assert!(!owner.is_empty());
+        original.raw = first.raw;
+        let target = expired_target(&state, original).await;
+        let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+        let wrong = device_login(&state, Some(&target), fixture("new", "other@example.com")).await;
+        assert_rejected(&state, &before, wrong).await;
+        let saved = device_login(&state, Some(&target), fixture("new", "OWNER@example.com"))
+            .await
+            .unwrap();
+        assert_repaired(&state, &target).await;
+        assert!(scope(&saved) == owner);
+        let added = device_login(&state, None, fixture(&target.id, "owner@example.com"))
+            .await
+            .unwrap();
+        assert!(scope(&added) != owner);
+    }
+
+    #[tokio::test]
+    async fn qoder_repair_reuses_site_and_machine_and_rejects_pat_or_another_user() {
+        use crate::clients::oauth::qoder::QoderDevicePollLease;
+        use crate::domain::qoder::*;
+        use QoderCredentialRail::*;
+        let product = ProviderType::QoderCosy;
+        for (site, rail) in [
+            (QoderSite::Global, GlobalOauth),
+            (QoderSite::Cn, CnOauth),
+            (QoderSite::Global, PatJobToken),
+        ] {
+            let state = account_api_test_state("qoder-repair");
+            let machine = random_qoder_machine(site);
+            let fixture = |uid: &str| {
+                let mut input = login_fixture(product, &qoder_account_id(site, rail, uid).unwrap());
+                input.profile = Some(json!({"site":site,"credentialRail":rail,"uid":uid,
+                    "machineId":machine.machine_id,"machineType":machine.machine_type}));
+                input.raw = Some(json!({"qoderSecrets":{"machineToken":machine.machine_token}}));
+                if rail == PatJobToken {
+                    input.access_token = None;
+                    input.api_key = Some("fixture".into());
+                } else {
+                    input.refresh_token = Some("fixture".into());
+                }
+                input
+            };
+            let target = expired_target(&state, fixture("owner")).await;
+            let store = state.accounts_snapshot().await;
+            let before = serde_json::to_vec(&store).unwrap();
+            assert_eq!(
+                map_managed_auth_account(&store.accounts[0], product.as_str(), None)
+                    ["canReauthorize"],
+                rail != PatJobToken
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-tokenswitch-web-user-email",
+                "owner@example.com".parse().unwrap(),
+            );
+            let principal = require_web_admin_session(&state, &headers)
+                .await
+                .unwrap()
+                .oauth_binding_id();
+            let start = |site| {
+                start_qoder_device_login(
+                    State(state.clone()),
+                    headers.clone(),
+                    Json(StartQoderDeviceLoginRequest {
+                        site,
+                        target: ReauthorizationRequest {
+                            account_id: Some(target.id.clone()),
+                            auth_identity_generation: Some(target.generation),
+                        },
+                    }),
+                )
+            };
+            let other = if site == QoderSite::Global {
+                "cn"
+            } else {
+                "global"
+            };
+            assert_rejected(&state, &before, start(Some(other.into())).await).await;
+            let started = start(None).await;
+            if rail == PatJobToken {
+                assert_rejected(&state, &before, started).await;
+                continue;
+            }
+            let device = started.unwrap().0.device;
+            let code = &device.device_code;
+            let Some(QoderDevicePollLease::Ready(flow)) =
+                state.begin_qoder_device_poll(code, now_ms() as i64).await
+            else {
+                panic!("expected ready flow")
+            };
+            assert_eq!(device.site, site);
+            assert_eq!(flow.endpoints.site, site);
+            assert!(
+                flow.machine.machine_id == machine.machine_id
+                    && flow.machine.machine_type == machine.machine_type
+                    && flow.machine.machine_token == machine.machine_token
+            );
+            let wrong =
+                persist_completed_device_login(&state, product, code, &principal, fixture("other"))
+                    .await;
+            assert_rejected(&state, &before, wrong).await;
+            persist_completed_device_login(&state, product, code, &principal, fixture("owner"))
+                .await
+                .unwrap();
+            assert_repaired(&state, &target).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_repair_preserves_codex_identity_and_rejects_another_workspace() {
+        let product = ProviderType::CodexOAuth;
+        let mut input = login_fixture(product, "record");
+        input.profile = Some(
+            json!({"accountId":"workspace-a","verifiedOpenAiClaims":{"subject":"user","chatgpt_account_id":"workspace-a"}}),
+        );
+        let mut wrong = input.clone();
+        wrong.profile = Some(
+            json!({"accountId":"workspace-b","verifiedOpenAiClaims":{"subject":"user","chatgpt_account_id":"workspace-b"}}),
+        );
+        check_browser_repair(
+            input,
+            wrong,
+            crate::domain::accounts::oauth::CODEX_CLI_REDIRECT_URI,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn browser_repair_preserves_claude_identity_and_rejects_another_account() {
+        let fixture = |uuid: &str| {
+            let mut input = login_fixture(ProviderType::ClaudeOAuth, "record");
+            input.profile = Some(json!({"accountUUID":uuid}));
+            input
+        };
+        check_browser_repair(
+            fixture("original"),
+            fixture("other"),
+            crate::domain::accounts::oauth::CLAUDE_WEB_PASTE_REDIRECT_URI,
+        )
+        .await;
+    }
+
+    async fn check_browser_repair(
+        input: UpsertAccountInput,
+        wrong: UpsertAccountInput,
+        redirect: &str,
+    ) {
+        let state = account_api_test_state("browser-repair");
+        let product = input.provider_type;
+        let target = expired_target(&state, input.clone()).await;
+        let target = state
+            .mutate_oauth_logins(|store| {
+                let login = store
+                    .start_internal(
+                        product,
+                        Some(redirect.into()),
+                        Some("admin\0one".into()),
+                        Some(target),
+                        1000,
+                    )
+                    .unwrap();
+                for owner in ["admin\0two", "admin\0one"] {
+                    let finish = store.finish_for_principal(
+                        Some(&login.session_id),
+                        Some(&login.state),
+                        Some("fixture"),
+                        true,
+                        owner,
+                        2000,
+                    );
+                    assert_eq!(finish.is_ok(), owner.ends_with("one"));
+                }
+                store
+                    .exchange_target(&login.session_id, Some("admin\0one"), product, 3000)
+                    .unwrap()
+                    .unwrap()
+            })
+            .await;
+        let before = serde_json::to_vec(&state.accounts_snapshot().await).unwrap();
+        let result = state
+            .try_mutate_accounts_immediate(|store| {
+                finish_bound_login(store, wrong, Some(&target), true)
+            })
+            .await
+            .unwrap();
+        assert_rejected(&state, &before, result).await;
+        state
+            .try_mutate_accounts_immediate(|store| {
+                finish_bound_login(store, input, Some(&target), true)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_repaired(&state, &target).await;
+    }
+
+    #[tokio::test]
+    async fn amazon_q_repair_keeps_profile_id_and_untargeted_login_adds_an_account() {
+        let state = account_api_test_state("amazon-repair");
+        let product = ProviderType::AmazonQOAuth;
+        let target = expired_target(&state, login_fixture(product, "original")).await;
+        for targeted in [true, false] {
+            state
+                .bind_device_login(
+                    product,
+                    "flow".into(),
+                    "admin".into(),
+                    i64::MAX,
+                    0,
+                    targeted.then_some(target.clone()),
+                )
+                .await;
+            let saved = persist_completed_device_login(
+                &state,
+                product,
+                "flow",
+                "admin",
+                login_fixture(product, "rotated"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(saved.id, if targeted { "original" } else { "rotated" });
+            assert_eq!(saved.profile.unwrap()["accountId"], saved.id);
+            assert_eq!(saved.auth_identity_generation, target.generation);
+            assert!(!saved.needs_relogin);
+            assert_eq!(
+                state.accounts_snapshot().await.accounts.len(),
+                if targeted { 1 } else { 2 }
+            );
+        }
+    }
+
     #[test]
     fn buddy_reauthorization_requires_the_original_principal_and_account_instance() {
         use crate::domain::accounts::store::AccountStore;
@@ -4522,7 +5254,7 @@ mod tests {
         }))
         .unwrap();
         let current = store.upsert(original.clone());
-        let target = BuddyReauthorizationTarget {
+        let target = ReauthorizationTarget {
             id: current.id.clone(),
             generation: current.auth_identity_generation,
             incarnation: store.account_incarnation(&current.id).unwrap(),

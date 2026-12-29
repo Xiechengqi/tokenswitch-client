@@ -17,17 +17,22 @@ fn inactive() -> ApiError {
 pub(super) async fn start(
     state: &ServerState,
     headers: &HeaderMap,
-    id: Option<String>,
+    request: ReauthorizationRequest,
 ) -> Result<Value, ApiError> {
     let principal = require_web_admin_session(state, headers)
         .await?
-        .oauth_binding_id();
+        .login_owner(request.account_id.is_some());
     let now = now_ms() as i64;
     let guard = state.lock_managed_auth_operations().await;
-    let target = if let Some(id) = id {
+    let target = if let Some(id) = request.account_id {
         let accounts = state.accounts_snapshot().await;
         let account = accounts
             .find_for_provider(PRODUCT, Some(&id))
+            .filter(|a| {
+                request
+                    .auth_identity_generation
+                    .is_none_or(|g| g == a.auth_identity_generation)
+            })
             .ok_or_else(mismatch)?;
         if !crate::domain::providers::kiro::is_enterprise_auth_method(
             crate::clients::oauth::kiro::account_auth_kind(account),
@@ -177,9 +182,17 @@ pub(super) async fn advance(
                 if let Some(target) = &target {
                     bind_target(store, target, &mut input)?;
                 }
-                manager_for(PRODUCT)
+                let account = manager_for(PRODUCT)
                     .finish_login(store, *input)
-                    .map_err(ApiError::bad_request)
+                    .map_err(ApiError::bad_request)?;
+                if target.is_some_and(|t| {
+                    t.id != account.id
+                        || t.identity != account.auth_identity_generation
+                        || store.account_incarnation(&account.id) != Some(t.incarnation)
+                }) {
+                    return Err(mismatch());
+                }
+                Ok(account)
             })
             .await
             .map_err(map_account_write_error)

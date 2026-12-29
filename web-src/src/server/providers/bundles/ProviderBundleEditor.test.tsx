@@ -166,7 +166,7 @@ describe("Provider editor disclosures", () => {
     </QueryClientProvider>));
     const expanded = (id: string) => container.querySelector("#" + id)?.getAttribute("aria-expanded");
     const close = async () => { await act(async () => root.unmount()); client.clear(); container.remove(); };
-    return { container, render, create, expanded, cancel, close };
+    return { container, client, render, create, expanded, cancel, close };
   }
 
   const inputValue = (field: HTMLInputElement | HTMLTextAreaElement, value: string) => {
@@ -255,12 +255,7 @@ describe("Provider editor disclosures", () => {
     }
   });
 
-  it.each([
-    { imageOption: undefined, singleApp: false },
-    { imageOption: false, singleApp: false },
-    { imageOption: false, singleApp: true },
-  ])("counts OpenAI OAuth switches once for enabled apps ($imageOption, $singleApp)", async ({ imageOption, singleApp }) => {
-    const view = editorFixture();
+  function codexBundle(singleApp: boolean, imageOption?: boolean) {
     const family = familyById("family.openai_oauth")!;
     const bundle = fixture();
     bundle.familyId = family.familyId;
@@ -273,6 +268,46 @@ describe("Provider editor disclosures", () => {
           authBinding: { source: "managed_account", authProvider: "codex_oauth", accountId: "openai-account" } } },
       identity: { status: "bound" }, credentialConfigured: false, credentialSlots: [],
     }]));
+    return bundle;
+  }
+
+  it("changes the connection dot and active Codex badge together when login expires and recovers", async () => {
+    const view = editorFixture();
+    const bundle = codexBundle(true);
+    const product = "codex_oauth";
+    const account = { id: "openai-account", provider: product, login: "Original", authIdentityGeneration: 1 } as ManagedAuthAccount;
+    view.client.setQueryData(["account-capabilities"], [{
+      providerType: product, inferenceBindingSupported: true, credentialOwnership: "managed_account",
+      deprecatedForInference: false, supportsStartLogin: true, supportsImport: true,
+    }]);
+    view.client.setQueryData(["managed-auth-status", product], {
+      accounts: [account], authenticated: true, default_account_id: account.id,
+    });
+    try {
+      for (const expired of [true, false]) {
+        mocks.accounts = [{ ...account, requiresReauthorization: expired }];
+        await view.render(bundle, OWNER_SCOPE, {}, false);
+        const dot = view.container.querySelector("#bundle-nav-connection .rounded-full");
+        expect(dot?.classList.contains(expired ? "bg-amber-500" : "bg-emerald-500")).toBe(true);
+        const connection = view.container.querySelector("section[aria-labelledby=bundle-card-connection]")!;
+        const active = i18n.t("codexOauth.activeAccountBadge", { login: account.login });
+        expect(connection.textContent).toContain(expired ? i18n.t("accountRepair.invalid") : active);
+        expect(connection.textContent).not.toContain(expired ? active : i18n.t("accountRepair.invalid"));
+        expect(connection.querySelector(".bg-green-500") !== null).toBe(!expired);
+        const add = Array.from(connection.querySelectorAll("button"))
+          .find(button => button.textContent === i18n.t("codexOauth.addDeviceAccount"));
+        expect(add?.classList.contains("border-input")).toBe(true);
+      }
+    } finally { await view.close(); }
+  });
+
+  it.each([
+    { imageOption: undefined, singleApp: false },
+    { imageOption: false, singleApp: false },
+    { imageOption: false, singleApp: true },
+  ])("counts OpenAI OAuth switches once for enabled apps ($imageOption, $singleApp)", async ({ imageOption, singleApp }) => {
+    const view = editorFixture();
+    const bundle = codexBundle(singleApp, imageOption);
     try {
       await view.render(bundle);
       await visitSection(view.container, "advanced");

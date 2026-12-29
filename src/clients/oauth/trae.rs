@@ -210,6 +210,12 @@ pub struct PendingTraeLoginFlow {
     endpoints: TraeOAuthEndpoints,
 }
 
+impl PendingTraeLoginFlow {
+    pub(crate) fn is_reauthorization(&self) -> bool {
+        self.expected_account_id.is_some()
+    }
+}
+
 impl fmt::Debug for PendingTraeLoginFlow {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -223,31 +229,15 @@ impl fmt::Debug for PendingTraeLoginFlow {
 #[derive(Debug, Clone)]
 struct TraeLoginFlowEntry {
     flow: PendingTraeLoginFlow,
-    state: TraeLoginFlowState,
-}
-
-#[derive(Clone)]
-enum TraeLoginFlowState {
-    Pending,
-    Completing,
-    Completed(Box<UpsertAccountInput>),
+    state: TraeLoginStatus,
 }
 
 #[derive(Clone)]
 pub enum TraeLoginStatus {
     Pending,
     Completing,
+    Mismatched,
     Completed(Box<UpsertAccountInput>),
-}
-
-impl fmt::Debug for TraeLoginFlowState {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Pending => "Pending",
-            Self::Completing => "Completing",
-            Self::Completed(_) => "Completed(<redacted>)",
-        })
-    }
 }
 
 impl fmt::Debug for TraeLoginStatus {
@@ -255,6 +245,7 @@ impl fmt::Debug for TraeLoginStatus {
         formatter.write_str(match self {
             Self::Pending => "Pending",
             Self::Completing => "Completing",
+            Self::Mismatched => "Mismatched",
             Self::Completed(_) => "Completed(<redacted>)",
         })
     }
@@ -297,7 +288,7 @@ impl TraeLoginFlowStore {
             flow_id,
             TraeLoginFlowEntry {
                 flow,
-                state: TraeLoginFlowState::Pending,
+                state: TraeLoginStatus::Pending,
             },
         );
     }
@@ -325,13 +316,13 @@ impl TraeLoginFlowStore {
             return Err(TraeLoginFlowError::CallbackMismatch);
         }
         match entry.state {
-            TraeLoginFlowState::Pending => {
-                entry.state = TraeLoginFlowState::Completing;
+            TraeLoginStatus::Pending => {
+                entry.state = TraeLoginStatus::Completing;
                 Ok(entry.flow.clone())
             }
-            TraeLoginFlowState::Completing | TraeLoginFlowState::Completed(_) => {
-                Err(TraeLoginFlowError::AlreadyConsumed)
-            }
+            TraeLoginStatus::Mismatched
+            | TraeLoginStatus::Completing
+            | TraeLoginStatus::Completed(_) => Err(TraeLoginFlowError::AlreadyConsumed),
         }
     }
 
@@ -346,10 +337,10 @@ impl TraeLoginFlowStore {
             .pending
             .get_mut(flow_id)
             .ok_or(TraeLoginFlowError::NotFound)?;
-        if !matches!(entry.state, TraeLoginFlowState::Completing) {
+        if !matches!(entry.state, TraeLoginStatus::Completing) {
             return Err(TraeLoginFlowError::InvalidTransition);
         }
-        entry.state = TraeLoginFlowState::Completed(Box::new(account_input));
+        entry.state = TraeLoginStatus::Completed(Box::new(account_input));
         Ok(())
     }
 
@@ -359,11 +350,13 @@ impl TraeLoginFlowStore {
 
     pub fn status(&mut self, flow_id: &str, now_ms: i64) -> Option<TraeLoginStatus> {
         self.cleanup(now_ms);
-        self.pending.get(flow_id).map(|entry| match &entry.state {
-            TraeLoginFlowState::Pending => TraeLoginStatus::Pending,
-            TraeLoginFlowState::Completing => TraeLoginStatus::Completing,
-            TraeLoginFlowState::Completed(account) => TraeLoginStatus::Completed(account.clone()),
-        })
+        self.pending.get(flow_id).map(|entry| entry.state.clone())
+    }
+
+    pub(crate) fn mark_mismatch(&mut self, id: &str) {
+        if let Some(entry) = self.pending.get_mut(id) {
+            entry.state = TraeLoginStatus::Mismatched;
+        }
     }
 
     pub fn cancel(&mut self, flow_id: &str) -> bool {

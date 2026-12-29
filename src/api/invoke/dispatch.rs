@@ -43,6 +43,15 @@ pub(in crate::api) async fn web_invoke_compat(
         .await
         .map(Json);
     match command.as_str() {
+        "auth_poll_for_account" | "auth_submit_oauth_code" | "auth_cancel_login" => {
+            result.map_err(|mut error| {
+                // A spent device flow must not sign the administrator out.
+                if error.status == StatusCode::UNAUTHORIZED && error.code.is_none() {
+                    error.code = Some("provider_oauth_flow_expired");
+                }
+                error
+            })
+        }
         "fetch_buddy_account_models"
         | "fetch_devin_account_models"
         | "fetch_saved_provider_models"
@@ -1799,6 +1808,7 @@ async fn web_invoke_dispatch(
                 State(state.clone()),
                 headers.clone(),
                 Json(StartCopilotDeviceLoginRequest {
+                    target: serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?,
                     github_domain: web_optional_string_any(
                         &args,
                         &["githubDomain", "github_domain"],
@@ -2012,17 +2022,7 @@ async fn web_invoke_dispatch(
             let stored = web_resolve_stored_provider(state, &args).await?;
             ensure_stored_provider_outbound_allowed(state, &stored).await?;
             let config = web_provider_health_check_config(state).await;
-            let model = provider_test_model(stored.app, &stored, None, Some(&config));
-            let execution = stream_check_execution(state, &stored).await;
-            let http_client = state.http_client().await;
-            let result = crate::domain::stream_check::check_provider_reachability(
-                &http_client,
-                &stored,
-                &model,
-                &config,
-                |stored, model| resolve_stream_check_probe_url(execution.as_ref(), stored, model),
-            )
-            .await;
+            let result = check_stored_reachability(state, &stored, &config).await;
             Ok(json!(result))
         }
         "stream_check_all_providers" => {
@@ -2033,7 +2033,6 @@ async fn web_invoke_dispatch(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let config = web_provider_health_check_config(state).await;
-            let http_client = state.http_client().await;
             let allowed_ids = if proxy_targets_only {
                 Some(web_proxy_target_provider_ids(state, app).await)
             } else {
@@ -2057,17 +2056,7 @@ async fn web_invoke_dispatch(
                 {
                     continue;
                 }
-                let execution = stream_check_execution(state, &stored).await;
-                let result = crate::domain::stream_check::check_provider_reachability(
-                    &http_client,
-                    &stored,
-                    &provider_test_model(stored.app, &stored, None, Some(&config)),
-                    &config,
-                    |stored, model| {
-                        resolve_stream_check_probe_url(execution.as_ref(), stored, model)
-                    },
-                )
-                .await;
+                let result = check_stored_reachability(state, &stored, &config).await;
                 results.push((stored.provider.id.clone(), result));
             }
             Ok(json!(results))
@@ -3015,6 +3004,33 @@ fn grok_oauth_default_models() -> Vec<Value> {
         })
     })
     .collect()
+}
+
+async fn check_stored_reachability(
+    state: &ServerState,
+    stored: &crate::domain::providers::store::StoredProvider,
+    config: &crate::domain::providers::runtime::ProviderHealthCheckConfig,
+) -> crate::domain::stream_check::StreamCheckResult {
+    use crate::domain::stream_check::*;
+    let execution = stream_check_execution(state, stored).await;
+    if let Some(execution) = &execution {
+        if super::super::providers::bound_account_requires_login(state, execution).await {
+            return StreamCheckResult {
+                error_category: Some("auth".into()),
+                http_status: Some(401),
+                provider_revision: Some(stored.resource.revision),
+                ..failed_result("Please sign in again", 0)
+            };
+        }
+    }
+    check_provider_reachability(
+        &state.http_client().await,
+        stored,
+        &provider_test_model(stored.app, stored, None, Some(config)),
+        config,
+        |stored, model| resolve_stream_check_probe_url(execution.as_ref(), stored, model),
+    )
+    .await
 }
 
 async fn stream_check_execution(

@@ -445,13 +445,28 @@ impl AccountProviderDriver {
     ) -> Result<Account, AccountManagerError> {
         super::oauth::ensure_oauth_available(input.provider_type)
             .map_err(|error| AccountManagerError::CredentialUnavailable(error.to_string()))?;
-        self.persist_login(store, input)
+        self.persist_login(store, input, None)
+    }
+
+    // Only a verified same-user device login may retain the existing Muse scope.
+    pub(crate) fn finish_muse_reauthorization(
+        &self,
+        store: &mut AccountStore,
+        input: UpsertAccountInput,
+    ) -> Result<Account, AccountManagerError> {
+        let owner = store
+            .find_for_provider(ProviderType::MuseOAuth, input.id.as_deref())
+            .and_then(|a| a.raw.as_ref())
+            .and_then(|r| r["museScopePrivateKey"].as_str())
+            .map(str::to_owned);
+        self.persist_login(store, input, owner)
     }
 
     fn persist_login(
         &self,
         store: &mut AccountStore,
         mut input: UpsertAccountInput,
+        muse_owner: Option<String>,
     ) -> Result<Account, AccountManagerError> {
         self.ensure_provider_type(input.provider_type)?;
         if input.provider_type == ProviderType::DeepSeekAccount {
@@ -477,7 +492,7 @@ impl AccountProviderDriver {
             // Each import starts a new ownership epoch, including replacement under the same ID.
             raw.insert(
                 "museScopePrivateKey".into(),
-                Value::String(uuid::Uuid::new_v4().to_string()),
+                Value::String(muse_owner.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
             );
             input.raw = Some(Value::Object(raw));
         }
@@ -594,7 +609,7 @@ impl AccountManager for AccountProviderDriver {
             .provider_type
             .ensure_active()
             .map_err(|error| AccountManagerError::CredentialUnavailable(error.to_string()))?;
-        self.persist_login(store, input)
+        self.persist_login(store, input, None)
     }
 
     fn get_valid_token(

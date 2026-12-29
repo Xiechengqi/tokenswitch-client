@@ -1,8 +1,6 @@
 import { useTranslation } from "react-i18next";
-import { DeviceCodeManagedAccountSection } from "@/components/providers/forms/KimiOAuthSection";
 import { BuddyCheckinControl, BuddyCheckinNotice } from "@/components/providers/forms/BuddyCheckinControl";
 import type { ManagedAuthAccount } from "@/lib/api/auth";
-import { buddyReauthorizationOptions, managedAuthAccountLabel } from "@/lib/authBinding";
 import { requiresProviderReauthorization } from "@/lib/providerErrors";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { CodeBuddyCheckinGuide } from "./CodeBuddyCheckinGuide";
@@ -52,40 +50,5 @@ export function WorkBuddyAccountOps({
       account={bound}
       editable
     />
-  );
-}
-
-export function BuddyReauthorization({
-  bound, catalogError,
-}: {
-  bound: ManagedAuthAccount;
-  catalogError?: unknown;
-}) {
-  const { t } = useTranslation();
-  if (!bound.requiresReauthorization && !requiresProviderReauthorization(catalogError)) return null;
-  const site = bound.buddy?.site;
-  const loginOptions = buddyReauthorizationOptions(bound);
-  return (
-    <section id="bundle-card-repair" className="space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/5 p-4">
-      <h3 className="text-sm font-semibold">{t("buddyAuth.required")}</h3>
-      <p className="text-sm">{t("buddyAuth.repairHint", {
-        account: managedAuthAccountLabel(bound),
-        site: t(`workBuddyOauth.${site === "cn" || site === "intl" ? site + "Site" : "unknownSite"}`),
-      })}</p>
-      {bound.reauthorizationSinceMs && <p className="text-xs text-muted-foreground">
-        {t(bound.reauthorizationReason === "invalid_grant" ? "buddyAuth.revokedAt" : "buddyAuth.failedAt",
-          { time: new Date(bound.reauthorizationSinceMs).toLocaleString() })}
-      </p>}
-      {loginOptions && (
-        <DeviceCodeManagedAccountSection
-          key={JSON.stringify([bound.provider, bound.id, bound.authIdentityGeneration, site])}
-          authProvider={bound.provider}
-          authStatusLabel={t("buddyAuth.required")}
-          loginLabel={t("buddyAuth.reauthorize")}
-          reauthorizationOnly
-          loginOptions={loginOptions}
-        />
-      )}
-    </section>
   );
 }

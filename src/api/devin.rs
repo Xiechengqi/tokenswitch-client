@@ -13,13 +13,19 @@ use super::{error::ApiError, session::require_web_admin_session};
 pub(super) async fn start_login(
     state: &ServerState,
     headers: &HeaderMap,
-    account_id: Option<&str>,
+    request: super::ReauthorizationRequest,
 ) -> Result<Value, ApiError> {
     let principal = require_web_admin_session(state, headers)
         .await?
-        .oauth_binding_id();
+        .login_owner(request.account_id.is_some());
     let _guard = state.lock_managed_auth_operations().await;
-    let expected = target_account(state, account_id).await?;
+    let expected = target_account(state, request.account_id.as_deref()).await?;
+    if request
+        .auth_identity_generation
+        .is_some_and(|g| expected.as_ref().is_none_or(|v| v.auth_generation != g))
+    {
+        return Err(super::accounts::reauthorization_mismatch());
+    }
     let authorization = oauth::DevinAuthorization::new_manual();
     let flow_id = authorization.state().to_owned();
     let url = authorization.url().as_str().to_owned();
@@ -205,14 +211,19 @@ async fn save_account(
                 .zip(store.account_incarnation(id))
                 .map(|(account, incarnation)| DevinAccountVersion::new(account, incarnation));
             if version != expected {
-                return Err(ApiError::conflict(
-                    "Devin authorization does not match the current Account version",
-                ));
+                return Err(super::accounts::reauthorization_mismatch());
             }
-            manager_for(ProviderType::DevinOAuth)
+            let account = manager_for(ProviderType::DevinOAuth)
                 .finish_login(store, record)
-                .map(|account| account.id)
-                .map_err(ApiError::bad_request)
+                .map_err(ApiError::bad_request)?;
+            if expected.is_some_and(|v| {
+                v.id != account.id
+                    || v.auth_generation != account.auth_identity_generation
+                    || store.account_incarnation(&account.id) != Some(v.incarnation)
+            }) {
+                return Err(super::accounts::reauthorization_mismatch());
+            }
+            Ok(account.id)
         })
         .await
         .map_err(super::map_account_write_error)?

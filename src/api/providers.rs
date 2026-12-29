@@ -1372,6 +1372,24 @@ pub(in crate::api) async fn test_providers(
     Ok(Json(TestProvidersResponse { ok: true, results }))
 }
 
+pub(in crate::api) async fn bound_account_requires_login(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+) -> bool {
+    let Some((product, id)) = execution.managed_account_target() else {
+        return false;
+    };
+    state
+        .find_account_for_provider(product, id)
+        .await
+        .is_some_and(|account| {
+            execution
+                .managed_account_identity_target()
+                .is_none_or(|(_, _, generation)| generation == account.auth_identity_generation)
+                && requires_reauthorization(&account)
+        })
+}
+
 pub(in crate::api) async fn test_provider_inner(
     state: &ServerState,
     execution: proxy::provider_ops::ProviderExecution,
@@ -1471,7 +1489,15 @@ pub(in crate::api) async fn test_provider_inner(
         }
         return Err(ApiError::proxy(error));
     }
-    if let Some((outcome, message)) = provider_configuration_outcome(&execution) {
+    let failure = if bound_account_requires_login(state, &execution).await {
+        Some((
+            ProviderOperationOutcome::Auth,
+            "Please sign in again".to_string(),
+        ))
+    } else {
+        provider_configuration_outcome(&execution)
+    };
+    if let Some((outcome, message)) = failure {
         return Ok(TestProviderResponse {
             ok: false,
             outcome,

@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useWorkspaceCommand } from "@/lib/workspaceScope";
 import { useHostLock } from "@/components/settings/HostLocked";
 import React from "react";
@@ -240,10 +241,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
             defaultValue: "Kiro OAuth 认证",
           })}
         </Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
           {hasAnyAccount
             ? t("kiroOauth.accountCount", {
                 count: accounts.length,
@@ -252,7 +250,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
             : t("kiroOauth.notAuthenticated", {
                 defaultValue: "未认证",
               })}
-        </Badge>
+        </ManagedAccountBadge>
       </div>
 
       {hasAnyAccount && showLoggedInAccounts && (

@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import {
   Check,
@@ -181,14 +182,11 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
     <div className={`space-y-4 ${className || ""}`}>
       <div className="flex items-center justify-between gap-3">
         <Label>{t("qoderOauth.authStatus")}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
           {hasAnyAccount
             ? t("accountAuth.accountCount", { count: accounts.length })
             : t("accountAuth.notAuthenticated")}
-        </Badge>
+        </ManagedAccountBadge>
       </div>
 
       {hasAnyAccount && showLoggedInAccounts ? (

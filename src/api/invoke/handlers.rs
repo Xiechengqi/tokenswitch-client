@@ -29,11 +29,14 @@ pub(in crate::api) async fn web_provider_health_json(
         .iter()
         .find(|provider| provider.app == app && provider.provider.id == provider_id)
         .ok_or_else(|| ApiError::not_found("provider not found"))?;
-    let plan = providers.runtime_plan(app, provider_id);
+    let accounts = state.accounts.read().await;
     let usage = state.usage.read().await;
-    let health =
-        crate::domain::health::provider_health_snapshot_for_plan(provider, &usage, plan.as_deref());
-    Ok(web_provider_health_value(&health))
+    Ok(web_current_health(
+        provider,
+        &providers,
+        &accounts,
+        &usage.provider_health,
+    ))
 }
 
 pub(in crate::api) async fn web_provider_health_list_json(
@@ -41,6 +44,7 @@ pub(in crate::api) async fn web_provider_health_list_json(
     app: AppKind,
 ) -> Value {
     let providers = state.providers.read().await;
+    let accounts = state.accounts.read().await;
     let usage = state.usage.read().await;
     Value::Array(
         providers
@@ -48,16 +52,48 @@ pub(in crate::api) async fn web_provider_health_list_json(
             .iter()
             .filter(|provider| provider.app == app)
             .map(|provider| {
-                let plan = providers.runtime_plan(app, &provider.provider.id);
-                let health = crate::domain::health::provider_health_snapshot_for_plan(
-                    provider,
-                    &usage,
-                    plan.as_deref(),
-                );
-                web_provider_health_value(&health)
+                web_current_health(provider, &providers, &accounts, &usage.provider_health)
             })
             .collect(),
     )
+}
+
+fn web_current_health(
+    provider: &StoredProvider,
+    providers: &ProviderStore,
+    accounts: &AccountStore,
+    store: &crate::domain::health::ProviderHealthStore,
+) -> Value {
+    use crate::domain::health::{ProviderHealthStatus, ProviderHealthStore};
+    let plan = providers.runtime_plan(provider.app, &provider.provider.id);
+    // Only the Web view forgets local preflight failures. The scheduler and
+    // share reporting still need the original observation for recovery.
+    let recovered = store
+        .get(provider.app, &provider.provider.id)
+        .is_some_and(|probe| {
+            if probe.status != ProviderHealthStatus::Unhealthy || probe.latency_ms.is_some() {
+                return false;
+            }
+            let Some(account) = authoritative_managed_account(provider, accounts) else {
+                return false;
+            };
+            let local = match (
+                probe.status_code,
+                probe.error_category.as_deref(),
+                probe.error_message.as_deref(),
+            ) {
+                (None, Some("auth"), Some("Please sign in again")) => true,
+                // Older probes persisted the local materialize_auth error as a 401.
+                (Some(401), Some("tokenswitch_auth_error"), Some(message)) => {
+                    message == format!("bound account {} requires login", account.id)
+                }
+                _ => false,
+            };
+            local && !requires_reauthorization(account)
+        });
+    let empty = ProviderHealthStore::default();
+    let current = if recovered { &empty } else { store };
+    web_provider_health_value(&current.snapshot_for_plan(provider, plan.as_deref()))
 }
 
 fn web_provider_health_value(health: &crate::domain::health::ProviderHealth) -> Value {
@@ -3640,6 +3676,18 @@ pub(in crate::api) fn account_is_authenticated(account: &Account) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
 }
 
+pub(in crate::api) fn requires_reauthorization(account: &Account) -> bool {
+    if account.provider_type == ProviderType::MuseOAuth {
+        return account.needs_relogin
+            || !(crate::domain::muse::can_infer(account)
+                || crate::clients::oauth::muse::can_mint(
+                    account,
+                    crate::infra::time::now_ms() as i64,
+                ));
+    }
+    account.needs_relogin || !account_is_authenticated(account)
+}
+
 pub(in crate::api) fn account_authenticated_at(account: &Account) -> i64 {
     account.quota_refreshed_at.unwrap_or(0)
 }
@@ -3866,6 +3914,51 @@ pub(in crate::api) fn deepseek_account_json(
 #[cfg(test)]
 mod managed_auth_provider_label_tests {
     use super::*;
+
+    #[test]
+    fn managed_accounts_report_reauthorization_and_allow_muse_key_reissue() {
+        use ProviderType::*;
+        for product in [
+            ClaudeOAuth,
+            CodexOAuth,
+            GrokOAuth,
+            KimiCode,
+            GitHubCopilot,
+            KiroOAuth,
+            AmazonQOAuth,
+            MuseOAuth,
+            MuseWeb,
+            QoderCosy,
+            DevinOAuth,
+            TraeSolo,
+            TraeRaw,
+            TraeIntl,
+            CodeBuddyOAuth,
+            WorkBuddyOAuth,
+        ] {
+            let mut account: Account = serde_json::from_value(json!({
+                "providerType":product,"id":"fixture","accessToken":"fixture"
+            }))
+            .unwrap();
+            for expired in [false, true] {
+                account.needs_relogin = expired;
+                assert_eq!(
+                    map_managed_auth_account(&account, product.as_str(), None)
+                        ["requiresReauthorization"],
+                    expired,
+                    "{product:?}"
+                );
+            }
+            if product == MuseOAuth {
+                account.access_token = None;
+                account.needs_relogin = false;
+                account.raw = Some(json!({"museDeviceAccessToken":"dca:fixture"}));
+                let summary = map_managed_auth_account(&account, product.as_str(), None);
+                assert_eq!(summary["museCredentials"]["canReissue"], true);
+                assert_eq!(summary["requiresReauthorization"], false);
+            }
+        }
+    }
 
     #[test]
     fn canonical_free_access_is_read_directly() {
@@ -4095,6 +4188,7 @@ pub(in crate::api) fn map_managed_auth_account(
             buddy
         });
     let mut summary = json!({
+        "requiresReauthorization": requires_reauthorization(account),
         "entitlementStatus":account.entitlement_status,
         "id": account.id,
         "provider": provider_label,
@@ -4123,8 +4217,66 @@ pub(in crate::api) fn map_managed_auth_account(
             "kind": expiry_kind,
         }
     });
+    let profile = account.profile.as_ref().unwrap_or(&Value::Null);
+    let raw = account.raw.as_ref().unwrap_or(&Value::Null);
+    if account.provider_type == ProviderType::GitHubCopilot {
+        if let Some(domain) = profile["githubDomain"]
+            .as_str()
+            .or_else(|| raw["githubDomain"].as_str())
+            .and_then(|d| crate::clients::oauth::copilot_device::normalize_github_domain(d).ok())
+        {
+            summary["github_domain"] = json!(domain);
+        }
+    }
+    summary["canReauthorize"] = json!(match account.provider_type {
+        ProviderType::ClaudeOAuth =>
+            profile["credentialCapability"] != "access_only_setup_token"
+                && !account.id.starts_with("claude-oauth-")
+                && !(account.refresh_token.is_none()
+                    && crate::domain::accounts::oauth::claude_scope_is_inference_only(Some(
+                        &account.scopes.join(" ")
+                    ))),
+        ProviderType::MuseOAuth =>
+            crate::clients::oauth::muse::device_token(account).is_some() && account.email.is_some(),
+        ProviderType::MuseWeb => false,
+        ProviderType::QoderCosy => qoder_reauthorization_machine(account).is_some(),
+        ProviderType::KiroOAuth => {
+            let method = crate::clients::oauth::kiro::account_auth_kind(account);
+            let social = profile["provider"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if method == "social" && matches!(social.as_str(), "google" | "github") {
+                summary["kiroLoginProvider"] = json!(social);
+            }
+            if crate::domain::providers::kiro::is_enterprise_auth_method(method) {
+                [
+                    "/userId",
+                    "/user_id",
+                    "/sub",
+                    "/tokenResponse/sub",
+                    "/tokenResponse/userId",
+                    "/kiroUsageLimits/userInfo/userId",
+                ]
+                .iter()
+                .any(|path| {
+                    raw.pointer(path)
+                        .or_else(|| profile.pointer(path))
+                        .and_then(Value::as_str)
+                        .is_some()
+                })
+            } else {
+                (method == "builder_id" || summary["kiroLoginProvider"].is_string())
+                    && (account
+                        .email
+                        .as_deref()
+                        .is_some_and(|email| !email.trim().is_empty())
+                        || kiro_personal_ids(account.raw.as_ref()).next().is_some())
+            }
+        }
+        _ => true,
+    });
     if account.provider_type == ProviderType::ClaudeOAuth {
-        summary["requiresReauthorization"] = json!(account.needs_relogin);
         summary["limitResetsSupported"] = json!(
             crate::domain::accounts::claude_limit_resets::supported(account)
         );
@@ -4134,7 +4286,6 @@ pub(in crate::api) fn map_managed_auth_account(
             json!(crate::domain::providers::kiro::is_enterprise_auth_method(
                 crate::clients::oauth::kiro::account_auth_kind(account)
             ));
-        summary["requiresReauthorization"] = json!(account.needs_relogin);
     }
     if account.provider_type == ProviderType::MuseOAuth {
         let now = crate::infra::time::now_ms() as i64;
@@ -4177,7 +4328,6 @@ pub(in crate::api) fn map_managed_auth_account(
         }
     }
     if account.provider_type.is_buddy_oauth() {
-        summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
         if account.needs_relogin {
             let failure = account
                 .raw
@@ -4192,7 +4342,6 @@ pub(in crate::api) fn map_managed_auth_account(
         }
     }
     if account.provider_type == ProviderType::DevinOAuth {
-        summary["requiresReauthorization"] = json!(!account_is_authenticated(account));
         summary["displayName"] = account
             .profile
             .as_ref()
@@ -4339,12 +4488,15 @@ pub(in crate::api) async fn web_managed_auth_start_login(
         require_secure_manual_cli_origin(&state, &headers).await?;
     }
 
+    let target: ReauthorizationRequest =
+        serde_json::from_value(args.clone()).map_err(ApiError::bad_request)?;
     match provider_type {
         ProviderType::GitHubCopilot => {
             let response = start_copilot_device_login(
                 State(state),
                 headers,
                 Json(StartCopilotDeviceLoginRequest {
+                    target,
                     github_domain: web_optional_string_any(
                         args,
                         &["githubDomain", "github_domain"],
@@ -4364,17 +4516,13 @@ pub(in crate::api) async fn web_managed_auth_start_login(
         }
         ProviderType::KiroOAuth => {
             if args["kiroLoginProvider"] == "organization" {
-                return kiro_organization::start(
-                    &state,
-                    &headers,
-                    web_optional_string_any(args, &["accountId"]),
-                )
-                .await;
+                return kiro_organization::start(&state, &headers, target).await;
             }
             let response = start_kiro_device_login(
                 State(state),
                 headers,
                 Json(StartKiroDeviceLoginRequest {
+                    target,
                     region: web_optional_string_any(args, &["region"]),
                     start_url: web_optional_string_any(args, &["startUrl", "start_url"]),
                     issuer_url: web_optional_string_any(args, &["issuerUrl", "issuer_url"]),
@@ -4399,7 +4547,7 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             let response = start_amazon_q_device_login(
                 State(state),
                 headers,
-                Json(StartAmazonQDeviceLoginRequest {}),
+                Json(StartAmazonQDeviceLoginRequest { target }),
             )
             .await?
             .0;
@@ -4416,7 +4564,7 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             let response = start_muse_device_login(
                 State(state),
                 headers,
-                Json(StartMuseDeviceLoginRequest {}),
+                Json(StartMuseDeviceLoginRequest { target }),
             )
             .await?
             .0;
@@ -4433,7 +4581,7 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             let response = start_kimi_device_login(
                 State(state),
                 headers,
-                Json(StartKimiDeviceLoginRequest {}),
+                Json(StartKimiDeviceLoginRequest { target }),
             )
             .await?
             .0;
@@ -4447,26 +4595,14 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             ))
         }
         ProviderType::DevinOAuth => {
-            super::super::devin::start_login(
-                &state,
-                &headers,
-                web_optional_string_any(args, &["accountId", "account_id"]).as_deref(),
-            )
-            .await
+            super::super::devin::start_login(&state, &headers, target).await
         }
         ProviderType::QoderCosy => {
-            let site = crate::domain::qoder::QoderSite::parse(
-                web_optional_string_any(args, &["qoderSite", "qoder_site", "site"])
-                    .as_deref()
-                    .unwrap_or_default(),
-            )
-            .map_err(ApiError::bad_request)?;
+            let site = web_optional_string_any(args, &["qoderSite", "qoder_site", "site"]);
             let response = start_qoder_device_login(
                 State(state),
                 headers,
-                Json(StartQoderDeviceLoginRequest {
-                    site: Some(site.as_str().to_string()),
-                }),
+                Json(StartQoderDeviceLoginRequest { target, site }),
             )
             .await?
             .0;
@@ -4504,11 +4640,8 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 State(state),
                 headers,
                 Json(StartCodeBuddyLoginRequest {
-                    account_id: web_optional_string_any(args, &["accountId", "account_id"]),
-                    auth_identity_generation: web_optional_u64(
-                        args,
-                        &["authIdentityGeneration", "auth_identity_generation"],
-                    ),
+                    target,
+
                     site: site.as_str().to_string(),
                 }),
             )
@@ -4530,8 +4663,8 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 State(state),
                 headers,
                 Json(StartTraeLoginRequest {
+                    target,
                     provider_type: Some(provider_type),
-                    account_id: web_optional_string_any(args, &["accountId", "account_id"]),
                 }),
             )
             .await?
@@ -4550,7 +4683,7 @@ pub(in crate::api) async fn web_managed_auth_start_login(
             let response = start_codex_device_login(
                 State(state),
                 headers,
-                Json(StartCodexDeviceLoginRequest {}),
+                Json(StartCodexDeviceLoginRequest { target }),
             )
             .await?
             .0;
@@ -4575,6 +4708,7 @@ pub(in crate::api) async fn web_managed_auth_start_login(
                 State(state),
                 headers,
                 Json(StartAccountLoginRequest {
+                    target,
                     provider_type,
                     redirect_uri,
                 }),
@@ -4867,7 +5001,7 @@ pub(in crate::api) async fn web_managed_auth_poll_for_account(
                     web_managed_auth_account_by_id(&state, account_id, provider_label).await
                 }
                 Err(error)
-                    if error.status == StatusCode::CONFLICT
+                    if (error.status == StatusCode::CONFLICT && error.code.is_none())
                         || error.message.contains("authorization_pending") =>
                 {
                     Ok(Value::Null)

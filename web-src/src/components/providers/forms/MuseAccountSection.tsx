@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { AccountLoginExpired, ManagedAccountBadge } from "./ManagedAccountBadge";
+import { useContext, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -90,6 +91,7 @@ export function MuseAccountSection({ provider, ...props }: Props) {
 function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "provider">) {
   const { t } = useTranslation();
   const { accounts, refetchStatus, removeAccountAsync } = useManagedAuth("muse_web");
+  const expired = useContext(AccountLoginExpired);
   const [cookie, setCookie] = useState("");
   const [busy, setBusy] = useState(false);
   const [localId, setLocalId] = useState(selectedAccountId ?? "");
@@ -134,6 +136,7 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
 
   return (
     <div className="space-y-2">
+      <ManagedAccountBadge />
       <select className="w-full rounded border p-2" aria-label={t("muse.web")} value={id}
         onChange={(event) => choose(event.target.value)}>
         <option value="">{t("muse.web")}</option>
@@ -150,7 +153,7 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
       <Input type="password" autoComplete="off" aria-label={t("muse.web")} placeholder="hatch_sess=…"
         value={cookie} onChange={(event) => setCookie(event.target.value)} />
       <div className="flex flex-wrap gap-2">
-        <Button type="button" disabled={busy || !cookie.trim()} onClick={() => void perform(importSession)}>
+        <Button type="button" variant={expired ? "outline" : "default"} disabled={busy || !cookie.trim()} onClick={() => void perform(importSession)}>
           {t("muse.import")}
         </Button>
         {id && <>

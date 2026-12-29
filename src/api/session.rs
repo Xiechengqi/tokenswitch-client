@@ -50,6 +50,7 @@ pub(crate) async fn resolve_web_admin_principal(
             source,
             user_email,
             role: router_web_role(headers),
+            session_tag: None,
         }));
     }
 
@@ -77,6 +78,7 @@ pub(crate) async fn resolve_web_admin_principal(
                 .clone()
                 .unwrap_or_else(|| "local-admin@tokenswitch.local".to_string()),
             role: "admin".to_string(),
+            session_tag: Some(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()).into()),
         }));
     }
 
@@ -99,6 +101,7 @@ pub(crate) async fn resolve_web_admin_principal(
                 .clone()
                 .unwrap_or_else(|| "local-admin@tokenswitch.local".to_string()),
             role: "admin".to_string(),
+            session_tag: None,
         }));
     }
 
@@ -136,6 +139,7 @@ pub(crate) struct WebAdminPrincipal {
     pub(crate) source: WebPrincipalSource,
     user_email: String,
     role: String,
+    session_tag: Option<[u8; 32]>,
 }
 
 impl WebAdminPrincipal {
@@ -149,11 +153,19 @@ impl WebAdminPrincipal {
     }
 
     pub(crate) fn oauth_binding_id(&self) -> String {
-        format!(
+        self.login_owner(true)
+    }
+
+    pub(crate) fn login_owner(&self, targeted: bool) -> String {
+        let owner = format!(
             "{}:{}",
             self.user_email.trim().to_ascii_lowercase(),
             self.role.trim().to_ascii_lowercase()
-        )
+        );
+        match self.session_tag.filter(|_| targeted) {
+            Some(tag) => format!("{owner}\0{}", hex::encode(tag)),
+            None => owner,
+        }
     }
 }
 

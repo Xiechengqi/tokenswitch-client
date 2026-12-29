@@ -8226,6 +8226,7 @@ fn oauth_login_api_error(error: OAuthLoginError) -> ApiError {
         OAuthLoginError::Unsupported(message) | OAuthLoginError::RequestShape(message) => {
             ApiError::not_implemented(message)
         }
+        OAuthLoginError::ReauthorizationMismatch => accounts::reauthorization_mismatch(),
         OAuthLoginError::PrincipalMismatch => ApiError::forbidden(error.to_string()),
         error @ (OAuthLoginError::MissingCode
         | OAuthLoginError::StateMismatch

@@ -1,3 +1,4 @@
+import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import {
   Check,
@@ -60,21 +61,24 @@ interface DeviceCodeManagedAccountSectionProps extends KimiOAuthSectionProps {
   ) => React.ReactNode;
   renderAccountDetails?: (account: ManagedAuthAccount) => React.ReactNode;
   reauthorizationOnly?: boolean;
+  repair?: ManagedAuthAccount;
   loginDisabled?: boolean;
   onLoginBusyChange?: (busy: boolean, site?: CodeBuddySite | null) => void;
   userCodeHint?: string;
   loginOptions?: {
+    kiroLoginProvider?: ManagedAuthAccount["kiroLoginProvider"];
+    qoderSite?: NonNullable<ManagedAuthAccount["qoder"]>["site"];
     codeBuddySite?: CodeBuddySite | null;
     accountId?: string | null;
     authIdentityGeneration?: number;
   };
   manualCallback?: {
     label: string;
-    hint: string;
-    placeholder: string;
+    hint?: string;
+    placeholder?: string;
     submitLabel: string;
-    requiredMessage: string;
-    successMessage: string;
+    requiredMessage?: string;
+    successMessage?: string;
   };
 }
 
@@ -87,6 +91,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
   renderAccountMetadata,
   renderAccountDetails,
   reauthorizationOnly = false,
+  repair,
   loginDisabled = false,
   onLoginBusyChange,
   userCodeHint,
@@ -127,7 +132,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
     setDefaultAccount,
     submitOauthCallback,
     refetchStatus,
-  } = useManagedAuth(authProvider);
+  } = useManagedAuth(authProvider, authProvider === "github_copilot" ? repair?.github_domain : undefined, repair);
   const loginBusy = isAddingAccount || pollingState === "success";
   const loginBlocked =
     loginBusy || loginDisabled || isRemovingAccount || isLoggingOut || isSettingDefaultAccount;
@@ -172,23 +177,24 @@ export const DeviceCodeManagedAccountSection: React.FC<
     // Keep the new-login/import form pinned to its own site during account repair.
     loginSiteRef.current = loginOptions?.codeBuddySite;
     onLoginBusyChange?.(true, loginSiteRef.current);
-    addAccountWithMode(undefined, target?.options ?? loginOptions);
+    const paste = repair && (authProvider === "claude_oauth" || authProvider === "grok_oauth");
+    addAccountWithMode(paste ? "web_paste" : undefined, target?.options ?? loginOptions);
   };
 
   const submitManualCallback = async () => {
     if (!manualCallback) return;
     const value = callbackUrl.trim();
     if (!value) {
-      toast.error(manualCallback.requiredMessage);
+      if (manualCallback.requiredMessage) toast.error(manualCallback.requiredMessage);
       return;
     }
     try {
       const account = await submitOauthCallback(value);
       setCallbackUrl("");
       onAccountSelect?.(account.id);
-      toast.success(manualCallback.successMessage);
+      if (manualCallback.successMessage) toast.success(manualCallback.successMessage);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause));
+      if (!repair) toast.error(cause instanceof Error ? cause.message : String(cause));
     }
   };
 
@@ -223,7 +229,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
     }
   };
 
-  if (isLoadingStatus || isStatusError) {
+  if (!repair && (isLoadingStatus || isStatusError)) {
     return (
       <ManagedAuthStatusNotice
         className={className}
@@ -244,6 +250,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
             account.authIdentityGeneration === rowLogin.options.authIdentityGeneration,
         )
       : undefined;
+  const callbackId = `${authProvider}-${repair ? "repair-" : ""}callback-url`;
   const loginFeedback = (
     <>
       {rowLogin && loginBusy && (
@@ -341,14 +348,14 @@ export const DeviceCodeManagedAccountSection: React.FC<
           </div>
           {manualCallback ? (
             <div className="space-y-2 rounded-md border bg-background/80 p-3">
-              <Label htmlFor={`${authProvider}-callback-url`}>
+              <Label htmlFor={callbackId}>
                 {manualCallback.label}
               </Label>
               <p className="text-xs text-muted-foreground">
                 {manualCallback.hint}
               </p>
               <Textarea
-                id={`${authProvider}-callback-url`}
+                id={callbackId}
                 value={callbackUrl}
                 onChange={(event) => setCallbackUrl(event.target.value)}
                 placeholder={manualCallback.placeholder}
@@ -389,14 +396,11 @@ export const DeviceCodeManagedAccountSection: React.FC<
     <div className={`space-y-4 ${className || ""}`}>
       {!reauthorizationOnly && <div className="flex items-center justify-between gap-3">
         <Label>{authStatusLabel}</Label>
-        <Badge
-          variant={hasAnyAccount ? "default" : "secondary"}
-          className={hasAnyAccount ? "bg-green-500 hover:bg-green-600" : ""}
-        >
+        <ManagedAccountBadge hasAnyAccount={hasAnyAccount}>
           {hasAnyAccount
             ? t("accountAuth.accountCount", { count: accounts.length })
             : t("accountAuth.notAuthenticated")}
-        </Badge>
+        </ManagedAccountBadge>
       </div>}
 
       {hasAnyAccount && showLoggedInAccounts ? (
@@ -508,14 +512,14 @@ export const DeviceCodeManagedAccountSection: React.FC<
       {!isPolling ? (
         <Button
           type="button"
-          variant="outline"
+          variant={repair ? "default" : "outline"}
           className="w-full"
           onClick={() => startLogin()}
           disabled={loginBlocked}
         >
           {loginBusy && !rowLogin ? (
             <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-          ) : hasAnyAccount ? (
+          ) : hasAnyAccount && !repair ? (
             <Plus className="mr-2 h-4 w-4" />
           ) : (
             <Sparkles className="mr-2 h-4 w-4" />

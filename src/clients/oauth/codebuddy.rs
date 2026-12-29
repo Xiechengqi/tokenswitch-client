@@ -277,17 +277,11 @@ pub struct CodeBuddyLoginStart {
     pub site: CodeBuddySite,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BuddyReauthorizationTarget {
-    pub id: String,
-    pub generation: u64,
-    pub incarnation: u64,
-    pub token_generation: u64,
-}
+use crate::domain::accounts::login::ReauthorizationTarget;
 
 #[derive(Debug, Clone)]
 pub struct PendingCodeBuddyLoginFlow {
-    pub(crate) reauthorization: Option<BuddyReauthorizationTarget>,
+    pub(crate) reauthorization: Option<ReauthorizationTarget>,
     pub expires_at_ms: i64,
     pub interval: u64,
     pub upstream_state: String,
@@ -310,7 +304,7 @@ struct CodeBuddyLoginToken {
 #[serde(rename_all = "camelCase")]
 pub struct CodeBuddyLoginPollResult {
     #[serde(skip)]
-    pub(crate) reauthorization: Option<BuddyReauthorizationTarget>,
+    pub(crate) reauthorization: Option<ReauthorizationTarget>,
     pub pending: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
