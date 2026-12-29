@@ -2123,8 +2123,6 @@
       "recordedAmount": "Recorded amount {{amount}}",
       "tariff": "Tariff revision"
     },
-    "authorizedUsers": "Authorized users",
-    "boundProviderHint": "Requests for this app always use the bound Provider and do not participate in failover.",
     "clientTunnel": {
       "saveError": "Failed to save Client Tunnel settings",
       "saveSuccess": "Client Tunnel settings saved",
@@ -2135,15 +2133,13 @@
     },
     "confirmDeleteMessage": "Delete share \"{{name}}\"? Any running tunnel will be stopped first.",
     "confirmDeleteTitle": "Delete Share",
-    "confirmResetUsageMessage": "This clears token count, request count, and last-used time for the current share. Continue?",
-    "connectInfo": "Connect Info",
+    "confirmResetUsageMessage": "Reset usage and request counts for this service?",
     "createdAt": "Created At",
     "delete": "Delete",
     "description": "Description",
     "disable": "Disable Share",
-    "empty": "No shares yet",
-    "emptyDescription": "Configure the tunnel, then create the device-level share. After that you can tunnel the local proxy service externally.",
-    "emptyReadOnlyHint": "Shares are created and managed in the Remote Share section of the Provider editor.",
+    "empty": "No shared services yet",
+    "emptyDescription": "Select Connect on a service card on the home page to start sharing.",
     "enable": "Enable Share",
     "error": {
       "title": "Failed to load shares"
@@ -2168,9 +2164,7 @@
       "privateHint": "Only the users listed below can call this Share."
     },
     "id": "ID",
-    "lastUsedAt": "Last Used",
-    "listCount": "{{count}} share(s)",
-    "never": "Never",
+    "listCount": "Services being shared · {{count}}",
     "openShareSettings": "Open share settings",
     "ownerChange": {
       "action": "Change Owner Email",
@@ -2190,7 +2184,6 @@
     "ownerEmail": "Owner email",
     "parallelLimit": "Concurrency limit",
     "permanent": "Permanent",
-    "readOnlyOverviewHint": "This is a read-only overview. Open the bound Provider editor to change sharing settings.",
     "remotePort": "Remote Port",
     "requestCacheCreate": "Cache Create",
     "requestCacheRead": "Cache Read",
@@ -2198,21 +2191,21 @@
     "requestLatency": "Latency",
     "requestLogs": "Request Logs",
     "requestLogsCollapse": "Collapse",
-    "requestLogsEmpty": "No share request logs yet",
+    "requestLogsEmpty": "No records in the last 7 days",
     "requestLogsExpand": "Expand",
     "requestLogsNext": "Next",
     "requestLogsPage": "Page {{page}} / {{totalPages}}",
     "requestLogsPrev": "Previous",
     "requestLogsRange": "Showing {{start}} - {{end}} of {{total}}",
     "requestLogsRangeEmpty": "No records",
-    "requestLogsSummary": "Latest {{count}} requests · {{success}} success · {{failed}} failed · avg {{avg}} ms",
+    "requestLogsSummary": "Latest {{count}} · {{success}} succeeded · {{failed}} failed · avg {{avg}} ms",
     "requestModel": "Model",
     "requestOutput": "Output",
     "requestStatus": "Status",
     "requestTime": "Time",
     "requestTotal": "Total",
     "requestUser": "User",
-    "requestsCount": "Requests",
+    "requestsCount": "Requests counted toward usage · {{count}}",
     "resetUsage": "Reset Token Count",
     "routerOwner": {
       "changeEmail": "Change email",
@@ -2224,14 +2217,12 @@
       "signedInReadOnly": "Signed in as {{email}}; only owner {{owner}} can edit configuration",
       "verify": "Verify"
     },
-    "settings": "Settings",
-    "settingsSetupHint": "Configure the default router node and Client Tunnel in Settings → Share first.",
+    "settingsSetupHint": "Set up your connection in sharing settings first.",
     "shareSlug": "Share slug",
     "subdomain": "Share host",
-    "title": "Share",
+    "title": "Sharing",
     "toast": {
       "configureTunnelError": "Failed to save tunnel config: {{error}}",
-      "copySubdomain": "Share slug copied",
       "copyUrl": "URL copied",
       "createError": "Failed to create share: {{error}}",
       "createSuccess": "Share created",
@@ -2263,7 +2254,7 @@
       "updateTokenLimitSuccess": "Token limit updated"
     },
     "tokenLimit": "Token limit",
-    "tokensUsed": "Tokens Used",
+    "tokensUsed": "Tokens used",
     "transportState": "Transport State",
     "tunnel": {
       "configSaved": "Tunnel config saved",
@@ -2275,7 +2266,7 @@
     },
     "tunnelGeneration": "Tunnel Generation",
     "tunnelHealth": "Tunnel Health",
-    "tunnelUrl": "Tunnel URL",
+    "tunnelUrl": "Sharing URL",
     "unlimited": "Unlimited",
     "userLimit": {
       "parallelDefault": "Default: 10",
@@ -2656,7 +2647,14 @@
       "degraded": "Degraded",
       "unhealthy": "Unhealthy",
       "confirmationPending": "Health being confirmed"
-    }
+    },
+    "editSharing": "Edit sharing",
+    "technicalInfo": "Technical details",
+    "recentUse": "Last used {{time}}",
+    "noRecentRequests": "No requests in the last 7 days",
+    "noRequests": "No requests yet",
+    "logsFailed": "Could not load requests",
+    "routerNode": "Router"
   },
   "streamCheck": {
     "testedModel": "Tested model: {{model}}",

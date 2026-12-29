@@ -1,19 +1,21 @@
+import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
+import { isShareRunning } from "@/utils/shareUtils";
 import { useTranslation } from "react-i18next";
-import type { ShareRecord, TunnelConfig, TunnelInfo } from "@/lib/api";
+import type { ShareRecord, TunnelConfig, ShareTunnelStatus } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ShareCard } from "./ShareCard";
 
 interface ShareListProps {
   shares: ShareRecord[];
-  tunnelStatusMap: Record<string, TunnelInfo | null | undefined>;
+  tunnelStatusMap: Record<string, ShareTunnelStatus | null | undefined>;
   tunnelConfig: TunnelConfig;
   tunnelConfigured: boolean;
   isLoading: boolean;
   error: string | null;
   pendingAction?: string | null;
-  providerNameByKey?: Record<string, string>;
-  providerAccountByKey?: Record<string, string>;
+  resolveService?: ResolveShareService;
+  onCloseOverview?: () => void;
   readOnly?: boolean;
   hideRuntimeActions?: boolean;
   onRetry: () => void;
@@ -31,8 +33,8 @@ export function ShareList({
   isLoading,
   error,
   pendingAction,
-  providerNameByKey,
-  providerAccountByKey,
+  resolveService,
+  onCloseOverview,
   readOnly = false,
   hideRuntimeActions = false,
   onRetry,
@@ -81,12 +83,7 @@ export function ShareList({
           <div className="space-y-2">
             <h3 className="text-xl font-semibold">{t("share.empty")}</h3>
             <p className="max-w-xl text-sm text-muted-foreground">
-              {readOnly
-                ? t("share.emptyReadOnlyHint", {
-                    defaultValue:
-                      "分享在 Provider 编辑页的「远程分享」区域创建与管理。请打开对应 Provider 并启用分享。",
-                  })
-                : t("share.emptyDescription")}
+              {t("share.emptyDescription")}
             </p>
           </div>
         </CardContent>
@@ -94,29 +91,33 @@ export function ShareList({
     );
   }
 
+  const rows = shares.map(share => {
+    const runtime = tunnelStatusMap[share.id];
+    const disconnected = share.status === "active" && Boolean(runtime) &&
+      (runtime?.info?.healthy === false || (!runtime?.info && (runtime?.lastError || runtime?.tunnelStatus)));
+    const syncFailed = share.routerSync?.status === "rejected" ||
+      (!share.routerSync && Boolean(share.routerLastSyncError));
+    const attention = Boolean(disconnected || syncFailed);
+    const sharing = !attention && isShareRunning(share) &&
+      (!share.routerSync || share.routerSync.status === "synced");
+    return { share, attention, sharing, syncFailed, disconnected };
+  });
+  rows.sort((a, b) => Number(b.attention) - Number(a.attention));
+
   return (
-    <div className="grid gap-4">
-      {readOnly ? (
-        <p className="rounded-xl border border-border-default/70 bg-card/40 px-4 py-2.5 text-sm text-muted-foreground">
-          {t("share.readOnlyOverviewHint", {
-            defaultValue:
-              "此为只读总览。修改分享设置请前往对应 Provider 的编辑页。",
-          })}
-        </p>
-      ) : null}
+    <div className="grid min-w-0 grid-cols-1 gap-4">
       <div className="text-sm text-muted-foreground">
-        {t("share.listCount", {
-          defaultValue: "{{count}} 个 share",
-          count: shares.length,
-        })}
+        {t("share.listCount", { count: rows.filter(row => row.sharing).length })}
       </div>
-      {shares.map((share) => (
+      {rows.map(({ share, syncFailed, disconnected }) => (
         <ShareCard
           key={share.id}
           share={share}
-          providerNameByKey={providerNameByKey}
-          providerAccountByKey={providerAccountByKey}
-          tunnelStatus={tunnelStatusMap[share.id]}
+          service={resolveService?.(share)}
+          onCloseOverview={onCloseOverview}
+          syncFailed={syncFailed}
+          disconnected={Boolean(disconnected)}
+          tunnelStatus={tunnelStatusMap[share.id]?.info}
           tunnelConfig={tunnelConfig}
           tunnelConfigured={tunnelConfigured}
           pendingAction={pendingAction}

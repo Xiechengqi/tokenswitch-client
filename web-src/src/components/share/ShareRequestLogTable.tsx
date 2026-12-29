@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useUsageRequests } from "@/lib/query/usage";
@@ -15,42 +15,44 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-interface ShareRequestLogTableProps {
-  shareId: string;
-  active?: boolean;
-}
+const pageSize = 10;
 
-export function ShareRequestLogTable({
-  shareId,
-  active = true,
-}: ShareRequestLogTableProps) {
-  const { t } = useTranslation();
+// Each card is keyed by share ID. Keep the first page when browsing older requests.
+export function useShareRequestLogs(shareId: string) {
   const [page, setPage] = useState(0);
   const [cursors, setCursors] = useState<Array<string | undefined>>([undefined]);
-  const [expanded, setExpanded] = useState(false);
-  const pageSize = 10;
-
-  useEffect(() => {
-    setPage(0);
-    setCursors([undefined]);
-  }, [shareId]);
-
-  const { data, isLoading } = useUsageRequests({
+  const query = useUsageRequests({
     filters: { shareId },
     range: { preset: "7d" },
     cursor: cursors[page],
     limit: pageSize,
     options: {
-      refetchInterval: active ? 10000 : false,
-      refetchIntervalInBackground: active,
+      refetchInterval: 10000,
+      refetchIntervalInBackground: true,
     },
   });
 
+  const [recent, setRecent] = useState<typeof query.data>();
+  const first = page ? recent : query.isSuccess ? query.data : undefined;
+  const next = () => {
+    const cursor = query.data?.meta?.nextCursor;
+    if (!cursor) return;
+    if (!page) setRecent(first);
+    setCursors(current => [...current.slice(0, page + 1), cursor]);
+    setPage(page + 1);
+  };
+  return { query, page, first, next, prev: () => setPage(Math.max(0, page - 1)) };
+}
+
+export function ShareRequestLogTable({ history }: { history: ReturnType<typeof useShareRequestLogs> }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  const { page, first, query: { data, isLoading, isError } } = history;
   const logs = data?.data ?? [];
-  const total = data?.meta.total ?? 0;
+  const total = data?.meta?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const canGoPrev = page > 0;
-  const canGoNext = Boolean(data?.meta.nextCursor);
+  const canGoNext = Boolean(data?.meta?.nextCursor);
   const rangeLabel = useMemo(() => {
     if (total === 0) {
       return t("share.requestLogsRangeEmpty");
@@ -65,7 +67,8 @@ export function ShareRequestLogTable({
   }, [logs.length, page, pageSize, t, total]);
 
   const summary = useMemo(() => {
-    if (logs.length === 0) {
+    const logs = first?.data;
+    if (!logs?.length) {
       return null;
     }
     const success = logs.filter(
@@ -80,19 +83,19 @@ export function ShareRequestLogTable({
       failed,
       avg: Math.round(avgLatency),
     };
-  }, [logs]);
+  }, [first]);
 
   return (
-    <section className="space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+    <section className="min-w-0 space-y-3 border-t pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
           <div className="text-sm font-medium">{t("share.requestLogs")}</div>
           {!expanded && summary ? (
             <div className="text-xs text-muted-foreground">
               {t("share.requestLogsSummary", summary)}
             </div>
           ) : null}
-          {!expanded && !summary && !isLoading ? (
+          {!expanded && !summary && first ? (
             <div className="text-xs text-muted-foreground">
               {t("share.requestLogsEmpty")}
             </div>
@@ -101,6 +104,7 @@ export function ShareRequestLogTable({
         <Button
           variant="ghost"
           size="sm"
+          aria-expanded={expanded}
           onClick={() => setExpanded((prev) => !prev)}
         >
           {expanded ? (
@@ -120,7 +124,7 @@ export function ShareRequestLogTable({
         <>
           <Card className="border-border-default/70 bg-muted/10">
             <CardContent className="px-0 py-0">
-              <Table>
+              <Table className="min-w-max">
                 <TableHeader>
                   <TableRow>
                     <TableHead>{t("share.requestTime")}</TableHead>
@@ -237,7 +241,7 @@ export function ShareRequestLogTable({
                         colSpan={10}
                         className="h-24 text-center text-muted-foreground"
                       >
-                        {t("share.requestLogsEmpty")}
+                        {t(isError ? "share.logsFailed" : isLoading ? "common.loading" : "share.requestLogsEmpty")}
                       </TableCell>
                     </TableRow>
                   )}
@@ -246,13 +250,13 @@ export function ShareRequestLogTable({
             </CardContent>
           </Card>
           <div className="flex flex-col gap-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-            <div>{rangeLabel}</div>
-            <div className="flex items-center gap-2">
+            <div>{data && rangeLabel}</div>
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
                 disabled={isLoading || !canGoPrev}
-                onClick={() => setPage((current) => Math.max(0, current - 1))}
+                onClick={history.prev}
               >
                 {t("share.requestLogsPrev")}
               </Button>
@@ -266,12 +270,7 @@ export function ShareRequestLogTable({
                 variant="outline"
                 size="sm"
                 disabled={isLoading || !canGoNext}
-                onClick={() => {
-                  const nextCursor = data?.meta.nextCursor || undefined;
-                  if (!nextCursor) return;
-                  setCursors((current) => [...current.slice(0, page + 1), nextCursor]);
-                  setPage((current) => current + 1);
-                }}
+                onClick={history.next}
               >
                 {t("share.requestLogsNext")}
               </Button>

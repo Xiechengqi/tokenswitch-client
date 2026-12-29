@@ -2114,8 +2114,6 @@
       "recordedAmount": "記録額 {{amount}}",
       "tariff": "料金表のバージョン"
     },
-    "authorizedUsers": "許可ユーザー",
-    "boundProviderHint": "このアプリのリクエストはバインド済み Provider を常に使用し、フェイルオーバーには参加しません。",
     "clientTunnel": {
       "saveError": "Client Tunnel 設定の保存に失敗しました",
       "saveSuccess": "Client Tunnel 設定を保存しました",
@@ -2126,15 +2124,13 @@
     },
     "confirmDeleteMessage": "「{{name}}」を削除しますか？ 実行中の tunnel があれば先に停止します。",
     "confirmDeleteTitle": "Share を削除",
-    "confirmResetUsageMessage": "現在の share の Token カウント、リクエスト数、最終使用時刻をクリアします。続行しますか？",
-    "connectInfo": "接続情報",
+    "confirmResetUsageMessage": "このサービスの使用量とリクエスト数をリセットしますか？",
     "createdAt": "作成日時",
     "delete": "削除",
     "description": "説明",
     "disable": "Share を停止",
-    "empty": "Share がまだありません",
-    "emptyDescription": "まず tunnel を設定し、その後デバイス単位の share を作成してください。作成後はローカルプロキシサービスを外部に tunnel できます。",
-    "emptyReadOnlyHint": "Share は Provider 編集画面の「リモート共有」で作成、管理します。",
+    "empty": "共有中のサービスはありません",
+    "emptyDescription": "ホームのサービスカードで「接続」を押すと共有を開始できます。",
     "enable": "Share を開始",
     "error": {
       "title": "Share の読み込みに失敗しました"
@@ -2159,9 +2155,7 @@
       "privateHint": "下に載っているユーザーだけが呼び出せます。"
     },
     "id": "ID",
-    "lastUsedAt": "最終使用",
-    "listCount": "{{count}} 件の share",
-    "never": "未使用",
+    "listCount": "共有中のサービス {{count}} 件",
     "openShareSettings": "共有設定を開く",
     "ownerChange": {
       "action": "Owner メールを変更",
@@ -2178,10 +2172,9 @@
       "success": "Share owner を {{email}} に変更しました",
       "title": "Owner メールを変更"
     },
-    "ownerEmail": "オーナーのメール",
+    "ownerEmail": "所有者のメールアドレス",
     "parallelLimit": "同時実行上限",
     "permanent": "無期限",
-    "readOnlyOverviewHint": "これは読み取り専用の概要です。共有設定の変更はバインド済み Provider の編集画面で行ってください。",
     "remotePort": "リモートポート",
     "requestCacheCreate": "Cache Create",
     "requestCacheRead": "Cache Read",
@@ -2189,21 +2182,21 @@
     "requestLatency": "遅延",
     "requestLogs": "リクエスト記録",
     "requestLogsCollapse": "折りたたむ",
-    "requestLogsEmpty": "share リクエスト記録はまだありません",
+    "requestLogsEmpty": "過去7日間の記録なし",
     "requestLogsExpand": "展開",
     "requestLogsNext": "次へ",
     "requestLogsPage": "{{page}} / {{totalPages}} ページ",
     "requestLogsPrev": "前へ",
     "requestLogsRange": "{{total}} 件中 {{start}} - {{end}} 件を表示",
     "requestLogsRangeEmpty": "記録はありません",
-    "requestLogsSummary": "最新 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "直近 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
     "requestModel": "モデル",
     "requestOutput": "Output",
     "requestStatus": "状態",
     "requestTime": "時刻",
     "requestTotal": "Total",
     "requestUser": "ユーザー",
-    "requestsCount": "リクエスト数",
+    "requestsCount": "利用量に計上したリクエスト 累計 {{count}} 件",
     "resetUsage": "Token カウントをリセット",
     "routerOwner": {
       "changeEmail": "メールを変更",
@@ -2215,14 +2208,12 @@
       "signedInReadOnly": "{{email}} としてログイン中。Owner {{owner}} のみ設定を編集できます",
       "verify": "確認"
     },
-    "settings": "設定項目",
-    "settingsSetupHint": "先に設定 → 共有でデフォルト Router ノードと Client Tunnel を設定してください。",
+    "settingsSetupHint": "先に共有設定で接続を設定してください。",
     "shareSlug": "Share slug",
     "subdomain": "Share ホスト",
-    "title": "Share",
+    "title": "共有",
     "toast": {
       "configureTunnelError": "Tunnel 設定の保存に失敗しました: {{error}}",
-      "copySubdomain": "Share slug をコピーしました",
       "copyUrl": "URL をコピーしました",
       "createError": "Share の作成に失敗しました: {{error}}",
       "createSuccess": "Share を作成しました",
@@ -2254,7 +2245,7 @@
       "updateTokenLimitSuccess": "Token 上限を更新しました"
     },
     "tokenLimit": "Token 上限",
-    "tokensUsed": "使用 Tokens",
+    "tokensUsed": "使用トークン数",
     "transportState": "転送状態",
     "tunnel": {
       "configSaved": "Tunnel 設定を保存しました",
@@ -2266,7 +2257,7 @@
     },
     "tunnelGeneration": "Tunnel 世代",
     "tunnelHealth": "Tunnel 状態",
-    "tunnelUrl": "Tunnel URL",
+    "tunnelUrl": "共有URL",
     "unlimited": "無上限",
     "userLimit": {
       "parallelDefault": "空欄時は 10",
@@ -2647,7 +2638,14 @@
       "degraded": "低下",
       "unhealthy": "異常",
       "confirmationPending": "ヘルス確認中"
-    }
+    },
+    "editSharing": "共有を編集",
+    "technicalInfo": "技術情報",
+    "recentUse": "最終利用 {{time}}",
+    "noRecentRequests": "過去7日間のリクエストなし",
+    "noRequests": "まだリクエストはありません",
+    "logsFailed": "リクエスト履歴を読み込めませんでした",
+    "routerNode": "Router"
   },
   "streamCheck": {
     "testedModel": "テストしたモデル：{{model}}",

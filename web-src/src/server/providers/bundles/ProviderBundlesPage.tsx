@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ComponentProps,
   type CSSProperties,
@@ -57,7 +58,7 @@ import { HttpResponseError } from "@/lib/runtime";
 import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { enableBundleShare, shareForBundle } from "./bundleShare";
-import { isRetiredBundle } from "./bundleCard";
+import { isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } from "./bundleCard";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
@@ -97,7 +98,18 @@ function TenantAccounts({ add }: { add: (familyId?: string) => void }) {
   );
 }
 
+export interface ShareService {
+  bundle: ProviderBundleView;
+  account?: string | null;
+  expired?: boolean;
+  usage?: ComponentProps<typeof ProviderBundleCard>["usage"];
+  onEdit?: () => void;
+}
+
+export type ResolveShareService = (share: ShareRecord) => ShareService | undefined;
+
 interface ProviderBundlesPageProps {
+  renderShareOverview?: (resolve: ResolveShareService) => ReactNode;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
@@ -136,6 +148,7 @@ function SortableProviderBundleCard(
 }
 
 export function ProviderBundlesPage({
+  renderShareOverview,
   onOpenUsage,
   onOpenShareSettings,
   toolbarActions,
@@ -173,7 +186,7 @@ export function ProviderBundlesPage({
   const [sharePendingBundleId, setSharePendingBundleId] = useState<
     string | null
   >(null);
-  const { role, leaseId, routerHome } = useWorkspaceScope();
+  const { role, leaseId, routerHome, commands } = useWorkspaceScope();
   const tenant = role === "tenant";
   const usage = useProviderBundles({
     range: { preset: "1d" },
@@ -338,9 +351,39 @@ export function ProviderBundlesPage({
     return () => clearTimeout(timer);
   }, [awaitingBundle]);
 
+  const leaveRef = useRef<(leave: () => void) => void>(null);
+  const [editorVersion, setEditorVersion] = useState(0);
+  const editShare = (bundle: ProviderBundleView) => {
+    const open = () => {
+      // Reopen even the same service at its sharing section after discard.
+      if (editing) setEditorVersion(version => version + 1);
+      setEditing({ mode: "edit", bundle, initialSection: "share" });
+    };
+    if (leaveRef.current) leaveRef.current(open);
+    else open();
+  };
+  const overview = renderShareOverview?.(share => {
+    const matches = bundles.filter(bundle => sharesByBundle.get(bundle.id)?.id === share.id);
+    const bundle = matches[0];
+    if (matches.length !== 1 || isRetiredBundle(bundle)) return;
+    const accounts = accountsQuery.data ?? [];
+    const target = providerBundleDisplayTarget(bundle, accounts);
+    return {
+      bundle,
+      usage: denied ? undefined : byBundle.get(bundle.id),
+      expired: savedManagedAccount(bundle, accounts)?.requiresReauthorization,
+      account: target.kind === "api_url" ? undefined : target.value,
+      onEdit: !commands || commands.has("save_provider_bundle_share") ? () => editShare(bundle) : undefined,
+    };
+  });
+
   if (editing) {
     return (
+      <>
+      {overview}
       <ProviderBundleEditor
+        key={editorVersion}
+        leaveRef={leaveRef}
         bundle={editing.mode === "create" ? undefined : editing.bundle}
         duplicate={editing.mode === "duplicate"}
         initialFamilyId={editing.mode === "create" ? editing.familyId : undefined}
@@ -358,6 +401,7 @@ export function ProviderBundlesPage({
         }}
         onOpenShareSettings={onOpenShareSettings}
       />
+      </>
     );
   }
 
@@ -402,6 +446,7 @@ export function ProviderBundlesPage({
 
   return (
     <div className="flex min-h-full flex-col pb-16">
+      {overview}
       <div className="sticky top-0 z-30 mb-3 shrink-0 bg-background/95 backdrop-blur-md">
         <div className="flex min-h-14 items-center gap-1 sm:gap-3">
           <a
@@ -532,13 +577,7 @@ export function ProviderBundlesPage({
                   onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
                   onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
-                  onEditShare={() =>
-                    setEditing({
-                      mode: "edit",
-                      bundle,
-                      initialSection: "share",
-                    })
-                  }
+                  onEditShare={() => editShare(bundle)}
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}
                   publishError={publishError?.id === bundle.id ? publishError.detail : undefined}

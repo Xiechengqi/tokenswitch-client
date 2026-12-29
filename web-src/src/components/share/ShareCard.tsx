@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ChevronDown,
@@ -15,8 +15,6 @@ import type {
   TunnelInfo,
 } from "@/lib/api";
 import {
-  sharePrimaryApp,
-  sharePrimaryProviderId,
   shareSupportedApps,
 } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -24,17 +22,19 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { cn } from "@/lib/utils";
-import { useProviderHealth } from "@/lib/query/providerHealth";
+import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
+import { BundleHealth } from "@/server/providers/bundles/ProviderBundleCard";
+import type { ShareService } from "@/server/providers/bundles/ProviderBundlesPage";
+import { ShareAccess } from "./ShareAccess";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
 import { formatShareRouterDisplay } from "@/utils/shareRouter";
 import { ShareDisplayStatusBadge } from "./ShareDisplayStatusBadge";
-import { ShareRequestLogTable } from "./ShareRequestLogTable";
+import { ShareRequestLogTable, useShareRequestLogs } from "./ShareRequestLogTable";
 import {
-  formatShareTokens,
   formatShareTokenUsage,
   formatUtcDateTime,
-  getShareDisplayStatus,
+  getProviderCardShareDisplayStatus,
   getShareTunnelRuntimeStatus,
   getShareUsageRatio,
   isPermanentExpiry,
@@ -46,12 +46,10 @@ import {
 
 interface ShareCardProps {
   share: ShareRecord;
-  /**
-   * P8：`${appType}:${providerId}` → provider 显示名，跨所有 app 维度。ShareCard
-   * 在卡片摘要里渲染每个已绑 slot 的 provider 名；找不到时回退显示 provider id。
-   */
-  providerNameByKey?: Record<string, string>;
-  providerAccountByKey?: Record<string, string>;
+  service?: ShareService;
+  onCloseOverview?: () => void;
+  disconnected?: boolean;
+  syncFailed?: boolean;
   tunnelStatus?: TunnelInfo | null;
   tunnelConfig: TunnelConfig;
   tunnelConfigured: boolean;
@@ -66,8 +64,10 @@ interface ShareCardProps {
 
 export function ShareCard({
   share,
-  providerNameByKey,
-  providerAccountByKey,
+  service,
+  onCloseOverview,
+  disconnected,
+  syncFailed,
   tunnelStatus,
   tunnelConfig,
   tunnelConfigured,
@@ -80,30 +80,23 @@ export function ShareCard({
   onResetUsage,
 }: ShareCardProps) {
   const { t, i18n } = useTranslation();
-  const [connectionExpanded, setConnectionExpanded] = useState(false);
-  const [settingsExpanded, setSettingsExpanded] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const history = useShareRequestLogs(share.id);
+  const latest = history.first?.data?.[0]?.startedAtMs;
   const ratio = getShareUsageRatio(share);
-  // P8：多 app share。胸标里渲染每个已绑定 slot 的 chip + 健康色点。
-  // primaryApp/primaryProvider 用于摘要标题、健康轮询等仍按"单值"逻辑的入口。
-  const primaryAppType = sharePrimaryApp(share);
-  const primaryProviderIdValue = sharePrimaryProviderId(share);
-  // C-2：拉主 binding 的健康状态作为卡片首要状态指示。其它 slot 的健康由
-  // EditDialog 内展开时再单独拉。
-  const { data: boundProviderHealth } = useProviderHealth(
-    primaryProviderIdValue ?? "",
-    primaryAppType ?? "claude",
+  const usage = formatShareTokenUsage(share, i18n.language);
+  const name = service?.bundle.name || share.name;
+  const apps = shareSupportedApps(share).filter(app =>
+    (!service || service.bundle.enabledApps.includes(app)) &&
+    (!share.enabledApps || share.enabledApps.includes(app)),
   );
   const isBusy = pendingAction === share.id;
   const tunnelDisplay = resolveShareTunnelInfo(share, tunnelConfig);
   const tunnelRuntimeStatus = getShareTunnelRuntimeStatus(share, tunnelStatus);
-  const routerDisplay = formatShareRouterDisplay(tunnelConfig.domain);
-  const displayStatus = getShareDisplayStatus(
-    share,
-    tunnelConfigured,
-    tunnelStatus,
-  );
-  const shareToSummary = shareToGrantSummary(share);
+  const displayStatus = disconnected || syncFailed ? "connection_error"
+    : share.status === "active" && share.routerSync?.status === "pending" ? "connecting"
+    : getProviderCardShareDisplayStatus(share);
 
   const canDisable = isShareActionAllowed(
     share,
@@ -126,125 +119,61 @@ export function ShareCard({
   };
 
   return (
-    <Card className="border-border-default/70 bg-card/90">
-      <CardContent className="space-y-5 px-5 py-5">
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-          <div className="space-y-2">
+    <Card className="min-w-0 border-border-default/70 bg-card/90">
+      <CardContent className="min-w-0 space-y-4 p-4 [overflow-wrap:anywhere] sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 space-y-2 sm:flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-semibold">{share.name}</h3>
+              <h3 className="text-lg font-semibold">{name}</h3>
               <ShareDisplayStatusBadge status={displayStatus} />
-              {/* P8：每个已绑定 slot 渲染一个 Provider chip。主 slot 显示健康色点（C-2）；
-                  其它 slot 只显示绑定名（健康在 EditDialog 内查看）。 */}
-              {shareSupportedApps(share).map((app) => {
-                const pid = share.bindings[app];
-                if (!pid) return null;
-                const name = providerNameByKey?.[`${app}:${pid}`] ?? pid;
-                const account = providerAccountByKey?.[`${app}:${pid}`];
-                const isPrimary = app === primaryAppType;
-                return (
-                  <Badge
-                    key={app}
-                    variant="outline"
-                    className="max-w-full rounded-full px-2.5 py-1 text-[11px] font-medium border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                    title={[
-                      t("share.boundProviderHint", {
-                        defaultValue:
-                          "本 share 在该 app 上的请求强制走此 provider，不参与故障转移",
-                      }),
-                      account ? `${name} · ${account}` : name,
-                    ].join("\n")}
-                  >
-                    {isPrimary ? (
-                      <span
-                        className={cn(
-                          "mr-1 inline-block h-2 w-2 rounded-full",
-                          boundProviderHealth?.probe_support === "unsupported" ||
-                            !boundProviderHealth ||
-                            boundProviderHealth.status === "unknown"
-                            ? "bg-muted-foreground/40"
-                            : boundProviderHealth.confirmation_pending
-                              ? "bg-warning"
-                            : boundProviderHealth.status === "healthy"
-                              ? "bg-success"
-                              : boundProviderHealth.status === "degraded"
-                                ? "bg-warning"
-                                : "bg-danger",
-                        )}
-                        role="img"
-                        aria-label={t(
-                          !boundProviderHealth || boundProviderHealth.probe_support === "unsupported"
-                            ? "share.health.unknown"
-                            : boundProviderHealth.confirmation_pending
-                              ? "share.health.confirmationPending"
-                              : `share.health.${boundProviderHealth.status}`,
-                        )}
-                      />
-                    ) : null}
-                    <span className="mr-1 uppercase">{app}</span>
-                    <span className="min-w-0 max-w-40 truncate">{name}</span>
-                    {account ? (
-                      <span className="ml-1 min-w-0 max-w-52 truncate text-sky-700/70 dark:text-sky-200/75">
-                        · {account}
-                      </span>
-                    ) : null}
-                  </Badge>
-                );
-              })}
+              {service && <BundleHealth bundle={service.bundle} usage={service.usage} expired={service.expired} />}
+              {apps.map(app => <Badge key={app} variant="outline">{t(`usage.appFilter.${app}`)}</Badge>)}
+              {service?.account && service.account !== name && (
+                <span className="text-sm text-muted-foreground">{service.account}</span>
+              )}
             </div>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
-              <span>
-                {t("share.requestsCount")}: {share.requestsCount}
-              </span>
-              <span>
-                {t("share.tokensUsed")}: {formatShareTokenUsage(share, i18n.language)}
-              </span>
-              <span>
-                {t("share.expiresAt")}:{" "}
-                {isPermanentExpiry(share.expiresAt)
-                  ? t("share.expiry.permanentLabel")
-                  : formatUtcDateTime(share.expiresAt)}
-              </span>
-              <span>
-                {t("share.lastUsedAt")}:{" "}
-                {share.lastUsedAt
-                  ? formatUtcDateTime(share.lastUsedAt)
-                  : t("share.never")}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
-              <span>
-                {t("share.id")}: {share.id}
-              </span>
-              <span>
-                {t("share.createdAt")}: {formatUtcDateTime(share.createdAt)}
-              </span>
-              <span>
-                {t("share.remotePort")}:{" "}
-                {tunnelStatus?.remotePort
-                  ? String(tunnelStatus.remotePort)
-                  : "-"}
-              </span>
-              <span>
-                {t("share.tunnelHealth")}:{" "}
-                {t(`share.statuses.${tunnelRuntimeStatus}`)}
-              </span>
-              {tunnelStatus?.transportState ? (
-                <span>
-                  {t("share.transportState")}: {tunnelStatus.transportState}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+              {latest ? (
+                <span title={formatUtcDateTime(latest)}>
+                  {t("share.recentUse", { time: formatRelativeTime(latest, Date.now(), t) })}
                 </span>
-              ) : null}
-              {tunnelStatus?.generation ? (
-                <span>
-                  {t("share.tunnelGeneration")}: {tunnelStatus.generation}
-                </span>
-              ) : null}
-              <span>
-                {t("share.tunnel.region")}: {routerDisplay}
-              </span>
+              ) : history.first?.data?.length === 0 && (
+                <span>{t(share.requestsCount > 0 ? "share.noRecentRequests" : "share.noRequests")}</span>
+              )}
+              <span>{t("share.requestsCount", { count: share.requestsCount })}</span>
+              <span>{t("share.tokensUsed")} {usage}</span>
+              {share.expiresAt && !isPermanentExpiry(share.expiresAt) && (
+                <span>{t("share.expiresAt")} {formatUtcDateTime(share.expiresAt)}</span>
+              )}
             </div>
+            {!isUnlimitedTokenLimit(share.tokenLimit) && (
+              <div
+                className="h-2 overflow-hidden rounded-full bg-muted"
+                role="progressbar"
+                aria-label={t("share.tokensUsed")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(ratio * 100)}
+                aria-valuetext={usage}
+              >
+                <div
+                  className={cn("h-2 rounded-full", ratio >= 1 ? "bg-danger" : ratio >= 0.8 ? "bg-warning" : "bg-primary")}
+                  style={{ width: `${ratio * 100}%` }}
+                />
+              </div>
+            )}
+            <ShareAccess share={share} />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center gap-2 empty:hidden">
+            {service?.onEdit && (
+              <Button size="sm" onClick={() => {
+                onCloseOverview?.();
+                service.onEdit?.();
+              }}>
+                {t("share.editSharing")}
+              </Button>
+            )}
             {!readOnly && !hideRuntimeActions && standalone && canDisable ? (
               <Button
                 variant="outline"
@@ -292,119 +221,37 @@ export function ShareCard({
           </div>
         </div>
 
-        <section className="space-y-3 border-t border-border-default/70 pt-4">
+        <ShareRequestLogTable history={history} />
+        <section className="space-y-3 border-t pt-3">
           <CollapsibleSectionHeader
-            title={t("share.connectInfo")}
-            expanded={connectionExpanded}
-            onToggle={() => setConnectionExpanded((prev) => !prev)}
+            title={t("share.technicalInfo")}
+            expanded={detailsOpen}
+            onToggle={() => setDetailsOpen(open => !open)}
           />
-
-          {connectionExpanded ? (
-            <div className="grid gap-2 lg:grid-cols-3">
+          {detailsOpen && (
+            <div className="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
               <ConnectInlineValue
                 label={t("share.tunnelUrl")}
                 copyLabel={t("common.copy")}
                 value={tunnelDisplay.tunnelUrl}
-                onCopy={() =>
-                  void handleCopy(
-                    tunnelDisplay.tunnelUrl,
-                    "share.toast.copyUrl",
-                  )
-                }
+                onCopy={() => void handleCopy(tunnelDisplay.tunnelUrl, "share.toast.copyUrl")}
               />
-              <ConnectInlineValue
-                label={t("share.subdomain")}
-                copyLabel={t("common.copy")}
-                value={tunnelDisplay.subdomain}
-                onCopy={() =>
-                  void handleCopy(
-                    tunnelDisplay.subdomain,
-                    "share.toast.copySubdomain",
-                  )
-                }
+              <SummaryLine label={t("share.id")} value={share.id} />
+              {share.createdAt && <SummaryLine label={t("share.createdAt")} value={formatUtcDateTime(share.createdAt)} />}
+              <SummaryLine label={t("share.routerNode")} value={formatShareRouterDisplay(tunnelConfig.domain)} />
+              <SummaryLine label={t("share.remotePort")} value={String(tunnelStatus?.remotePort || "-")} />
+              <SummaryLine label={t("share.tunnelHealth")} value={t(`share.statuses.${tunnelRuntimeStatus}`)} />
+              {tunnelStatus?.transportState && <SummaryLine label={t("share.transportState")} value={tunnelStatus.transportState} />}
+              {tunnelStatus?.generation != null && <SummaryLine label={t("share.tunnelGeneration")} value={String(tunnelStatus.generation)} />}
+              <SummaryLine label={t("share.ownerEmail")} value={share.ownerEmail || "-"} />
+              <SummaryLine label={t("share.description")} value={share.description || "-"} />
+              <SummaryLine
+                label={t("share.parallelLimit")}
+                value={isUnlimitedParallelLimit(share.parallelLimit) ? t("share.unlimited") : String(share.parallelLimit)}
               />
             </div>
-          ) : null}
+          )}
         </section>
-
-        <section className="space-y-4 border-t border-border-default/70 pt-4">
-          <CollapsibleSectionHeader
-            title={t("share.settings", { defaultValue: "设置项" })}
-            expanded={settingsExpanded}
-            onToggle={() => setSettingsExpanded((prev) => !prev)}
-          />
-
-          {settingsExpanded ? (
-            <>
-              {!isUnlimitedTokenLimit(share.tokenLimit) ? (
-                <div
-                  className="h-2 overflow-hidden rounded-full bg-muted"
-                  role="progressbar"
-                  aria-label={t("share.tokensUsed")}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(ratio * 100)}
-                  aria-valuetext={formatShareTokenUsage(share, i18n.language)}
-                >
-                  {/* Nothing used shows an empty track, not a 4% sliver. */}
-                  <div
-                    className={cn("h-2 rounded-full", ratio >= 1 ? "bg-danger" : ratio >= 0.8 ? "bg-warning" : "bg-primary")}
-                    style={{ width: `${ratio * 100}%` }}
-                  />
-                </div>
-              ) : null}
-
-              <div className="grid gap-2 md:grid-cols-3">
-                <SummaryLine
-                  label={t("share.ownerEmail")}
-                  value={share.ownerEmail || "-"}
-                />
-                <SummaryLine
-                  label={t("share.authorizedUsers")}
-                  value={shareToSummary || "-"}
-                />
-                <SummaryLine
-                  label={t("share.freeAccess.title")}
-                  value={
-                    share.freeAccess
-                      ? t("share.freeAccess.public")
-                      : t("share.freeAccess.private")
-                  }
-                />
-                <SummaryLine
-                  label={t("share.description")}
-                  value={share.description || "-"}
-                />
-                <SummaryLine
-                  label={t("share.tokenLimit")}
-                  value={
-                    isUnlimitedTokenLimit(share.tokenLimit)
-                      ? t("share.unlimited")
-                      : formatShareTokens(share.tokenLimit, i18n.language)
-                  }
-                />
-                <SummaryLine
-                  label={t("share.expiration")}
-                  value={
-                    isPermanentExpiry(share.expiresAt)
-                      ? t("share.expiry.permanentLabel")
-                      : formatUtcDateTime(share.expiresAt)
-                  }
-                />
-                <SummaryLine
-                  label={t("share.parallelLimit")}
-                  value={
-                    isUnlimitedParallelLimit(share.parallelLimit)
-                      ? t("share.unlimited")
-                      : String(share.parallelLimit)
-                  }
-                />
-              </div>
-            </>
-          ) : null}
-        </section>
-
-        <ShareRequestLogTable shareId={share.id} />
         <ConfirmDialog
           isOpen={resetConfirmOpen}
           title={t("share.resetUsage")}
@@ -445,34 +292,15 @@ function CollapsibleSectionHeader({
   );
 }
 
-function shareToGrantSummary(share: ShareRecord) {
-  return Array.from(
-    new Set(
-      Object.entries(share.userGrants ?? {})
-        .filter(
-          ([, grant]) => grant.active !== false && (grant.role === "shareto" || grant.role?.startsWith("token_market")),
-        )
-        .map(([key, grant]) => (grant.email || key).trim().toLowerCase())
-        .filter(Boolean),
-    ),
-  )
-    .sort()
-    .join(", ");
-}
-
 function ConnectInlineValue({
   label,
   copyLabel,
   value,
-  displayValue,
-  action,
   onCopy,
 }: {
   label: string;
   copyLabel: string;
   value: string;
-  displayValue?: string;
-  action?: ReactNode;
   onCopy: () => void;
 }) {
   return (
@@ -481,10 +309,9 @@ function ConnectInlineValue({
       <div className="mt-2 flex items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <code className="block min-w-0 break-all text-xs">
-            {displayValue ?? (value || "-")}
+            {value || "-"}
           </code>
         </div>
-        {action}
         <Button
           variant="ghost"
           size="icon"

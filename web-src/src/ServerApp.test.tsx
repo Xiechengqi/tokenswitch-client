@@ -1,3 +1,9 @@
+import * as routerAuth from "@/lib/routerAuth";
+import { SharePage } from "@/components/share/SharePage";
+import { shareKeys } from "@/lib/query/share";
+import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
+import { formatUtcDateTime } from "@/utils/shareUtils";
+import type { UsageRequestPage } from "@/types/usage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -57,6 +63,8 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
           runtime: { language: "en", enableWebTerminal: true },
         });
       case "/web-api/invoke/get_provider_bundles": return Response.json(bundles);
+      case "/web-api/invoke/get_provider_health_check_config": return Response.json({ testModels: {} });
+      case "/web-api/invoke/get_provider_bundle_share_preflight": return Response.json({ canShare: true });
       case "/web-api/invoke/list_shares":
         return shares === null ? Response.json({ message: "Busy" }, { status: 429 }) : Response.json(shares);
       case "/web-api/invoke/get_settings": return Response.json({ ...SERVER_DEFAULT_SETTINGS, language: "en" });
@@ -591,6 +599,165 @@ describe("Home request history", () => {
       expect(usage.allFailed).toBeTruthy();
       for (const key of ["requests", "success", "failures", "pending", "badge", "streak", "view"]) expect(usage.traffic[key]).toBeTruthy();
       for (const key of ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"]) expect(usage.serviceFailure[key]).toBeTruthy();
+    }
+  });
+});
+
+describe("Share overview", () => {
+  const service = { ...bundle, revision: 1, transport: {}, modelPolicyScope: "global" };
+  const record = {
+    ...share,
+    bindings: { claude: bundle.id, codex: bundle.id, gemini: bundle.id },
+    createdAtMs: Date.UTC(2026, 1, 3),
+    requestsCount: 13,
+    tokensUsed: 500,
+    ownerEmail: "owner@example.test",
+  };
+  const button = (key: string) => Array.from(document.querySelectorAll("button"))
+    .find(item => item.textContent === i18n.t(key))!;
+  const page = (startedAtMs?: number, nextCursor?: string): UsageRequestPage => ({
+    data: startedAtMs ? [{ startedAtMs, requestId: "request", statusCode: 502, endToEndDurationMs: 45 } as UsageRequest] : [],
+    meta: { fromMs: 0, toMs: Date.now(), generatedAtMs: Date.now(), total: startedAtMs ? 2 : 0, nextCursor },
+  });
+  async function open(count = 13) {
+    await mount("owner", [service], [{ ...record, requestsCount: count }]);
+    await navigate(i18n.t("share.title"));
+    await settle();
+  }
+
+  it("shows only Codex and keeps the latest request across pages", async () => {
+    const latest = Date.now() - 120_000;
+    const logs = vi.spyOn(usageApi, "requests").mockResolvedValueOnce(page(latest, "more"))
+      .mockResolvedValue(page(latest - 86400_000));
+    await open();
+    const card = dialog();
+    const recent = i18n.t("share.recentUse", { time: i18n.t("usage.minutesAgo", { count: 2 }) });
+    expect(card.textContent).toContain("Codex");
+    expect(card.textContent).not.toMatch(/Claude|Gemini/);
+    expect(card.textContent?.split(bundle.name)).toHaveLength(2);
+    expect(card.textContent).toContain(recent);
+    expect(card.querySelector(`[title="${formatUtcDateTime(latest)}"]`)).toBeTruthy();
+    expect(card.textContent).toContain(i18n.t("share.requestsCount", { count: 13 }));
+    expect(card.textContent).toContain(i18n.t("share.requestLogsSummary", { count: 1, success: 0, failed: 1, avg: 45 }));
+    expect(card.textContent).not.toContain("∞");
+    expect(card.querySelector('[role="progressbar"]')).toBeNull();
+    expect(card.textContent).not.toContain(i18n.t("share.expiresAt"));
+    expect(logs).toHaveBeenCalledOnce();
+    await act(async () => button("share.requestLogsExpand").click());
+    await act(async () => button("share.requestLogsNext").click());
+    await settle();
+    expect(logs).toHaveBeenCalledTimes(2);
+    expect(card.textContent).toContain(recent);
+    expect(card.textContent).toContain(formatUtcDateTime(latest - 86400_000));
+  });
+
+  it("hides technical details until expanded and shows finite limits", async () => {
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    const limited = { ...record, tokenLimit: 1000, expiresAt: Date.UTC(2028, 1, 3) };
+    await mount("owner", [service], [limited]);
+    await navigate(i18n.t("share.title"));
+    const card = dialog();
+    expect(card.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("50");
+    expect(card.textContent).toContain(formatUtcDateTime(limited.expiresAt));
+    const details = [i18n.t("share.routerNode"), record.ownerEmail, formatUtcDateTime(record.createdAtMs)];
+    for (const value of details) expect(card.textContent).not.toContain(value);
+    await act(async () => button("share.technicalInfo").click());
+    for (const value of details) expect(card.textContent).toContain(value);
+  });
+
+  it.each([
+    [13, "share.noRecentRequests"],
+    [0, "share.noRequests"],
+  ] as const)("shows the empty history message for count %i", async (count, key) => {
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    await open(count);
+    expect(dialog().textContent).toContain(i18n.t(key));
+  });
+
+  it("omits recent use while loading and after failure", async () => {
+    let fail!: () => void;
+    vi.spyOn(usageApi, "requests").mockImplementation(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("Busy"));
+    }));
+    await open();
+    const check = () => {
+      for (const key of ["share.noRequests", "share.noRecentRequests", "share.requestLogsEmpty", "share.recentUse"]) {
+        expect(dialog().textContent).not.toContain(i18n.t(key, { time: "" }).trim());
+      }
+    };
+    check();
+    await act(async () => fail());
+    await settle();
+    check();
+    await act(async () => button("share.requestLogsExpand").click());
+    expect(dialog().textContent).toContain(i18n.t("share.logsFailed"));
+  });
+
+  it("sorts failures first without counting paused services or editing missing services", async () => {
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    vi.spyOn(shareApi, "getTunnelStatus").mockImplementation(async id => ({
+      requiresOwnerLogin: false, tunnelStatus: id === "blocked" ? "blocked" : null,
+    }));
+    const rows = ["paused", "blocked", "active", "rejected"].map(id => ({
+      ...share, id, name: id, status: id === "paused" ? "paused" : "active",
+      routerSync: { status: id === "rejected" ? id : "synced" },
+    }));
+    await mount("owner", [], rows);
+    await navigate(i18n.t("share.title"));
+    await settle();
+    expect(Array.from(dialog().querySelectorAll("h3"), el => el.textContent)).toEqual(["blocked", "rejected", "paused", "active"]);
+    expect(dialog().textContent).toContain(i18n.t("share.listCount", { count: 1 }));
+    expect(button("share.editSharing")).toBeUndefined();
+  });
+
+  it("opens the matching service at its sharing section", async () => {
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    await mount("owner", [{ ...service, id: "other", name: "Other" }, service], [record]);
+    await navigate(i18n.t("share.title"));
+    await act(async () => button("share.editSharing").click());
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(container.querySelector("#bundle-title")?.textContent).toBe(service.name);
+    expect(container.querySelector("#bundle-nav-access")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.querySelector("#bundle-card-share")).toBeTruthy();
+  });
+
+  it("keeps the dirty editor when leaving is cancelled", async () => {
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    window.history.replaceState(null, "", "/?view=shares&editBundle=other");
+    await mount("owner", [{ ...service, id: "other", name: "Other" }, service], [record]);
+    await settle();
+    await act(async () => container.querySelector<HTMLButtonElement>("#bundle-nav-connection")!.click());
+    const field = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "Draft");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => button("share.editSharing").click());
+    await act(async () => button("provider.unsavedChanges.keepEditing").click());
+    expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Draft");
+    expect(container.querySelector("#bundle-title")?.textContent).toBe("Draft");
+  });
+
+  it.each(["viewer", "owner"])("preserves shareScoped controls for %s", async role => {
+    const email = role + "@example.test";
+    vi.spyOn(routerAuth, "getRouterSessionStatus").mockResolvedValue({ authenticated: true, user: { id: role, email } });
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
+    client.setQueryData(shareKeys.list(), [normalizeShareRecord(record)]);
+    const resolveService = vi.fn();
+    await act(async () => root.render(
+      <QueryClientProvider client={client}>
+        <SharePage shareScoped readOnly={false} resolveService={resolveService} />
+      </QueryClientProvider>,
+    ));
+    await settle();
+    expect(container.textContent).toContain(i18n.t(role === "owner" ? "share.routerOwner.signedInOwner" : "share.routerOwner.signedInReadOnly",
+      { email, owner: record.ownerEmail }));
+    expect(resolveService).not.toHaveBeenCalled();
+    expect(button("common.logout")).toBeTruthy();
+    for (const key of ["editSharing", "enable", "disable", "resetUsage", "delete"]) {
+      expect(button("share." + key)).toBeUndefined();
     }
   });
 });

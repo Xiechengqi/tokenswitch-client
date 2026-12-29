@@ -38,7 +38,7 @@ export interface ProviderBundleShareDraft {
     configRevision: number;
     userGrants: ShareUserGrantMap;
     expiry: ProviderBundleShareExpiry;
-    expiresAt: string;
+    expiresAt: ShareRecord["expiresAt"];
     /** The Share-wide limits as loaded, so an untouched stored value saves as is. */
     tokenLimit: string;
     parallelLimit: string;
