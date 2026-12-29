@@ -376,6 +376,7 @@ async fn muse_signed_share_uses_only_inference_key_and_one_renewal() {
         .usage_snapshot()
         .await
         .latest_filtered(Default::default());
+    assert!(reported.iter().all(|log| log.share_block.is_none()));
     assert!(reported.iter().any(
         |log| log.reported_model.as_deref() == Some("muse-ember-1.1")
             && log.reported_model_mismatch == Some(true)

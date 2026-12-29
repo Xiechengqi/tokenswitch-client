@@ -245,7 +245,7 @@ fn page(
                 // deletion and any error rolls the entire transaction back.
                 let mut take=tx.prepare(
                     "DELETE FROM usage_records WHERE request_id=?1 AND payload_sha256=?2
-                      AND archive_id IS NULL RETURNING rowid,created_at_ms,share_id,provider_id,usage_revision")?;
+                      AND archive_id IS NULL RETURNING rowid,created_at_ms,share_id,provider_id,usage_revision,share_block")?;
                 let mut keys = Vec::with_capacity(candidates.len());
                 for item in &candidates {
                     ensure!(
@@ -260,15 +260,16 @@ fn page(
                                 r.get::<_, Option<String>>(2)?,
                                 r.get::<_, String>(3)?,
                                 r.get::<_, i64>(4)?,
+                                r.get::<_, Option<String>>(5).unwrap_or_default(),
                             ))
                         })
                         .context("Usage archive candidate concurrently revised")?;
                     keys.push(key);
                 }
                 let mut compact=tx.prepare("INSERT INTO usage_records(
-                    rowid,request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256,archive_id)
-                    VALUES(?,?,?,?,?,?,?,?,?)")?;
-                for ((rowid, created, share, provider, revision), item) in
+                    rowid,request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256,archive_id,share_block)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)")?;
+                for ((rowid, created, share, provider, revision, block), item) in
                     keys.into_iter().zip(&candidates)
                 {
                     ensure!(
@@ -281,7 +282,8 @@ fn page(
                             revision,
                             item.view,
                             item.digest,
-                            id
+                            id,
+                            block
                         ])? == 1,
                         "Usage archive projection not installed"
                     );

@@ -4,7 +4,7 @@ import zh from "@/i18n/server-locales/zh.json";
 import tw from "@/i18n/server-locales/zh-TW.json";
 import en from "@/i18n/server-locales/en.json";
 import ja from "@/i18n/server-locales/ja.json";
-import type { UsageMetrics, UsageRequest } from "@/types/usage";
+import { BLOCK_REASONS, type UsageMetrics, type UsageRequest } from "@/types/usage";
 import { outcomeLabelKey, successRate, usageModel, usageService } from "./format";
 
 it.each([
@@ -48,5 +48,20 @@ it("provides failure diagnostics and usage record labels in all four languages",
     for (const key of ["service", "stopped", "rejected", "unknown"] as const) expect(usage.failureClass[key]).toBeTruthy();
     expect(usage.usageState.missing_on_success).toBeTruthy();
     expect(usage.usageState.not_applicable).toBeTruthy();
+  }
+});
+
+it("keeps share block keys aligned and uses plain wording in all four languages", () => {
+  for (const { usage } of [zh, tw, en, ja]) {
+    for (const section of [usage.blockReason, usage.blockAction, usage.blockAlert]) {
+      expect(Object.keys(section)).toEqual(Object.keys(section === usage.blockReason ? zh.usage.blockReason :
+        section === usage.blockAction ? zh.usage.blockAction : zh.usage.blockAlert));
+    }
+    expect(Object.keys(usage.blockReason)).toEqual([...BLOCK_REASONS]);
+    expect(Object.keys(usage.blockAction)).toEqual([...BLOCK_REASONS]);
+    const labels = [usage.blockReason, usage.blockAction, usage.blockAlert, usage.failureClass.blocked,
+      usage.blockAdvice, usage.blockResolved, usage.blockTimes, usage.blockTimes_one, usage.omittedBlocks, usage.omittedBlocks_one];
+    expect(labels.every(Boolean)).toBe(true);
+    expect(JSON.stringify(labels)).not.toMatch(/provider|反代/i);
   }
 });

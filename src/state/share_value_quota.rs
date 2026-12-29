@@ -3204,6 +3204,31 @@ impl ServerStateInner {
         }
         result.map(Some)
     }
+    /// Check only this grant's current window. Missing evidence must not clear an alert as resolved.
+    pub(crate) async fn value_quota_exhausted(
+        &self,
+        share_id: &str,
+        email: &str,
+        grant: ShareUserGrant,
+        now: i64,
+    ) -> Option<bool> {
+        let limit = grant.policy.value_quota.as_ref()?.limit_picos().ok()?;
+        let config = self.config_snapshot().await;
+        let dir = self.config_dir.clone();
+        let (id, email) = (share_id.to_owned(), email.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let status = value_status(&dir, &config, &id, &email, &grant, now, false).ok()?;
+            match status.metering_status.as_str() {
+                "observed" | "conservative" | "pending" => {
+                    Some(status.used_picos.parse::<i128>().ok()? >= limit)
+                }
+                _ => None,
+            }
+        })
+        .await
+        .ok()?
+    }
+
     /// One user's status error never fails the list: that row reports
     /// `meteringStatus: "unavailable"` with a machine `reasonCode`.
     pub(crate) async fn value_quota_statuses(&self, share_id: &str) -> anyhow::Result<Vec<Value>> {

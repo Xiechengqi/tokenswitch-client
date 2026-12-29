@@ -117,6 +117,7 @@ function fixedPeriodDurationMs(period: ShareTokenPeriod): number | undefined {
  * grant change.
  */
 type ShareUserGrantsEditorProps = {
+  initialEmail?: string;
   grantCapabilities?: boolean;
   shareTokenLimit?: number;
   /** The Share's own concurrency total; unset when it has none. */
@@ -351,6 +352,7 @@ function ShareParallelCeiling({ draft, shareLimit }: { draft: UserParallelDraft;
 }
 
 export function ShareUserGrantsEditor({
+  initialEmail = "",
   grantCapabilities,
   shareTokenLimit = -1,
   shareParallelLimit,
@@ -504,7 +506,7 @@ export function ShareUserGrantsEditor({
         }),
     [value],
   );
-  const [filters, setFilters] = useState({ email: "", role: "all", unit: "all", expiry: "all" });
+  const [filters, setFilters] = useState({ email: initialEmail, role: "all", unit: "all", expiry: "all" });
   const [page, setPage] = useState(1);
   const pageSize = 25;
   const updateFilter = (key: keyof typeof filters, term: string) => {
@@ -1200,6 +1202,7 @@ export function ShareUserGrantsEditor({
             variant="outline"
             size="sm"
             disabled={disabled}
+            id="bundle-share-add"
             onClick={openAdd}
           >
             <Plus className="mr-1.5 h-4 w-4" />
@@ -1216,7 +1219,7 @@ export function ShareUserGrantsEditor({
         {valueStatus.diagnostics.capacityWarning ? <p className="mt-1 text-destructive" role="status">{t("share.userLimit.valueQuota.capacityWarning")}</p>:null}
       </details>:null}
       <div className="grid min-w-0 grid-cols-2 gap-2 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))]">
-        <Input type="search" value={filters.email} aria-label={t("providerEdit.findEmail")}
+        <Input id="bundle-share-search" type="search" value={filters.email} aria-label={t("providerEdit.findEmail")}
           placeholder={t("providerEdit.findEmail")} onChange={e=>updateFilter("email",e.target.value)}
           className="col-span-2 min-w-0 md:col-span-1" />
         {([

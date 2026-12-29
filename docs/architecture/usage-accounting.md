@@ -80,11 +80,18 @@ Cursor 已于 2026-12-03 退役（`0141d00`），其 semantic retry 估算 usage
 | --- | --- | --- |
 | `service` | `serviceFailureCount` | 与首页连续故障判断共用 `traffic::classify` 的 Failure。也可直接筛选 `auth`、`quota`、`rate_limit`、`timeout`、`network`、`upstream`、`local` |
 | `stopped` | `stoppedCount` | 送达失败、499、取消或中断标记，排除重启写入的中断 |
-| `rejected` | `rejectedCount` | 请求类 4xx、明确的授权拒绝、内容检查、并发、额度准入或内存保护等 |
+| `blocked` | `blockedCount` | 明确的分享限制，也可用具体原因筛选 |
+| `rejected` | `rejectedCount` | 其余请求类 4xx、内容检查、账号并发、额度准入或内存保护等 |
 | `unknown` | `unknownFailureCount` | 其余失败。仅凭未选定服务、通用转发错误或尝试次数无法确定原因 |
 
-`failure` 的允许值见 `assets/contract/web-runtime-contract.json`，非法值返回 400。四项之和等于 `failureCount`。`outcome=failed` 仍选全部失败。接口的 `successRate` 和 `usageCoverage` 保持原计算方式。页面成功率为成功数除以成功、服务问题和未查明三项之和，分母为零显示短横线。
+`failure` 的允许值见 `assets/contract/web-runtime-contract.json`，非法值返回 400。五项之和等于 `failureCount`。`outcome=failed` 仍选全部失败。接口的 `successRate` 和 `usageCoverage` 保持原计算方式。页面成功率为成功数除以成功、服务问题和未查明三项之和，分母为零显示短横线。
 
 `overview.serviceFailures` 按 `bundleId` 和原因合并，使用最近完成时的名称和时间，按次数、最近时间降序取前 50 组。`omittedServiceFailureCount` 是其余请求次数。此处累计整个查询范围内的服务问题，首页连续故障另有重置条件和三次门槛。
+
+请求列表和详情用 `shareBlock.reason` 说明被挡原因，并发限制另带当时的 `limit`。本机 SQLite 用可空列 `usage_records.share_block` 保存，归档时一并保留。旧版严格读取的记录 JSON、发给 Router 的请求记录和审计事件均不增加字段。历史记录只识别个人并发、分享并发和个人额度用完的明确代码，通用 403 不按当前设置倒推。
+
+`overview.blockedCallers` 按分享、原因和邮箱合并，取最近一次的接口和上限。接口按当前分享设置复核，只有同一原因仍成立才标记 `active`。并发类要求仍有调用权限且当前上限不高于当时，按美元额度限制的人按其当前窗口的真实用量判断。缺少历史上限或查不到用量时 `active` 为 `null`，首页不提醒，使用统计也不写「已处理」。仍受限的组排在前面，同类按最近时间降序排列。最多返回 50 组，`omittedBlockedCallerCount` 统计其余请求次数。
+
+首页按近 24 小时的数据提醒站长处理个人额度、到期、名单、接口和并发限制。并发类同组至少出现三次才提醒。市场管理的授权和已处理的限制只在使用统计中保留记录。服务成功率和健康判断不受影响。
 
 `missingUsageOnSuccessCount` 和 `usageState=missing_on_success` 只统计成功且用量为 `missing` 或 `parse_error` 的用户请求。无需统计用量的媒体请求不算缺失。

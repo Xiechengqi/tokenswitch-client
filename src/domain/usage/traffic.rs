@@ -176,11 +176,77 @@ pub fn classify(log: &UsageLog) -> Traffic {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    UserExhausted,
+    UserExpired,
+    Unauthorized,
+    AppNotAllowed,
+    UserParallelLimit,
+    ShareParallelLimit,
+    ShareExhausted,
+    ShareExpired,
+    SharePaused,
+    QuotaUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ShareBlock {
+    pub reason: BlockReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl ShareBlock {
+    pub(crate) fn from_rejection(
+        error: &crate::domain::sharing::shares::ShareInvocationRejection,
+    ) -> Option<Self> {
+        use crate::domain::sharing::shares::ShareRejectReason as R;
+        use BlockReason::*;
+        let reason = match error.reason {
+            R::UserExhausted => UserExhausted,
+            R::UserExpired => UserExpired,
+            R::Unauthorized => Unauthorized,
+            R::AppNotAllowed => AppNotAllowed,
+            R::UserParallelLimit => UserParallelLimit,
+            R::ParallelLimit => ShareParallelLimit,
+            R::Exhausted => ShareExhausted,
+            R::Expired => ShareExpired,
+            R::Inactive => SharePaused,
+            R::QuotaUnavailable => QuotaUnavailable,
+            R::NotFound | R::UnsupportedApp | R::UserIdentityRequired => return None,
+        };
+        Some(Self {
+            reason,
+            limit: error.concurrency.map(|c| c.limit),
+        })
+    }
+}
+
+// Historical generic 403s have no evidence of which policy was applied.
+pub fn share_block(log: &UsageLog) -> Option<ShareBlock> {
+    use BlockReason::*;
+    log.share_block.or_else(|| {
+        let reason = match log.failure_kind.as_deref()? {
+            "tokenswitch_user_concurrency_limit_exceeded" => UserParallelLimit,
+            "tokenswitch_share_concurrency_limit_exceeded" => ShareParallelLimit,
+            "value_quota_exhausted" => UserExhausted,
+            _ => return None,
+        };
+        Some(ShareBlock {
+            reason,
+            limit: None,
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     Service,
     Stopped,
+    Blocked,
     Rejected,
     Unknown,
 }
@@ -190,12 +256,17 @@ pub enum FailureClass {
 pub enum FailureFilter {
     Class(FailureClass),
     Reason(FailureReason),
+    Block(BlockReason),
 }
 
 impl FailureFilter {
     pub fn matches(self, log: &UsageLog) -> bool {
         match self {
             Self::Class(class) => failure_class(log) == Some(class),
+            Self::Block(reason) => {
+                failure_class(log) == Some(FailureClass::Blocked)
+                    && share_block(log).is_some_and(|b| b.reason == reason)
+            }
             Self::Reason(reason) => is_failure(log) && classify(log) == Traffic::Failure(reason),
         }
     }
@@ -232,6 +303,9 @@ pub fn failure_class(log: &UsageLog) -> Option<FailureClass> {
     {
         return Some(Stopped);
     }
+    if share_block(log).is_some() {
+        return Some(Blocked);
+    }
     // Do not infer admission from a placeholder route alone. Generic auth
     // codes on a resolved service may also come from HTTP finalization.
     if (400..500).contains(&log.status_code) && !matches!(log.status_code, 401..=403 | 408 | 429)
@@ -253,12 +327,9 @@ pub fn failure_class(log: &UsageLog) -> Option<FailureClass> {
                     | "tokenswitch_devin_content_policy_blocked"
                     | "provider_requested_model_filtered"
                     | "tokenswitch_user_identity_required"
-                    | "tokenswitch_user_concurrency_limit_exceeded"
-                    | "tokenswitch_share_concurrency_limit_exceeded"
                     | "tokenswitch_provider_account_concurrency_limit_exceeded"
                     | "concurrency"
                     | "value_quota_busy"
-                    | "value_quota_exhausted"
                     | "quota_admission"
                     | "quota_unavailable"
                     | "price_unavailable"
@@ -283,7 +354,7 @@ mod tests {
     use super::*;
     use crate::domain::providers::model::{AppKind, ProviderType};
     use crate::domain::usage::store::UsageRecordKind;
-    use FailureClass::{Rejected, Service, Stopped, Unknown};
+    use FailureClass::{Blocked, Rejected, Service, Stopped, Unknown};
 
     fn request(status: u16, kind: Option<&str>) -> UsageLog {
         let mut log = UsageLog::new(
@@ -420,6 +491,7 @@ mod tests {
         ] {
             assert_eq!(classify(&request(code, Some(kind))), Traffic::Ignore);
             let class = match kind {
+                "value_quota_exhausted" => Blocked,
                 "downstream_cancelled" | "request_cancelled" => Stopped,
                 "tokenswitch_no_available_provider" | "upstream_outcome_unknown" | "unknown" => {
                     Unknown
@@ -512,12 +584,12 @@ mod tests {
             (
                 429,
                 Some("tokenswitch_user_concurrency_limit_exceeded"),
-                Rejected,
+                Blocked,
             ),
             (
                 409,
                 Some("tokenswitch_share_concurrency_limit_exceeded"),
-                Rejected,
+                Blocked,
             ),
             (
                 429,
@@ -532,7 +604,7 @@ mod tests {
         ] {
             let mut log = request(code, kind);
             log.provider_id = "unresolved-route".into();
-            let matches: Vec<_> = [Service, Stopped, Rejected, Unknown]
+            let matches: Vec<_> = [Service, Stopped, Blocked, Rejected, Unknown]
                 .into_iter()
                 .filter(|c| FailureFilter::Class(*c).matches(&log))
                 .collect();
@@ -544,5 +616,45 @@ mod tests {
         log.delivery_failure = Some("downstream_cancelled".into());
         log.status_code = 404;
         assert_eq!(failure_class(&log), Some(Stopped));
+    }
+
+    #[test]
+    fn local_blocks_keep_legacy_payload_and_audit_projection_and_respect_priority() {
+        use crate::logging::{AuditEvent, AuditRequestDetails};
+        let mut log = request(403, Some("tokenswitch_forbidden"));
+        log.provider_id = "unresolved-route".into();
+        let old = serde_json::to_vec(&log).unwrap();
+        let legacy: UsageLog = serde_json::from_slice(&old).unwrap();
+        assert_eq!(failure_class(&legacy), Some(Rejected));
+        let block = ShareBlock {
+            reason: BlockReason::UserExpired,
+            limit: None,
+        };
+        log.share_block = Some(block);
+        assert_eq!(serde_json::to_vec(&log).unwrap(), old);
+        assert_eq!(failure_class(&log), Some(Blocked));
+        let mut event = AuditEvent::new("inference.request.rejected");
+        event.failure_kind = log.failure_kind.clone();
+        let before = serde_json::to_value(&event).unwrap();
+        AuditRequestDetails {
+            share_block: Some(block),
+            ..Default::default()
+        }
+        .apply_to(&mut event);
+        assert_eq!(serde_json::to_value(event).unwrap(), before);
+        log.stream_status = Some("client_cancelled".into());
+        assert_eq!(failure_class(&log), Some(Stopped));
+        assert!(!FailureFilter::Block(block.reason).matches(&log));
+        let mut failed = request(502, Some("upstream_connect_error"));
+        failed.share_block = Some(block);
+        assert_eq!(failure_class(&failed), Some(Service));
+        assert!(FailureFilter::Block(BlockReason::UserExhausted)
+            .matches(&request(403, Some("value_quota_exhausted"))));
+        assert!(
+            FailureFilter::Block(BlockReason::UserParallelLimit).matches(&request(
+                409,
+                Some("tokenswitch_user_concurrency_limit_exceeded")
+            ))
+        );
     }
 }

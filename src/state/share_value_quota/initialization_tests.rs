@@ -125,6 +125,66 @@ mod value_usage_initialization_tests {
     }
 
     #[tokio::test]
+    async fn blocked_usd_caller_tracks_current_window_limit_and_missing_metering() {
+        use crate::domain::usage::{query::UsageQuery, store::UsageStore};
+        let state = fixture().await;
+        let email = "new@example.test";
+        let saved = state
+            .apply_share_settings_patch_immediate(
+                "initial-value-share",
+                patch(&state, &[email]).await,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut usage = UsageStore::default();
+        for id in ["first", "second"] {
+            let mut log = UsageLog::new(
+                AppKind::Codex,
+                "unresolved-route".into(),
+                String::new(),
+                ProviderType::Codex,
+                403,
+                1,
+                Default::default(),
+                Default::default(),
+            );
+            log.request_id = id.into();
+            log.share_id = Some(saved.id.clone());
+            log.user_email = Some(email.into());
+            log.failure_kind = Some("value_quota_exhausted".into());
+            usage.logs.push(log);
+        }
+        let mut data = usage.query_overview(&UsageQuery::default()).unwrap();
+        assert_eq!(data.blocked_callers.len(), 1);
+        assert_eq!(data.blocked_callers[0].count, 2);
+        // The opening adjustment is 123456789123 picos in today's window.
+        let now = crate::infra::time::now_ms() as i64;
+        for (limit, expected) in [
+            ("123456", Some(true)),
+            ("123457", Some(false)),
+            ("123457", None),
+        ] {
+            state
+                .mutate_shares_debounced(|store| {
+                    let share = store.shares.iter_mut().find(|s| s.id == saved.id).unwrap();
+                    let grant = share.user_grants.get_mut(email).unwrap();
+                    grant.policy.value_quota.as_mut().unwrap().limit_usd_micros = limit.into();
+                    if expected.is_none() {
+                        grant.value_metering = None;
+                    }
+                })
+                .await;
+            crate::api::usage::resolve_blocked_callers(&mut data, &state, now).await;
+            assert_eq!(data.blocked_callers[0].active, expected);
+            assert_eq!(
+                serde_json::to_value(&data.blocked_callers[0]).unwrap()["active"],
+                json!(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn opening_usd_usage_commits_grants_audit_and_receipt_and_replays_once() {
         let state = fixture().await;
         let patch = patch(&state, &["new@example.test"]).await;

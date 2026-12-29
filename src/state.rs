@@ -15433,7 +15433,9 @@ impl ServerStateInner {
         interrupted: bool,
         failure_kind: Option<String>,
         route: Option<Box<crate::domain::usage::store::UsageRoute>>,
+        share_block: Option<crate::domain::usage::traffic::ShareBlock>,
     ) {
+        let share_block = share_block.filter(|_| !interrupted && status_code >= 400);
         let mut route = route.filter(|_| !interrupted && status_code >= 500);
         let outcome = if interrupted {
             UsageOutcome::Interrupted
@@ -15512,6 +15514,7 @@ impl ServerStateInner {
                 log.status_code = status_code;
                 log.outcome = outcome;
                 log.failure_kind = update_failure_kind;
+                log.share_block = share_block;
                 log.completed_at_ms = completed_at_ms;
                 log.end_to_end_duration_ms = duration_ms;
                 log.attempt_count = log.attempt_count.max(attempt_count.max(1));
@@ -15578,6 +15581,7 @@ impl ServerStateInner {
             UsageModelMetadata::default(),
             TokenUsage::default(),
         );
+        log.share_block = share_block;
         log.bundle_id = "unresolved-route".to_string();
         log.apply_context(UsageLogContext {
             request_id: Some(request_id.clone()),
@@ -30260,6 +30264,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -30282,6 +30287,7 @@ mod tests {
                 2,
                 false,
                 Some("upstream".to_string()),
+                None,
                 None,
             )
             .await;
@@ -34515,6 +34521,7 @@ mod tests {
                     now + round * 10 + 5,
                     1,
                     false,
+                    None,
                     None,
                     None,
                 )

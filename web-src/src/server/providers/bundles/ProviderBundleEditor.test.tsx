@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
-import type { ShareRecord, ShareUserGrantMap } from "@/lib/api/share";
+import type { ShareRecord } from "@/lib/api/share";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ProviderBundleView, ProviderBundleWriteDraft } from "@/lib/api/providers";
@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
   previewBundleRebind: vi.fn(), applyBundleRebind: vi.fn(),
   shares: [] as ShareRecord[]|undefined,
-  shareReadError:false, refetch:vi.fn(),
+  shareReadError:false, refetch:vi.fn(), realGrants: false,
   fetchOAuthModelMenu: vi.fn(), fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
   getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
@@ -47,7 +47,7 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
 } }));
 vi.mock("@/lib/api/share", async (original) => ({
   ...await original<typeof import("@/lib/api/share")>(),
-  shareApi: { suggestShareSlug:async()=>({subdomain:"generated-demo"}), saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
+  shareApi: { accountResetDetails: async () => undefined, suggestShareSlug:async()=>({subdomain:"generated-demo"}), saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
 }));
 vi.mock("@/lib/query", async (original) => ({
   ...await original<typeof import("@/lib/query")>(),
@@ -55,14 +55,17 @@ vi.mock("@/lib/query", async (original) => ({
   useSharesQuery: () => ({ data: mocks.shares,isError:mocks.shareReadError,refetch:mocks.refetch }),
   useClientTunnelQuery: () => ({ data: { config: { ownerEmail: "owner@example.com" } } }),
 }));
-vi.mock("@/components/providers/ShareUserGrantsEditor", () => ({
-  ShareUserGrantsEditor: ({ grantCapabilities, value, onChange }: {
-    grantCapabilities?: boolean; value: ShareUserGrantMap; onChange: (grants: ShareUserGrantMap) => void;
-  }) => grantCapabilities ? <button type="button" onClick={() => {
+vi.mock("@/components/providers/ShareUserGrantsEditor", async (original) => {
+  const { ShareUserGrantsEditor } = await original<typeof import("@/components/providers/ShareUserGrantsEditor")>();
+  return { ShareUserGrantsEditor: (props: Parameters<typeof ShareUserGrantsEditor>[0]) => {
+    if (mocks.realGrants) return <ShareUserGrantsEditor {...props} />;
+    const { grantCapabilities, value, onChange } = props;
+    return grantCapabilities ? <button type="button" onClick={() => {
     const alice = value["alice@example.com"];
     onChange({ ...value, "alice@example.com": { ...alice, policy: { ...alice.policy, allowedOperations: ["tool.web_search"] } } });
-  }}>Allow search for Alice</button> : null,
-}));
+  }}>Allow search for Alice</button> : null;
+  }};
+});
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -161,7 +164,7 @@ describe("Provider editor disclosures", () => {
     const cancel = vi.fn();
     let visit = 0;
     const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
-      options: { initialSection?: "model" | "quota" | "expiry"; duplicate?: boolean } = {}, remount=true) => {
+      options: { initialSection?: "model" | import("./bundleShare").ShareFocus; duplicate?: boolean } = {}, remount=true) => {
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
@@ -193,6 +196,21 @@ describe("Provider editor disclosures", () => {
     mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
     mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2 });
   }
+
+  it("focuses the blocked caller search, add button and total concurrency limit", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    const email = "alice@example.com";
+    mocks.realGrants = true;
+    try {
+      for (const [initialSection, id] of [[{ email }, "search"], ["addUser", "add"], ["parallel", "parallel-limit"]] as const) {
+        await view.render(bundle, OWNER_SCOPE, { initialSection });
+        await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-share-" + id));
+        expect(view.container.querySelector<HTMLInputElement>("#bundle-share-search")?.value).toBe(id === "search" ? email : "");
+      }
+    } finally { mocks.realGrants = false; await view.close(); }
+  });
 
   it("focuses the total limit and offers one save to resume after raising or clearing it", async () => {
     const view = editorFixture();

@@ -368,6 +368,9 @@ pub(crate) struct FallbackReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageLog {
+    // Older readers deny unknown fields. SQLite stores this separately from the shared payload.
+    #[serde(skip)]
+    pub share_block: Option<super::traffic::ShareBlock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_receipt: Option<Box<FallbackReceipt>>,
     pub request_id: String,
@@ -1988,6 +1991,7 @@ impl UsageLog {
         let started_at_ms = completed_at_ms.saturating_sub(duration_ms);
         let outcome = UsageOutcome::from_status(status_code);
         Self {
+            share_block: None,
             fallback_receipt: None,
             request_id: generate_request_id(),
             quota_attribution: None,

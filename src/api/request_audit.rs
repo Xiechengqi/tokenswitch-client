@@ -327,6 +327,7 @@ impl RequestAuditLifecycle {
             .map(|request_id| self.audit.take_request_details(request_id))
             .unwrap_or_default();
         let usage_route = details.usage_route.take();
+        let share_block = details.share_block.take();
         let stream_error = if self.streaming && self.status.is_success() {
             terminal_stream_error(&details)
         } else {
@@ -473,6 +474,7 @@ impl RequestAuditLifecycle {
                                 interrupted,
                                 failure_kind,
                                 usage_route,
+                                share_block,
                             )
                             .await;
                     }));

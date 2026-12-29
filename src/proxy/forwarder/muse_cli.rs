@@ -22,6 +22,7 @@ pub(crate) async fn forward(
         .ok_or_else(|| ProxyError::unauthorized("Muse CLI requires a Share"))?;
     let (share_name, _lease) = validate_and_acquire_share_invocation_value_operation(
         &state,
+        ctx.request_id.as_deref(),
         share,
         AppKind::Codex,
         ctx.user_email.as_deref(),

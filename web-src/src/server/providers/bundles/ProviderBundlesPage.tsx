@@ -53,11 +53,11 @@ import {
   useSharesQuery,
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
-import { useProviderBundles } from "@/lib/query/usage";
+import { useProviderBundles, useUsageOverview } from "@/lib/query/usage";
 import { HttpResponseError } from "@/lib/runtime";
 import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
-import { enableBundleShare, shareForBundle } from "./bundleShare";
+import { enableBundleShare, shareForBundle, type ShareFocus } from "./bundleShare";
 import { isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } from "./bundleCard";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
@@ -117,7 +117,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | "quota" | "expiry" | "model" | "clients" | "repair" }
+  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -184,11 +184,12 @@ export function ProviderBundlesPage({
   >(null);
   const { role, leaseId, routerHome, commands } = useWorkspaceScope();
   const tenant = role === "tenant";
-  const usage = useProviderBundles({
-    range: { preset: "1d" },
-    homeScope: tenant ? `tenant:${leaseId}` : "owner",
+  const homeUsage = {
+    range: { preset: "1d" as const },
     options: { refetchInterval: 60_000, refetchIntervalInBackground: false },
-  });
+  };
+  const usage = useProviderBundles({ ...homeUsage, homeScope: tenant ? `tenant:${leaseId}` : "owner" });
+  const homeOverview = useUsageOverview({ ...homeUsage, home: true, enabled: !tenant && (!commands || commands.has("list_shares")) });
   const denied = usage.error instanceof HttpResponseError && [401, 403, 404].includes(usage.error.status);
   const byBundle = useMemo(() => new Map(usage.data?.data?.map(row => [row.bundleId, row])), [usage.data]);
   useEffect(() => {
@@ -349,7 +350,7 @@ export function ProviderBundlesPage({
 
   const leaveRef = useRef<(leave: () => void) => void>(null);
   const [editorVersion, setEditorVersion] = useState(0);
-  const editService = (bundle: ProviderBundleView, initialSection?: "share" | "quota" | "expiry" | "repair", repairAccountId?: string) => {
+  const editService = (bundle: ProviderBundleView, initialSection?: "share" | ShareFocus | "repair", repairAccountId?: string) => {
     const open = () => {
       // Reopen even the same service at the requested section after discard.
       if (editing) setEditorVersion(version => version + 1);
@@ -566,6 +567,7 @@ export function ProviderBundlesPage({
                   key={bundle.id}
                   bundle={bundle}
                   usage={denied ? undefined : byBundle.get(bundle.id)}
+                  blockedCallers={homeOverview.isError || denied ? undefined : homeOverview.data?.data?.blockedCallers}
                   onOpenUsage={onOpenUsage}
                   share={sharesByBundle.get(bundle.id)}
                   accounts={accountsQuery.data ?? []}

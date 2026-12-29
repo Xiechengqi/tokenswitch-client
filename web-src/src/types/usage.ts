@@ -27,6 +27,7 @@ export interface UsageMetrics {
   failureCount: number;
   serviceFailureCount: number;
   stoppedCount: number;
+  blockedCount: number;
   rejectedCount: number;
   unknownFailureCount: number;
   missingUsageOnSuccessCount: number;
@@ -54,7 +55,32 @@ export interface UsageSurface {
   metrics: UsageMetrics;
 }
 
+export const BLOCK_REASONS = [
+  "user_exhausted", "user_expired", "unauthorized", "app_not_allowed", "user_parallel_limit",
+  "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable",
+] as const;
+export type BlockReason = typeof BLOCK_REASONS[number];
+export const isParallelBlock = (reason: BlockReason) =>
+  reason === "user_parallel_limit" || reason === "share_parallel_limit";
+
+export interface ShareBlock {
+  reason: BlockReason;
+  limit?: number | null;
+}
+
+export interface BlockedCaller extends ShareBlock {
+  shareId: string;
+  shareName?: string | null;
+  userEmail: string;
+  count: number;
+  lastAtMs: number;
+  /** null when the current limit cannot be checked. */
+  active: boolean | null;
+}
+
 export interface UsageOverview {
+  blockedCallers?: BlockedCaller[];
+  omittedBlockedCallerCount?: number;
   metrics: UsageMetrics;
   surfaces: UsageSurface[];
   serviceFailures: {
@@ -75,9 +101,9 @@ export interface UsageTrendPoint {
 
 export const SERVICE_FAILURE_REASONS = ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"] as const;
 export type ServiceFailureReason = typeof SERVICE_FAILURE_REASONS[number];
-export type FailureClass = "service" | "stopped" | "rejected" | "unknown";
+export type FailureClass = "service" | "stopped" | "blocked" | "rejected" | "unknown";
 
-export type UsageEntry = { bundleId: string; outcome?: "failed" };
+export type UsageEntry = Pick<UsageFilters, "bundleId" | "outcome" | "shareId" | "failure">;
 
 export interface BundleSurfaceUsage {
   failing?: {
@@ -206,6 +232,7 @@ export interface UsageRequest {
   serviceTierDecision?: string | null;
   statusCode: number;
   outcome: UsageOutcome;
+  shareBlock?: ShareBlock;
   failureClass?: FailureClass | null;
   serviceFailureReason?: ServiceFailureReason | null;
   failureKind?: string | null;
@@ -271,7 +298,7 @@ export interface UsageFilters {
   userEmail?: string;
   actualModel?: string;
   outcome?: UsageOutcome | "failed";
-  failure?: FailureClass | ServiceFailureReason;
+  failure?: FailureClass | ServiceFailureReason | BlockReason;
   usageState?: UsageState | "missing_on_success";
   clientFamily?: string;
 }

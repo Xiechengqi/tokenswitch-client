@@ -1922,13 +1922,25 @@ async fn validate_router_asset_surface(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     // The same grant, binding and concurrency checks apply to free reads.
+    let request_id = inference_request_id(headers);
     let (_, guard) = if allow_value_quota {
         proxy::validate_and_acquire_share_invocation_value_operation(
-            state, share_id, app, user_email,
+            state,
+            request_id.as_deref(),
+            share_id,
+            app,
+            user_email,
         )
         .await?
     } else {
-        proxy::validate_and_acquire_share_invocation(state, share_id, app, user_email).await?
+        proxy::validate_and_acquire_share_invocation(
+            state,
+            request_id.as_deref(),
+            share_id,
+            app,
+            user_email,
+        )
+        .await?
     };
     let provider_id = state
         .shares

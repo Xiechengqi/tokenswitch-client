@@ -27,6 +27,8 @@ import {
 import i18n from "@/i18n";
 import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 
+export type ShareFocus = "quota" | "expiry" | "parallel" | "addUser" | { email: string };
+
 export interface ProviderBundleShareDraft {
   capabilityPolicy?:ShareCapabilityPolicy;
   capabilityConsent?:CapabilityConsent;

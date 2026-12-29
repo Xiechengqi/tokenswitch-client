@@ -1938,16 +1938,20 @@ fn import_share_rows(
 
 fn upsert_usage_row(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> {
     let payload_json = serde_json::to_string(log)?;
+    let block = log
+        .share_block
+        .map(|b| serde_json::to_string(&b))
+        .transpose()?;
     let write = || -> anyhow::Result<usize> {
         Ok(transaction.execute(
-        "INSERT INTO usage_records(request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)
+        "INSERT INTO usage_records(request_id,created_at_ms,share_id,provider_id,usage_revision,payload_json,payload_sha256,share_block)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(request_id) DO UPDATE SET created_at_ms=excluded.created_at_ms,share_id=excluded.share_id,
          provider_id=excluded.provider_id,usage_revision=excluded.usage_revision,payload_json=excluded.payload_json,
-         payload_sha256=excluded.payload_sha256
+         payload_sha256=excluded.payload_sha256,share_block=excluded.share_block
          WHERE excluded.usage_revision >= usage_records.usage_revision AND usage_records.archive_id IS NULL",
         params![log.request_id, to_sql_u128(log.created_at_ms)?, log.share_id, log.provider_id,
-            to_sql_u64(log.usage_revision)?, payload_json, sha256_hex(payload_json.as_bytes())],
+            to_sql_u64(log.usage_revision)?, payload_json, sha256_hex(payload_json.as_bytes()), block],
     )?)
     };
     let mut changed = write()?;
@@ -1991,9 +1995,10 @@ fn replace_usage_records_in_connection(
 }
 
 fn load_usage_logs(connection: &Connection) -> anyhow::Result<Vec<UsageLog>> {
-    let mut statement = connection.prepare(
-        "SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records ORDER BY created_at_ms,request_id",
-    )?;
+    let columns = archive::usage_columns(connection)?;
+    let mut statement = connection.prepare(&format!(
+        "SELECT {columns} FROM usage_records ORDER BY created_at_ms,request_id"
+    ))?;
     let mut reader = archive::Reader::default();
     let mut rows = statement.query([])?;
     let mut logs = Vec::new();

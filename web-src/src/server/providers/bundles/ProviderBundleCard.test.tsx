@@ -216,3 +216,61 @@ it("shows both stops, routes repairs and early warnings to their fields and resp
     await i18n.changeLanguage("en");
   }
 });
+
+it("routes active share blocks to the right control or filtered history and hides unactionable alerts", async () => {
+  await i18n.changeLanguage("zh");
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  const edit = vi.fn(), usage = vi.fn(), noop = () => {};
+  const client = new QueryClient();
+  const email = "alice@example.com";
+  const share = normalizeShareRecord({ id: "test", status: "active", bindings: { codex: "test" },
+    userGrants: { "buyer@example.com": { manager: "routerShareMarket", active: true } } })!;
+  const base = { shareId: "test", active: true, count: 5, lastAtMs: 1, userEmail: email, reason: "user_expired" } as const;
+  const render = async (rows?: import("@/types/usage").BlockedCaller[], scope = OWNER_SCOPE) => {
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <WorkspaceScope.Provider value={scope}>
+        <ProviderBundleCard bundle={cardBundle()} share={share} blockedCallers={rows} accounts={[]}
+          onEditShare={edit} onOpenUsage={usage} onEdit={noop} onPrepareAccess={noop} onConnect={noop}
+          onDiagnose={noop} onClients={noop} onDelete={noop} onDuplicate={noop} />
+      </WorkspaceScope.Provider>
+    </QueryClientProvider>));
+  };
+  const button = (label: string) => [...node.querySelectorAll("button")].find(b => b.textContent === label);
+  try {
+    for (const [reason, text, target] of [
+      ["user_exhausted", "alice@example.com 的额度已用完", { email }],
+      ["user_expired", "alice@example.com 的授权已到期", { email }],
+      ["unauthorized", "alice@example.com 不在授权名单里", "addUser"],
+      ["app_not_allowed", "alice@example.com 不能用这个接口", { email }],
+      ["user_parallel_limit", "alice@example.com 超过个人并发上限 1", { email }],
+      ["share_parallel_limit", "总并发上限 8 不够用", "parallel"],
+    ] as const) {
+      await render([{ ...base, reason, limit: reason === "share_parallel_limit" ? 8 : 1 }]);
+      const alert = button(text + "，被挡 5 次")!;
+      expect(alert.className).toContain("overflow-wrap:anywhere");
+      alert.click();
+      expect(edit).toHaveBeenLastCalledWith(target);
+    }
+    await render([{ ...base, userEmail: "buyer@example.com" }, { ...base, active: false }, { ...base, shareId: "other" },
+      { ...base, reason: "user_parallel_limit", limit: 1, count: 2 }, { ...base, reason: "share_parallel_limit", limit: 2, count: 1 },
+      ...(["share_exhausted", "share_expired", "share_paused", "quota_unavailable"] as const).map(reason => ({ ...base, reason }))]);
+    expect(node.textContent).not.toContain("被挡");
+    await render([base, { ...base, reason: "user_exhausted" }, { ...base, userEmail: "bob@example.com", count: 3 }]);
+    button("2 人被挡，近 24 小时共 13 次")!.click();
+    expect(usage).toHaveBeenCalledWith({ shareId: "test", failure: "blocked" });
+    await render([base], { role: "owner", commands: new Set(["list_shares"]) });
+    expect(node.textContent).toContain("被挡 5 次");
+    expect(button("alice@example.com 的授权已到期，被挡 5 次")).toBeUndefined();
+    await render([base], { role: "tenant", commands: new Set(["list_shares"]) });
+    expect(node.textContent).not.toContain(email);
+    await render([base], { role: "owner", commands: new Set() });
+    expect(node.textContent).not.toContain(email);
+    await render();
+    expect(node.textContent).not.toContain("被挡");
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    await i18n.changeLanguage("en");
+  }
+});

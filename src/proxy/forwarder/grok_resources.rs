@@ -179,7 +179,7 @@ pub(crate) async fn lookup(
             true,
         )
         .await
-        .map_err(share_rejection_to_proxy_error)?;
+        .map_err(|e| record_share_rejection(&state, ctx.request_id.as_deref(), e))?;
     let execution = {
         let accounts = state.accounts_snapshot().await;
         let providers = state.providers.read().await;

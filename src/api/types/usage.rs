@@ -71,6 +71,8 @@ pub(in crate::api) struct UsageRequestView {
     #[serde(flatten)]
     log: UsageLog,
     failure_class: Option<FailureClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_block: Option<crate::domain::usage::traffic::ShareBlock>,
     service_failure_reason: Option<crate::domain::usage::traffic::FailureReason>,
 }
 
@@ -82,8 +84,14 @@ impl From<UsageLog> for UsageRequestView {
             Traffic::Failure(reason) => Some(reason),
             _ => None,
         };
+        let failure_class = failure_class(&log);
         Self {
-            failure_class: failure_class(&log),
+            failure_class,
+            share_block: if failure_class == Some(FailureClass::Blocked) {
+                crate::domain::usage::traffic::share_block(&log)
+            } else {
+                None
+            },
             log,
             service_failure_reason,
         }

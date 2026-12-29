@@ -2033,6 +2033,7 @@ fn build_codex_models_request(
 }
 
 pub(crate) struct CodexManifestAccess {
+    request_id: Option<String>,
     _guard: ShareInFlightGuard,
     share_id: String,
     user_email: Option<String>,
@@ -2088,7 +2089,7 @@ impl CodexManifestAccess {
                 self.user_email.as_deref(),
                 crate::infra::time::now_ms() as i64,
             )
-            .map_err(share_rejection_to_proxy_error)?;
+            .map_err(|e| record_share_rejection(state, self.request_id.as_deref(), e))?;
         ensure_execution_matches_share_binding(
             execution,
             &shares,
@@ -2118,7 +2119,7 @@ pub(crate) async fn bind_codex_models_manifest(
             true,
         )
         .await
-        .map_err(share_rejection_to_proxy_error)?;
+        .map_err(|e| record_share_rejection(state, request_context.request_id.as_deref(), e))?;
     let (execution, account_incarnation) =
         select_catalog_share_execution(state, share_id, app).await?;
     ensure_codex_manifest_binding(
@@ -2131,6 +2132,7 @@ pub(crate) async fn bind_codex_models_manifest(
         execution,
         CodexManifestAccess {
             _guard: guard,
+            request_id: request_context.request_id,
             share_id: share_id.to_owned(),
             user_email: request_context.user_email,
             account_incarnation,
@@ -2372,6 +2374,7 @@ pub async fn forward_codex_alpha_search(
         Some(
             validate_and_acquire_codex_value_operation(
                 &state,
+                request_context.request_id.as_deref(),
                 share_id,
                 request_context.user_email.as_deref(),
             )
@@ -3183,7 +3186,9 @@ async fn forward_with_attempt_inner(
                     true,
                 )
                 .await
-                .map_err(share_rejection_to_proxy_error)?;
+                .map_err(|e| {
+                    record_share_rejection(&state, request_context.request_id.as_deref(), e)
+                })?;
             if let Some(error) = ProxyError::retired_provider(invocation.provider_type) {
                 return Err(error);
             }
@@ -9445,7 +9450,9 @@ pub(crate) async fn forward_admitted_responses_ws(
                 true,
             )
             .await
-            .map_err(share_rejection_to_proxy_error)?;
+            .map_err(|e| {
+                record_share_rejection(&state, request_context.request_id.as_deref(), e)
+            })?;
         let share_name = invocation.share_name;
         request_context.share_name = Some(share_name);
         Some(guard)
@@ -10459,6 +10466,7 @@ pub async fn forward_grok_media(
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_share_invocation_value_operation(
             &state,
+            request_context.request_id.as_deref(),
             &share_id,
             AppKind::Codex,
             request_context.user_email.as_deref(),
@@ -10551,6 +10559,7 @@ pub async fn forward_images_generations(
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_codex_value_operation(
             &state,
+            request_context.request_id.as_deref(),
             &share_id,
             request_context.user_email.as_deref(),
         )
@@ -10668,6 +10677,7 @@ pub async fn forward_images_edits(
     let share_invocation_guard = if let Some(share_id) = request_context.share_id.clone() {
         let (share_name, guard) = validate_and_acquire_codex_value_operation(
             &state,
+            request_context.request_id.as_deref(),
             &share_id,
             request_context.user_email.as_deref(),
         )
@@ -32942,11 +32952,13 @@ async fn legacy_share_reset(state: &ServerState, share_id: &str) {
 
 async fn validate_and_acquire_codex_value_operation(
     state: &ServerState,
+    request_id: Option<&str>,
     share_id: &str,
     email: Option<&str>,
 ) -> Result<(String, ShareInFlightGuard), ProxyError> {
     let result = validate_and_acquire_share_invocation_value_operation(
         state,
+        request_id,
         share_id,
         AppKind::Codex,
         email,
@@ -32958,6 +32970,7 @@ async fn validate_and_acquire_codex_value_operation(
 
 pub(crate) async fn validate_and_acquire_share_invocation_value_operation(
     state: &ServerState,
+    request_id: Option<&str>,
     share_id: &str,
     app: AppKind,
     email: Option<&str>,
@@ -32971,13 +32984,14 @@ pub(crate) async fn validate_and_acquire_share_invocation_value_operation(
             true,
         )
         .await
-        .map_err(share_rejection_to_proxy_error)?;
+        .map_err(|e| record_share_rejection(state, request_id, e))?;
 
     Ok((invocation.share_name, guard))
 }
 
 pub(crate) async fn validate_and_acquire_share_invocation(
     state: &ServerState,
+    request_id: Option<&str>,
     share_id: &str,
     app: AppKind,
     user_email: Option<&str>,
@@ -32993,7 +33007,7 @@ pub(crate) async fn validate_and_acquire_share_invocation(
 
     let (invocation, guard) = match validation {
         Ok(result) => result,
-        Err(rejection) => return Err(share_rejection_to_proxy_error(rejection)),
+        Err(rejection) => return Err(record_share_rejection(state, request_id, rejection)),
     };
     // Shared by catalog, input-token and asset reads. Validation never redeems a credit.
     Ok((invocation.share_name, guard))
@@ -33164,6 +33178,26 @@ pub(super) fn value_quota_proxy_error(error: anyhow::Error) -> ProxyError {
         status: StatusCode::SERVICE_UNAVAILABLE,
         message: "quota_unavailable: USD-equivalent metering is not ready or needs recovery".into(),
     }
+}
+
+fn record_share_rejection(
+    state: &ServerState,
+    request_id: Option<&str>,
+    rejection: ShareInvocationRejection,
+) -> ProxyError {
+    if let (Some(id), Some(block)) = (
+        request_id,
+        crate::domain::usage::traffic::ShareBlock::from_rejection(&rejection),
+    ) {
+        state.enrich_audit_request(
+            id,
+            AuditRequestDetails {
+                share_block: Some(block),
+                ..Default::default()
+            },
+        );
+    }
+    share_rejection_to_proxy_error(rejection)
 }
 
 fn share_rejection_to_proxy_error(rejection: ShareInvocationRejection) -> ProxyError {

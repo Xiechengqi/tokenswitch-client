@@ -18,7 +18,8 @@ pub enum OutcomeFilter {
 
 use super::store::{UsageLog, UsageOutcome, UsageRecordKind, UsageState, UsageStore};
 use super::traffic::{
-    classify, failure_class, is_failure, FailureClass, FailureFilter, FailureReason, Traffic,
+    classify, failure_class, is_failure, share_block, BlockReason, FailureClass, FailureFilter,
+    FailureReason, Traffic,
 };
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -127,6 +128,7 @@ pub struct UsageMetrics {
     pub failure_count: u64,
     pub service_failure_count: u64,
     pub stopped_count: u64,
+    pub blocked_count: u64,
     pub rejected_count: u64,
     pub unknown_failure_count: u64,
     pub missing_usage_on_success_count: u64,
@@ -211,6 +213,7 @@ impl MetricsAccumulator {
                 match failure_class(log) {
                     Some(FailureClass::Service) => self.metrics.service_failure_count += 1,
                     Some(FailureClass::Stopped) => self.metrics.stopped_count += 1,
+                    Some(FailureClass::Blocked) => self.metrics.blocked_count += 1,
                     Some(FailureClass::Rejected) => self.metrics.rejected_count += 1,
                     Some(FailureClass::Unknown) => self.metrics.unknown_failure_count += 1,
                     None => unreachable!("terminal user failure"),
@@ -311,7 +314,24 @@ const SERVICE_FAILURE_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BlockedCaller {
+    pub share_id: String,
+    pub share_name: Option<String>,
+    pub reason: BlockReason,
+    pub user_email: String,
+    pub limit: Option<u32>,
+    pub count: u64,
+    pub last_at_ms: u128,
+    pub active: Option<bool>,
+    #[serde(skip)]
+    pub app: AppKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageOverview {
+    pub blocked_callers: Vec<BlockedCaller>,
+    pub omitted_blocked_caller_count: u64,
     pub service_failures: Vec<ServiceFailure>,
     pub omitted_service_failure_count: u64,
     pub metrics: UsageMetrics,
@@ -541,6 +561,7 @@ pub(crate) trait UsageReport: Send + 'static {
 
 #[derive(Default)]
 pub(crate) struct OverviewReport {
+    blocked: BTreeMap<(String, BlockReason, String), BlockedCaller>,
     failures: BTreeMap<(String, FailureReason), (String, u64, u128)>,
     budget: ReportBudget,
     total: MetricsAccumulator,
@@ -551,7 +572,41 @@ impl UsageReport for OverviewReport {
     type Output = UsageOverview;
     const INFERENCE_ONLY: bool = false;
     fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
-        if is_failure(log) {
+        if let Some(block) =
+            share_block(log).filter(|_| failure_class(log) == Some(FailureClass::Blocked))
+        {
+            if let (Some(id), Some(email)) = (&log.share_id, &log.user_email) {
+                let email = email.trim().to_ascii_lowercase();
+                let retained = 2 * (id.len() + email.len());
+                let row = self
+                    .budget
+                    .entry(
+                        &mut self.blocked,
+                        (id.clone(), block.reason, email.clone()),
+                        retained,
+                    )?
+                    .or_insert_with(|| BlockedCaller {
+                        share_id: id.clone(),
+                        share_name: None,
+                        user_email: email,
+                        reason: block.reason,
+                        count: 0,
+                        limit: None,
+                        last_at_ms: 0,
+                        active: None,
+                        app: log.app,
+                    });
+                row.count += 1;
+                if log.completed_at_ms >= row.last_at_ms {
+                    self.budget
+                        .replace(optional_len(&row.share_name), optional_len(&log.share_name))?;
+                    row.share_name.clone_from(&log.share_name);
+                    row.limit = block.limit;
+                    row.last_at_ms = log.completed_at_ms;
+                    row.app = log.app;
+                }
+            }
+        } else if is_failure(log) {
             if let Traffic::Failure(reason) = classify(log) {
                 let (name, count, last) = self
                     .budget
@@ -600,6 +655,8 @@ impl UsageReport for OverviewReport {
             .sum();
         service_failures.truncate(SERVICE_FAILURE_LIMIT);
         Ok(UsageOverview {
+            blocked_callers: self.blocked.into_values().collect(),
+            omitted_blocked_caller_count: 0,
             service_failures,
             omitted_service_failure_count,
             metrics: self.total.finish(),
@@ -1709,6 +1766,7 @@ mod tests {
         for key in [
             "serviceFailureCount",
             "stoppedCount",
+            "blockedCount",
             "rejectedCount",
             "unknownFailureCount",
             "missingUsageOnSuccessCount",

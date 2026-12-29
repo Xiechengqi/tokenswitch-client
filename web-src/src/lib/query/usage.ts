@@ -83,9 +83,11 @@ export const usageKeys = {
   detail: (requestId: string) => [...usageKeys.all, "request", requestId] as const,
 };
 
-export function useUsageOverview({ range, filters, options }: UsageQueryInput) {
+export function useUsageOverview({ range, filters, options, home, enabled }: UsageQueryInput & { home?: boolean; enabled?: boolean }) {
   return useQuery({
-    queryKey: usageKeys.resource("overview", range, filters),
+    queryKey: home ? [...usageKeys.home, "owner", "overview"] : usageKeys.resource("overview", range, filters),
+    enabled,
+    ...(home && { retry: false, staleTime: 60_000, refetchOnWindowFocus: true }),
     queryFn: () => usageApi.overview(apiQuery(range, filters)),
     ...queryOptions(options),
   });

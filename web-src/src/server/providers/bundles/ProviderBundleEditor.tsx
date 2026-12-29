@@ -70,7 +70,7 @@ import { useProviderDraft } from "./useProviderDraft";
 import { useProviderSave } from "./useProviderSave";
 import type { BundleSaveConfirmation } from "./bundleSave";
 import { cn } from "@/lib/utils";
-import { bundleShareLimits, createBundleShareDraft } from "./bundleShare";
+import { bundleShareLimits, createBundleShareDraft, type ShareFocus } from "./bundleShare";
 import {
   automaticBundleProbeApp,
   bundleValidationIssues,
@@ -128,7 +128,7 @@ interface ProviderBundleEditorProps {
   bundle?: ProviderBundleView;
   duplicate?: boolean;
   repairAccountId?: string;
-  initialSection?: "share" | "quota" | "expiry" | "model" | "clients" | "repair";
+  initialSection?: "share" | ShareFocus | "model" | "clients" | "repair";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   onOpenShareSettings?: () => void;
@@ -191,6 +191,8 @@ const INITIAL_SECTIONS = {
   repair: "connection",
   model: "models",
   share: "access",
+  parallel: "access",
+  addUser: "access",
   quota: "access",
   expiry: "access",
   clients: "access",
@@ -376,7 +378,7 @@ function ActiveProviderBundleEditor({
   const [picked, setPicked] = useState(duplicate || !!initialFamilyId);
   const [createStep, setCreateStep] = useState<"family" | "connect">(picked ? "connect" : "family");
   const [section, setSection] = useState<EditorSection>(
-    initialSection ? INITIAL_SECTIONS[initialSection] : "connection",
+    typeof initialSection === "object" ? "access" : initialSection ? INITIAL_SECTIONS[initialSection] : "connection",
   );
   // A section starts on its first visit and then keeps its state, such as a
   // sign-in waiting for approval.
@@ -569,6 +571,10 @@ function ActiveProviderBundleEditor({
     } else if (initialSection === "clients") {
       disclosures.reveal({ clients: true });
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
+    } else if (typeof initialSection === "object") {
+      openShare("bundle-share-search");
+    } else if (initialSection === "addUser" || initialSection === "parallel") {
+      openShare(initialSection === "addUser" ? "bundle-share-add" : "bundle-share-parallel-limit");
     } else if (initialSection === "quota" || initialSection === "expiry") {
       openShare(initialSection === "quota" ? "bundle-share-token-limit" : "bundle-share-expiry");
     } else if (initialSection === "share") {
@@ -835,6 +841,7 @@ function ActiveProviderBundleEditor({
           />
         )}
         <ProviderShareSection
+          initialEmail={typeof initialSection === "object" ? initialSection.email : undefined}
           limits={limits}
           onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
           syncStatus={

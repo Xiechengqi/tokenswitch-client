@@ -453,7 +453,7 @@ pub(super) async fn create(
             ctx.user_email.as_deref(),
             current_time_ms() as i64,
         )
-        .map_err(share_rejection_to_proxy_error)?;
+        .map_err(|e| record_share_rejection(&state, ctx.request_id.as_deref(), e))?;
     let execution = select_codex_share_execution(&state, share).await?;
     if !execution.driver_is("special.muse_web") {
         return Err(ProxyError::conflict("Muse Share binding changed"));
@@ -572,6 +572,7 @@ pub(super) async fn create(
         let admit = async {
             let (name, share_guard) = validate_and_acquire_share_invocation_value_operation(
                 &state,
+                ctx.request_id.as_deref(),
                 ctx.share_id.as_deref().ok_or_else(missing)?,
                 AppKind::Codex,
                 ctx.user_email.as_deref(),
@@ -835,7 +836,7 @@ pub(crate) async fn lookup(
             ctx.user_email.as_deref(),
             current_time_ms() as i64,
         )
-        .map_err(share_rejection_to_proxy_error)?;
+        .map_err(|e| record_share_rejection(&state, ctx.request_id.as_deref(), e))?;
     let execution = select_codex_share_execution(&state, share).await?;
     if !execution.driver_is("special.muse_web") {
         return Err(missing());

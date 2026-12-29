@@ -303,8 +303,9 @@ impl SqliteUsageHistory {
         } else {
             "usage_records"
         };
+        let columns = archive::usage_columns(connection)?;
         let mut sql = format!(
-            "SELECT payload_json,payload_sha256,archive_id,request_id FROM {table}{predicate} ORDER BY {ordering}"
+            "SELECT {columns} FROM {table}{predicate} ORDER BY {ordering}"
         );
         if let Some(limit) = selection.limit {
             sql.push_str(" LIMIT ?");
@@ -471,7 +472,7 @@ pub(super) fn recover_usage_batches(
         }
         let count = batch.len();
         let mut read = transaction.prepare(
-            "SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records WHERE rowid=?1",
+            "SELECT payload_json,payload_sha256,archive_id,request_id,share_block FROM usage_records WHERE rowid=?1",
         )?;
         for rowid in batch {
             let (id, log) = {

@@ -230,7 +230,7 @@ export function ShareRequestLogTable({ history }: { history: ReturnType<typeof u
                               ? requestProcessedTokens(log)
                               : "-"}
                           </TableCell>
-                          <TableCell>{log.statusCode}</TableCell>
+                          <TableCell>{log.shareBlock && `${t(`usage.blockReason.${log.shareBlock.reason}`)} `}{log.statusCode}</TableCell>
                           <TableCell>{log.endToEndDurationMs} ms</TableCell>
                         </TableRow>
                       );

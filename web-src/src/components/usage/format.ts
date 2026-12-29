@@ -1,9 +1,9 @@
 import type { TFunction } from "i18next";
 import type { UsageMetrics, UsageRequest } from "@/types/usage";
 
-export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName">) {
+export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName" | "shareName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
-    return { name: t("usage.noService", "未选定服务"), id: undefined };
+    return { name: row.shareName || t("usage.noService", "未选定服务"), id: undefined };
   }
   return { name: row.providerName, id: row.bundleId };
 }
@@ -14,6 +14,7 @@ export function usageModel(t: TFunction, model?: string | null) {
 
 export function outcomeLabelKey(row: UsageRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
+  if (row.shareBlock) return `usage.blockReason.${row.shareBlock.reason}`;
   return row.serviceFailureReason
     ? `usage.serviceFailure.${row.serviceFailureReason}`
     : `usage.failureClass.${row.failureClass ?? "unknown"}`;

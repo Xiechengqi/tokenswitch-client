@@ -126,6 +126,7 @@ function ShareAccessModeField({
 }
 
 export const ProviderShareSection = memo(function ProviderShareSection({
+  initialEmail,
   limits: { saved, next, resume },
   syncStatus,
   loading,
@@ -141,6 +142,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   accessError,
   onAccessErrorDismiss,
 }: {
+  initialEmail?: string;
   limits: ReturnType<typeof bundleShareLimits>;
   syncStatus: string;
   loading: boolean;
@@ -552,6 +554,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
               <p className="mb-2 text-xs text-muted-foreground">{t("share.grantMedia.byUserHint")}</p>
             )}
             <ShareUserGrantsEditor
+              initialEmail={initialEmail}
               grantCapabilities={draft.baseline?.grantCapabilityPolicy}
               shareTokenLimit={Number(draft.tokenLimit) || -1}
               shareParallelLimit={positiveShareLimit(draft.parallelLimit)}

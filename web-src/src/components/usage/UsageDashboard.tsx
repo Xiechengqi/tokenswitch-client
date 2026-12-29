@@ -18,6 +18,7 @@ import { usageKeys, useUsageFacets } from "@/lib/query/usage";
 import { getUsageRangePresetLabel, resolveUsageRange } from "@/lib/usageRange";
 import { cn } from "@/lib/utils";
 import {
+  BLOCK_REASONS,
   SERVICE_FAILURE_REASONS,
   USAGE_APPS,
   type UsageApp,
@@ -55,11 +56,11 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
   const [range, setRange] = useState<UsageRangeSelection>({ preset: initial ? "1d" : "today" });
   const [app, setApp] = useState<UsageAppFilter>("all");
   const [bundleId, setBundleId] = useState(initial?.bundleId);
-  const [shareId, setShareId] = useState<string>();
+  const [shareId, setShareId] = useState(initial?.shareId);
   const [userEmail, setUserEmail] = useState<string>();
   const [modelKey, setModelKey] = useState<string>();
   const [outcome, setOutcome] = useState<UsageFilters["outcome"]>(initial?.outcome);
-  const [failure, setFailure] = useState<UsageFilters["failure"]>();
+  const [failure, setFailure] = useState<UsageFilters["failure"]>(initial?.failure);
   const [usageState, setUsageState] = useState<UsageFilters["usageState"]>();
   const [tab, setTab] = useState("requests");
   const [jump, setJump] = useState(0);
@@ -94,6 +95,8 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
     range,
     options: { refetchInterval: refreshIntervalMs || false },
   }).data?.data;
+  // Grouped rows use the normalized address, while the options keep the recorded spelling.
+  const userOption = facets?.users.find(item => item.userEmail.toLowerCase() === userEmail?.toLowerCase())?.userEmail ?? userEmail;
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
   const resolvedRange = resolveUsageRange(range);
   const rangeLabel = range.preset === "custom"
@@ -183,7 +186,7 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
           <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
             {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{item.shareName || item.shareSlug || item.shareId}</SelectItem>)}
           </FilterSelect>
-          <FilterSelect value={encoded(userEmail)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
+          <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
             {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
           </FilterSelect>
           <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
@@ -197,6 +200,8 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
             <SelectItem value={encoded("failed")}>{t("usage.allFailed")}</SelectItem>
             <SelectItem value={encoded("service")}>{t("usage.failureClass.service")}</SelectItem>
             {SERVICE_FAILURE_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.serviceFailure.${key}`)}</SelectItem>)}
+            <SelectItem value={encoded("blocked")}>{t("usage.failureClass.blocked")}</SelectItem>
+            {BLOCK_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.blockReason.${key}`)}</SelectItem>)}
             {(["stopped", "rejected", "unknown"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.failureClass.${key}`)}</SelectItem>)}
           </FilterSelect>
           <FilterSelect value={encoded(usageState)} onChange={(value) => {

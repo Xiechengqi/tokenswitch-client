@@ -161,6 +161,8 @@ pub struct AuditRejection {
 pub struct AuditRequestDetails {
     // Local only. Never project raw routing or session data into AuditEvent.
     pub(crate) usage_route: Option<Box<crate::domain::usage::store::UsageRoute>>,
+    // Local only. Never project share limits or reasons into AuditEvent.
+    pub(crate) share_block: Option<crate::domain::usage::traffic::ShareBlock>,
     pub rejection: Option<AuditRejection>,
     pub provider_type: Option<String>,
     pub provider_ref: Option<String>,
@@ -190,6 +192,7 @@ impl AuditRequestDetails {
         }
         replace_some!(
             usage_route,
+            share_block,
             rejection,
             provider_type,
             provider_ref,

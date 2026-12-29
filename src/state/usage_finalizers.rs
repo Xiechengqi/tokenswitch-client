@@ -172,6 +172,7 @@ mod tests {
                 true,
                 Some("downstream_cancelled".into()),
                 None,
+                None,
             )
             .await;
         let usage = state.usage_snapshot().await;
@@ -201,6 +202,7 @@ mod tests {
                     1,
                     true,
                     Some("downstream_cancelled".into()),
+                    None,
                     None,
                 )
                 .await;

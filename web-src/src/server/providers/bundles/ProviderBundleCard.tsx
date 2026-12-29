@@ -37,7 +37,8 @@ import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
 import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
 import { fmtInt, getLocaleFromLanguage } from "@/components/usage/format";
-import type { ProviderBundleUsage, UsageEntry } from "@/types/usage";
+import type { ShareFocus } from "./bundleShare";
+import { isParallelBlock, type BlockedCaller, type ProviderBundleUsage, type UsageEntry } from "@/types/usage";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
 import { ShareAccess } from "@/components/share/ShareAccess";
@@ -184,6 +185,7 @@ function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
 interface ProviderBundleCardProps {
   bundle: ProviderBundleView;
   usage?: ProviderBundleUsage;
+  blockedCallers?: BlockedCaller[];
   onOpenUsage?: (entry: UsageEntry) => void;
   share?: ShareRecord;
   accounts: ManagedAuthAccount[];
@@ -192,7 +194,7 @@ interface ProviderBundleCardProps {
   onClients: () => void;
   onConnect?: () => void;
   onEdit?: () => void;
-  onEditShare?: (field?: "quota" | "expiry") => void;
+  onEditShare?: (field?: ShareFocus) => void;
   onDuplicate: () => void;
   sharePending?: boolean;
   publishError?: string;
@@ -209,6 +211,7 @@ interface ProviderBundleCardProps {
 export function ProviderBundleCard({
   bundle,
   usage,
+  blockedCallers,
   onOpenUsage,
   share,
   accounts,
@@ -259,6 +262,22 @@ export function ProviderBundleCard({
     }
   }
   const adjustShare = !commands || commands.has("save_provider_bundle_share") ? onEditShare : undefined;
+  const blocks = !tenant && share && (!commands || commands.has("list_shares"))
+    ? blockedCallers?.filter(row => row.active && row.shareId === share.id &&
+        (isParallelBlock(row.reason) ? row.count >= 3 && row.limit != null :
+          ["user_exhausted", "user_expired", "unauthorized", "app_not_allowed"].includes(row.reason)) &&
+        share.userGrants[row.userEmail]?.manager !== "routerShareMarket")
+    : undefined;
+  const first = blocks?.[0];
+  const blocked = first && blocks && share && {
+    text: blocks.length > 1
+      ? t("usage.blockAlert.multiple", { people: new Set(blocks.map(row => row.userEmail)).size, count: blocks.reduce((n, row) => n + row.count, 0) })
+      : t(`usage.blockAlert.${first.reason}`, { email: first.userEmail, limit: first.limit, count: first.count }),
+    open: blocks.length > 1
+      ? onOpenUsage && (() => onOpenUsage({ shareId: share.id, failure: "blocked" }))
+      : adjustShare && (() => adjustShare(first.reason === "share_parallel_limit" ? "parallel" :
+          first.reason === "unauthorized" ? "addUser" : { email: first.userEmail })),
+  };
   const limits = shareLimitStatus(share);
   const warnings = [
     limits.remainingPercent != null && {
@@ -383,6 +402,10 @@ export function ProviderBundleCard({
               <button key={warning.field} type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400"
                 onClick={() => adjustShare(warning.field)}>{warning.text}</button>
             ) : <p key={warning.field} className="text-sm font-medium text-amber-700 dark:text-amber-400">{warning.text}</p>))}
+            {blocked && (blocked.open ? (
+              <button type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]"
+                onClick={blocked.open}>{blocked.text}</button>
+            ) : <p className="text-sm font-medium text-amber-700 dark:text-amber-400 [overflow-wrap:anywhere]">{blocked.text}</p>)}
             {!limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
               <TenantPublishError detail={publishError || share?.routerSync?.message || share?.routerSync?.code}
                 disabled={disabled} retry={onPrepareAccess} />

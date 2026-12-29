@@ -4,8 +4,8 @@ use crate::domain::accounts::store::{
 };
 use crate::domain::providers::runtime::authoritative_managed_account;
 use crate::domain::usage::query::{
-    FacetsReport, OverviewReport, RequestsReport, TrendsReport, UsageQuery, UsageReport,
-    UsageReportLimit,
+    FacetsReport, OverviewReport, RequestsReport, TrendsReport, UsageOverview, UsageQuery,
+    UsageReport, UsageReportLimit,
 };
 use crate::domain::usage::store::{UsageLog, UsageStore};
 use crate::infra::{resident_memory, resources};
@@ -264,9 +264,85 @@ pub(in crate::api) async fn usage_overview(
 ) -> Result<DashboardReply<UsageOverviewResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
+    let DashboardReply(mut data, slot) =
         dashboard_report(&state, query, OverviewReport::default()).await?;
+    if !data.blocked_callers.is_empty() {
+        resolve_blocked_callers(&mut data, &state, now_ms() as i64).await;
+    }
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+}
+
+pub(crate) async fn resolve_blocked_callers(
+    data: &mut UsageOverview,
+    state: &ServerState,
+    now: i64,
+) {
+    use crate::domain::usage::traffic::{BlockReason, ShareBlock};
+    let rows = &mut data.blocked_callers;
+    for row in rows.iter_mut() {
+        if row.limit.is_none()
+            && matches!(
+                row.reason,
+                BlockReason::UserParallelLimit | BlockReason::ShareParallelLimit
+            )
+        {
+            row.active = None;
+            continue;
+        }
+        let shares = state.shares.read().await;
+        row.active =
+            match shares.check_for_invocation(&row.share_id, row.app, Some(&row.user_email), now) {
+                Err(e) => {
+                    Some(ShareBlock::from_rejection(&e).is_some_and(|b| b.reason == row.reason))
+                }
+                Ok(access) => match row.reason {
+                    BlockReason::UserParallelLimit | BlockReason::ShareParallelLimit => {
+                        let current = if row.reason == BlockReason::UserParallelLimit {
+                            access.user_parallel_limit
+                        } else {
+                            access.parallel_limit
+                        };
+                        Some(
+                            current
+                                .zip(row.limit)
+                                .is_some_and(|(current, then)| current <= then),
+                        )
+                    }
+                    // OverviewReport already groups this reason once per share and normalized email.
+                    BlockReason::UserExhausted => {
+                        let grant = shares
+                            .get(&row.share_id)
+                            .and_then(|s| s.user_grants.get(&row.user_email))
+                            .filter(|g| g.active && g.policy.value_quota.is_some())
+                            .cloned();
+                        drop(shares);
+                        match grant {
+                            Some(grant) => {
+                                state
+                                    .value_quota_exhausted(
+                                        &row.share_id,
+                                        &row.user_email,
+                                        grant,
+                                        now,
+                                    )
+                                    .await
+                            }
+                            None => Some(false),
+                        }
+                    }
+                    _ => Some(false),
+                },
+            };
+    }
+    rows.sort_unstable_by(|a, b| {
+        (b.active == Some(true), b.last_at_ms)
+            .cmp(&(a.active == Some(true), a.last_at_ms))
+            .then_with(|| {
+                (&a.share_id, a.reason, &a.user_email).cmp(&(&b.share_id, b.reason, &b.user_email))
+            })
+    });
+    data.omitted_blocked_caller_count = rows.iter().skip(50).map(|r| r.count).sum();
+    rows.truncate(50);
 }
 
 pub(in crate::api) async fn usage_trends(

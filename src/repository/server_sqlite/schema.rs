@@ -517,6 +517,11 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         installed == quota_checksum,
         "Server SQLite v14 migration checksum mismatch"
     );
+    // Optional local metadata. Keep payload_json and the versioned migrations
+    // readable by older binaries, including when the payload is archived.
+    if !has_share_block(connection)? {
+        connection.execute("ALTER TABLE usage_records ADD COLUMN share_block TEXT", [])?;
+    }
     install_statistics_index(connection)?;
     connection.execute(
         &format!("CREATE INDEX IF NOT EXISTS {START_EXCEPTIONS}"),
@@ -527,6 +532,13 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
         "Usage start exception index definition mismatch"
     );
     Ok(())
+}
+
+pub(super) fn has_share_block(c: &Connection) -> anyhow::Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_records') WHERE name='share_block')",
+    )?
+    .query_row([], |r| r.get(0))?)
 }
 
 // Most requests use their start time as the creation time. Store only

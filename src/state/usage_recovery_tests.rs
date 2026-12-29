@@ -904,6 +904,7 @@ async fn completed_usage_finalizes_identically_with_or_without_failed_route() {
                 false,
                 Some("tokenswitch_forward_failed".into()),
                 route,
+                None,
             )
             .await;
         let log = state
@@ -967,6 +968,7 @@ async fn routed_failure_keeps_admission_receipt_and_cannot_replace_retry_success
                 false,
                 (!retry).then(|| "tokenswitch_forward_failed".into()),
                 (!retry).then(|| Box::new(first.clone())),
+                None,
             )
             .await;
         let log = state

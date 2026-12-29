@@ -666,7 +666,7 @@ describe("Usage failure diagnostics", () => {
     await act(async () => { buttons(i18n.t(key))[0].dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
     await settle();
   }
-  async function open(overview: UsageOverview | null = data) {
+  async function open(overview: UsageOverview | null = data, shares: typeof share[] = []) {
     const api = vi.spyOn(usageApi, "overview");
     if (overview) api.mockResolvedValue({ data: overview } as UsageResponse<UsageOverview>);
     else api.mockRejectedValue(new Error("unavailable"));
@@ -676,12 +676,76 @@ describe("Usage failure diagnostics", () => {
         startedAtMs: 1700000000000, providerName: "Main", bundleId: service.id } as UsageRequest],
       meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 },
     });
-    await mount("owner", [service, { ...service, id: "other", name: "Other" }]);
+    await mount("owner", [service, { ...service, id: "other", name: "Other" }], shares);
     await navigate(i18n.t("common.settings"));
     await tab("usage.title");
     await settle();
     return pages;
   }
+
+  it("shows blocked groups, filters by caller and reason and explains the limit in request details", async () => {
+    const caller = { shareId: share.id, shareName: "Team", userEmail: "alice@example.com", active: false, lastAtMs: 1700000000000, count: 4 };
+    const pages = await open({ ...data, metrics: { ...metrics, blockedCount: 8 }, serviceFailures: [],
+      blockedCallers: [{ ...caller, active: null, reason: "user_parallel_limit", limit: 1 }, { ...caller, reason: "user_expired" }],
+      omittedBlockedCallerCount: 2 }, [share]);
+    const reason = i18n.t("usage.blockReason.user_parallel_limit");
+    expect(dialog().textContent).toContain(`Team · ${reason} · alice@example.com · Blocked 4 times`);
+    expect(dialog().textContent?.split(i18n.t("usage.blockResolved"))).toHaveLength(2);
+    expect(dialog().textContent).toContain(i18n.t("usage.omittedBlocks", { count: 2 }));
+    expect(buttons(i18n.t("usage.openService"))).toHaveLength(2);
+    const record = { ...caller, requestId: "blocked", app: "codex", supportedApps: ["codex"],
+      outcome: "client_error", statusCode: 409, startedAtMs: caller.lastAtMs, usageState: "missing",
+      bundleId: "unresolved-route", failureClass: "blocked", shareBlock: { reason: "user_parallel_limit", limit: 1 } } as UsageRequest;
+    pages.mockResolvedValue({ data: [record], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: record } as UsageResponse<UsageRequest>);
+    await click(i18n.t("usage.viewRecords"));
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: share.id, userEmail: caller.userEmail, failure: "user_parallel_limit" });
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    expect(row.cells[2].textContent).toBe("Team");
+    expect(row.textContent).toContain(reason);
+    expect(row.textContent).toContain("409");
+    await act(async () => row.click());
+    await settle();
+    expect(document.body.textContent).toContain(reason + " 1 (409)");
+    expect(document.body.textContent).toContain(i18n.t("usage.blockAction.user_parallel_limit"));
+  });
+
+  it("collapses long blocked lists, leaves unknown states unmarked and replaces every filter on the next row", async () => {
+    const emails = Array.from({ length: 7 }, (_, i) => `u${i}@example.com`);
+    vi.spyOn(usageApi, "facets").mockResolvedValue({ data: { bundles: [], models: [], clients: [], usageStates: [],
+      shares: ["Team", "Lab"].map((shareName, i) => ({ shareId: i ? "lab" : share.id, shareName, requestCount: 1 })),
+      users: emails.map(userEmail => ({ userEmail: userEmail.toUpperCase(), requestCount: 1 })) } } as never);
+    const pages = await open({ ...data, serviceFailures: [], omittedServiceFailureCount: 0, blockedCallers: emails.map((userEmail, i) => ({
+      shareId: i ? "lab" : share.id, shareName: i ? "Lab" : "Team", userEmail, count: 1, lastAtMs: 1700000000000,
+      reason: i ? "user_expired" : "user_exhausted", active: i === 1 ? false : null })) }, [share]);
+    const view = i18n.t("usage.viewRecords");
+    expect(buttons(view)).toHaveLength(5);
+    expect(dialog().textContent?.split(i18n.t("usage.blockResolved"))).toHaveLength(2);
+    await click(i18n.t("usage.moreReasons", { count: 2 }));
+    expect(buttons(view)).toHaveLength(7);
+    for (const [i, shareId, name, failure] of [[0, share.id, "Team", "user_exhausted"], [4, "lab", "Lab", "user_expired"]] as const) {
+      await act(async () => buttons(view)[i].click());
+      await settle();
+      expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId, userEmail: emails[i], failure, bundleId: undefined, outcome: undefined });
+      const shown = Array.from(dialog().querySelectorAll('[role="combobox"]')).map(el => el.textContent);
+      expect(shown).toEqual(expect.arrayContaining([name, emails[i].toUpperCase(), i18n.t(`usage.blockReason.${failure}`)]));
+    }
+  });
+
+  it("opens 24-hour blocked history from a multi-caller home alert", async () => {
+    const base = { shareId: share.id, active: true, count: 4, lastAtMs: 1, reason: "user_expired" as const };
+    const overview = vi.spyOn(usageApi, "overview").mockResolvedValue({ data: { ...data, blockedCallers:
+      ["a@example.com","b@example.com"].map(userEmail => ({ ...base, userEmail })) } } as UsageResponse<UsageOverview>);
+    const pages = vi.spyOn(usageApi, "requests").mockResolvedValue({ data: [], meta: { total: 0 } } as UsageRequestPage);
+    await mount("owner", [service], [share]);
+    await settle();
+    const query = overview.mock.calls[0][0];
+    expect(query.toMs - query.fromMs).toBe(86_400_000);
+    const alert = Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("usage.blockAlert.multiple", { people: 2, count: 8 }));
+    await act(async () => alert!.click());
+    await settle();
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: share.id, failure: "blocked" });
+  });
 
   it("expands grouped failures, filters network requests and opens only an existing service", async ({ onTestFinished }) => {
     const previous = HTMLElement.prototype.scrollIntoView;

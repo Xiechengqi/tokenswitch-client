@@ -73,6 +73,70 @@ fn sweep(c: &mut Connection, p: &Policy) -> usize {
 }
 
 #[test]
+fn local_share_block_survives_archive_and_legacy_payload_reads() {
+    use crate::domain::usage::traffic::{BlockReason, ShareBlock};
+    let mut c = database();
+    c.execute_batch("ALTER TABLE usage_records DROP COLUMN share_block")
+        .unwrap();
+    assert!(load_usage_logs(&c).unwrap().is_empty());
+    schema::migrate_to_current(&c).unwrap();
+    let mut row = log(1);
+    row.status_code = 409;
+    row.outcome = crate::domain::usage::store::UsageOutcome::ClientError;
+    row.share_block = Some(ShareBlock {
+        reason: BlockReason::ShareParallelLimit,
+        limit: Some(8),
+    });
+    seed(&mut c, [row.clone(), log(2)]);
+    let json: String = c
+        .query_row(
+            "SELECT payload_json FROM usage_records WHERE request_id=?",
+            [&row.request_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!json.contains("shareBlock"));
+    assert!(serde_json::from_str::<UsageLog>(&json)
+        .unwrap()
+        .share_block
+        .is_none());
+    assert_eq!(sweep(&mut c, &policy()), 2);
+    assert_eq!(
+        request(&c, &row.request_id).unwrap().unwrap().share_block,
+        row.share_block
+    );
+    assert_eq!(load_usage_logs(&c).unwrap()[0].share_block, row.share_block);
+}
+
+#[test]
+fn unknown_share_block_is_ignored_in_hot_and_archived_usage() {
+    let mut c = database();
+    seed(&mut c, [log(1), log(2)]);
+    for (i, raw) in [(1, r#"{"reason":"future_limit"}"#), (2, "invalid")] {
+        c.execute(
+            "UPDATE usage_records SET share_block=? WHERE request_id=?",
+            params![raw, log(i).request_id],
+        )
+        .unwrap();
+    }
+    for archived in [false, true] {
+        if archived {
+            assert_eq!(sweep(&mut c, &policy()), 2);
+        }
+        let logs = load_usage_logs(&c).unwrap();
+        assert_eq!(logs.len(), 2);
+        for row in logs {
+            assert!(row.share_block.is_none());
+            assert!(request(&c, &row.request_id)
+                .unwrap()
+                .unwrap()
+                .share_block
+                .is_none());
+        }
+    }
+}
+
+#[test]
 fn cold_read_export_aggregates_and_late_revisions_share_a_transaction() {
     let mut c = database();
     let mut a = log(0);

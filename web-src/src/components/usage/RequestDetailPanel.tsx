@@ -28,6 +28,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
   const request = response.data?.data;
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
   const service = request && usageService(t, request);
+  const block = request?.shareBlock;
   const yes = t("usage.yes", "Yes");
   const no = t("usage.no", "No");
   const serviceTierDecision = request?.serviceTierDecision
@@ -54,7 +55,8 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
               <Detail label={t("usage.parentRequestId", "父请求 ID")} value={request.parentRequestId} mono />
               <Detail label={t("usage.startedAt", "开始时间")} value={new Date(request.startedAtMs).toLocaleString(locale)} />
               <Detail label={t("usage.completedAt", "完成时间")} value={request.completedAtMs > 0 ? new Date(request.completedAtMs).toLocaleString(locale) : t("usage.pending", "进行中")} />
-              <Detail label={t("usage.outcome", "结果")} value={`${t(outcomeLabelKey(request), request.outcome)} (${request.statusCode})`} mono />
+              <Detail label={t("usage.outcome", "结果")} value={`${t(outcomeLabelKey(request), request.outcome)}${block?.limit == null ? "" : " " + block.limit} (${request.statusCode})`} mono />
+              {block && <Detail label={t("usage.blockAdvice")} value={t(`usage.blockAction.${block.reason}`)} />}
               <Detail label={t("usage.rawOutcome")} value={request.outcome} mono />
               <Detail label={t("usage.failureKind", "失败代码")} value={request.failureKind} mono />
               <Detail label={t("usage.errorMessage", "错误信息")} value={request.errorMessage} mono />

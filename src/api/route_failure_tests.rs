@@ -81,6 +81,21 @@ mod route_failures {
         share: &str,
         email: &str,
     ) -> (StatusCode, HeaderMap, Value, UsageLog) {
+        let (status, headers, bytes, log) = invoke_bytes(state, req, share, email).await;
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap(),
+            log,
+        )
+    }
+
+    async fn invoke_bytes(
+        state: &ServerState,
+        req: Request,
+        share: &str,
+        email: &str,
+    ) -> (StatusCode, HeaderMap, axum::body::Bytes, UsageLog) {
         let id = unique_test_ingress_request_id("req_transport");
         let signed = signed_catalog_request(
             req,
@@ -101,12 +116,7 @@ mod route_failures {
             .await
             .unwrap()
             .unwrap();
-        (
-            parts.status,
-            parts.headers,
-            serde_json::from_slice(&bytes).unwrap(),
-            log,
-        )
+        (parts.status, parts.headers, bytes, log)
     }
 
     async fn usage_page(state: &ServerState, path: &str) -> Value {
@@ -233,6 +243,7 @@ mod route_failures {
                         log.completed_at_ms + 10,
                         1,
                         false,
+                        None,
                         None,
                         None,
                     )
@@ -483,10 +494,250 @@ mod route_failures {
             assert_eq!(classify(&log), Traffic::Ignore);
         }
         let page = usage_page(&state, "/web-api/usage/overview?failure=rejected").await;
-        assert_eq!(page["data"]["metrics"]["rejectedCount"], 4);
+        assert_eq!(page["data"]["metrics"]["rejectedCount"], 1);
+        let page = usage_page(&state, "/web-api/usage/overview?failure=blocked").await;
+        assert_eq!(page["data"]["metrics"]["blockedCount"], 3);
         assert_eq!(page["data"]["metrics"]["serviceFailureCount"], 0);
         drop(held);
         let page = usage_page(&state, "/web-api/usage/provider-bundles?bundleId=test-http").await;
         assert!(page["data"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn signed_share_blocks_preserve_wire_bytes_and_clear_after_policy_changes() {
+        use crate::domain::sharing::router_contract::{ShareTokenPeriod, ShareUserGrant};
+        use crate::domain::usage::traffic::{BlockReason::*, ShareBlock};
+        let (state, _socket) = fixture().await;
+        let base = state.shares.read().await.get("codex").unwrap().clone();
+        let email = "alice@example.com";
+        let cases = [
+            (UserExhausted, "You have used up your token limit for this share. Ask the share owner to raise it. [UserExhausted]"),
+            (UserExpired, "Your access to this share has expired. Ask the share owner to extend it. [UserExpired]"),
+            (Unauthorized, "This user is not authorized to invoke the Share. [Unauthorized]"),
+            (AppNotAllowed, "This market entitlement does not include the codex API. [AppNotAllowed]"),
+            (UserParallelLimit, "Your Share user concurrency limit has been reached (1/1). Wait for an in-flight request to finish."),
+            (ShareParallelLimit, "Share concurrency limit has been reached (1/1). Wait for an in-flight request to finish."),
+            (ShareExhausted, "This share has used up its total token limit. Ask the share owner to raise it. [Exhausted]"),
+            (ShareExpired, "This share has expired. Ask the share owner to extend it. [Expired]"),
+            (SharePaused, "The owner has paused this share. Ask them to resume it. [Inactive]"),
+            (QuotaUnavailable, "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED [ACCOUNT_RESET_NOT_READY]"),
+        ];
+        for (reason, message) in cases {
+            let mut share = base.clone();
+            let mut grant = ShareUserGrant {
+                email: email.into(),
+                active: true,
+                ..Default::default()
+            };
+            match reason {
+                UserExhausted => {
+                    grant.policy.token_limit = Some(1);
+                    grant.usage.lifetime.tokens_used = 1;
+                }
+                UserExpired => grant.policy.expires_at = Some(1),
+                AppNotAllowed => grant.policy.allowed_apps = vec![AppKind::Claude],
+                UserParallelLimit => grant.policy.parallel_limit = Some(1),
+                ShareParallelLimit => share.parallel_limit = Some(1),
+                ShareExhausted => {
+                    share.token_limit = Some(1);
+                    share.tokens_used = 1;
+                }
+                ShareExpired => share.expires_at = Some(1),
+                SharePaused => share.status = "paused".into(),
+                QuotaUnavailable => {
+                    grant.policy.token_period = ShareTokenPeriod::AccountReset;
+                    grant.policy.token_limit = Some(1);
+                }
+                Unauthorized => {}
+            }
+            if reason != Unauthorized {
+                share.user_grants.insert(email.into(), grant);
+            }
+            state
+                .mutate_shares_debounced(|s| {
+                    *s.shares.iter_mut().find(|r| r.id == "codex").unwrap() = share
+                })
+                .await;
+            let parallel = matches!(reason, UserParallelLimit | ShareParallelLimit);
+            let held = parallel.then(|| {
+                state
+                    .share_in_flight
+                    .try_acquire_for_user("codex", None, Some(email), None)
+                    .unwrap()
+            });
+            let (status, headers, bytes, log) =
+                invoke_bytes(&state, inference(AppKind::Codex, false), "codex", email).await;
+            drop(held);
+            let (expected, code, kind, details) = match reason {
+                UserParallelLimit | ShareParallelLimit => {
+                    let (scope, code) = if reason == UserParallelLimit {
+                        ("user", "tokenswitch_user_concurrency_limit_exceeded")
+                    } else {
+                        ("share", "tokenswitch_share_concurrency_limit_exceeded")
+                    };
+                    (
+                        409,
+                        code,
+                        "concurrency_limit_error",
+                        json!({"retryable":true,"scope":scope,"current":1,"limit":1}),
+                    )
+                }
+                QuotaUnavailable => (
+                    503,
+                    "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED",
+                    "unavailable_error",
+                    json!({"retryable":true}),
+                ),
+                _ => (
+                    403,
+                    "tokenswitch_forbidden",
+                    "permission_error",
+                    json!({"retryable":false}),
+                ),
+            };
+            assert_eq!(status.as_u16(), expected);
+            assert_eq!(headers["x-tokenswitch-error-code"], code);
+            let expected = json!({"error":{"message":message,"type":kind,"code":code,"param":null,"details":details},"request_id":log.request_id});
+            assert_eq!(
+                bytes.as_ref(),
+                serde_json::to_vec(&expected).unwrap(),
+                "{reason:?}"
+            );
+            assert_eq!(log.failure_kind.as_deref(), Some(code));
+            assert_eq!(
+                log.share_block,
+                Some(ShareBlock {
+                    reason,
+                    limit: parallel.then_some(1)
+                })
+            );
+            assert_eq!(classify(&log), Traffic::Ignore);
+            let wire = crate::state::share_request_log_entry(&state, &log)
+                .await
+                .unwrap();
+            let mut plain = log.clone();
+            plain.share_block = None;
+            let old = crate::state::share_request_log_entry(&state, &plain)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(wire).unwrap(),
+                serde_json::to_value(old).unwrap()
+            );
+            let reason = serde_json::to_value(reason).unwrap();
+            let query = format!(
+                "/web-api/usage/overview?shareId=codex&userEmail={email}&failure={}",
+                reason.as_str().unwrap()
+            );
+            let page = usage_page(&state, &query).await;
+            let row = &page["data"]["blockedCallers"][0];
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["active"], true);
+            assert_eq!(row["count"], 1);
+            let records = usage_page(&state, &query.replace("overview", "requests")).await;
+            assert_eq!(records["data"][0]["shareBlock"]["reason"], reason);
+            state
+                .mutate_shares_debounced(|s| {
+                    let share = s.shares.iter_mut().find(|r| r.id == "codex").unwrap();
+                    *share = base.clone();
+                    share.parallel_limit = Some(2);
+                    let mut grant = ShareUserGrant {
+                        email: email.into(),
+                        active: true,
+                        ..Default::default()
+                    };
+                    grant.policy.token_limit = Some(2);
+                    grant.usage.lifetime.tokens_used = 1;
+                    grant.policy.expires_at = Some(i64::MAX);
+                    grant.policy.parallel_limit = Some(2);
+                    share.user_grants.insert(email.into(), grant);
+                })
+                .await;
+            assert_eq!(
+                usage_page(&state, &query).await["data"]["blockedCallers"][0]["active"],
+                false
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_groups_use_latest_limit_and_rank_active_before_truncation() {
+        use crate::domain::usage::{
+            query::UsageQuery,
+            store::UsageStore,
+            traffic::{BlockReason, ShareBlock},
+        };
+        let (state, _socket) = fixture().await;
+        state
+            .mutate_shares_debounced(|s| {
+                s.shares
+                    .iter_mut()
+                    .find(|r| r.id == "codex")
+                    .unwrap()
+                    .parallel_limit = Some(2);
+            })
+            .await;
+        let mut usage = UsageStore::default();
+        for i in 0..54 {
+            let mut log = UsageLog::new(
+                AppKind::Codex,
+                "unresolved-route".into(),
+                "".into(),
+                ProviderType::Codex,
+                409,
+                1,
+                Default::default(),
+                Default::default(),
+            );
+            log.request_id = format!("row-{i}");
+            log.share_id = Some(if i < 2 {
+                "codex".to_owned()
+            } else {
+                format!("gone-{i}")
+            });
+            log.user_email = Some(OWNER.into());
+            log.share_block = Some(ShareBlock {
+                reason: BlockReason::ShareParallelLimit,
+                limit: Some(i + 1),
+            });
+            log.completed_at_ms = u128::from(i) + 1;
+            usage.logs.push(log);
+        }
+        let mut data = usage.query_overview(&UsageQuery::default()).unwrap();
+        assert_eq!(data.metrics.blocked_count, 54);
+        assert_eq!(data.metrics.rejected_count, 0);
+        crate::api::usage::resolve_blocked_callers(&mut data, &state, 1).await;
+        assert_eq!(data.blocked_callers.len(), 50);
+        assert_eq!(data.omitted_blocked_caller_count, 3);
+        let first = &data.blocked_callers[0];
+        assert_eq!(
+            (first.active, first.count, first.limit),
+            (Some(true), 2, Some(2))
+        );
+        assert_eq!(data.blocked_callers[1].last_at_ms, 54);
+        data.blocked_callers[0].limit = None;
+        crate::api::usage::resolve_blocked_callers(&mut data, &state, 1).await;
+        let row = data
+            .blocked_callers
+            .iter_mut()
+            .find(|r| r.share_id == "codex")
+            .unwrap();
+        assert_eq!(row.active, None);
+        row.reason = BlockReason::Unauthorized;
+        row.user_email = "other@example.com".into();
+        state
+            .mutate_shares_debounced(|s| {
+                s.shares
+                    .iter_mut()
+                    .find(|r| r.id == "codex")
+                    .unwrap()
+                    .status = "paused".into();
+            })
+            .await;
+        crate::api::usage::resolve_blocked_callers(&mut data, &state, 1).await;
+        assert!(data
+            .blocked_callers
+            .iter()
+            .all(|row| row.active == Some(false)));
     }
 }

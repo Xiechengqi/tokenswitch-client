@@ -253,7 +253,7 @@ impl Reader {
         row: &rusqlite::Row<'_>,
         col: usize,
     ) -> anyhow::Result<UsageLog> {
-        let log = if let Some(id) = row.get(col + 2)? {
+        let mut log = if let Some(id) = row.get(col + 2)? {
             let entry = self.member(c, id, row, col)?;
             match entry.verified.take() {
                 Some(log) => *log,
@@ -266,12 +266,30 @@ impl Reader {
             log.request_id == row.get_ref(col + 3)?.as_str()?,
             "Usage request ID mismatch"
         );
+        // Display-only metadata may come from a newer writer or be absent from a backup.
+        log.share_block = row
+            .get_ref("share_block")
+            .ok()
+            .and_then(|raw| raw.as_str().ok())
+            .and_then(|raw| serde_json::from_str(raw).ok());
         Ok(log)
     }
 }
 
+// Read-only backups may predate the optional column.
+pub(super) fn usage_columns(c: &Connection) -> anyhow::Result<&'static str> {
+    Ok(if super::schema::has_share_block(c)? {
+        "payload_json,payload_sha256,archive_id,request_id,share_block"
+    } else {
+        "payload_json,payload_sha256,archive_id,request_id"
+    })
+}
+
 pub(super) fn request(c: &Connection, id: &str) -> anyhow::Result<Option<UsageLog>> {
-    let mut q=c.prepare_cached("SELECT payload_json,payload_sha256,archive_id,request_id FROM usage_records WHERE request_id=?")?;
+    let columns = usage_columns(c)?;
+    let mut q = c.prepare_cached(&format!(
+        "SELECT {columns} FROM usage_records WHERE request_id=?"
+    ))?;
     let mut rows = q.query([id])?;
     rows.next()?
         .map(|r| Reader::default().row(c, r, 0))
