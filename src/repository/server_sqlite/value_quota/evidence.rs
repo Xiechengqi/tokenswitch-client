@@ -212,6 +212,10 @@ pub(super) fn outcome(
     attempt: &str,
     outcome: AttemptOutcome,
 ) -> anyhow::Result<()> {
+    // The armed guard records its final outcome after releasing the hold.
+    if outcome == AttemptOutcome::ReleaseHold {
+        return Ok(());
+    }
     if let Some(mut fact) = read_fact(tx, request, attempt)? {
         if fact.outcome == ObservedOutcome::InProgress {
             fact.outcome = if fact.evidence_only

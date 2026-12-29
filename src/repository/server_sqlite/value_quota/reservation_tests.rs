@@ -218,6 +218,50 @@ fn complete_relay_error_releases_risk_but_does_not_prove_free_execution() {
 }
 
 #[test]
+fn a_later_proof_of_rejection_replaces_a_released_hold() {
+    let (mut db, scope, w, quota, rev) = setup();
+    let tx = db.transaction().unwrap();
+    let a = retention_admission(&scope, &w, &quota, &rev, "sealed", 1);
+    admit_in_tx(&tx, &a).unwrap();
+    for (outcome, changed) in [
+        (AttemptOutcome::ReleaseHold, true),
+        // A dropped guard without proof keeps the unknown record.
+        (AttemptOutcome::Unknown, false),
+        (AttemptOutcome::UpstreamError, true),
+        (AttemptOutcome::UpstreamError, false),
+        (AttemptOutcome::ReleaseHold, false),
+    ] {
+        assert_eq!(
+            settle_attempt_outcome_in_tx(&tx, "sealed", "1", outcome).unwrap(),
+            changed,
+            "{outcome:?}"
+        );
+    }
+    let view = status_in_tx(&tx, &scope, &w).unwrap();
+    assert_eq!(
+        (view.used_picos.as_str(), view.pending_risk_picos.as_str()),
+        ("0", "0")
+    );
+    assert_eq!(view.metering_status, "observed");
+
+    // Usage already reported by a log always wins over a late rejection.
+    let b = retention_admission(&scope, &w, &quota, &rev, "logged", 1);
+    admit_in_tx(&tx, &b).unwrap();
+    settle_attempt_outcome_in_tx(&tx, "logged", "1", AttemptOutcome::ReleaseHold).unwrap();
+    let mut log = log_for(&scope, "logged");
+    log.input_tokens = Some(100);
+    log.output_tokens = Some(10);
+    assert!(settle_log_in_tx(&tx, &log, false).unwrap());
+    assert!(
+        !settle_attempt_outcome_in_tx(&tx, "logged", "1", AttemptOutcome::UpstreamError).unwrap()
+    );
+    assert_eq!(
+        status_in_tx(&tx, &scope, &w).unwrap().used_picos,
+        "110000000"
+    );
+}
+
+#[test]
 fn a_release_signal_cannot_discard_an_earlier_partial_receipt() {
     let (mut db, scope, w, quota, rev) = setup();
     let tx = db.transaction().unwrap();

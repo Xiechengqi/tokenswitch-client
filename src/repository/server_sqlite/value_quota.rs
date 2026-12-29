@@ -3825,6 +3825,38 @@ pub(crate) enum AttemptOutcome {
     /// Sent without a confirmed upstream outcome.
     Unknown,
 }
+fn unknown_outcome_record(
+    request_id: &str,
+    attempt_id: &str,
+    usage_revision: i64,
+    outcome: AttemptOutcome,
+) -> (String, String) {
+    let json = serde_json::json!({"requestId":request_id,"attemptId":attempt_id,
+        "usageRevision":usage_revision,"outcome":outcome})
+    .to_string();
+    let digest = format!("synthetic:{}", sha256_hex(json.as_bytes()));
+    (json, digest)
+}
+/// True only while the row still is what `ReleaseHold` wrote: no usage, no
+/// remaining risk and no usage log since.
+fn released_hold_in_tx(
+    tx: &Transaction<'_>,
+    request_id: &str,
+    attempt_id: &str,
+    old: &AttemptStateRow,
+) -> anyhow::Result<bool> {
+    if old.4 != 0 || old.5 != "0" || old.7 != "0" || old.8 != "conservative" {
+        return Ok(false);
+    }
+    let (_, digest) =
+        unknown_outcome_record(request_id, attempt_id, old.4, AttemptOutcome::Unknown);
+    Ok(old.6.as_deref() == Some(&digest)
+        && tx.query_row(
+            "SELECT evidence_due_ms IS NOT NULL FROM value_quota_attempts WHERE request_id=?1 AND attempt_id=?2",
+            params![request_id, attempt_id],
+            |r| r.get(0),
+        )?)
+}
 /// Synthetic settlement of a still-unobserved (or, for the sweeper/reconcile,
 /// still-pending) attempt. It writes the current revision with a
 /// `synthetic:` digest so any genuine usage log at that or a later revision
@@ -3840,14 +3872,26 @@ fn settle_outcome_in_tx(
     let Some(old) = read_attempt_row(tx, request_id, attempt_id)? else {
         return Ok(false);
     };
-    if !matches!(old.8.as_str(), "pending" | "unavailable") {
+    // A released hold is only a provisional unknown. The same guard may still
+    // prove a rejection, and a retry of a corrected body depends on that proof.
+    let proves_rejection = matches!(
+        outcome,
+        AttemptOutcome::NotSent | AttemptOutcome::UpstreamError
+    ) && released_hold_in_tx(tx, request_id, attempt_id, &old)?;
+    if !proves_rejection && !matches!(old.8.as_str(), "pending" | "unavailable") {
         return Ok(false);
     }
     // A pending usage-log revision does not discharge the lifetime guard.
     // On body cancellation/EOF, close it now instead of holding capacity until
     // the sweeper. Existing partial evidence cannot become a synthetic zero.
     let release_hold = outcome == AttemptOutcome::ReleaseHold;
-    let outcome = if release_hold || (only_unobserved && (old.4 != 0 || old.6.is_some())) {
+    let outcome = if proves_rejection {
+        tx.execute(
+            "UPDATE value_quota_attempts SET evidence_due_ms=NULL WHERE request_id=?1 AND attempt_id=?2",
+            params![request_id, attempt_id],
+        )?;
+        outcome
+    } else if release_hold || (only_unobserved && (old.4 != 0 || old.6.is_some())) {
         AttemptOutcome::Unknown
     } else {
         outcome
@@ -3862,8 +3906,7 @@ fn settle_outcome_in_tx(
         }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM value_async_tasks WHERE request_id=?1 AND attempt_id=?2 AND status='pending' AND expires_at_ms>?3)",
             params![request_id,attempt_id,now_ms()],|r|r.get::<_,bool>(0))? {return Ok(false);}
-        let json = serde_json::json!({"requestId":request_id,"attemptId":attempt_id,"usageRevision":old.4,"outcome":outcome}).to_string();
-        let digest = format!("synthetic:{}", sha256_hex(json.as_bytes()));
+        let (json, digest) = unknown_outcome_record(request_id, attempt_id, old.4, outcome);
         if only_unobserved && old.6.as_deref() == Some(&digest) {
             return Ok(false);
         }
