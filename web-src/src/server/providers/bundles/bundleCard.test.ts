@@ -1,6 +1,8 @@
 import { savedModelSummary } from "./modelPolicySummary";
 import i18n from "@/i18n";
-import { createProviderBundleDraft } from "./bundleDraft";
+import {
+  createProviderBundleDraft, duplicateProviderBundleDraft, editProviderBundleDraft, toProviderBundleWriteDraft,
+} from "./bundleDraft";
 import { familyById } from "@/server/providerRegistry";
 import { describe, expect, it } from "vitest";
 
@@ -280,6 +282,44 @@ describe("Provider Bundle card data", () => {
       subscriptionLevel: "Cursor Pro+",
     });
   });
+});
+
+it("summarizes saved Copilot and Kiro policies and preserves older fixed services on edit and copy", () => {
+  for (const product of ["github_copilot", "kiro_oauth"] as const) {
+    const copilot = product === "github_copilot";
+    const familyId = "family." + product;
+    const draft = createProviderBundleDraft(familyById(familyId)!);
+    const write = toProviderBundleWriteDraft(draft);
+    const view = bundle(familyId, {});
+    view.modelPolicyScope = write.modelPolicyScope;
+    view.testApp = write.testApp;
+    for (const s of write.surfaces) {
+      const row = resource(s.app, s.profileId, {}, { providerType: product }, "https://example.com");
+      row.runtime!.modelPolicy = s.modelPolicy === "single"
+        ? { mode: "single", upstreamModel: s.upstreamModel! } : { mode: "passthrough" };
+      view.surfaces[s.app] = row;
+      view.enabledApps.push(s.app);
+    }
+    const all = i18n.t("providerBundle.allPassthrough");
+    expect(savedModelSummary(view, i18n.t)).toBe(copilot
+      ? "Claude / Codex · " + all : "Claude · " + all + " · Codex → claude-sonnet-4-8");
+
+    view.modelPolicyScope = copilot ? "per_app" : "global";
+    for (const app of view.enabledApps) {
+      view.surfaces[app]!.runtime!.modelPolicy = { mode: "single", upstreamModel: copilot ? "old-" + app : "old" };
+    }
+    for (const read of [editProviderBundleDraft, duplicateProviderBundleDraft]) {
+      const saved = toProviderBundleWriteDraft(read(view));
+      expect(saved.modelPolicyScope).toBe(view.modelPolicyScope);
+      expect(saved.surfaceTestModels).toEqual({});
+      expect(saved.modelPolicy).toBe(copilot ? undefined : "single");
+      expect(saved.upstreamModel).toBe(copilot ? undefined : "old");
+      for (const s of saved.surfaces) {
+        expect(s.modelPolicy).toBe(copilot ? "single" : undefined);
+        expect(s.upstreamModel).toBe(copilot ? "old-" + s.app : undefined);
+      }
+    }
+  }
 });
 
 it("combines identical fixed models without hiding different mappings", () => {

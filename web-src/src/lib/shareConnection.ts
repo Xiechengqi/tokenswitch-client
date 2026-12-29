@@ -1,5 +1,6 @@
 import { readRouterAccessToken, routerAuthFetch } from "./routerAuth";
 import { familyById } from "@/server/providerRegistry";
+import { passthroughProbes } from "@/server/providers/bundles/bundleDraft";
 import type { ProviderBundleView } from "./api/providers";
 import type { ConnectInfo, ShareRecord } from "./api/share";
 
@@ -46,16 +47,18 @@ function setupModel(app: App, bundle?: ProviderBundleView) {
   const policy = runtime?.modelPolicy;
   if (policy?.mode === "single") return {};
   const filter = policy?.requestFilter;
+  // A cheap model picked for health checks is no advice on what to use.
+  const autoProbe = bundle && passthroughProbes[bundle.familyId]?.[app];
   if (filter?.mode === "allowlist") {
     const test = runtime?.testModel;
-    return { model: test && filter.models.includes(test) ? test : filter.models[0] };
+    return { model: test && test !== autoProbe && filter.models.includes(test) ? test : filter.models[0] };
   }
   const profile = bundle && familyById(bundle.familyId)?.credentialProfileId;
   if (profile && officialProfiles[app].includes(profile)) return {};
   // Runtime probes may use a default that the user never saved.
   const model = bundle?.surfaceTestModels?.[app] ||
     (bundle?.testApp === app ? bundle.testModel : undefined);
-  return model && !filter?.models.includes(model) ? { model } : { modelHint: true };
+  return model && model !== autoProbe && !filter?.models.includes(model) ? { model } : { modelHint: true };
 }
 
 export type SetupStep = { target: "toml" | "shell"; content: string };

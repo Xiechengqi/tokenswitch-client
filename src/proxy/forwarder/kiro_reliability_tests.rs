@@ -585,6 +585,70 @@ async fn kiro_invalid_bearer_is_recovered_once_and_old_rejections_are_coalesced(
 }
 
 #[tokio::test]
+async fn kiro_passthrough_sends_exact_claude_aliases_and_rejects_unlisted_models() {
+    let sent = Arc::new(StdMutex::new(Vec::new()));
+    let observed = sent.clone();
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: Bytes| {
+        let observed = observed.clone();
+        async move {
+            if uri.path() == "/models" {
+                return axum::Json(json!({"models":[
+                    {"modelId":"claude-opus-4.8"},
+                    {"modelId":"claude-haiku-4.5"},
+                    {"modelId":"claude-sonnet-4.6"}
+                ]}))
+                .into_response();
+            }
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let model = &body["conversationState"]["currentMessage"]["userInputMessage"]["modelId"];
+            observed.lock().unwrap().push(model.clone());
+            Response::new(Body::from(kiro_text_eventstream("done")))
+        }
+    });
+    let (url, server) = kiro_loopback(app).await;
+    let name = "kiro-passthrough-aliases";
+    let state = forwarder_test_state(name);
+    let provider = install_kiro_test_provider(&state, name, url.clone(), url.clone()).await;
+    state
+        .mutate_providers_immediate(move |providers| {
+            let settings = &mut providers.providers[0].provider.settings_config;
+            settings["testKiroModelsUrl"] = json!(format!("{url}/models"));
+            settings["modelMapping"] = json!({"mode":"passthrough"});
+        })
+        .await
+        .unwrap();
+    let route = ProxyRoute::ClaudeMessages;
+    for model in [
+        "claude-opus-4-8",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-6[1m]",
+        "claude-sonnet-4-8",
+    ] {
+        let result = forward_for_test_surface(
+            state.clone(),
+            route,
+            provider.clone(),
+            None,
+            HeaderMap::new(),
+            kiro_core03_body(route, model, false),
+        )
+        .await;
+        if model == "claude-sonnet-4-8" {
+            let err = result.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert!(err.message.contains("not available to the bound account"));
+        } else {
+            assert_eq!(result.unwrap().status(), StatusCode::OK);
+        }
+    }
+    server.abort();
+    assert_eq!(
+        *sent.lock().unwrap(),
+        ["claude-opus-4.8", "claude-haiku-4.5", "claude-sonnet-4.6"]
+    );
+}
+
+#[tokio::test]
 async fn kiro_inference_requires_text_on_the_complete_selected_model() {
     let id = "claude-sonnet-5.5";
     let conflict = json!({"models":[

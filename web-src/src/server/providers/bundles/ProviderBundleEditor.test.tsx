@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   previewBundleRebind: vi.fn(), applyBundleRebind: vi.fn(),
   shares: [] as ShareRecord[]|undefined,
   shareReadError:false, refetch:vi.fn(),
-  fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
+  fetchOAuthModelMenu: vi.fn(), fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
   getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
@@ -37,6 +37,7 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   previewBundleRebind: mocks.previewBundleRebind,
   applyBundleRebind: mocks.applyBundleRebind,
   checkBundleDraft: mocks.checkBundleDraft,
+  fetchOAuthModelMenu: mocks.fetchOAuthModelMenu,
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
   fetchDevinAccountModels: mocks.fetchDevinAccountModels,
   fetchSavedModels: mocks.fetchSavedModels,
@@ -852,6 +853,44 @@ describe("Provider editor disclosures", () => {
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
+      await view.close();
+    }
+  });
+
+  it.each(["github_copilot", "kiro_oauth"] as const)("offers account models for %s allowlists and saves the original fixed defaults", async (product) => {
+    const view = editorFixture();
+    const { container } = view;
+    const familyId = "family." + product;
+    mocks.accounts = [{ id: "bound", provider: product, authIdentityGeneration: 1, login: "bound", is_default: true } as ManagedAuthAccount];
+    const id = "claude-opus-4.8";
+    const rows = [{ id, upstreamModel: id }];
+    const menu = { fixed: rows, request: rows, test: rows, diagnostic: [] };
+    mocks.fetchOAuthModelMenu.mockResolvedValue({ status: "ready", suggestions: [], apps: { claude: menu, codex: menu } });
+    mocks.upsertBundle.mockResolvedValue({ ...fixture(), familyId });
+    try {
+      await view.create(familyId);
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-app-claude");
+      await selectTab(control("providerBundle.filter_allowlist"));
+      await act(async () => control("providerEdit.browse").click());
+      const candidate = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))
+        .find((b) => b.textContent?.includes(id));
+      await vi.waitFor(() => expect(candidate()).toBeDefined());
+      expect(mocks.fetchOAuthModelMenu.mock.calls[0][0]).toMatchObject({ familyId, accountId: "bound" });
+      await act(async () => candidate()!.click());
+      expect(candidate()!.getAttribute("aria-pressed")).toBe("true");
+      const copilot = product === "github_copilot";
+      const models = copilot ? ["claude-sonnet-5", "gpt-5.5"] : ["claude-sonnet-4-8", "claude-sonnet-4-8"];
+      for (const [i, app] of ["claude", "codex"].entries()) {
+        await openPanel(container, "#bundle-app-" + app);
+        if (copilot || app === "claude") await selectTab(control("providerBundle.modelSingle"));
+        expect(container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel-" + app)!.value).toBe(models[i]);
+      }
+      await act(async () => control("bundleActions.saveConnect").click());
+      const saved: ProviderBundleWriteDraft = mocks.upsertBundle.mock.calls[0][0];
+      expect(saved.surfaces.map((s) => [s.modelPolicy, s.upstreamModel, s.requestFilter]))
+        .toEqual(models.map((model) => ["single", model, undefined]));
+    } finally {
       await view.close();
     }
   });

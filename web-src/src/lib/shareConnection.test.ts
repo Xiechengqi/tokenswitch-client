@@ -80,6 +80,27 @@ it("omits model overrides for single and native passthrough only on the matching
   expect(configuration(info, snippet("claude"), { bundle: other }).steps[0].content).toContain("ANTHROPIC_MODEL='demo'");
 });
 
+it("never recommends the automatic probe model of a new Copilot or Kiro service", () => {
+  for (const [app, familyId, probe] of [
+    ["claude", "family.kiro_oauth", "claude-haiku-4.5"],
+    ["claude", "family.github_copilot", "claude-haiku-4.5"],
+    ["codex", "family.github_copilot", "gpt-5-mini"],
+  ] as const) {
+    const setup = (model: string, policy?: ProviderRuntimePlan["modelPolicy"]) =>
+      configuration(info, snippet(app), { bundle: { ...bundle(app, policy, model), familyId } });
+    expect(JSON.stringify(setup(probe).steps)).not.toContain(probe);
+    expect(setup(probe).modelHint).toBe(true);
+    expect(JSON.stringify(setup("chosen").steps)).toContain("chosen");
+    const listed = setup(probe, { mode: "passthrough", requestFilter: { mode: "allowlist", models: ["first", probe] } });
+    expect(JSON.stringify(listed.steps)).toContain("first");
+    expect(JSON.stringify(listed.steps)).not.toContain(probe);
+  }
+  const fixed = bundle("codex", { mode: "single", upstreamModel: "claude-sonnet-4-8" });
+  const codex = configuration(info, snippet("codex"), { bundle: { ...fixed, familyId: "family.kiro_oauth" } });
+  expect(codex.steps[0].content).not.toContain("model = ");
+  expect(codex.modelHint).toBeFalsy();
+});
+
 it("prefers an allowed test model and falls back to the first allowed model", () => {
   const policy: ProviderRuntimePlan["modelPolicy"] = { mode: "passthrough", requestFilter: { mode: "allowlist", models: ["first", "second"] } };
   for (const [test, expected] of [["second", "second"], ["missing", "first"]]) {

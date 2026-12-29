@@ -34,6 +34,34 @@ import {
 } from "./bundleDraft";
 import { createDraftForSelectedFamily } from "./bundleDefaults";
 
+it("writes unrestricted Copilot and Kiro defaults with explicit passthrough probes", () => {
+  for (const id of ["github_copilot", "kiro_oauth"]) {
+    const copilot = id === "github_copilot";
+    const draft = createDraftForSelectedFamily(familyById("family." + id)!);
+    draft.accountId = "bound";
+    draft.accountGeneration = 1;
+    expect(validateProviderBundleDraft(draft)).toBeNull();
+    const write = toProviderBundleWriteDraft(draft);
+    expect(write.modelPolicyScope).toBe("per_app");
+    expect(write.modelPolicy).toBeUndefined();
+    expect(write.surfaces.map((s) => [s.app, s.enabled, s.modelPolicy, s.upstreamModel])).toEqual([
+      ["claude", true, "passthrough", undefined],
+      ["codex", true, copilot ? "passthrough" : "single", copilot ? undefined : "claude-sonnet-4-8"],
+    ]);
+    for (const item of [write, ...write.surfaces]) expect(item.requestFilter).toBeUndefined();
+    expect(write.surfaceTestModels).toEqual(copilot
+      ? { claude: "claude-haiku-4.5", codex: "gpt-5-mini" }
+      : { claude: "claude-haiku-4.5" });
+    expect(write.testApp).toBe("codex");
+    expect(bundleProbeModel(draft, "codex", "global").effectiveModel)
+      .toBe(copilot ? "gpt-5-mini" : "claude-sonnet-4-8");
+    draft.surfaces.find((s) => s.app === "codex")!.enabled = false;
+    const claudeOnly = normalizeBundleTestApp(draft);
+    expect(claudeOnly.testApp).toBe("claude");
+    expect(bundleProbeModel(claudeOnly, "claude", "global").effectiveModel).toBe("claude-haiku-4.5");
+  }
+});
+
 it("uses independent Devin defaults for global fixed routing and the selected test app", () => {
   const draft = createProviderBundleDraft(familyById("family.devin_oauth")!);
   expect(toProviderBundleWriteDraft(draft)).toMatchObject({

@@ -130,6 +130,10 @@ mod tests {
     #[test]
     fn normalizes_claude_four_dash_versions() {
         assert_eq!(
+            normalize_to_copilot_id("claude-opus-4-8").as_deref(),
+            Some("claude-opus-4.8")
+        );
+        assert_eq!(
             normalize_to_copilot_id("claude-sonnet-4-6"),
             Some("claude-sonnet-4.6".to_string())
         );

@@ -448,7 +448,7 @@ export function requiresPerAppModelPolicy(family: ProviderFamilySpec): boolean {
     );
 }
 
-function defaultsToPerAppModelPolicy(family: ProviderFamilySpec): boolean {
+function defaultsToPerAppModelPolicy(family: ProviderFamilySpec, surfaces: BundleSurfaceEditorDraft[]): boolean {
   if (requiresPerAppModelPolicy(family)) return true;
   const profiles = family.surfaces
     .map((surface) => profileById(surface.profileId))
@@ -457,9 +457,7 @@ function defaultsToPerAppModelPolicy(family: ProviderFamilySpec): boolean {
   const defaultModels = new Set(
     profiles.map((profile) => profile.defaultUpstreamModel ?? ""),
   );
-  const defaultPolicies = new Set(
-    profiles.map((profile) => profile.modelPolicy),
-  );
+  const defaultPolicies = new Set(surfaces.map((surface) => surface.modelPolicy));
   return defaultModels.size > 1 || defaultPolicies.size > 1;
 }
 
@@ -726,6 +724,13 @@ function numberOption(value: unknown): number | undefined {
     : undefined;
 }
 
+// New drafts only. Values are explicit probe models, or "" to inherit the server default.
+export const passthroughProbes: Record<string, Partial<Record<CoreProviderApp, string>>> = {
+  "family.custom_http": { claude: "", codex: "", gemini: "" },
+  "family.github_copilot": { claude: "claude-haiku-4.5", codex: "gpt-5-mini" },
+  "family.kiro_oauth": { claude: "claude-haiku-4.5" },
+};
+
 export function createProviderBundleDraft(
   family: ProviderFamilySpec,
 ): ProviderBundleEditorDraft {
@@ -740,12 +745,12 @@ export function createProviderBundleDraft(
   );
   // The Registry's fixed defaults still apply when reading legacy records.
   const custom = family.familyId === "family.custom_http";
-  if (custom) {
-    for (const surface of surfaces) {
-      surface.modelPolicy = "passthrough";
-      surface.upstreamModel = "";
-      surface.requestFilter = undefined;
-    }
+  const probes = passthroughProbes[family.familyId];
+  for (const surface of surfaces) {
+    if (probes?.[surface.app] === undefined) continue;
+    surface.modelPolicy = "passthrough";
+    if (custom) surface.upstreamModel = "";
+    surface.requestFilter = undefined;
   }
   const source = sourceSurface(family, surfaces);
   const sourceProfile = profileById(source.profileId)!;
@@ -775,7 +780,7 @@ export function createProviderBundleDraft(
     awsRegion: readAwsRegion(
       sourcePreset.settingsConfig as Record<string, unknown>,
     ),
-    modelPolicyScope: !custom && defaultsToPerAppModelPolicy(family)
+    modelPolicyScope: !custom && defaultsToPerAppModelPolicy(family, surfaces)
       ? "per_app"
       : "global",
     modelPolicy: model.policy,
@@ -783,7 +788,7 @@ export function createProviderBundleDraft(
     upstreamModel: model.upstreamModel,
     testApp,
     testModel: (testProfile && profileById(testProfile)?.defaultTestModel) || "",
-    surfaceTestModels: { claude: "", codex: "", gemini: "" },
+    surfaceTestModels: { claude: "", codex: "", gemini: "", ...probes },
     transport: {
       timeoutSeconds: "",
       streamFirstByteTimeoutSeconds: "",

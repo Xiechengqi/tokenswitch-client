@@ -93,21 +93,26 @@ describe("Custom shared connection", () => {
     }
   });
 
-  it("keeps Copilot, OpenRouter and Bedrock creation defaults", () => {
+  it("keeps OpenRouter, Bedrock, Kimi and official Claude creation defaults", () => {
     const write = (id: string) => toProviderBundleWriteDraft(createProviderBundleDraft(familyById("family." + id)!));
-    for (const [id, claude, codex] of [
-      ["github_copilot", "claude-sonnet-5", "gpt-5.5"],
-      ["openrouter", "anthropic/claude-sonnet-4.6", "gpt-5.4"],
-    ]) {
+    const openrouter = write("openrouter");
+    expect(openrouter.modelPolicyScope).toBe("per_app");
+    expect(openrouter.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel])).toEqual([
+      ["claude", "single", "anthropic/claude-sonnet-4.6"], ["codex", "single", "gpt-5.4"],
+    ]);
+    for (const [id, model] of [
+      ["aws_bedrock_api_key", "global.anthropic.claude-opus-4-8"],
+      ["aws_bedrock_aksk", "global.anthropic.claude-opus-4-8"],
+      ["kimi_code", "kimi-for-coding"],
+      ["kimi_coding_api_key", undefined],
+      ["claude_oauth", undefined],
+    ] as const) {
       const draft = write(id);
-      expect(draft.modelPolicyScope).toBe("per_app");
-      expect(draft.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel])).toEqual([
-        ["claude", "single", claude], ["codex", "single", codex],
-      ]);
+      expect(draft, id).toMatchObject({
+        modelPolicyScope: "global", modelPolicy: model ? "single" : "passthrough",
+        upstreamModel: model, requestFilter: undefined, surfaceTestModels: {},
+      });
     }
-    expect(write("aws_bedrock_api_key")).toMatchObject({
-      modelPolicyScope: "global", modelPolicy: "single", upstreamModel: "global.anthropic.claude-opus-4-8",
-    });
   });
 
   it("writes one address and Key to every interface, all sent the same way", () => {

@@ -208,6 +208,10 @@ Custom 认证推荐由 Registry 的 `defaultProtocol` / `defaultAuthSchemes` 权
 
 只有成功读到非空上游列表后，才提示透传接口缺少常用模型或固定模型未列出。提示不阻止保存。新建时，若默认测试模型未列出，保存会为该接口填入检测选出的模型，保留手填值。固定模式的健康检查最终发往固定模型，修改测试模型无法代替修正缺失的固定模型。
 
+新建 GitHub Copilot 和 Kiro 服务时，按接口设置模型，默认不筛选请求。GitHub Copilot 的 Claude 和 Codex 都是「全部透传」。Kiro 的 Claude 透传，Codex 固定用 `claude-sonnet-4-8`，因为账号可能不支持 Codex 请求的模型。透传时转换模型名，绑定账号没有对应模型就返回错误。切回固定时预填原来的模型。编辑、复制和导入保留原设置。
+
+这两类服务的健康检查和「模型调用」共用测试模型。新建时，Claude 透传用 `claude-haiku-4.5`，GitHub Copilot 的 Codex 透传用 `gpt-5-mini`。固定接口直接使用固定模型。自动选的测试模型不会写进连接说明。测试模型也需要账号授权。真实账号尚未验证。
+
 Custom 新建显示名默认 `Custom Provider`，使用中性的滑杆图标，新建和编辑页面均不提供“快捷预设”。启用 App 与协议/认证默认值仍以 Registry 为准，接口启用、上游协议、高级认证兼容设置和模型策略通过各自的表单明确配置，不通过连接模板批量覆盖。Registry 中的 Custom recipe 仅保留为兼容声明和覆盖证据，不作为 UI 操作入口；`claude_auth` 等协议能力不受影响。既有名称、图标、绑定、模型策略与凭据不做自动迁移，缺失 Custom 图标仅在展示层使用默认图标。
 
 Web UI 只以本仓库产品需求、Server API 和 `assets/contract/web-runtime-contract.json` 为实现依据；禁止从 tokenswitch 或其他外部项目批量复制组件、样式、locale 与页面结构。
