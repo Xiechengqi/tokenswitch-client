@@ -909,14 +909,20 @@ impl DoctorReport {
     }
 
     fn into_result(self) -> anyhow::Result<()> {
+        // The self-updater records stderr only, so the reason must be in the error.
         let failures = self
             .checks
             .iter()
             .filter(|check| check.level == DoctorLevel::Fail)
-            .count();
+            .map(|check| format!("{}: {}", check.name, check.message))
+            .collect::<Vec<_>>();
 
-        if failures > 0 {
-            anyhow::bail!("doctor found {failures} failing check(s)");
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "doctor found {} failing check(s): {}",
+                failures.len(),
+                failures.join("; ")
+            );
         }
         Ok(())
     }
@@ -1087,6 +1093,61 @@ mod tests {
             !config_dir.exists(),
             "startup contract preflight must not create config or Usage state"
         );
+    }
+
+    #[test]
+    fn startup_contract_doctor_accepts_a_store_the_staged_binary_will_migrate() {
+        use crate::repository::server_sqlite;
+
+        for version in [12_i64, 13] {
+            let config_dir = temp_config_dir(&format!("doctor-schema-{version}"));
+            let cli = test_cli(config_dir.clone());
+            migrate_server_store_result(&cli, true, None).unwrap();
+            server_sqlite::downgrade_committed_for_test(&config_dir, version);
+            let marker = fs::read(server_sqlite::marker_path(&config_dir)).unwrap();
+            let database = fs::read(server_sqlite::database_path(&config_dir)).unwrap();
+
+            doctor_report(&cli, false, true).into_result().unwrap();
+
+            // Preflight runs beside the old Server and must leave its store alone.
+            assert_eq!(
+                fs::read(server_sqlite::marker_path(&config_dir)).unwrap(),
+                marker
+            );
+            assert_eq!(
+                fs::read(server_sqlite::database_path(&config_dir)).unwrap(),
+                database
+            );
+
+            server_sqlite::upgrade_schema(&config_dir).unwrap();
+            doctor_report(&cli, false, true).into_result().unwrap();
+            server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_contract_doctor_names_an_unsupported_newer_store() {
+        use crate::repository::server_sqlite;
+
+        let config_dir = temp_config_dir("doctor-schema-newer");
+        let cli = test_cli(config_dir.clone());
+        migrate_server_store_result(&cli, true, None).unwrap();
+        let connection =
+            rusqlite::Connection::open(server_sqlite::database_path(&config_dir)).unwrap();
+        connection
+            .pragma_update(None, "user_version", 9_999)
+            .unwrap();
+        drop(connection);
+
+        let error = doctor_report(&cli, false, true)
+            .into_result()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("stores: SQLite reader schema version 9999 is unsupported"),
+            "{error}"
+        );
+        server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();
     }
 
     fn test_cli(config_dir: PathBuf) -> Cli {

@@ -1538,6 +1538,32 @@ fn assert_committed(config_dir: &Path) -> anyhow::Result<MigrationMarker> {
     Ok(marker)
 }
 
+/// Read-only consumers include the staged-upgrade preflight, which runs before
+/// `upgrade_schema`. Accept every schema this binary can migrate; writers keep
+/// requiring the exact current version through `assert_committed`.
+fn assert_committed_readable(config_dir: &Path) -> anyhow::Result<()> {
+    let marker = read_marker(config_dir)?.context("SQLite migration marker is missing")?;
+    ensure!(
+        marker.authority == AuthorityState::Committed,
+        "SQLite authority is not committed"
+    );
+    let connection = open_database(&database_path(config_dir), true)?;
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    ensure!(
+        (1..=SCHEMA_VERSION).contains(&version) && i64::from(marker.schema_version) <= version,
+        "SQLite reader schema version {version} is unsupported"
+    );
+    let authority: String =
+        connection.query_row("SELECT value FROM meta WHERE key='authority'", [], |row| {
+            row.get(0)
+        })?;
+    ensure!(
+        authority == "committed",
+        "SQLite database authority is not committed"
+    );
+    Ok(())
+}
+
 fn authority_label(authority: AuthorityState) -> &'static str {
     match authority {
         AuthorityState::ShadowVerified => "shadow_verified",
@@ -1712,7 +1738,7 @@ fn read_core_blob<T>(
     relative: &str,
     load: impl FnOnce(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    assert_committed(config_dir)?;
+    assert_committed_readable(config_dir)?;
     let connection = open_database(&database_path(config_dir), true)?;
     let temporary = temporary_materialization_dir(config_dir);
     fs::create_dir_all(&temporary)?;
@@ -2114,6 +2140,21 @@ pub(crate) fn export_legacy(config_dir: &Path, destination_dir: &Path) -> anyhow
         count = count.saturating_add(1);
     }
     Ok(count)
+}
+
+/// Rewrite a committed test store to the released v12 or v13 layout.
+#[cfg(test)]
+pub(crate) fn downgrade_committed_for_test(config_dir: &Path, version: i64) {
+    let connection = open_database(&database_path(config_dir), false).unwrap();
+    match version {
+        12 => schema::remove_archive_for_legacy_fixture(&connection),
+        13 => schema::remove_quota_archive_for_legacy_fixture(&connection),
+        _ => panic!("no fixture for schema {version}"),
+    }
+    checkpoint_database(&connection).unwrap();
+    let mut marker = read_marker(config_dir).unwrap().unwrap();
+    marker.schema_version = version as u32;
+    write_marker(config_dir, &marker).unwrap();
 }
 
 fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
