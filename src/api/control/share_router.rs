@@ -8,10 +8,21 @@ pub(crate) async fn share_router_health(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
+    Query(query): Query<ShareRouterRuntimeQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_share_router_request(&state, "GET", &uri, &headers, &[]).await?;
     // Only a verified control GET may advertise a hint. The Router binds it
     // to the probed transport and does not forward this header to browsers.
+    let responses_websocket = if let Some(id) = query.share_id.as_deref() {
+        let share = resolve_share_for_internal_request(&state, Some(id)).await?;
+        let providers = state.providers.read().await;
+        crate::domain::sharing::shares::callable_bindings(&share, &providers)
+            .get(&AppKind::Codex)
+            .filter(|provider| crate::proxy::codex_session::can_reuse(&providers, provider))
+            .cloned()
+    } else {
+        None
+    };
     let capacity = crate::infra::resources::web_capacity();
     let ceiling = crate::infra::resources::limits()
         .web_capacity(false)
@@ -24,6 +35,7 @@ pub(crate) async fn share_router_health(
         axum::Extension(crate::api::tunnel_body::Advertise),
         [("x-tokenswitch-client-web-capacity", hint)],
         Json(ShareRouterHealthResponse {
+            responses_websocket,
             ok: true,
             status: "healthy".to_string(),
             timestamp_ms: now_ms(),
@@ -610,6 +622,8 @@ pub(crate) fn runtime_response_from_descriptor(
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShareRouterHealthResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    responses_websocket: Option<String>,
     ok: bool,
     status: String,
     timestamp_ms: u128,

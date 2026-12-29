@@ -560,6 +560,7 @@ impl Fixture {
 
 fn signed_headers(method: &str, body: &[u8]) -> HeaderMap {
     let context = ingress::IngressContext {
+        responses_session: None,
         tunnel_zstd_bytes: None,
         token_market: None,
         signature_version: 2,

@@ -874,9 +874,9 @@
     "waitingForAuth": "認証を待機中...",
     "waitingForManualCallback": "認証完了後、ブラウザのアドレスバーに表示されたコールバック URL を送信してください",
     "websocket": "Responses WebSocket",
-    "websocketDescription": "WebSocket リクエストを受け付けるかどうかを設定します。無効にすると、POST /v1/responses のストリーミングを使用するようクライアントへ要求します。Router 経由のセッションが OpenAI とも接続を維持するかどうかは、下の「エンドツーエンド接続」で設定します。",
-    "upstreamWebsocket": "エンドツーエンド接続",
-    "upstreamWebsocketDescription": "Router 経由の WebSocket セッションで、Client と OpenAI の間も同じ接続を維持し、ターンごとに継続します。オフの場合、この区間は HTTP を使用します。実験的機能で、既定ではオフです。",
+    "websocketDescription": "WebSocket 経由の Responses リクエストを許可します。無効にすると、クライアントは HTTP ストリーミングを使用する必要があります。",
+    "upstreamWebsocket": "OpenAI への WebSocket を再利用",
+    "upstreamWebsocketDescription": "実験的な機能で、既定では無効です。Router 経由の Codex セッションでは、上流接続を再利用し、条件を満たすときは差分だけを送信します。切り替えるとバインドの識別情報が変わるため、Share のツール権限を確認してください。通常の HTTP 通信には影響しません。",
     "workspace": "ChatGPT ワークスペース",
     "workspaceDescription": "OpenAI の認証済み ID クレームまたは認証済みアカウント検出で確認されたワークスペースだけを選択できます。"
   },

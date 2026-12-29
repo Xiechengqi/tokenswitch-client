@@ -304,6 +304,7 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/version", get(version))
         .route("/_share-router/health", get(share_router_health))
+        .route(crate::clients::router::ingress::WS_INTERRUPT, post(|| async { StatusCode::FORBIDDEN }))
         .route(
             "/_share-router/request-logs",
             get(share_router_request_logs),
@@ -1039,6 +1040,33 @@ async fn require_router_share_ingress(
     ApiError::unauthorized("inference requires signed Router Share ingress").into_response()
 }
 
+fn responses_identity(
+    state: &ServerState,
+    context: &crate::clients::router::ingress::IngressContext,
+) -> Option<proxy::codex_session::Identity> {
+    use sha2::{Digest, Sha256};
+    let session = context.responses_session.as_ref()?;
+    let scope = serde_json::to_vec(&(
+        state.process_instance_id.as_str(),
+        &context.router_id,
+        &context.installation_id,
+        &context.route_id,
+        &context.share_id,
+        &context.user_email,
+        &session.connection,
+        session.generation,
+    ))
+    .ok()?;
+    Some(proxy::codex_session::Identity {
+        scope: hex::encode(Sha256::digest(scope)),
+        turn: session.turn,
+        request: session
+            .interrupt_request
+            .clone()
+            .unwrap_or_else(|| context.request_id.clone()),
+    })
+}
+
 async fn verify_router_ingress(
     State(state): State<ServerState>,
     mut request: Request,
@@ -1199,12 +1227,23 @@ async fn verify_router_ingress(
         request.uri().path(),
         router_declared,
     );
-    let body_limit = if context.share_id.is_some() && edge::control_read(&request) {
+    let control = context
+        .responses_session
+        .as_ref()
+        .is_some_and(|s| s.interrupt_request.is_some());
+    let body_limit = if control {
+        4096
+    } else if context.share_id.is_some() && edge::control_read(&request) {
         0
     } else {
         body_limit
     };
-    let permit = if context.share_id.is_some() {
+    let permit = if control {
+        match crate::infra::resources::start(crate::infra::resources::Work::Control) {
+            Ok(permit) => Some(std::sync::Arc::new(permit)),
+            Err(_) => return edge::reject(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    } else if context.share_id.is_some() {
         match edge::admit_upload(&state, &mut request, body_limit, context.tunnel_zstd_bytes) {
             Ok(permit) => permit,
             Err(status) => {
@@ -1337,6 +1376,15 @@ async fn verify_router_ingress(
                 None,
             );
         }
+        if control {
+            let Some(id) = responses_identity(&state, &context) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            return match proxy::codex_session::interrupt(id, &body).await {
+                Ok(ack) => Json(ack).into_response(),
+                Err(status) => status.into_response(),
+            };
+        }
         request = Request::from_parts(parts, Body::from(body));
     }
     request.extensions_mut().insert(context.clone());
@@ -1415,6 +1463,14 @@ async fn verify_router_ingress(
         );
     } else if context.share_id.is_none() {
         edge::web_stream(request, next).await
+    } else if let Some(id) = responses_identity(&state, &context) {
+        request.headers_mut().insert(
+            "x-tokenswitch-responses-websocket",
+            HeaderValue::from_static("1"),
+        );
+        proxy::codex_session::SIGNED
+            .scope(id, next.run(request))
+            .await
     } else {
         next.run(request).await
     };
@@ -1430,6 +1486,16 @@ async fn verify_router_ingress(
     }
     strip_internal_ingress_response_headers(&mut response);
     // Only locally derived facts may cross a verified Share ingress.
+    if context.responses_session.is_some() && response.status().is_success() {
+        let mode = response
+            .extensions()
+            .get::<proxy::WsTransfer>()
+            .map_or("http_bridge", |v| v.0);
+        response.headers_mut().insert(
+            "x-tokenswitch-internal-responses-transport",
+            HeaderValue::from_static(mode),
+        );
+    }
     if let Some(share_id) = context.share_id.as_deref() {
         use crate::state::ClaudeLimitSignal;
         if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -1608,6 +1674,8 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         proxy::policy::HEADER,
         crate::state::ClaudeLimitSignal::HEADER,
         tunnel_body::CAPABILITY,
+        crate::clients::router::ingress::WS_CAPABILITY,
+        "x-tokenswitch-internal-responses-transport",
     ] {
         response.headers_mut().remove(name);
     }
@@ -1622,6 +1690,10 @@ fn strip_internal_ingress_response_headers(response: &mut Response) {
         response.headers_mut().insert(
             tunnel_body::CAPABILITY,
             HeaderValue::from_static(tunnel_body::ZSTD),
+        );
+        response.headers_mut().insert(
+            crate::clients::router::ingress::WS_CAPABILITY,
+            HeaderValue::from_static("v1"),
         );
     }
 }
@@ -3600,6 +3672,10 @@ mod grok_catalog_provider_tests {
                 (String::new(), String::new(), String::new())
             };
         let context = crate::clients::router::ingress::IngressContext {
+            responses_session: parts
+                .extensions
+                .get::<crate::clients::router::ingress::ResponsesSession>()
+                .cloned(),
             tunnel_zstd_bytes: None,
             token_market: parts
                 .extensions

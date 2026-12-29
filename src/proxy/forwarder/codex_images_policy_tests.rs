@@ -577,6 +577,15 @@ async fn codex_hosted_image_share(
     endpoint: String,
     access: HostedImageAccess,
 ) -> ServerState {
+    codex_hosted_image_share_with_transport(name, endpoint, access, false).await
+}
+
+async fn codex_hosted_image_share_with_transport(
+    name: &str,
+    endpoint: String,
+    access: HostedImageAccess,
+    upstream_ws: bool,
+) -> ServerState {
     use crate::domain::sharing::capabilities::{
         OperationBinding, ShareCapabilityPolicy, ShareOperation,
     };
@@ -616,6 +625,7 @@ async fn codex_hosted_image_share(
     let provider_id = provider.id.clone();
     let meta = provider.meta.as_mut().unwrap();
     meta.codex_chat_image_auto_inject = Some(auto_inject);
+    meta.codex_upstream_websocket_enabled = upstream_ws.then_some(true);
     meta.codex_image_generation_enabled = None;
     let config_dir = state.config_dir.clone();
     state
@@ -2658,15 +2668,126 @@ async fn codex_chat_bridge_image_save_socket_respects_revoked_parent_access() {
     run_codex_image_socket(SocketDelivery::Revoked).await;
 }
 
+#[tokio::test]
+async fn codex_ws_turn_offered_tool_then_image_then_private_save() {
+    run_codex_image_socket(SocketDelivery::SignedPost).await;
+}
+
 enum SocketDelivery {
+    SignedPost,
     Standard,
     Resume,
     Discovery,
     Revoked,
 }
 
+async fn check_signed_image_turns(
+    state: &ServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+) {
+    let cli = image_save_cli_headers("workspace-write");
+    let meta: Value = serde_json::from_slice(cli["x-codex-turn-metadata"].as_bytes()).unwrap();
+    let submit = |n: u64, input: Value, parent: Option<&str>| {
+        let mut headers = test_share_headers("hosted-image-share");
+        headers.extend(cli.clone());
+        let id = session_identity("private_image", n);
+        headers.insert(
+            "x-tokenswitch-user-email",
+            "image-owner@example.test".parse().unwrap(),
+        );
+        headers.insert("x-tokenswitch-request-id", id.request.parse().unwrap());
+        headers.insert("x-tokenswitch-responses-websocket", "1".parse().unwrap());
+        let mut request = json!({
+            "model":"gpt-6.2-sol","stream":true,"input":input,"reasoning":{"effort":"max"},
+            "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{}}}],
+            "client_metadata":{"x-codex-turn-metadata":meta.to_string(),"turn_id":meta["turn_id"]}
+        });
+        if let Some(parent) = parent {
+            request["previous_response_id"] = json!(parent);
+        }
+        codex_session::SIGNED.scope(
+            id,
+            forward_codex_responses(
+                state.clone(),
+                headers,
+                Bytes::from(request.to_string()),
+                None,
+            ),
+        )
+    };
+    let plain = submit(1, json!([{"role":"user","content":"Hello"}]), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plain
+            .extensions()
+            .get::<codex_ws_turn::Transfer>()
+            .unwrap()
+            .0,
+        "ws_new"
+    );
+    let events = post_events(plain).await;
+    assert_eq!(events.last().unwrap()["response"]["id"], "resp_plain");
+    assert!(rx.try_recv().unwrap()["tools"]
+        .to_string()
+        .contains("tokenswitch_generate_image"));
+    let image = submit(
+        2,
+        json!([image_save_body()["input"][1]]),
+        Some("resp_plain"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        image
+            .extensions()
+            .get::<codex_ws_turn::Transfer>()
+            .unwrap()
+            .0,
+        "ws_delta"
+    );
+    let events = post_events(image).await;
+    let delta = rx.try_recv().unwrap();
+    assert_eq!(delta["previous_response_id"], "resp_plain");
+    assert!(delta["max_tool_calls"].as_u64().is_some_and(|n| n > 0));
+    assert!(delta["tools"]
+        .to_string()
+        .contains("tokenswitch_generate_image"));
+    assert_eq!(delta["input"].as_array().unwrap().len(), 1);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["response"]["end_turn"], false, "{terminal}");
+    assert_eq!(terminal["response"]["id"], "resp_text");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|v| v["type"] == "response.output_item.done"
+                && v["item"]["type"] == "image_generation_call")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rx.try_recv().unwrap()["tools"][0]["type"],
+        "image_generation"
+    );
+    let saved = submit(3, json!([]), Some("resp_text")).await.unwrap();
+    let events = post_events(saved).await;
+    assert_eq!(events.last().unwrap()["response"]["id"], "resp_saved");
+    let follow = rx.try_recv().unwrap();
+    assert!(follow.get("previous_response_id").is_none());
+    assert!(follow.to_string().contains("CODEX_THREAD_ID"));
+    assert!(follow.to_string().contains("./moon.png"));
+    assert!(!follow.to_string().contains("tokenswitch_generate_image"));
+    assert!(!follow.to_string().contains(CODEX_IMAGES_POLICY_PNG));
+    let duplicate = submit(4, json!([]), Some("resp_text")).await.unwrap_err();
+    assert_eq!(duplicate.error_code(), "previous_response_not_found");
+    assert!(rx.try_recv().is_err());
+    assert!(chat_image_incidents(state).is_empty());
+    assert!(!state.share_in_flight.has_in_flight("hosted-image-share"));
+}
+
 async fn run_codex_image_socket(delivery: SocketDelivery) {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let signed = matches!(delivery, SocketDelivery::SignedPost);
     let save = !matches!(delivery, SocketDelivery::Standard);
     let discovery = matches!(delivery, SocketDelivery::Discovery);
     let revoke = matches!(delivery, SocketDelivery::Revoked);
@@ -2680,8 +2801,9 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
             ws.on_upgrade(move |mut socket| async move {
                 while let Some(Ok(message)) = socket.next().await {
                     let Ok(v)=serde_json::from_slice::<Value>(&message.into_data()) else{break};
-                    let gen=v.to_string().contains("tokenswitch_generate_image");
-                    let id=if v["generate"]==false{"resp_warm"}else{"resp_saved"};
+                    let plain = signed && v["input"][0]["content"] == "Hello";
+                    let gen = !plain && v.to_string().contains("tokenswitch_generate_image");
+                    let id = if v["generate"] == false { "resp_warm" } else if plain { "resp_plain" } else { "resp_saved" };
                     let probe=discovery && id=="resp_saved" && !v.to_string().contains("custom_tool_call_output");
                     sender.send(v).unwrap();
                     let payload=if gen{chat_bridge_fixture()}else if probe {image_tool_fixture(false)}else if id=="resp_saved" {
@@ -2722,8 +2844,9 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
     });
     let app = axum::Router::new().route("/v1/responses", route);
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let state = codex_hosted_image_share(
+    let state = codex_hosted_image_share_with_transport(
         match delivery {
+            SocketDelivery::SignedPost => "bridge-ws-signed-post",
             SocketDelivery::Standard => "bridge-ws",
             SocketDelivery::Resume => "bridge-ws-save",
             SocketDelivery::Discovery => "bridge-ws-discovery",
@@ -2731,8 +2854,14 @@ async fn run_codex_image_socket(delivery: SocketDelivery) {
         },
         endpoint,
         HostedImageAccess::AutoInject,
+        signed,
     )
     .await;
+    if signed {
+        check_signed_image_turns(&state, &mut rx).await;
+        upstream.abort();
+        return;
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
     let app = fixture_app_router(&state);

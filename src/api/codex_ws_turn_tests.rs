@@ -247,3 +247,147 @@ async fn codex_ws_turn_signed_market_http() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&data));
     check();
 }
+
+/// The Router test passes ephemeral fixture credentials over a pipe. No
+/// persistent client configuration, SSH listener or external upstream.
+#[tokio::test]
+#[ignore = "loopback companion for the Router responses_paired_loopback test"]
+async fn codex_ws_turn_loopback_peer() {
+    use std::io::Write;
+    assert_eq!(
+        std::env::var("TOKENSWITCH_LOOPBACK_PEER").as_deref(),
+        Ok("1")
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let (router, installation, secret): (String, String, String) =
+        serde_json::from_str(&line).unwrap();
+    let (state, check) = crate::proxy::loopback_turn_fixture().await;
+    let mut cfg = state.config_snapshot().await;
+    cfg.router.domain = Some(router);
+    cfg.router.identity = Some(RouterIdentity {
+        installation_id: installation,
+        public_key: "paired-test-public".into(),
+        private_key: "paired-test-private".into(),
+        control_secret: Some(secret),
+    });
+    state.replace_config(cfg).await.unwrap();
+    state
+        .mutate_shares_immediate(|shares| shares.shares[0].parallel_limit = Some(1))
+        .await
+        .unwrap();
+    let app = app_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("\nREADY {}", listener.local_addr().unwrap());
+    std::io::stdout().flush().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let stop = tokio::task::spawn_blocking(|| {
+        let mut msg = String::new();
+        std::io::stdin().read_line(&mut msg).unwrap();
+        msg
+    });
+    assert_eq!(stop.await.unwrap().trim(), "check");
+    server.abort();
+    check();
+    let logs = state.usage_snapshot().await.logs;
+    assert_eq!(logs.len(), 80);
+    assert_eq!(
+        logs.iter()
+            .map(|l| l.request_id.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        80
+    );
+    assert!(logs.iter().all(|l| l.status_code == 200));
+}
+
+#[tokio::test]
+async fn codex_ws_turn_signed_control_path_verifies_target_and_body() {
+    use crate::clients::router::ingress::{ResponsesSession, SIGNATURE_VERSION_V2, WS_INTERRUPT};
+    use futures_util::StreamExt;
+    let (state, share, check) = crate::proxy::interrupt_turn_fixture().await;
+    configure_test_router(&state).await;
+    state
+        .mutate_shares_immediate(|s| s.shares[0].parallel_limit = Some(1))
+        .await
+        .unwrap();
+    let app = app_router(state.clone());
+    let session = ResponsesSession {
+        connection: "1234567890abcdef".repeat(2),
+        generation: 7,
+        turn: 1,
+        interrupt_request: None,
+    };
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .extension(session.clone())
+        .body(Body::from(
+            json!({"model":"gpt-5.4","stream":true,"input":"test"}).to_string(),
+        ))
+        .unwrap();
+    let signed = router_ingress_request_with_version_at(
+        request,
+        "req_control_create",
+        Some(&share),
+        SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await;
+    let response = app.clone().oneshot(signed).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["x-tokenswitch-internal-responses-transport"],
+        "ws_new"
+    );
+    let mut events = response.into_body().into_data_stream();
+    let created = events.next().await.unwrap().unwrap();
+    assert!(std::str::from_utf8(&created)
+        .unwrap()
+        .contains("resp_r6_1_1"));
+    let control = |turn| {
+        Request::builder()
+            .method("POST")
+            .uri(WS_INTERRUPT)
+            .extension(ResponsesSession {
+                turn,
+                interrupt_request: Some("req_control_create".into()),
+                ..session.clone()
+            })
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"response_id":"resp_r6_1_1"}"#))
+            .unwrap()
+    };
+    let mut tampered = router_ingress_request(control(1), "req_tampered", Some(&share)).await;
+    *tampered.body_mut() = Body::from("{}");
+    assert!(!app
+        .clone()
+        .oneshot(tampered)
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    let stale = router_ingress_request(control(2), "req_stale", Some(&share)).await;
+    assert_eq!(app.clone().oneshot(stale).await.unwrap().status(), 409);
+    let valid = router_ingress_request(control(1), "req_control", Some(&share)).await;
+    let (ack, terminal) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(app.oneshot(valid), events.next())
+    })
+    .await
+    .unwrap();
+    let ack = ack.unwrap();
+    assert_eq!(ack.status(), 200);
+    let ack: Value =
+        serde_json::from_slice(&axum::body::to_bytes(ack.into_body(), 4096).await.unwrap())
+            .unwrap();
+    assert_eq!(ack["type"], "response.interrupt.accepted");
+    assert!(std::str::from_utf8(&terminal.unwrap().unwrap())
+        .unwrap()
+        .contains("response.completed"));
+    assert!(events.next().await.is_none());
+    assert_eq!(state.usage_snapshot().await.logs.len(), 1);
+    check();
+}

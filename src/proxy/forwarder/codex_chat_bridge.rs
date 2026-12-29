@@ -43,6 +43,28 @@ fn collision(tool: &Value) -> bool {
             .is_some_and(|tools| tools.iter().any(collision))
 }
 
+pub(super) fn fresh_delta(body: &Value) -> bool {
+    fn text(v: &Value) -> bool {
+        v.as_str().is_some_and(|s| !s.trim().is_empty())
+    }
+    text(&body["input"])
+        || body["input"].as_array().is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|v| {
+                    let content = &v["content"];
+                    v["role"] == "user"
+                        && (v["type"] == "message" || v["type"].is_null())
+                        && (text(content)
+                            || content.as_array().is_some_and(|parts| {
+                                !parts.is_empty()
+                                    && parts.iter().all(|part| {
+                                        part["type"] == "input_text" && text(&part["text"])
+                                    })
+                            }))
+                })
+        })
+}
+
 fn eligible(body: &Value) -> Result<(), &'static str> {
     if !enabled() {
         return Err("bridge_disabled");
@@ -59,7 +81,9 @@ fn eligible(body: &Value) -> Result<(), &'static str> {
     {
         return Err("tool_conflict");
     }
-    if !body["previous_response_id"].is_null()
+    let independent = body["previous_response_id"].is_null();
+    let new_message = independent || (codex_ws_turn::identity().is_some() && fresh_delta(body));
+    if !new_message
         || !body["conversation"].is_null()
         || body.pointer("/prompt/id").is_some()
         || body["store"] == true
@@ -76,7 +100,7 @@ fn eligible(body: &Value) -> Result<(), &'static str> {
     {
         return Err("incompatible_format");
     }
-    // Only offer the function on an independent turn containing a fresh user
+    // Only offer the function on a turn containing a fresh user
     // message. Never act on a replayed tool result or implicit continuation.
     if let Some(input) = body["input"].as_array() {
         let last = input.iter().rev().find(|v| {
@@ -651,6 +675,10 @@ async fn validate_and_store(
 }
 
 impl Bridge {
+    pub(super) fn history_unchanged(&self) -> bool {
+        !self.call.seen && !self.call.invalid && self.call.prompt.is_none()
+    }
+
     pub(super) async fn event(
         &mut self,
         state: &ServerState,
@@ -955,6 +983,17 @@ mod tests {
     fn controls_collisions_and_non_user_continuations_do_not_offer() {
         let base = json!({"input":[{"role":"user","content":"draw a circle"}]});
         assert!(eligible(&base).is_ok());
+        assert!(fresh_delta(&base));
+        assert!(fresh_delta(&json!({"input":"draw"})));
+        for input in [
+            json!([]),
+            json!([{"role":"user","content":""}]),
+            json!([{"role":"user","content":[{"type":"input_image"}]}]),
+            json!([{"type":"function_call_output","output":"draw"}]),
+            json!([{"role":"user","content":"draw"},{"type":"function_call_output"}]),
+        ] {
+            assert!(!fresh_delta(&json!({"input":input})));
+        }
         let mut text = json!({"input":"draw a circle"});
         install(&mut text, true);
         assert_eq!(text["input"][0]["type"], "additional_tools");

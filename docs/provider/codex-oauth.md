@@ -272,7 +272,7 @@ Chat 的用户消息可携带 `input_audio.data` 和 `input_audio.format`（wav 
 ChatGPT OAuth 在 `store:false` 下依赖产出父响应的上游连接。三种入口分别处理有效的 `previous_response_id`。
 
 - **原生 WebSocket** 每轮照常检查绑定、权限、额度和模型。仅当当前连接或相同池键的空闲连接仍存活、未超龄，且父 ID 精确匹配其最近一次成功的 `response.completed` 时，才原样发送父 ID 和增量输入。两轮实际发送的模型必须一致。上游回报的模型名只用于审计，日期别名和其他回报名均不影响续链或计费。Share、用户、Provider、runtime、账号实例、凭据代次和 workspace 也必须一致。此路径无需启用工具缓存，既不拼接工具快照，也不新建连接或回退 HTTP。新一轮写入会使旧父 ID 失效。失败、未完成、取消、中断及无法确认历史的 steer 后继轮均不提供新父 ID。客户端自发的 `generate:false` 预热成功完成后，也可用该父 ID 发送空数组或用户增量。预热不回退 HTTP 生成。图片私有预热恢复优先，未接管时按原生规则判定。私有保存和改写历史的 Chat 桥接仍需通过各自的私有恢复检查。
-- **Router WebSocket 转发的 POST** 由供应商开关“端到端长连接”决定是否桥接上游 WS，默认关闭。关闭时即使已有工具快照，带父 ID 的请求仍返回 HTTP 409，无父 ID 时沿用原 HTTP 流程。
+- **Router WebSocket 转发的 POST** 由供应商开关“复用到 OpenAI 的 WebSocket”决定是否桥接上游 WS，默认关闭。关闭时即使已有工具快照，带父 ID 的请求仍返回 HTTP 409，无父 ID 时沿用原 HTTP 流程。
 - **普通 HTTP POST** 保留工具快照兼容。启用 Share 续传缓存后，在最终清洗前展开快照并移除父 ID。快照不含用户问题、助手消息或推理，不能还原完整对话。需要完整上下文的客户端应每轮发送完整历史。官方 Codex CLI 走 HTTP 时即如此，不受影响。
 
 OpenAI OAuth 供应商的功能开关中有两项与此相关：
@@ -280,17 +280,27 @@ OpenAI OAuth 供应商的功能开关中有两项与此相关：
 | 开关 | 字段 | 默认 | 作用 |
 | --- | --- | --- | --- |
 | Responses WebSocket | `codexWebsocketEnabled` | 开 | 是否接受 WebSocket 请求。关闭时，原生 WS 和 Router 转来的 WS 轮次均返回 426 |
-| 端到端长连接 | `codexUpstreamWebsocketEnabled` | 关 | 经 Router 的 WS 会话在 Client 与 OpenAI 之间是否也复用同一条 WebSocket。关闭时这一段走 HTTP |
+| 复用到 OpenAI 的 WebSocket | `codexUpstreamWebsocketEnabled` | 关 | 经 Router 的 WS 会话在 Client 与 OpenAI 之间是否也复用同一条 WebSocket。关闭时这一段走 HTTP |
 
-“端到端长连接”从属于前者。前者关闭时它不生效，已保存的值保留。保存后从下一轮请求起生效，无需重启。开启会改变绑定指纹，按该绑定批准的工具授权需要重新确认，关回后恢复原指纹。真实上游状态为 `live_pending`。
+“复用到 OpenAI 的 WebSocket”从属于前者。前者关闭时它不生效，已保存的值保留。保存后从下一轮请求起生效，无需重启。开启会改变绑定指纹，按该绑定批准的工具授权需要重新确认，关回后恢复原指纹。真实上游状态为 `live_pending`。
 
-桥接仅匹配已绑定 Share 的 `oauth.openai_codex`、上述两项均开启、带 `x-tokenswitch-responses-websocket: 1` 的签名 `POST /v1/responses`。Token Market、compact 和普通请求沿用原路径。没有可用会话键时，完整请求继续走 HTTP，带父 ID 返回 409。
+桥接仅匹配已绑定 Share 的 `oauth.openai_codex`、上述两项均开启、带 `x-tokenswitch-responses-websocket: 1` 的签名 `POST /v1/responses`。Token Market、compact 和普通请求沿用原路径。协商了会话签名的 Router 可以省略用户提供的会话键，此时 Client 用该连接的私有作用域生成键。旧版无可用会话键时，完整请求继续走 HTTP，带父 ID 返回 409。
 
-每个 POST 对应一个 `response.create`，使用该轮 Router 请求号重新准入、计量和结算。上游按原生规则从空闲池选取连接，同会话并发使用独立连接。逐轮状态通过帧内 `client_metadata` 传递。此路径不做 HTTP 自动上下文压缩。只有能独立执行的请求在可能写出前才允许桥内 HTTP 回退。上游以 404、405 或 426 拒绝 WebSocket 握手时同样改走 HTTP。
+每个 POST 对应一个 `response.create`，使用该轮 Router 请求号重新准入、计量和结算。上游按原生规则从空闲池选取连接，两个下游连接即使声明同一个 session 也有各自的连接归属。逐轮状态通过帧内 `client_metadata` 传递。此路径不做 HTTP 自动上下文压缩。只有能独立执行的请求在可能写出前才允许桥内 HTTP 回退。上游以 404、405 或 426 拒绝 WebSocket 握手时同样改走 HTTP。
 
 错误按 HTTP 路径的规则交付。向客户端发出首个事件前，限流、计费、容量、父 ID 失效，以及带 4xx/5xx `status` 的 `type:error` 帧转为相应 HTTP 状态。`context_length_exceeded`、`invalid_prompt`、`cyber_policy` 等其余 `response.failed` 始终作为 SSE 终态原样交付，保留错误码。`response.created` 等生命周期事件最多扣留约 40 ms，随后发出响应头和这些事件，不等待首个文本。放行后的失败只以 SSE 终态结束，不再重试。首内容截止时间不因放行而延长。改走 HTTP 回退后只返回回退请求的错误，不返回先前的握手错误。
 
-文本保活从首事件提交后开始。用量在发送终态前结算。发送终态前最多等待两秒让桥退出并归还或关闭连接，超时仍交付终态，只影响该连接能否复用。`tokenswitch_codex_ws_turn_total` 的 `result` 区分 `full_request`、`native_continuation`、`continuation_unavailable`、`http_fallback` 和 `exit_timeout`。
+#### 签名会话和中断
+
+Router 通过已认证的健康检查协商 `x-tokenswitch-internal-responses-session: v1`。握手后的每次真实生成均附带 V2 签名覆盖的 `responsesSession`。连接号、安装、Share、调用者、路由代次和进程共同隔离会话。每次生成使用新的请求号和递增轮号。正在释放的会话最多等待 250 ms，随后重新检查。缺失父响应时返回 409，调用方须去掉父 ID 并传完整历史。关闭、切换或重启后同样适用。不会把不确定是否送达的请求透明重放到其他账号。
+
+同一条物理连接最多有一个活动轮次。取用时排除残留业务消息、未完成的分片、读写任务退出和超龄连接。空闲达到 30 秒时发送随机 Ping，最多等 5 秒匹配 Pong。热连接省去这次往返。握手失败的冷却只在同一下游连接和握手身份内生效。默认空闲 5 分钟，最大寿命 55 分钟，定时清理间隔 15 秒。空闲池容量 0 时不保留连接。Router 桥从拨号到释放都受 `TOKENSWITCH_CODEX_WS_MAX_CONNECTIONS` 约束，默认 128，单账号或单 Share 各最多一半，单用户最多四分之一，均向上取整。优先清理没有可用父响应的空闲连接。每轮准入与实际结算继续由现有账本处理。
+
+只向模型声明私有生图函数且没有改变输出历史时，普通回答仍可登记原生父响应。带父 ID 的新用户文本需要重新核对权限、价格、工具和模型。只含函数结果的增量不会触发自动生图。调用者显式设置 `max_tool_calls` 时不添加私有生图函数。计费层为继承工具加上的默认上限会保留在上游帧和计量输入里，不影响判断调用者是否允许自动生图。实际调用或合成保存步骤走单独的私有恢复逻辑，受原有 512 KiB、时效、绑定和一次性限制。丢失状态后不以合成 ID 请求上游。
+
+活动轮次允许单独签名的 `POST /_share-router/responses/interrupt`。它只向原有写队列递交匹配当前响应 ID 的 `discard_partial_items`，不占生成名额。中断确认经控制响应返回，生成终态经原 SSE 返回。真实终态先到时，确认仍未决的连接不得复用。确认超时按 30 秒上限处理。控制请求、WebSocket Ping/Pong 和 Router 本地预热都不产生额外推理。上游 HTTP 回退不能承诺中断已执行。
+
+文本保活从首事件提交后开始。用量在发送终态前结算。发送终态前最多等待两秒让桥退出并归还或关闭连接，超时仍交付终态，只影响该连接能否复用。`tokenswitch_codex_ws_turn_total` 的 `result` 区分 `full_request`、`native_continuation`、`continuation_unavailable`、`http_fallback` 和 `exit_timeout`。其中前两项只计写入尝试。`handshake`、`create_written`、`terminal`、`completed` 分别统计拨号、写成功、终态和成功完成。`ws_new`、`ws_reused` 和 `ws_delta` 区分新连接、完整输入复用和增量续接。`tokenswitch_codex_ws_phase_seconds` 按 `headers`、`settlement`、`release` 分开测量 Client 内部耗时。诊断标签均为固定枚举。
 
 无法续链时返回 `previous_response_not_found`，参数为 `previous_response_id`。原生 WS 返回同轮 409 错误帧，客户端可在同一下游连接移除父 ID 并带完整历史重发。身份或策略变化可能要求重连。真实上游验证状态为 `live_pending`。
 
