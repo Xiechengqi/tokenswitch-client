@@ -844,34 +844,101 @@ fn audit_upload_recovered(audit: &SharedAuditLog, last_failure: &mut Option<Stri
     true
 }
 
+#[cfg(test)]
+#[path = "heartbeat_tests.rs"]
+mod heartbeat_tests;
+
 pub fn spawn_installation_heartbeat(state: ServerState) {
+    let mut web_activated = state.tunnels.subscribe_web_activated();
     tokio::spawn(async move {
         refresh_router_installation_registration(&state).await;
         let mut consecutive_failures = 0_u32;
         let mut last_failure_warning = None;
         let mut unregistered_retry_secs = ROUTER_HEARTBEAT_UNREGISTERED_RETRY_SECS;
+        let mut previous_retry = None;
         loop {
-            let delay = if run_installation_heartbeat_once(
+            let registered = run_installation_heartbeat_once(
                 &state,
                 &mut consecutive_failures,
                 &mut last_failure_warning,
             )
-            .await
-            {
+            .await;
+            let interval = if registered {
                 unregistered_retry_secs = ROUTER_HEARTBEAT_UNREGISTERED_RETRY_SECS;
-                next_router_heartbeat_delay(router_heartbeat_interval_secs())
+                router_heartbeat_interval_secs()
             } else {
-                let delay = Duration::from_secs(unregistered_retry_secs);
-                unregistered_retry_secs =
-                    next_router_registration_retry_secs(unregistered_retry_secs);
-                delay
+                let secs = unregistered_retry_secs;
+                unregistered_retry_secs = next_router_registration_retry_secs(secs);
+                secs
             };
-            tokio::select! {
-                _ = sleep(delay) => {}
-                _ = state.installation_heartbeat_wakeup.notified() => {}
-            };
+            previous_retry = wait_for_heartbeat(
+                &state,
+                &mut web_activated,
+                interval,
+                registered,
+                consecutive_failures,
+                previous_retry,
+            )
+            .await;
         }
     });
+}
+
+fn heartbeat_wait_secs(interval: u64, retrying: bool, previous_retry: Option<u64>) -> u64 {
+    if !retrying {
+        return interval;
+    }
+    previous_retry
+        .map_or(
+            ROUTER_HEARTBEAT_UNREGISTERED_RETRY_SECS,
+            next_router_registration_retry_secs,
+        )
+        .min(interval)
+}
+
+async fn wait_for_heartbeat(
+    state: &ServerState,
+    web_activated: &mut watch::Receiver<()>,
+    interval: u64,
+    registered: bool,
+    consecutive_failures: u32,
+    mut previous_retry: Option<u64>,
+) -> Option<u64> {
+    let failed = registered && consecutive_failures > 0;
+    let start = Instant::now();
+    loop {
+        let retrying = failed && client_control_tunnel_ready(state).await;
+        if !retrying {
+            previous_retry = None;
+        }
+        let secs = heartbeat_wait_secs(interval, retrying, previous_retry);
+        let delay = if registered {
+            next_router_heartbeat_delay(secs)
+        } else {
+            Duration::from_secs(secs)
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(start + delay) => {
+                if !retrying {
+                    break;
+                }
+                previous_retry = Some(secs);
+            }
+            _ = state.installation_heartbeat_wakeup.notified(), if !retrying => break,
+            Ok(()) = web_activated.changed(), if failed => {}
+        }
+        // A short timer or a queued activation can outlive the connection.
+        if client_control_tunnel_ready(state).await {
+            break;
+        }
+    }
+    // One attempt covers all pending signals, including an activation during registration.
+    web_activated.mark_unchanged();
+    let _ = state
+        .installation_heartbeat_wakeup
+        .notified()
+        .now_or_never();
+    previous_retry
 }
 
 pub fn spawn_public_ip_discovery(state: ServerState) {

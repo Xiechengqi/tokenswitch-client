@@ -272,6 +272,10 @@ impl TunnelSupervisor {
         }))
     }
 
+    pub(crate) fn subscribe_web_activated(&self) -> tokio::sync::watch::Receiver<()> {
+        self.web_activated.subscribe()
+    }
+
     pub async fn reload_statuses(&self) -> anyhow::Result<()> {
         let statuses = if self.store_path.exists() {
             let content = fs::read_to_string(&self.store_path)?;
