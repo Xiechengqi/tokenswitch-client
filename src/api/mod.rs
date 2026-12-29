@@ -1214,7 +1214,8 @@ async fn verify_router_ingress(
         return response;
     };
     if context.signature_version != crate::clients::router::ingress::SIGNATURE_VERSION_V2
-        && (context.token_market.is_some() || !state.accept_market_context(&context, &[]).await)
+        && (context.token_market.is_some()
+            || !state.accept_market_context(&context, &[], &mut false).await)
     {
         return audited_router_ingress_rejection(
             &state,
@@ -1303,6 +1304,7 @@ async fn verify_router_ingress(
             );
         }
     }
+    let mut market_search = false;
     if context.signature_version == crate::clients::router::ingress::SIGNATURE_VERSION_V2 {
         let method = request.method().as_str().to_string();
         let path_and_query = request
@@ -1369,7 +1371,10 @@ async fn verify_router_ingress(
             );
             return response;
         }
-        if !state.accept_market_context(&context, &body).await {
+        if !state
+            .accept_market_context(&context, &body, &mut market_search)
+            .await
+        {
             return audited_router_ingress_rejection(
                 &state,
                 &audit_method,
@@ -1450,7 +1455,7 @@ async fn verify_router_ingress(
             }
         }
     }
-    let gate = state.market_gate(&context, received).await;
+    let gate = state.market_gate(&context, received, market_search).await;
     let mut response = if let Some(gate) = gate.clone() {
         crate::state::token_market::EXECUTION
             .scope(gate, next.run(request))

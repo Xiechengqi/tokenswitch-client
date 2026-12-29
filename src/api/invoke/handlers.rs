@@ -576,6 +576,7 @@ pub(in crate::api) async fn web_patch_share_settings(
                 actor: None,
                 requires_configured_support: None,
                 token_market_email: None,
+                market_web_search: None,
                 market_targets: vec![],
             },
         );
@@ -2367,6 +2368,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
                             actor: operator.clone(),
                             requires_configured_support: None,
                             token_market_email: None,
+                            market_web_search: None,
                             market_targets: vec![],
                         },
                     ),

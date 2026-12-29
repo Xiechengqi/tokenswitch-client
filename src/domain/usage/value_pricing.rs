@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 mod resources;
 pub use resources::*;
 pub(crate) mod codex_tools;
+pub(crate) mod market_search;
 mod resource_request;
 pub use resource_request::*;
 

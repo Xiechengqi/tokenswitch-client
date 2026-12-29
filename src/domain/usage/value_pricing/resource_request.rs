@@ -398,6 +398,7 @@ fn build_plan(body: &Value, operation: InferenceOperation, public: bool) -> Reso
 /// and the number of retained IDs are bounded independently of response size.
 #[derive(Debug, Clone, Default)]
 pub struct ResourceUsageObserver {
+    search_results: super::market_search::Results,
     codex_receipt: Option<super::codex_tools::HostedToolReceipt>,
     response_id: Option<String>,
     quantities: BTreeMap<String, u64>,
@@ -451,6 +452,11 @@ impl ResourceUsageObserver {
             .get("response")
             .or_else(|| value.get("message"))
             .unwrap_or(value);
+        if let Some(n) = self.search_results.observe(value, root) {
+            self.codex_receipt
+                .get_or_insert_with(Default::default)
+                .search_actions = Some(n);
+        }
         if value["type"]
             .as_str()
             .is_some_and(|kind| kind.starts_with("response.image_generation_call."))

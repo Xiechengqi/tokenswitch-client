@@ -169,6 +169,7 @@ async fn signed_market_history(rejected: bool) {
             grant.role = "token_market".into();
             s.user_grants.insert(email.into(), grant);
             s.policy.token_market = Some(TokenMarketConsent {
+                allow_web_search: None,
                 targets: vec![],
                 lifecycle: "fixture".into(),
                 email: email.into(),

@@ -161,6 +161,8 @@ pub struct ShareSettingsEditContext {
     pub requires_configured_support: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_market_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_web_search: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub market_targets: Vec<MarketTarget>,
 }

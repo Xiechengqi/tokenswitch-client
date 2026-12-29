@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 pub const POLICY: &str = "codex-hosted-tools-v1";
 const FAMILY: &str = "codex-v1";
-const MAX_CALLS: u64 = 2;
+pub(crate) const MAX_CALLS: u64 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
