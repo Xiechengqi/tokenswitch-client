@@ -1,3 +1,4 @@
+import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { useId, type FormEvent } from "react";
@@ -43,6 +44,7 @@ export function DevinOAuthSection({
   const { t } = useTranslation();
   const id = useId();
   const auth = useManagedAuth("devin_oauth", undefined, repair);
+  const removal = useAccountRemoval({ accounts: auth.accounts, removeAccountAsync: auth.removeAccountAsync });
   const importPanel = useProviderPanel("devin.import");
   const session = repair && !auth.isPolling ? null : auth.deviceCode;
   const link = session && authorizationLink(session.verification_uri);
@@ -80,6 +82,7 @@ export function DevinOAuthSection({
 
   return (
     <div className="space-y-3">
+      {removal.dialog}
       <ManagedAccountBadge />
       {showLoggedInAccounts && auth.accounts.map((account) => (
         <div key={account.id} className="space-y-2 rounded-md border p-3">
@@ -98,7 +101,7 @@ export function DevinOAuthSection({
                 </Button>
               )}
               <Button size="sm" variant="ghost" type="button" disabled={auth.isRemovingAccount}
-                onClick={() => auth.removeAccount(account.id)}>
+                onClick={event => removal.confirm(event, account.id)}>
                 {t("accountAuth.removeAccount")}
               </Button>
             </div>

@@ -3,21 +3,23 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeBuddySite, ManagedAuthAccount } from "@/lib/api/auth";
-import type { BuddyProviderType } from "@/lib/api/providers";
+import { providersApi, type BuddyProviderType } from "@/lib/api/providers";
 import type { AccountManagerCapability } from "@/lib/server-legacy-api";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import { oauthQuotaAccountKey } from "@/lib/query/oauthQuotaKeys";
 import { getIconUrl } from "@/icons/extracted";
 import i18n from "@/i18n";
+import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
+import { HttpResponseError } from "@/lib/runtime";
 import { AuthCenterPanel } from "./AuthCenterPanel";
 
 const mocks = vi.hoisted(() => ({
   loadCapabilities: vi.fn(), start: vi.fn(), poll: vi.fn(), cancel: vi.fn(),
   importCredentials: vi.fn(), listAccounts: vi.fn(), setDefault: vi.fn(),
-  remove: vi.fn(), logout: vi.fn(), saveSettings: vi.fn(), error: vi.fn(),
+  success: vi.fn(), edit: vi.fn(), remove: vi.fn(), logout: vi.fn(), saveSettings: vi.fn(), error: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
-vi.mock("sonner", () => ({ toast: { error: mocks.error, success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: mocks.error, success: mocks.success } }));
 vi.mock("@/lib/server-legacy-api", async (original) => ({
   ...await original<object>(), loadAccountCapabilities: mocks.loadCapabilities,
 }));
@@ -102,13 +104,15 @@ async function click(button: HTMLElement) {
 async function mount(capabilities: AccountManagerCapability[] | null = products.map((product) => capability(product))) {
   if (capabilities) client.setQueryData(["account-capabilities"], capabilities);
   await act(async () => root.render(
-    <QueryClientProvider client={client}><AuthCenterPanel serverMode /></QueryClientProvider>,
+    <QueryClientProvider client={client}>
+      <OpenAccountService.Provider value={mocks.edit}><AuthCenterPanel serverMode /></OpenAccountService.Provider>
+    </QueryClientProvider>,
   ));
   await settle();
 }
 function trigger(product: BuddyProviderType) {
   return Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-    .find((button) => button.querySelector("h3")?.textContent === `${label(product)} OAuth`)!;
+    .find((button) => button.textContent === `${label(product)} OAuth`)!;
 }
 function panel(product: BuddyProviderType) {
   return trigger(product).closest<HTMLDivElement>("div[data-state]")!;
@@ -142,7 +146,8 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.accounts = [];
   mocks.loadCapabilities.mockResolvedValue(products.map((product) => capability(product)));
-  mocks.listAccounts.mockResolvedValue([]);
+  mocks.listAccounts.mockImplementation(async () => mocks.accounts);
+  vi.spyOn(providersApi, "getBundles").mockResolvedValue([]);
   mocks.cancel.mockResolvedValue(undefined);
   mocks.poll.mockResolvedValue(null);
   mocks.saveSettings.mockResolvedValue(true);
@@ -185,7 +190,7 @@ describe.each(products)("%s in AuthCenter", (product) => {
     await click(buttonWithin(section, i18n.t("common.cancel")));
     expect(mocks.cancel).toHaveBeenCalledWith(product, `${product}-flow`);
     expect(section.querySelector<HTMLSelectElement>("select")!.disabled).toBe(false);
-    expect(mocks.listAccounts).not.toHaveBeenCalled();
+    expect(mocks.listAccounts).toHaveBeenCalledTimes(1);
   });
 
   it.each(["cn", "intl"] as const)("previews and imports at %s, then updates account and quota views", async (site) => {
@@ -359,9 +364,11 @@ describe.each(products)("%s in AuthCenter", (product) => {
     expect(mocks.setDefault).toHaveBeenCalledWith(product, intl.id);
     expect(row(intl.displayName!).textContent).toContain(i18n.t("accountAuth.defaultAccount"));
     await click(row(cn.displayName!).querySelector<HTMLButtonElement>(`button[title="${i18n.t("accountAuth.removeAccount")}"]`)!);
+    await confirmRemoval();
     expect(mocks.remove).toHaveBeenCalledWith(product, cn.id);
     expect(section.textContent).not.toContain(cn.displayName);
     await click(buttonWithin(section, i18n.t("accountAuth.logoutAll")));
+    await confirmRemoval();
     expect(mocks.logout).toHaveBeenCalledWith(product);
     expect(mocks.accounts).toEqual([otherAccount]);
     expect(section.textContent).toContain(i18n.t("accountAuth.notAuthenticated"));
@@ -369,14 +376,15 @@ describe.each(products)("%s in AuthCenter", (product) => {
 
   it("retains an account and reports an in-use deletion failure", async () => {
     const bound = account(product, "cn"); mocks.accounts = [bound];
-    mocks.remove.mockRejectedValue(new Error("account is still referenced by 1 Provider(s)"));
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.remove.mockRejectedValue(new HttpResponseError("server detail", 409, { code: "tokenswitch_account_in_use" }));
     await mount(); await click(trigger(product));
     const section = panel(product);
     await click(section.querySelector<HTMLButtonElement>(`button[title="${i18n.t("accountAuth.removeAccount")}"]`)!);
+    await confirmRemoval();
     expect(section.textContent).toContain(bound.displayName);
-    expect(section.textContent).toContain("account is still referenced");
-    expect(mocks.error).toHaveBeenCalledWith("account is still referenced by 1 Provider(s)");
+    expect(confirmation().textContent).toContain(i18n.t("accounts.inUse"));
+    expect(document.body.textContent).not.toContain("server detail");
+    expect(mocks.success).not.toHaveBeenCalled();
   });
 });
 
@@ -454,11 +462,182 @@ it.each([true, false])("invalidates only live Buddy quota roots when saving sett
       quotaCapability: workBuddyLive ? "live_refresh" : "cached_only",
     }),
   ]);
-  await click(container.querySelector<HTMLButtonElement>("button[aria-expanded]")!);
+  await click(Array.from(container.querySelectorAll("button"))
+    .find(button => button.textContent?.includes(i18n.t("settings.authCenter.title")))!);
   await fill(container.querySelector<HTMLInputElement>("#oauth-quota-refresh-interval")!, "45");
   await click(buttonWithin(container, i18n.t("common.save")));
   expect(mocks.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ oauthQuotaRefreshIntervalMinutes: 45 }));
   expect(client.getQueryState(keys[0])?.isInvalidated).toBe(true);
   expect(client.getQueryState(keys[1])?.isInvalidated).toBe(workBuddyLive);
   expect(client.getQueryState(cachedOnly)?.isInvalidated).toBe(false);
+});
+
+function confirmation() {
+  return document.querySelector<HTMLElement>('[role="dialog"]')!;
+}
+async function confirmRemoval() {
+  await click(buttonWithin(confirmation(), i18n.t("accounts.remove")));
+}
+function fixture(provider: ManagedAuthAccount["provider"], id = String(provider)) {
+  return { ...account("codebuddy_oauth", "cn"), provider, id, login: id, displayName: id, email: id,
+    subscriptionLevel: "Plus", buddy: provider.endsWith("buddy_oauth") ? { site: "cn" as const } : undefined };
+}
+function service(name: string, ...accounts: ManagedAuthAccount[]) {
+  const apps = ["claude", "codex", "gemini"].slice(0, accounts.length);
+  return {
+    id: name, name, enabledApps: apps,
+    surfaces: Object.fromEntries(accounts.map(({ id, provider, authIdentityGeneration }, i) => [
+      apps[i], { providerType: provider, provider: { meta: { authBinding: {
+        authProvider: provider, accountId: id, authIdentityGeneration,
+      } } } },
+    ])),
+  } as Awaited<ReturnType<typeof providersApi.getBundles>>[number];
+}
+
+const allProducts = [
+  "claude_oauth", "github_copilot", "codex_oauth", "grok_oauth", "kiro_oauth", "amazon_q_oauth",
+  "muse_oauth", "muse_web", "kimi_code", "devin_oauth", "qoder_cosy", "codebuddy_oauth",
+  "workbuddy_oauth", "trae_solo", "trae_raw_chat", "trae_raw_chat_intl",
+] as const;
+
+it("shows six collapsed accounts, all service bindings and the remaining login choices", async () => {
+  const a = fixture("claude_oauth", "Alice");
+  const b = fixture("claude_oauth", "Bob");
+  mocks.accounts = [a, b, fixture("claude_oauth", "Carla"), fixture("kimi_code"), fixture("codex_oauth"), fixture("github_copilot")];
+  vi.mocked(providersApi.getBundles).mockResolvedValue([service("One", a, b, a), service("Two", b)]);
+  await mount(allProducts.map(p => capability(p)));
+  const rows = Array.from(container.querySelectorAll("li"));
+  expect(rows).toHaveLength(6);
+  for (const item of mocks.accounts) {
+    const row = rows.find(row => row.textContent?.includes(item.id))!;
+    expect(row.textContent).toContain("Plus");
+    expect(row.textContent).toContain(i18n.t("accountAuth.defaultAccount"));
+    expect(Array.from(row.querySelectorAll("button"), button => button.textContent))
+      .toEqual(item === a ? ["One"] : item === b ? ["One", "Two"] : []);
+    if (item !== a && item !== b) expect(row.textContent).toContain(i18n.t("accounts.unused"));
+  }
+  const headings = container.querySelectorAll("[data-orientation] > h3");
+  const add = Array.from(headings).find(h => h.textContent === i18n.t("accounts.add"))!;
+  const cards = Array.from(container.querySelectorAll("[data-account-product]"));
+  expect(cards.filter(card => add.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING)).toHaveLength(12);
+  expect(cards.every(card => card.getAttribute("data-state") === "closed")).toBe(true);
+  expect(container.lastElementChild?.lastElementChild?.textContent).toContain(i18n.t("settings.authCenter.title"));
+  await click(buttonWithin(container, "One"));
+  expect(mocks.edit).toHaveBeenCalledWith(expect.objectContaining({ name: "One" }));
+});
+
+it("prioritizes expired accounts and expands an unused account for login", async () => {
+  mocks.accounts = [account("codebuddy_oauth", "cn"), { ...account("workbuddy_oauth", "cn"), requiresReauthorization: true }];
+  await mount();
+  const first = container.querySelector("li")!;
+  expect(first.textContent).toContain(mocks.accounts[1].displayName);
+  expect(first.querySelector(".text-destructive")?.textContent).toBe(i18n.t("accountRepair.invalid"));
+  await click(buttonWithin(container, i18n.t("accountRepair.login")));
+  expect(trigger("workbuddy_oauth").getAttribute("aria-expanded")).toBe("true");
+  expect(panel("workbuddy_oauth").querySelector("li")).toBeNull();
+});
+
+it.each(allProducts)("asks before removing an account from %s", async provider => {
+  const item = fixture(provider, "Sample");
+  mocks.accounts = [item, fixture(provider, "Another")];
+  await mount([capability(provider)]);
+  await click(container.querySelector<HTMLButtonElement>("[data-account-product] button")!);
+  if (provider === "muse_web") {
+    const select = container.querySelector("select")!;
+    await act(async () => { select.value = item.id; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  }
+  const remove = container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("accountAuth.removeAccount")}"]`) ??
+    buttonWithin(container, i18n.t("accountAuth.removeAccount"));
+  await click(remove);
+  expect(confirmation().textContent).toContain(item.id);
+  expect(confirmation().textContent).toContain(i18n.t("accounts.consequence"));
+  expect(mocks.remove).not.toHaveBeenCalled();
+  await click(buttonWithin(confirmation(), i18n.t("common.cancel")));
+  expect(mocks.remove).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(remove);
+  if (provider === "muse_web" || provider === "devin_oauth") return;
+  const logout = Array.from(container.querySelectorAll("button")).find(button => button.querySelector(".lucide-log-out"))!;
+  await click(logout);
+  expect(confirmation().textContent).toContain(i18n.t("accounts.removeAll", { count: 2 }));
+  expect(confirmation().textContent).toContain("Another");
+  expect(mocks.logout).not.toHaveBeenCalled();
+});
+
+it("keeps a failed removal open, prevents repeat clicks and reports success after retry", async () => {
+  const item = account("codebuddy_oauth", "cn");
+  mocks.accounts = [item];
+  let reject!: (error: Error) => void;
+  mocks.remove.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+    .mockImplementationOnce(async () => { mocks.accounts = []; });
+  await mount();
+  await click(trigger("codebuddy_oauth"));
+  await click(container.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("accountAuth.removeAccount")}"]`)!);
+  const remove = buttonWithin(confirmation(), i18n.t("accounts.remove"));
+  await act(async () => { remove.click(); remove.click(); });
+  expect(remove.disabled).toBe(true);
+  expect(mocks.remove).toHaveBeenCalledTimes(1);
+  await act(async () => reject(new Error("unavailable")));
+  expect(confirmation().textContent).toContain(i18n.t("accounts.failed"));
+  expect(mocks.success).not.toHaveBeenCalled();
+  await confirmRemoval();
+  expect(confirmation()).toBeNull();
+  expect(container.textContent).not.toContain(item.displayName);
+  expect(mocks.success).toHaveBeenCalledWith(i18n.t("accounts.removed"));
+});
+
+it("blocks single and bulk removal when a service uses one account", async () => {
+  const bound = account("codebuddy_oauth", "cn");
+  mocks.accounts = [bound, account("codebuddy_oauth", "intl")];
+  const linked = service("Shared service", bound);
+  vi.mocked(providersApi.getBundles).mockResolvedValue([linked]);
+  await mount();
+  await click(trigger("codebuddy_oauth"));
+  for (const button of [buttonWithin(container, i18n.t("accountAuth.logoutAll")),
+    container.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("accountAuth.removeAccount")}"]`)!]) {
+    await click(button);
+    expect(confirmation().textContent).toContain(linked.name);
+    expect(Array.from(confirmation().querySelectorAll("button"), b => b.textContent)).not.toContain(i18n.t("accounts.remove"));
+    await click(buttonWithin(confirmation(), i18n.t("accounts.open")));
+    expect(mocks.edit).toHaveBeenCalledWith(linked);
+  }
+  expect(mocks.logout).not.toHaveBeenCalled();
+  expect(mocks.remove).not.toHaveBeenCalled();
+});
+
+it("never describes unavailable service data as unused", async () => {
+  mocks.accounts = [account("codebuddy_oauth", "cn")];
+  let reject!: (error: Error) => void;
+  vi.mocked(providersApi.getBundles).mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+  await mount();
+  expect(container.textContent).toContain(i18n.t("accounts.loading"));
+  await act(async () => reject(new Error("offline")));
+  await settle();
+  expect(container.textContent).toContain(i18n.t("accounts.unknown"));
+  expect(container.textContent).not.toContain(i18n.t("accounts.unused"));
+});
+
+it("keeps a running login mounted when its product moves to signed in", async () => {
+  await mount();
+  expect(container.textContent).not.toContain(i18n.t("accounts.signedIn"));
+  const product = "workbuddy_oauth";
+  await click(trigger(product));
+  await click(buttonWithin(panel(product), i18n.t("workBuddyOauth.loginWithCodeBuddy")));
+  const cancel = buttonWithin(panel(product), i18n.t("common.cancel"));
+  await act(async () => { client.setQueryData(["managed-auth-accounts"], [account(product, "cn")]); });
+  await settle();
+  expect(container.textContent).toContain(i18n.t("accounts.signedIn"));
+  expect(trigger(product).getAttribute("aria-expanded")).toBe("true");
+  expect(buttonWithin(panel(product), i18n.t("common.cancel"))).toBe(cancel);
+  expect(mocks.cancel).not.toHaveBeenCalled();
+});
+
+it("provides account overview and removal messages in all four languages", () => {
+  for (const locale of ["zh", "zh-TW", "en", "ja"]) {
+    for (const key of ["settings.tabAuth", "settings.authCenter.title", ...[
+      "signedIn", "add", "unused", "loading", "unknown", "loadFailed", "remove", "removeAll",
+      "consequence", "inUse", "open", "removed", "failed",
+    ].map(k => "accounts." + k)]) {
+      expect(i18n.getResource(locale, "translation", key), locale + " " + key).toBeTruthy();
+    }
+  }
 });

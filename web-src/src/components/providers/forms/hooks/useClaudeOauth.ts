@@ -235,11 +235,7 @@ export function useClaudeOauth() {
       });
       await invalidateClaudeAccountViews();
     },
-    onError: async (e) => {
-      console.error("[ClaudeOAuth] Failed to logout:", e);
-      setError(e instanceof Error ? e.message : String(e));
-      await refetchStatus();
-    },
+    onError: async () => { await refetchStatus(); },
   });
 
   const removeAccountMutation = useMutation({
@@ -251,10 +247,6 @@ export function useClaudeOauth() {
       setDeviceCode(null);
       setError(null);
       await invalidateClaudeAccountViews();
-    },
-    onError: (e) => {
-      console.error("[ClaudeOAuth] Failed to remove account:", e);
-      setError(e instanceof Error ? e.message : String(e));
     },
   });
 

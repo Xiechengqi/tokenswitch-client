@@ -280,6 +280,46 @@ describe("Client console role parity", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it.each(["repair", "service", "blocked removal"])("opens the matching editor from Accounts via %s", async action => {
+    const user = {
+      id: "member", provider: "claude_oauth", login: "Member", authIdentityGeneration: 3,
+      requiresReauthorization: true, subscriptionExpiry: { capability: "automatic", rule: null },
+    } as auth.ManagedAuthAccount;
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue([user]);
+    const authBinding = { accountId: user.id, source: "managed_account", authProvider: user.provider, authIdentityGeneration: 3 };
+    const linked = {
+      ...bundle, name: "Claude OAuth", familyId: "family.claude_oauth", revision: 1, transport: {}, modelPolicyScope: "global",
+      enabledApps: ["claude"], supportedApps: ["claude"], testApp: "claude",
+      surfaces: { claude: {
+        app: "claude", credentialSlots: [], providerType: user.provider, providerTypeId: user.provider,
+        provider: { id: bundle.id, name: bundle.name, settingsConfig: {}, meta: { authBinding, providerType: user.provider } },
+      } },
+    };
+    await mount("owner", [linked]);
+    client.setQueryData(["account-capabilities"], [{
+      providerType: user.provider, supportsStartLogin: true,
+      credentialOwnership: "managed_account", inferenceBindingSupported: true,
+    }]);
+    client.setQueryData(["managed-auth-status", user.provider], { accounts: [user] });
+    await navigate(i18n.t("settings.tabAuth"));
+    if (action === "blocked removal") {
+      await act(async () => dialog().querySelector<HTMLButtonElement>("[data-account-product] button")!.click());
+      await act(async () => dialog().querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("accountAuth.removeAccount")}"]`)!.click());
+      await settle();
+    }
+    const text = action === "repair" ? i18n.t("accountRepair.login") : action === "service" ? linked.name : i18n.t("accounts.open");
+    const link = Array.from(document.querySelectorAll('[role="dialog"] button')).find(button => button.textContent === text);
+    await act(async () => (link as HTMLButtonElement).click());
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(container.querySelector("#bundle-title")?.textContent).toBe(linked.name);
+    if (action === "repair") {
+      await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      expect(document.activeElement?.id).toBe("bundle-card-repair");
+      expect(document.activeElement?.textContent).toContain(user.login);
+    }
+  });
+
   it("opens authentication directly without Settings tabs and closes with Escape", async () => {
     window.history.replaceState(null, "", "/");
     localStorage.setItem("tokenswitch-client-view", "settings");

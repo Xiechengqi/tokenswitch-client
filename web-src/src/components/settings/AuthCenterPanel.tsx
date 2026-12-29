@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ChevronDown,
   LoaderCircle,
   RefreshCw,
-  ShieldCheck,
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
@@ -24,7 +23,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import type { CodeBuddySite } from "@/lib/api/auth";
+import type { CodeBuddySite, ManagedAuthAccount } from "@/lib/api/auth";
 import type { BuddyProviderType } from "@/lib/api/providers";
 import { getAuthCenterProviders } from "./authCenterProviders";
 import { settingsApi } from "@/lib/api";
@@ -34,8 +33,13 @@ import {
   hasLiveQuotaRefreshCapability,
   liveQuotaQueryRoots,
   useAccountCapabilitiesQuery,
+  useManagedAccountsQuery,
   useSettingsQuery,
 } from "@/lib/query";
+import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
+import { managedAuthAccountLabel } from "@/lib/authBinding";
+import { useProviderBundlesQuery } from "@/lib/query/providerBundles";
+import { savedManagedAccount, servicesUsingAccounts } from "@/server/providers/bundles/bundleCard";
 import { cn } from "@/lib/utils";
 import {
   DEFAULT_OAUTH_QUOTA_REFRESH_INTERVAL_MINUTES,
@@ -49,6 +53,7 @@ interface AuthProviderAccordionItemProps {
   icon: ReactNode;
   title: string;
   description: string;
+  summary: ReactNode;
   children: ReactNode;
 }
 
@@ -57,27 +62,26 @@ function AuthProviderAccordionItem({
   icon,
   title,
   description,
+  summary,
   children,
 }: AuthProviderAccordionItemProps) {
   return (
     <AccordionItem
       value={value}
+      data-account-product={value}
       className="rounded-xl glass-card overflow-hidden"
     >
-      <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+      <AccordionTrigger className="min-w-0 px-3 py-2 sm:px-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
         <div className="flex min-w-0 flex-1 items-center gap-3">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
             {icon}
           </div>
-          <div className="min-w-0 space-y-1 text-left">
-            <h3 className="text-sm font-medium leading-none">{title}</h3>
-            <p className="text-xs font-normal text-muted-foreground">
-              {description}
-            </p>
-          </div>
+          <span className="min-w-0 text-left text-sm font-medium">{title}</span>
         </div>
       </AccordionTrigger>
-      <AccordionContent className="border-t border-border/50 px-6 pb-6 pt-4">
+      {summary}
+      <AccordionContent className="border-t border-border/50 px-3 pb-4 pt-3 sm:px-4 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:h-auto [&_button]:min-h-8">
+        <p className="mb-3 text-xs text-muted-foreground">{description}</p>
         {children}
       </AccordionContent>
     </AccordionItem>
@@ -93,6 +97,10 @@ export function AuthCenterPanel({
   const queryClient = useQueryClient();
   const { data: settings } = useSettingsQuery();
   const capabilityQuery = useAccountCapabilitiesQuery({ enabled: serverMode });
+  const accounts = useManagedAccountsQuery();
+  const services = useProviderBundlesQuery();
+  const openService = useContext(OpenAccountService);
+  const [expanded, setExpanded] = useState<string[]>([]);
   const [centerOpen, setCenterOpen] = useState(false);
   const [buddyLoginSites, setBuddyLoginSites] = useState<
     Record<BuddyProviderType, CodeBuddySite>
@@ -260,7 +268,7 @@ export function AuthCenterPanel({
       await invalidateQuotaQueries();
       toast.success(
         t("settings.authCenter.quotaSettingsSaved", {
-          defaultValue: "OAuth 用量刷新设置已保存",
+          defaultValue: "用量刷新设置已保存",
         }),
       );
     } catch (error) {
@@ -270,13 +278,81 @@ export function AuthCenterPanel({
     }
   };
 
+  const entries = getAuthCenterProviders(t, {
+    sites: buddyLoginSites,
+    onSiteChange: (product, site) =>
+      setBuddyLoginSites((current) => ({ ...current, [product]: site })),
+  }).filter(entry => canShowAccountProvider(entry.providerType)).map(entry => {
+    const rows = accounts.data?.filter(account => account.provider === entry.providerType) ?? [];
+    const rank = rows.some(account => account.requiresReauthorization) ? 0 : rows.length ? 1 : 2;
+    return { ...entry, rows, rank };
+  }).sort((a, b) => a.rank - b.rank);
+
+  function summary(account: ManagedAuthAccount, value: string) {
+    const usedBy = services.isSuccess ? servicesUsingAccounts(services.data, [account]) : [];
+    const repair = usedBy.find(bundle => savedManagedAccount(bundle, [account]));
+    return (
+      <li key={account.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t px-3 py-2 text-sm sm:px-4">
+        <span className="min-w-0 font-medium">{managedAuthAccountLabel(account)}</span>
+        {account.subscriptionLevel && <span className="text-xs text-muted-foreground">{account.subscriptionLevel}</span>}
+        {account.is_default && <span className="rounded bg-muted px-1.5 text-xs">{t("accountAuth.defaultAccount")}</span>}
+        {account.requiresReauthorization && (
+          <>
+            <span className="text-xs text-destructive">{t("accountRepair.invalid")}</span>
+            <button type="button" className="text-xs font-medium underline" onClick={event => {
+              if (repair) openService(repair, account);
+              else {
+                event.currentTarget.closest("[data-account-product]")?.querySelector("button")?.focus();
+                setExpanded(current => [...current, value]);
+              }
+            }}>{t("accountRepair.login")}</button>
+          </>
+        )}
+        <div className="flex min-w-0 flex-wrap gap-2 text-xs text-muted-foreground sm:ml-auto">
+          {services.isError ? t("accounts.unknown") : !services.isSuccess ? t("accounts.loading") :
+            usedBy.length ? usedBy.map(bundle => (
+              <button key={bundle.id} type="button" className="min-w-0 text-left text-primary underline"
+                onClick={() => openService(bundle)}>{bundle.name}</button>
+            )) : t("accounts.unused")}
+        </div>
+      </li>
+    );
+  }
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.3 }}
-      className="space-y-4"
+      className="min-w-0 space-y-4 [overflow-wrap:anywhere]"
     >
+      {accounts.isPending && <p role="status" className="text-sm">{t("common.loading")}</p>}
+      {accounts.isError && <p role="alert" className="text-sm text-destructive">
+        {t("accounts.loadFailed")} <button type="button" className="underline" onClick={() => void accounts.refetch()}>{t("common.retry")}</button>
+      </p>}
+      {/* Keep one keyed sibling list so moving across headings preserves login state. */}
+      <Accordion type="multiple" value={expanded} onValueChange={setExpanded} className="w-full space-y-2">
+        {entries.map((entry, index) => {
+          const signedIn = entry.rows.length > 0;
+          const heading = index === 0 || signedIn !== (entries[index - 1].rows.length > 0);
+          return (
+            <Fragment key={entry.providerType}>
+              {heading && <h3 className="pt-2 text-sm font-semibold">{t(signedIn ? "accounts.signedIn" : "accounts.add")}</h3>}
+              <AuthProviderAccordionItem
+                value={entry.value}
+                icon={entry.icon}
+                title={entry.title}
+                description={entry.description}
+                summary={signedIn && !expanded.includes(entry.value) && (
+                  <ul>{entry.rows.map(account => summary(account, entry.value))}</ul>
+                )}
+              >
+                {entry.content}
+              </AuthProviderAccordionItem>
+            </Fragment>
+          );
+        })}
+      </Accordion>
       {showQuotaRefreshSettings ? (
         <Collapsible open={centerOpen} onOpenChange={setCenterOpen}>
           <div className="rounded-xl border border-border bg-card/50 transition-colors hover:bg-muted/50">
@@ -287,12 +363,12 @@ export function AuthCenterPanel({
               >
                 <div className="flex min-w-0 items-center gap-3">
                   <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-                    <ShieldCheck className="h-4 w-4 text-primary" />
+                    <RefreshCw className="h-4 w-4 text-primary" />
                   </div>
                   <div className="min-w-0 space-y-1">
                     <p className="text-sm font-medium leading-none">
                       {t("settings.authCenter.title", {
-                        defaultValue: "OAuth 认证中心",
+                        defaultValue: "用量刷新设置",
                       })}
                     </p>
                     <p className="truncate text-xs text-muted-foreground">
@@ -311,18 +387,6 @@ export function AuthCenterPanel({
 
             <CollapsibleContent>
               <div className="space-y-5 border-t border-border/50 px-4 pb-4 pt-4">
-                <p className="text-sm text-muted-foreground">
-                  {serverMode
-                    ? t("settings.authCenter.serverDescription", {
-                        defaultValue:
-                          "管理用于反代上游的官方 OAuth 账号。用量刷新仅作用于当前激活的供应商。",
-                      })
-                    : t("settings.authCenter.description", {
-                        defaultValue:
-                          "在 Claude Code 中使用您的其他订阅，请注意合规风险。",
-                      })}
-                </p>
-
                 <div className="grid gap-4 md:grid-cols-2">
                   <div className="space-y-2 rounded-lg border border-border/50 bg-background/60 p-4">
                     <Label htmlFor="oauth-quota-refresh-interval">
@@ -335,7 +399,7 @@ export function AuthCenterPanel({
                         "settings.authCenter.quotaRefreshIntervalDescription",
                         {
                           defaultValue:
-                            "控制 OAuth 账号 5h / 7day 用量进度条的自动刷新频率，仅当前激活供应商会自动轮询。",
+                            "只自动刷新当前服务的用量。",
                         },
                       )}
                     </p>
@@ -369,7 +433,7 @@ export function AuthCenterPanel({
                     <p className="text-sm text-muted-foreground">
                       {t("settings.authCenter.quotaRefreshTimeoutDescription", {
                         defaultValue:
-                          "单次 OAuth 用量刷新请求的最大等待时间，超时后会按失败冷却策略重试。",
+                          "每次刷新最多等待的时间。",
                       })}
                     </p>
                     <div className="flex items-center gap-2">
@@ -416,26 +480,6 @@ export function AuthCenterPanel({
           </div>
         </Collapsible>
       ) : null}
-
-      <Accordion type="multiple" defaultValue={[]} className="w-full space-y-4">
-        {getAuthCenterProviders(t, {
-          sites: buddyLoginSites,
-          onSiteChange: (product, site) =>
-            setBuddyLoginSites((current) => ({ ...current, [product]: site })),
-        })
-          .filter((entry) => canShowAccountProvider(entry.providerType))
-          .map((entry) => (
-            <AuthProviderAccordionItem
-              key={entry.providerType}
-              value={entry.value}
-              icon={entry.icon}
-              title={entry.title}
-              description={entry.description}
-            >
-              {entry.content}
-            </AuthProviderAccordionItem>
-          ))}
-      </Accordion>
     </motion.div>
   );
 }

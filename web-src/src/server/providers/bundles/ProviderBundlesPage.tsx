@@ -29,7 +29,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { LoaderCircle, Plus, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
@@ -62,9 +62,8 @@ import { isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } fro
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
-export const providerBundleKeys = {
-  all: ["provider-bundles"] as const,
-};
+import { providerBundleKeys, useProviderBundlesQuery } from "@/lib/query/providerBundles";
+import { OpenAccountService, type EditAccountService } from "@/components/providers/forms/useAccountRemoval";
 
 const commonFamilies = [
   "family.claude_oauth", "family.openai_oauth", "family.gemini_api_key",
@@ -109,7 +108,7 @@ export interface ShareService {
 export type ResolveShareService = (share: ShareRecord) => ShareService | undefined;
 
 interface ProviderBundlesPageProps {
-  renderShareOverview?: (resolve: ResolveShareService) => ReactNode;
+  renderOverview?: (resolve: ResolveShareService, edit: EditAccountService) => ReactNode;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
@@ -118,7 +117,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; initialSection?: "share" | "model" | "clients" | "repair" }
+  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | "model" | "clients" | "repair" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -148,7 +147,7 @@ function SortableProviderBundleCard(
 }
 
 export function ProviderBundlesPage({
-  renderShareOverview,
+  renderOverview,
   onOpenUsage,
   onOpenShareSettings,
   toolbarActions,
@@ -156,10 +155,7 @@ export function ProviderBundlesPage({
 }: ProviderBundlesPageProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const bundlesQuery = useQuery({
-    queryKey: providerBundleKeys.all,
-    queryFn: providersApi.getBundles,
-  });
+  const bundlesQuery = useProviderBundlesQuery();
   const sharesQuery = useSharesQuery();
   const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
   // Keep the complete collection for optimistic sorting and rollback. Archived
@@ -353,16 +349,18 @@ export function ProviderBundlesPage({
 
   const leaveRef = useRef<(leave: () => void) => void>(null);
   const [editorVersion, setEditorVersion] = useState(0);
-  const editShare = (bundle: ProviderBundleView) => {
+  const editService = (bundle: ProviderBundleView, initialSection?: "share" | "repair", repairAccountId?: string) => {
     const open = () => {
-      // Reopen even the same service at its sharing section after discard.
+      // Reopen even the same service at the requested section after discard.
       if (editing) setEditorVersion(version => version + 1);
-      setEditing({ mode: "edit", bundle, initialSection: "share" });
+      setEditing({ mode: "edit", bundle, initialSection, repairAccountId });
     };
     if (leaveRef.current) leaveRef.current(open);
     else open();
   };
-  const overview = renderShareOverview?.(share => {
+  const editAccountService: EditAccountService = (bundle, repair) =>
+    editService(bundle, repair ? "repair" : undefined, repair?.id);
+  const overview = renderOverview?.(share => {
     const matches = bundles.filter(bundle => sharesByBundle.get(bundle.id)?.id === share.id);
     const bundle = matches[0];
     if (matches.length !== 1 || isRetiredBundle(bundle)) return;
@@ -373,17 +371,18 @@ export function ProviderBundlesPage({
       usage: denied ? undefined : byBundle.get(bundle.id),
       expired: savedManagedAccount(bundle, accounts)?.requiresReauthorization,
       account: target.kind === "api_url" ? undefined : target.value,
-      onEdit: !commands || commands.has("save_provider_bundle_share") ? () => editShare(bundle) : undefined,
+      onEdit: !commands || commands.has("save_provider_bundle_share") ? () => editService(bundle, "share") : undefined,
     };
-  });
+  }, editAccountService);
 
   if (editing) {
     return (
-      <>
+      <OpenAccountService.Provider value={editAccountService}>
       {overview}
       <ProviderBundleEditor
         key={editorVersion}
         leaveRef={leaveRef}
+        repairAccountId={editing.mode === "edit" ? editing.repairAccountId : undefined}
         bundle={editing.mode === "create" ? undefined : editing.bundle}
         duplicate={editing.mode === "duplicate"}
         initialFamilyId={editing.mode === "create" ? editing.familyId : undefined}
@@ -401,7 +400,7 @@ export function ProviderBundlesPage({
         }}
         onOpenShareSettings={onOpenShareSettings}
       />
-      </>
+      </OpenAccountService.Provider>
     );
   }
 
@@ -577,7 +576,7 @@ export function ProviderBundlesPage({
                   onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
                   onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
-                  onEditShare={() => editShare(bundle)}
+                  onEditShare={() => editService(bundle, "share")}
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}
                   publishError={publishError?.id === bundle.id ? publishError.detail : undefined}

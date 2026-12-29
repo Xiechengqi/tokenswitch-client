@@ -36,10 +36,7 @@ import { KiroOrganizationLogin } from "./KiroOrganizationLogin";
 import { useKiroOauth } from "./hooks/useKiroOauth";
 import { copyText } from "@/lib/clipboard";
 import { authApi } from "@/lib/api";
-import {
-  logoutAccountsAndClearSelection,
-  removeAccountAndUpdateSelection,
-} from "./accountSelectionActions";
+import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAuthStatusNotice } from "./ManagedAuthStatusNotice";
 
 interface KiroOAuthSectionProps {
@@ -106,34 +103,9 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
     login: string;
   }) => account.email || account.login;
 
-  const handleRemoveAccount = async (
-    accountId: string,
-    e: React.MouseEvent,
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    try {
-      await removeAccountAndUpdateSelection({
-        accountId,
-        selectedAccountId,
-        removeAccount: removeAccountAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await logoutAccountsAndClearSelection({
-        logout: logoutAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
+  const removal = useAccountRemoval({
+    accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
+  });
 
   const copyVerificationUrl = async () => {
     if (!deviceCode?.verification_uri) return;
@@ -235,6 +207,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
+      {removal.dialog}
       <div className="flex items-center justify-between">
         <Label>
           {t("kiroOauth.authStatus", {
@@ -306,7 +279,8 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(e) => handleRemoveAccount(account.id, e)}
+                    aria-label={t("accountAuth.removeAccount")}
+                    onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
                     title={t("kiroOauth.removeAccount", {
                       defaultValue: "移除账号",
@@ -688,7 +662,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
         <Button
           type="button"
           variant="outline"
-          onClick={() => void handleLogout()}
+          onClick={event => removal.confirm(event)}
           disabled={isAddingAccount || isImporting}
           className="w-full text-red-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950"
         >

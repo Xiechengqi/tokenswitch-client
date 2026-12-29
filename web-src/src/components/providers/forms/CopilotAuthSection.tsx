@@ -1,7 +1,6 @@
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
@@ -27,10 +26,7 @@ import {
 import { useCopilotAuth } from "./hooks/useCopilotAuth";
 import { copyText } from "@/lib/clipboard";
 import type { GitHubAccount } from "@/lib/api";
-import {
-  logoutAccountsAndClearSelection,
-  removeAccountAndUpdateSelection,
-} from "./accountSelectionActions";
+import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAuthStatusNotice } from "./ManagedAuthStatusNotice";
 
 interface CopilotAuthSectionProps {
@@ -115,34 +111,9 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
     onAccountSelect?.(value === "none" ? null : value);
   };
 
-  const handleRemoveAccount = async (
-    accountId: string,
-    e: React.MouseEvent,
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-    try {
-      await removeAccountAndUpdateSelection({
-        accountId,
-        selectedAccountId,
-        removeAccount: removeAccountAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await logoutAccountsAndClearSelection({
-        logout: logoutAsync,
-        onAccountSelect,
-      });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  };
+  const removal = useAccountRemoval({
+    accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
+  });
 
   if (isLoadingStatus || isStatusError) {
     return (
@@ -164,6 +135,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
 
   return (
     <div className={`space-y-4 ${className || ""}`}>
+      {removal.dialog}
       {/* 认证状态标题 */}
       <div className="flex items-center justify-between">
         <Label>{t("copilot.authStatus", "GitHub Copilot 认证")}</Label>
@@ -264,7 +236,8 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-muted-foreground hover:text-red-500"
-                    onClick={(e) => handleRemoveAccount(account.id, e)}
+                    aria-label={t("accountAuth.removeAccount")}
+                    onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
                     title={t("copilot.removeAccount", "移除账号")}
                   >
@@ -478,7 +451,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
         <Button
           type="button"
           variant="outline"
-          onClick={() => void handleLogout()}
+          onClick={event => removal.confirm(event)}
           disabled={isAddingAccount}
           className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
         >

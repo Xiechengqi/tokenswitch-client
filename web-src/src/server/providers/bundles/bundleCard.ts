@@ -72,6 +72,13 @@ function accountForResource(
   );
 }
 
+/** Removal checks every stored surface, including bindings too old to repair. */
+export function servicesUsingAccounts(bundles: ProviderBundleView[], accounts: ManagedAuthAccount[]) {
+  return bundles.filter(bundle => Object.values(bundle.surfaces).some(
+    resource => resource && accountForResource(resource, accounts),
+  ));
+}
+
 /** Only an enabled, persisted binding to the same identity may be repaired. */
 export function savedManagedAccount(
   bundle: ProviderBundleView | undefined,

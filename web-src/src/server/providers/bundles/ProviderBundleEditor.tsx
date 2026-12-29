@@ -122,6 +122,7 @@ interface ProviderBundleEditorProps {
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
   duplicate?: boolean;
+  repairAccountId?: string;
   initialSection?: "share" | "model" | "clients" | "repair";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
@@ -294,6 +295,7 @@ function ActiveProviderBundleEditor({
   bundle,
   duplicate = false,
   initialSection,
+  repairAccountId,
   onCancel,
   onSaved,
 }: ProviderBundleEditorProps & { workspaceId: (string | null | undefined)[] }) {
@@ -668,6 +670,11 @@ function ActiveProviderBundleEditor({
     selectedAccount
       ? savedManagedAccount(savedBundle, [selectedAccount])
       : undefined;
+  // A different enabled surface may use a second account. Never change the draft to repair it.
+  const repairTarget = repairAccountId && savedBundle?.id === draft.id &&
+    savedBundle.familyId === draft.familyId && !accountsQuery.isError
+    ? savedManagedAccount(savedBundle, accounts.filter(account => account.id === repairAccountId))
+    : boundAccount;
   const boundBuddy = boundAccount?.buddy ? boundAccount : undefined;
   const clientCoverage = draftClientCoverage(draft, selectedAccount);
   const surfacesSummary = draftModelSummary(draft, t);
@@ -698,9 +705,9 @@ function ActiveProviderBundleEditor({
   const custom = family.endpointScope === "surface";
   const connectionCard = (
     <FlatCardsProvider value>
-      {boundAccount && (
-        <AccountRepair key={JSON.stringify([boundAccount.provider, boundAccount.id, boundAccount.authIdentityGeneration])}
-          bound={boundAccount} catalogError={boundBuddy && modelCatalogs.buddyCatalog.error} />
+      {repairTarget && (
+        <AccountRepair key={JSON.stringify([repairTarget.provider, repairTarget.id, repairTarget.authIdentityGeneration])}
+          bound={repairTarget} catalogError={repairTarget === boundBuddy && modelCatalogs.buddyCatalog.error} />
       )}
       <AccountLoginExpired.Provider value={loginExpired}>
         <ProviderConnectionSection
