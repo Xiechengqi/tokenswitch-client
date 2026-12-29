@@ -26,14 +26,38 @@ export function formatShareStatus(status: string): string {
 
 export type ProviderSharePhase = "not_created" | "sharing" | "stopped";
 
+type ShareLimits = Partial<Pick<ShareRecord, "status" | "expiresAt" | "tokenLimit" | "tokensUsed">>;
+
+export function shareLimitStatus(share?: ShareLimits | null, now = Date.now()) {
+  const limit = isUnlimitedTokenLimit(share?.tokenLimit) ? undefined : share?.tokenLimit;
+  const used = share?.tokensUsed ?? 0;
+  const expiry = share?.expiresAt && !isPermanentExpiry(share.expiresAt) ? Date.parse(share.expiresAt) : NaN;
+  const exhausted = share?.status === "exhausted" || (limit != null && used >= limit);
+  const expired = share?.status === "expired" || now > expiry;
+  const stopped = exhausted ? "exhausted" : expired ? "expired" : undefined;
+  const warn = !stopped && share?.status === "active";
+  const remainingPercent = warn && limit && used / limit >= 0.9
+    ? Math.floor((limit - used) * 100 / limit) : undefined;
+  const remainingSeconds = warn && expiry - now <= 3 * 86400000
+    ? Math.max(1, Math.ceil((expiry - now) / 1000)) : undefined;
+  return { exhausted, expired, stopped, remainingPercent, remainingSeconds, expiry, limit, used } as const;
+}
+
+export function formatShareExpiry(ms: number, language: string, year = false) {
+  return new Date(ms).toLocaleString(language, {
+    year: year ? "numeric" : undefined, month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  });
+}
+
 export function isShareRunning(
-  share: {
+  share: ShareLimits & {
     status: string;
     tunnelUrl?: string | null;
     subdomain?: string | null;
   },
 ): boolean {
-  if (share.status !== "active") return false;
+  if (share.status !== "active" || shareLimitStatus(share).stopped) return false;
   return Boolean(share.tunnelUrl?.trim() || share.subdomain?.trim());
 }
 
@@ -223,10 +247,10 @@ export function resolveShareTunnelInfo(
 }
 
 export function getShareTunnelRuntimeStatus(
-  share: Pick<ShareRecord, "status" | "tunnelUrl">,
+  share: ShareLimits & Pick<ShareRecord, "status" | "tunnelUrl">,
   tunnelStatus?: TunnelInfo | null,
 ): ShareTunnelRuntimeStatus {
-  if (share.status !== "active") {
+  if (share.status !== "active" || shareLimitStatus(share).stopped) {
     return share.tunnelUrl ? "stopped" : "unknown";
   }
   if (tunnelStatus?.healthy) {
@@ -239,7 +263,7 @@ export function getShareTunnelRuntimeStatus(
 }
 
 export function getShareDisplayStatus(
-  share: Pick<ShareRecord, "status" | "tunnelUrl"> | null | undefined,
+  share: ShareLimits & Pick<ShareRecord, "status" | "tunnelUrl"> | null | undefined,
   tunnelConfigured: boolean,
   tunnelStatus?: TunnelInfo | null,
 ): ShareDisplayStatus {
@@ -247,15 +271,9 @@ export function getShareDisplayStatus(
     return "not_created";
   }
 
-  if (share.status === "paused") {
-    return "closed";
-  }
-  if (share.status === "expired") {
-    return "expired";
-  }
-  if (share.status === "exhausted") {
-    return "exhausted";
-  }
+  const { stopped } = shareLimitStatus(share);
+  if (stopped) return stopped;
+  if (share.status === "paused") return "closed";
   if (!tunnelConfigured) {
     return "not_configured";
   }
@@ -279,17 +297,11 @@ export function getShareDisplayStatus(
 
 /** Provider card tag: share record only, no per-share tunnel polling. */
 export function getProviderCardShareDisplayStatus(
-  share: Pick<ShareRecord, "status" | "tunnelUrl" | "subdomain">,
+  share: ShareLimits & Pick<ShareRecord, "status" | "tunnelUrl" | "subdomain">,
 ): ShareDisplayStatus {
-  if (share.status === "paused") {
-    return "closed";
-  }
-  if (share.status === "expired") {
-    return "expired";
-  }
-  if (share.status === "exhausted") {
-    return "exhausted";
-  }
+  const { stopped } = shareLimitStatus(share);
+  if (stopped) return stopped;
+  if (share.status === "paused") return "closed";
   if (share.status === "active") {
     return isShareRunning(share) ? "sharing" : "closed";
   }
@@ -343,7 +355,7 @@ export function isShareActionAllowed(
 ): boolean {
   switch (action) {
     case "enable":
-      return tunnelConfigured && (share.status !== "active" || !tunnelStatus);
+      return !shareLimitStatus(share).stopped && tunnelConfigured && (share.status !== "active" || !tunnelStatus);
     case "disable":
       return share.status === "active";
     case "delete":

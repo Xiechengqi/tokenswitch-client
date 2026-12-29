@@ -441,7 +441,7 @@ function normalizeWholeRental(raw: unknown): ShareWholeRental | undefined {
 function readTimestamp(raw: RawRecord, ...keys: string[]): string | null {
   const millis = readNumber(raw, ...keys);
   if (millis != null) {
-    const date = new Date(millis);
+    const date = new Date(millis > 0 && millis < 10_000_000_000 ? millis * 1000 : millis);
     return date.getTime() > 0 ? date.toISOString() : null;
   }
   const iso = readString(raw, ...keys);

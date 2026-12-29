@@ -58,12 +58,15 @@ function useShareMutationMessages() {
 }
 
 export function useSharesQuery() {
-  return useQuery<ShareRecord[]>({
+  const query = useQuery<ShareRecord[]>({
     queryKey: shareKeys.list(),
     queryFn: shareApi.list,
     refetchInterval: SHARE_POLL_INTERVAL_MS,
     refetchIntervalInBackground: true,
   });
+  // Re-evaluate expiry on each poll even if structural sharing keeps the same data.
+  void query.dataUpdatedAt;
+  return query;
 }
 
 export function useShareDetailQuery(shareId?: string | null) {

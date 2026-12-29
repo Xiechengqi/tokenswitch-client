@@ -42,7 +42,8 @@ import { useProviderHealth } from "@/lib/query/providerHealth";
 import { cn } from "@/lib/utils";
 import { ShareAccess } from "@/components/share/ShareAccess";
 import { getProviderQuotaSource } from "@/utils/providerMetaUtils";
-import { getProviderSharePhase } from "@/utils/shareUtils";
+import { formatLeaseRemaining } from "@/hooks/useLeaseCountdown";
+import { formatShareExpiry, getProviderSharePhase, shareLimitStatus } from "@/utils/shareUtils";
 import {
   bundleClientCoverage,
   isRetiredBundle,
@@ -191,7 +192,7 @@ interface ProviderBundleCardProps {
   onClients: () => void;
   onConnect?: () => void;
   onEdit?: () => void;
-  onEditShare?: () => void;
+  onEditShare?: (field?: "quota" | "expiry") => void;
   onDuplicate: () => void;
   sharePending?: boolean;
   publishError?: string;
@@ -257,6 +258,18 @@ export function ProviderBundleCard({
       /* Custom endpoints */
     }
   }
+  const adjustShare = !commands || commands.has("save_provider_bundle_share") ? onEditShare : undefined;
+  const limits = shareLimitStatus(share);
+  const warnings = [
+    limits.remainingPercent != null && {
+      field: "quota" as const,
+      text: t(limits.remainingPercent ? "shareLimits.remaining" : "shareLimits.lessOne", { percent: limits.remainingPercent }),
+    },
+    limits.remainingSeconds && {
+      field: "expiry" as const,
+      text: formatLeaseRemaining(t, limits.remainingSeconds, "shareLimits"),
+    },
+  ];
   const sharePhase = getProviderSharePhase(share);
   const isSharing = sharePhase === "sharing";
   const canPrepare = !share || share.status === "paused";
@@ -331,7 +344,7 @@ export function ProviderBundleCard({
                     title={t("providerBundle.editShare", {
                       defaultValue: "接入与授权",
                     })}
-                    onClick={onEditShare}
+                    onClick={() => onEditShare()}
                   >
                     <ProviderShareStatusTag share={share} />
                   </button>
@@ -356,7 +369,21 @@ export function ProviderBundleCard({
                 {targetText}
               </p>
             )}
-            {tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
+            {limits.exhausted && (
+              <p role="status" className="break-words text-sm font-semibold text-destructive">
+                {t("shareLimits.stoppedQuota")}{limits.limit != null && <> · {t("shareLimits.total", { used: count(limits.used), limit: count(limits.limit) })}</>}
+              </p>
+            )}
+            {limits.expired && (
+              <p role="status" className="break-words text-sm font-semibold text-destructive">
+                {t("shareLimits.stoppedExpiry", { date: Number.isFinite(limits.expiry) ? formatShareExpiry(limits.expiry, i18n.language) : "" })}
+              </p>
+            )}
+            {warnings.map(warning => warning && (adjustShare ? (
+              <button key={warning.field} type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400"
+                onClick={() => adjustShare(warning.field)}>{warning.text}</button>
+            ) : <p key={warning.field} className="text-sm font-medium text-amber-700 dark:text-amber-400">{warning.text}</p>))}
+            {!limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
               <TenantPublishError detail={publishError || share?.routerSync?.message || share?.routerSync?.code}
                 disabled={disabled} retry={onPrepareAccess} />
             ) : !tenant && share?.routerSync?.status === "rejected" && (
@@ -415,7 +442,12 @@ export function ProviderBundleCard({
           </div>
 
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 [&>button:not(:last-child)]:max-md:flex-1">
-            {expired ? (
+            {limits.stopped ? (
+              adjustShare && <Button size="sm" disabled={disabled}
+                onClick={() => adjustShare(limits.exhausted ? "quota" : "expiry")}>
+                {t(limits.exhausted ? "shareLimits.adjust" : "shareLimits.extend")}
+              </Button>
+            ) : expired ? (
               canRepair && <Button size="sm" onClick={onRepair}>{t("accountRepair.login")}</Button>
             ) : isSharing && onConnect ? (
               <Button size="sm" disabled={disabled} onClick={onConnect}>
@@ -427,7 +459,7 @@ export function ProviderBundleCard({
                 <Button
                   size="sm"
                   disabled={disabled}
-                  onClick={canPrepare && !syncing ? onPrepareAccess : onEditShare}
+                  onClick={canPrepare && !syncing ? onPrepareAccess : () => onEditShare?.()}
                 >
                   <Share2 className="size-4" />
                   {t(
@@ -454,7 +486,7 @@ export function ProviderBundleCard({
             </Button>}
             <MoreActions
               {...{ share, disabled, onEditShare, onDuplicate, onDelete }}
-              connected={!!onConnect}
+              connected={!!onConnect && !limits.stopped}
             />
           </div>
         </div>

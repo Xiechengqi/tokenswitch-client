@@ -3,6 +3,9 @@ import {
   formatShareLimitInput,
   formatShareTokens,
   getShareDisplayStatus,
+  getProviderCardShareDisplayStatus,
+  shareLimitStatus,
+  PERMANENT_EXPIRES_AT,
   isUnlimitedParallelLimit,
   isUnlimitedTokenLimit,
   normalizeShareLimitValue,
@@ -110,5 +113,61 @@ describe("formatShareTokens", () => {
     expect(formatShareTokens(9_999, "zh")).toBe((9_999).toLocaleString("zh"));
     expect(formatShareTokens(0, "en")).toBe("0");
     expect(formatShareTokens(null, "en")).toBe("0");
+  });
+});
+
+describe("share limit status", () => {
+  const now = Date.UTC(2026, 11, 29);
+  const share = { status: "active", tokenLimit: 100, tokensUsed: 90 };
+  const expires = (delta: number) => new Date(now + delta).toISOString();
+
+  it("detects both stops independently before the next request and preserves stored reasons", () => {
+    expect(shareLimitStatus({ ...share, tokensUsed: 100 }, now).stopped).toBe("exhausted");
+    expect(shareLimitStatus({ ...share, expiresAt: expires(-1) }, now).stopped).toBe("expired");
+    expect(shareLimitStatus({ ...share, tokensUsed: 101, expiresAt: expires(-1) }, now)).toMatchObject({
+      exhausted: true, expired: true, remainingPercent: undefined, remainingSeconds: undefined,
+    });
+    for (const status of ["exhausted", "expired"]) {
+      expect(shareLimitStatus({ status }, now).stopped).toBe(status);
+    }
+  });
+
+  it("warns from ninety percent and three days inclusive only while active", () => {
+    const threeDays = 3 * 86400000;
+    expect(shareLimitStatus({ ...share, expiresAt: expires(threeDays) }, now)).toMatchObject({
+      remainingPercent: 10, remainingSeconds: 259200,
+    });
+    for (const input of [
+      { ...share, tokensUsed: 89, expiresAt: expires(threeDays + 1) },
+      { ...share, tokenLimit: -1, expiresAt: PERMANENT_EXPIRES_AT },
+      { ...share, status: "paused", expiresAt: expires(1000) },
+    ]) {
+      expect(shareLimitStatus(input, now)).toMatchObject({
+        stopped: undefined, remainingPercent: undefined, remainingSeconds: undefined,
+      });
+    }
+    expect(shareLimitStatus({ ...share, tokenLimit: 1000, tokensUsed: 999 }, now).remainingPercent).toBe(0);
+  });
+
+  it("keeps second, millisecond and ISO expiries consistent across tags, list and connection", async () => {
+    const { canConnect } = await import("@/lib/shareConnection");
+    for (const expiresAt of [1700000000, 1700000000000, "2023-11-14T22:13:20Z"]) {
+      const record = normalizeShareRecord({ ...share, id: "past", subdomain: "past", expiresAt, bindings: { codex: "test" } })!;
+      expect(Date.parse(record.expiresAt!)).toBe(1700000000000);
+      expect(getProviderCardShareDisplayStatus(record)).toBe("expired");
+      expect(getShareDisplayStatus(record, true)).toBe("expired");
+      expect(canConnect(record)).toBe(false);
+    }
+  });
+
+  it("uses matching plain language keys in all four locales", async () => {
+    const locales = await Promise.all([
+      import("../i18n/server-locales/en.json"), import("../i18n/server-locales/ja.json"),
+      import("../i18n/server-locales/zh.json"), import("../i18n/server-locales/zh-TW.json"),
+    ]);
+    for (const { default: { shareLimits } } of locales) {
+      expect(Object.keys(shareLimits).sort()).toEqual(Object.keys(locales[0].default.shareLimits).sort());
+      expect(Object.values(shareLimits).join("")).not.toMatch(/provider|反代|。\s/i);
+    }
   });
 });

@@ -70,7 +70,7 @@ import { useProviderDraft } from "./useProviderDraft";
 import { useProviderSave } from "./useProviderSave";
 import type { BundleSaveConfirmation } from "./bundleSave";
 import { cn } from "@/lib/utils";
-import { createBundleShareDraft } from "./bundleShare";
+import { bundleShareLimits, createBundleShareDraft } from "./bundleShare";
 import {
   automaticBundleProbeApp,
   bundleValidationIssues,
@@ -128,7 +128,7 @@ interface ProviderBundleEditorProps {
   bundle?: ProviderBundleView;
   duplicate?: boolean;
   repairAccountId?: string;
-  initialSection?: "share" | "model" | "clients" | "repair";
+  initialSection?: "share" | "quota" | "expiry" | "model" | "clients" | "repair";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   onOpenShareSettings?: () => void;
@@ -191,6 +191,8 @@ const INITIAL_SECTIONS = {
   repair: "connection",
   model: "models",
   share: "access",
+  quota: "access",
+  expiry: "access",
   clients: "access",
 } as const;
 
@@ -567,6 +569,8 @@ function ActiveProviderBundleEditor({
     } else if (initialSection === "clients") {
       disclosures.reveal({ clients: true });
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
+    } else if (initialSection === "quota" || initialSection === "expiry") {
+      openShare(initialSection === "quota" ? "bundle-share-token-limit" : "bundle-share-expiry");
     } else if (initialSection === "share") {
       focusWhenRendered(editorRef.current, "bundle-card-share", "start");
     } else if (initialSection === "model") {
@@ -694,6 +698,7 @@ function ActiveProviderBundleEditor({
   };
 
   const [connecting, setConnecting] = useState(false);
+  const limits = bundleShareLimits(shareDraft, existingShare);
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
 
@@ -830,6 +835,7 @@ function ActiveProviderBundleEditor({
           />
         )}
         <ProviderShareSection
+          limits={limits}
           onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}
           syncStatus={
             shareUnavailable
@@ -1071,7 +1077,7 @@ function ActiveProviderBundleEditor({
     models: { tone: issueTone("models") ?? "ready", summary: surfacesSummary },
     access: {
       tone:
-        shareConflict || subdomainError || shareAccessError || sync?.status === "rejected"
+        limits.saved.stopped || shareConflict || subdomainError || shareAccessError || sync?.status === "rejected"
           ? "gap"
           : sync?.status === "pending" || shareSavePending
             ? "warn"
@@ -1366,7 +1372,7 @@ function ActiveProviderBundleEditor({
             ) : (
               <Save className="mr-2 h-4 w-4" />
             )}
-            {t(persisted ? "common.save" : "bundleActions.saveConnect")}
+            {t(limits.resume ? "shareLimits.saveResume" : persisted ? "common.save" : "bundleActions.saveConnect")}
           </Button>
         )}
       </div>

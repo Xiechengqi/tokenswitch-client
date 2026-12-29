@@ -53308,6 +53308,39 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     }
 
     #[test]
+    fn share_limit_rejections_keep_the_same_forbidden_response_on_retry() {
+        for (status, expected) in [
+            ("expired", "This share has expired. Ask the share owner to extend it. [Expired]"),
+            ("exhausted", "This share has used up its total token limit. Ask the share owner to raise it. [Exhausted]"),
+            ("paused", "The owner has paused this share. Ask them to resume it. [Inactive]"),
+        ] {
+            let mut store = ShareStore::default();
+            store.shares.push(serde_json::from_value(json!({
+                "id":"limited", "app":"codex", "providerId":"p", "providerType":"codex_oauth",
+                "enabled":true, "status":"active",
+                "bindings":[{"app":"codex","providerId":"p","providerType":"codex_oauth"}]
+            })).unwrap());
+            match status {
+                "expired" => store.shares[0].expires_at = Some(999),
+                "exhausted" => {
+                    store.shares[0].token_limit = Some(10);
+                    store.shares[0].tokens_used = 10;
+                }
+                _ => { store.pause("limited").unwrap(); }
+            }
+            for first in [true, false] {
+                let rejection = store.validate_for_invocation("limited", AppKind::Codex, None, 1_000_000).unwrap_err();
+                assert_eq!(rejection.status_changed, first && status != "paused");
+                let error = share_rejection_to_proxy_error(rejection);
+                assert_eq!(error.status, StatusCode::FORBIDDEN);
+                assert_eq!(error.error_code(), "tokenswitch_forbidden");
+                assert_eq!(error.message, expected);
+                assert_eq!(store.shares[0].status, status);
+            }
+        }
+    }
+
+    #[test]
     fn share_rejections_preserve_reason_and_expose_concurrency_metadata() {
         let expired = share_rejection_to_proxy_error(ShareInvocationRejection {
             reason: ShareRejectReason::Expired,

@@ -177,7 +177,9 @@ export function useProviderSave({
             bundle: await applyBundleProviderSave(draft, confirmation),
           }
         : await prepareBundleProviderSave(draft, savedBundle, existingShare,
-            bundleShareImpacts(existingShare, effectiveShare.enabled, prepared));
+            bundleShareImpacts(
+              existingShare && effectiveShare.clearTotal ? { ...existingShare, tokensUsed: 0 } : existingShare,
+              effectiveShare.enabled, prepared));
       if (result.kind === "confirm") {
         setSaveConfirmation({ ...result.confirmation, shareDraft, prepared });
         return;

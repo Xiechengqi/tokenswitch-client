@@ -1,3 +1,4 @@
+import { isShareRunning } from "@/utils/shareUtils";
 import { readRouterAccessToken, routerAuthFetch } from "./routerAuth";
 import { familyById } from "@/server/providerRegistry";
 import { passthroughProbes } from "@/server/providers/bundles/bundleDraft";
@@ -22,7 +23,7 @@ export type ConnectionResult = {
 export function canConnect(share?: ShareRecord): boolean {
   return (
     !!share &&
-    share.status === "active" &&
+    isShareRunning(share) &&
     !!share.subdomain &&
     (!share.routerSync || share.routerSync.status === "synced")
   );

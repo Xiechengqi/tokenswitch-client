@@ -88,6 +88,7 @@ Run the checks manually at:
 
 ## Shares
 
+- [ ] 在 1360 和 390 宽度下检查总额度用到 90% 或距到期 3 天的提醒，确认用完或到期后首页显示原因，点击可定位上限或到期时间，调高上限、清零或延期并保存后可再次调用，手动暂停仍保留，页面无横向溢出。
 - [ ] 同一 Bundle 开启 Claude/Codex/Gemini 多个 API 后，Router Client 卡片连接按钮左侧
   只显示一个供应商 Logo，且与 Server 保存的图标/颜色一致，App 图标独立显示。
 - [ ] 修改名称/Logo/颜色后自动同步；页面刷新、runtime 更新和进程重启不恢复旧值。

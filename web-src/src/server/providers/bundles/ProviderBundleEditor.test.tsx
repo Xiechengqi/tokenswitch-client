@@ -161,7 +161,7 @@ describe("Provider editor disclosures", () => {
     const cancel = vi.fn();
     let visit = 0;
     const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
-      options: { initialSection?: "model"; duplicate?: boolean } = {}, remount=true) => {
+      options: { initialSection?: "model" | "quota" | "expiry"; duplicate?: boolean } = {}, remount=true) => {
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
@@ -182,6 +182,67 @@ describe("Provider editor disclosures", () => {
   };
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  function stoppedShare(bundle: ProviderBundleView, expiresAt?: string) {
+    const share = normalizeShareRecord({
+      id: "limit-test", bindings: { codex: bundle.id }, ownerEmail: "owner@example.com",
+      status: "exhausted", shareSlug: "limit-test", configRevision: 1,
+      tokenLimit: 3140, tokensUsed: 4070, expiresAt,
+    })!;
+    mocks.shares = [share];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2 });
+  }
+
+  it("focuses the total limit and offers one save to resume after raising or clearing it", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    const click = (key: string) => act(async () => control(key, view.container).click());
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "quota" });
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe(field.id));
+      expect(view.container.textContent).toContain(i18n.t("shareLimits.quota"));
+      expect(view.container.textContent).toContain(i18n.t("shareLimits.total", { used: "4,070", limit: "3,140" }));
+      expect(view.container.textContent).toContain("129.6%");
+      await act(async () => inputValue(field, "100000"));
+      expect(control("shareLimits.saveResume")).toBeTruthy();
+      expect(view.container.textContent).toContain(i18n.t("shareLimits.ready"));
+      await act(async () => inputValue(field, "3140"));
+      expect(saveButton().disabled).toBe(true);
+      await click("shareLimits.clear");
+      expect(view.container.textContent).toContain(i18n.t("shareLimits.clearing"));
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+      await click("shareLimits.undo");
+      expect(saveButton().disabled).toBe(true);
+      await click("shareLimits.clear");
+      await click("shareLimits.saveResume");
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+      expect(mocks.shareSave.mock.calls[0][0]).toMatchObject({ resume: true, shareUsageEdit: { action: "clear" } });
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("focuses expiry and omits resume when only one of two stops is fixed", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle, "2023-01-01T00:00:00Z");
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "expiry" });
+      await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-share-expiry"));
+      expect(view.container.textContent).toContain(i18n.t("shareLimits.extendHint"));
+      await act(async () => inputValue(view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!, "100000"));
+      expect(view.container.textContent).not.toContain(i18n.t("shareLimits.raise"));
+      await act(async () => saveButton().click());
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+      expect(mocks.shareSave.mock.calls[0][0]).not.toHaveProperty("resume");
+      expect(mocks.shareSave.mock.calls[0][0]).not.toHaveProperty("shareUsageEdit");
+    } finally {
+      await view.close();
+    }
+  });
 
   function listedBundle(whole = false, affectedBuyers = whole ? 1 : 2) {
     const bundle = fixture();
@@ -322,6 +383,23 @@ describe("Provider editor disclosures", () => {
   const totalLimit = (container: Element) => container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
   const tokens = (value: number) => formatShareTokens(value, i18n.language);
 
+  it("counts a pending usage reset when warning buyers about a lower limit", async () => {
+    const view = editorFixture();
+    try {
+      const bundle = listedBundle(false, 2);
+      mocks.shares![0].tokensUsed = 810_703;
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(totalLimit(view.container), "800000"));
+      await act(async () => Array.from(view.container.querySelectorAll("button"))
+        .find(button => button.textContent === i18n.t("shareLimits.clear"))!.click());
+      await act(async () => saveButton().click());
+      const dialog = document.querySelector('[role="dialog"]')!.textContent;
+      expect(dialog).toContain(i18n.t("providerBundle.marketEdit.remaining", { limit: tokens(800_000), used: "0", left: tokens(800_000) }));
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
   it("shows saved usage without paying buyers and saves without a warning", async () => {
     const view = editorFixture();
     try {
@@ -329,8 +407,7 @@ describe("Provider editor disclosures", () => {
       mocks.shares![0].tokensUsed = 810_703;
       await view.render(bundle);
       await openPanel(view.container, "#bundle-card-share");
-      expect(view.container.querySelector("#bundle-share-token-limit-note")?.textContent)
-        .toContain(i18n.t("providerBundle.marketEdit.used", { used: tokens(810_703) }));
+      expect(totalLimit(view.container).parentElement?.textContent).toContain("810,703");
       await act(async () => inputValue(totalLimit(view.container), "800000"));
       await act(async () => saveButton().click());
       expect(document.querySelector('[role="dialog"]')).toBeNull();

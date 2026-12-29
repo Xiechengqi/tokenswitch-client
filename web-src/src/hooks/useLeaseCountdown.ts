@@ -2,12 +2,12 @@ import { useEffect, useState } from "react";
 import type { TFunction } from "i18next";
 
 /** "N days left" / "within N hours" / "within N minutes" for a lease ending in `remaining` seconds. */
-export function formatLeaseRemaining(t: TFunction, remaining: number): string {
+export function formatLeaseRemaining(t: TFunction, remaining: number, prefix = "lease"): string {
   if (remaining > 86400)
-    return t("lease.daysLeft", { count: Math.ceil(remaining / 86400) });
+    return t(`${prefix}.daysLeft`, { count: Math.ceil(remaining / 86400) });
   if (remaining > 3600)
-    return t("lease.hoursLeft", { count: Math.ceil(remaining / 3600) });
-  return t("lease.minutesLeft", { count: Math.ceil(Math.max(0, remaining) / 60) });
+    return t(`${prefix}.hoursLeft`, { count: Math.ceil(remaining / 3600) });
+  return t(`${prefix}.minutesLeft`, { count: Math.ceil(Math.max(0, remaining) / 60) });
 }
 
 /** Seconds left until `expiresAt` (Unix seconds), refreshed every 15 seconds. */

@@ -117,7 +117,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | "model" | "clients" | "repair" }
+  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | "quota" | "expiry" | "model" | "clients" | "repair" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -349,7 +349,7 @@ export function ProviderBundlesPage({
 
   const leaveRef = useRef<(leave: () => void) => void>(null);
   const [editorVersion, setEditorVersion] = useState(0);
-  const editService = (bundle: ProviderBundleView, initialSection?: "share" | "repair", repairAccountId?: string) => {
+  const editService = (bundle: ProviderBundleView, initialSection?: "share" | "quota" | "expiry" | "repair", repairAccountId?: string) => {
     const open = () => {
       // Reopen even the same service at the requested section after discard.
       if (editing) setEditorVersion(version => version + 1);
@@ -576,7 +576,7 @@ export function ProviderBundlesPage({
                   onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
                   onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
-                  onEditShare={() => editService(bundle, "share")}
+                  onEditShare={(field) => editService(bundle, field ?? "share")}
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}
                   publishError={publishError?.id === bundle.id ? publishError.detail : undefined}

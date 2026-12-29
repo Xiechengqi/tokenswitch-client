@@ -1034,3 +1034,78 @@ async fn automatic_access_uses_tenant_identity_and_allocates_one_address() {
         .is_err());
     assert_eq!(state.shares.read().await.shares.len(), 1);
 }
+
+#[tokio::test]
+async fn save_commands_resume_only_explicitly_after_both_limits_are_fixed() {
+    let state = fixture_state("resume-limits").await;
+    let share = create_bundle_share(&state).await;
+    for (status, expired, limit, extend, resume, expected) in [
+        ("exhausted", false, 10, true, true, "exhausted"),
+        ("exhausted", false, 11, true, true, "exhausted"),
+        ("exhausted", false, 20, true, false, "paused"),
+        ("exhausted", false, 20, true, true, "active"),
+        ("expired", true, 20, false, true, "expired"),
+        ("expired", true, 20, true, true, "active"),
+        ("active", true, 20, true, true, "active"),
+        ("exhausted", true, 20, false, true, "expired"),
+        ("expired", true, 10, true, true, "exhausted"),
+        ("paused", true, 20, true, true, "paused"),
+    ] {
+        let before = state
+            .mutate_shares_immediate(|store| {
+                let current = &mut store.shares[0];
+                current.enabled = status == "active";
+                current.status = status.into();
+                current.token_limit = Some(10);
+                current.tokens_used = 12;
+                current.expires_at = expired.then_some(1_700_000_000_000);
+                current.clone()
+            })
+            .await
+            .unwrap();
+        let mut command = bundle_command(Some(&before));
+        command["description"] = json!("edited");
+        command["tokenLimit"] = json!(limit);
+        if !extend {
+            command["expiresAt"] = json!("2023-11-14T22:13:20Z");
+        }
+        if resume {
+            command["resume"] = json!(true);
+        }
+        let saved = web_save_provider_bundle_share(&state, &command, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status, expected);
+        assert_eq!(saved.enabled, expected == "active");
+        assert_eq!(saved.tokens_used, 12);
+    }
+    let before = state
+        .mutate_shares_immediate(|store| {
+            let current = &mut store.shares[0];
+            current.status = "exhausted".into();
+            current.token_limit = Some(10);
+            current.clone()
+        })
+        .await
+        .unwrap();
+    let mut command = bundle_command(Some(&before));
+    command["shareUsageEdit"] = json!({"action":"clear"});
+    command["resume"] = json!(true);
+    command["userGrants"] = json!(before.user_grants);
+    let (saved, _) = web_save_provider_share(&state, &command, None)
+        .await
+        .unwrap();
+    assert!(saved.enabled && saved.status == "active");
+    assert_eq!(saved.tokens_used, 0);
+    crate::state::stop_share_tunnel(&state, &share.id).await;
+}
+
+#[test]
+fn clear_during_resume_preserves_usage_added_after_preflight() {
+    let edit = ShareTotalUsageEdit {
+        action: ShareUserUsageEditAction::Clear,
+        tokens_used: None,
+    };
+    assert_eq!(with_pending_usage(edit, 12, 25).tokens_used, Some(13));
+}

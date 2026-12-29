@@ -2553,7 +2553,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "POST /web-api/invoke/save_provider_bundle_share",
-      "notes": "Atomically reconciles enabled Provider Bundle Surface bindings, freeAccess (omission preserves current access, new Shares are private), userGrants-derived ACL, limits, URL settings and optional userUsageEdits. Omit grokMediaPolicy to preserve it. Only pre-v13 Shares accept global media changes. New Shares allow an all-off legacy default and start with empty named permissions. v14 edits use reviewed grantCapabilityEdits per user."
+      "notes": "Atomically reconciles enabled Provider Bundle Surface bindings, freeAccess (omission preserves current access, new Shares are private), userGrants-derived ACL, limits, URL settings and optional userUsageEdits. Omit grokMediaPolicy to preserve it. Only pre-v13 Shares accept global media changes. New Shares allow an all-off legacy default and start with empty named permissions. v14 edits use reviewed grantCapabilityEdits per user. Optional shareUsageEdit corrects only the total. Set resume to true to restore an exhausted or expired share atomically if both limits allow it. A manual pause is preserved with this flag."
     },
     {
       "name": "save_provider_share",
@@ -2562,7 +2562,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "POST /web-api/invoke/save_provider_share",
-      "notes": "Atomically persists canonical freeAccess (omission preserves current access), userGrants-derived ShareTo configuration and optional userUsageEdits (target tokens and period anchor). Preserves Router Share Market-managed grants and the Client Owner. Accepts grokMediaPolicy edits on pre-v13 Shares. Use the reviewed Bundle or Share permissions flow for capability policies and named grants."
+      "notes": "Atomically persists canonical freeAccess (omission preserves current access), userGrants-derived ShareTo configuration and optional userUsageEdits (target tokens and period anchor). Preserves Router Share Market-managed grants and the Client Owner. Accepts grokMediaPolicy edits on pre-v13 Shares. Use the reviewed Bundle or Share permissions flow for capability policies and named grants. Optional shareUsageEdit corrects only the total. Set resume to true to restore an exhausted or expired share atomically if both limits allow it. A manual pause is preserved with this flag."
     },
     {
       "name": "set_auto_launch",

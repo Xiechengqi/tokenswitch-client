@@ -2005,6 +2005,32 @@ impl ShareStore {
         Some(share.clone())
     }
 
+    /// Called after applying settings and any total correction, under the quota lock.
+    pub(crate) fn resume_after_limit_edit(&mut self, before: &Share, now_ms: i64) -> Option<Share> {
+        let saved = self.get(&before.id)?;
+        if before.status == "paused" {
+            return self.set_share_tunnel_status(&before.id, "paused", None);
+        }
+        let expired_unseen = before.status == "active"
+            && before
+                .expires_at
+                .is_some_and(|at| share_expired(at, now_ms));
+        if !expired_unseen && !matches!(before.status.as_str(), "expired" | "exhausted") {
+            return Some(saved.clone());
+        }
+        let status = if saved
+            .token_limit
+            .is_some_and(|limit| saved.tokens_used >= limit)
+        {
+            "exhausted"
+        } else if saved.expires_at.is_some_and(|at| share_expired(at, now_ms)) {
+            "expired"
+        } else {
+            "active"
+        };
+        self.set_share_tunnel_status(&before.id, status, None)
+    }
+
     pub fn reset_usage(&mut self, share_id: &str) -> Option<Share> {
         let share = self.shares.iter_mut().find(|item| item.id == share_id)?;
         self.manual_total_baselines
@@ -2047,6 +2073,9 @@ impl ShareStore {
     ) -> Result<ShareInvocation, ShareInvocationRejection> {
         let result = self.check_for_invocation(share_id, app, user_email, now_ms);
         if let Err(rejection) = &result {
+            if !rejection.status_changed {
+                return result;
+            }
             let status = match rejection.reason {
                 ShareRejectReason::Expired => Some("expired"),
                 ShareRejectReason::Exhausted => Some("exhausted"),
@@ -2102,41 +2131,36 @@ impl ShareStore {
             });
         }
 
-        if !share.enabled || share.status != "active" {
+        let active = share.enabled && share.status == "active";
+        let blocked = match share.status.as_str() {
+            "expired" => Some(ShareRejectReason::Expired),
+            "exhausted" => Some(ShareRejectReason::Exhausted),
+            _ if !active => Some(ShareRejectReason::Inactive),
+            _ if share.expires_at.is_some_and(|at| share_expired(at, now_ms)) => {
+                Some(ShareRejectReason::Expired)
+            }
+            _ if share
+                .token_limit
+                .is_some_and(|limit| share.tokens_used >= limit) =>
+            {
+                Some(ShareRejectReason::Exhausted)
+            }
+            _ => None,
+        };
+        if let Some(reason) = blocked {
+            let message = match reason {
+                ShareRejectReason::Expired => {
+                    "This share has expired. Ask the share owner to extend it."
+                }
+                ShareRejectReason::Exhausted => {
+                    "This share has used up its total token limit. Ask the share owner to raise it."
+                }
+                _ => "The owner has paused this share. Ask them to resume it.",
+            };
             return Err(ShareInvocationRejection {
-                reason: ShareRejectReason::Inactive,
-                message: format!(
-                    "Share is not active (current status: {}). Start the share first.",
-                    share.status
-                ),
-                status_changed: false,
-                concurrency: None,
-            });
-        }
-
-        if share
-            .expires_at
-            .is_some_and(|expires_at| share_expired(expires_at, now_ms))
-        {
-            return Err(ShareInvocationRejection {
-                reason: ShareRejectReason::Expired,
-                message: "Share has expired. Extend the share expiration or create a new share."
-                    .to_string(),
-                status_changed: true,
-                concurrency: None,
-            });
-        }
-
-        if share
-            .token_limit
-            .is_some_and(|token_limit| share.tokens_used >= token_limit)
-        {
-            return Err(ShareInvocationRejection {
-                reason: ShareRejectReason::Exhausted,
-                message:
-                    "Share token quota has been exhausted. Reset usage or increase the token limit."
-                        .to_string(),
-                status_changed: true,
+                reason,
+                message: message.into(),
+                status_changed: active,
                 concurrency: None,
             });
         }
@@ -2222,7 +2246,9 @@ impl ShareStore {
             {
                 return Err(ShareInvocationRejection {
                     reason: ShareRejectReason::UserExpired,
-                    message: "This user's Share access has expired.".to_string(),
+                    message:
+                        "Your access to this share has expired. Ask the share owner to extend it."
+                            .to_string(),
                     status_changed: false,
                     concurrency: None,
                 });
@@ -2250,9 +2276,20 @@ impl ShareStore {
                 effective_grant_tokens_for_policy(grant, now_ms) >= limit
                     && !super::allowances::has_tokens(share, grant, now_ms)
             }) {
+                let reset = quota_window_for_policy(&grant.policy, now_ms)
+                    .ok()
+                    .and_then(|window| window.ends_at_ms)
+                    .and_then(chrono::DateTime::from_timestamp_millis);
+                let next = match reset {
+                    Some(at) => format!(
+                        "It resets at {}.",
+                        at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                    ),
+                    None => "Ask the share owner to raise it.".into(),
+                };
                 return Err(ShareInvocationRejection {
                     reason: ShareRejectReason::UserExhausted,
-                    message: "This user's Share token quota has been exhausted.".to_string(),
+                    message: format!("You have used up your token limit for this share. {next}"),
                     status_changed: false,
                     concurrency: None,
                 });
@@ -9447,6 +9484,58 @@ mod tests {
     }
 
     #[test]
+    fn user_limit_rejections_explain_expiry_and_only_known_reset_times() {
+        let now = test_timestamp_ms(2026, 7, 19, 12, 0);
+        let mut input = codex_share_input("user-limit");
+        let email = "alice@example.com";
+        add_manual_shareto(&mut input, email);
+        let mut store = ShareStore::default();
+        store.upsert(input).unwrap();
+        store.record_user_invocation_result("user-limit", Some(email), 5, now);
+        for (period, expires_at, message) in [
+            (ShareTokenPeriod::Day, None, "You have used up your token limit for this share. It resets at 2026-07-20T00:00:00Z. [UserExhausted]"),
+            (ShareTokenPeriod::Lifetime, None, "You have used up your token limit for this share. Ask the share owner to raise it. [UserExhausted]"),
+            (ShareTokenPeriod::Lifetime, Some(now-1), "Your access to this share has expired. Ask the share owner to extend it. [UserExpired]"),
+        ] {
+            let policy = &mut store.shares[0].user_grants.get_mut(email).unwrap().policy;
+            policy.token_limit = Some(5);
+            policy.token_period = period;
+            policy.expires_at = expires_at;
+            let rejection = store.validate_for_invocation("user-limit", AppKind::Codex, Some(email), now).unwrap_err();
+            assert_eq!(rejection.formatted_message(), message);
+            assert!(!rejection.status_changed);
+        }
+    }
+
+    #[test]
+    fn clearing_only_total_usage_can_resume_without_resetting_grants_or_requests() {
+        let now = test_timestamp_ms(2026, 7, 19, 12, 0);
+        let mut input = codex_share_input("clear-total");
+        input.token_limit = Some(10);
+        add_manual_shareto(&mut input, "alice@example.com");
+        let mut store = ShareStore::default();
+        store.upsert(input).unwrap();
+        store.record_user_invocation_result("clear-total", Some("alice@example.com"), 12, now);
+        let before = store.shares[0].clone();
+        assert_eq!(before.status, "exhausted");
+        store
+            .apply_share_total_usage_edit(
+                &before.id,
+                &ShareTotalUsageEdit {
+                    action: ShareUserUsageEditAction::Clear,
+                    tokens_used: None,
+                },
+                now,
+            )
+            .unwrap();
+        let saved = store.resume_after_limit_edit(&before, now).unwrap();
+        assert!(saved.enabled && saved.status == "active");
+        assert_eq!(saved.tokens_used, 0);
+        assert_eq!(saved.requests_count, before.requests_count);
+        assert_eq!(saved.user_grants, before.user_grants);
+    }
+
+    #[test]
     fn user_quota_isolated_from_other_users_and_total_quota_remains_authoritative() {
         let now = test_timestamp_ms(2026, 7, 19, 12, 0);
         let mut input = codex_share_input("user-quota");
@@ -9502,7 +9591,7 @@ mod tests {
         let rejection = store
             .validate_for_invocation("user-quota", AppKind::Codex, Some("bob@example.com"), now)
             .unwrap_err();
-        assert_eq!(rejection.reason, ShareRejectReason::Inactive);
+        assert_eq!(rejection.reason, ShareRejectReason::Exhausted);
         assert_eq!(store.get("user-quota").unwrap().status, "exhausted");
     }
 
@@ -10243,7 +10332,7 @@ mod tests {
         assert_eq!(rejection.reason, ShareRejectReason::Expired);
         assert_eq!(
             rejection.formatted_message(),
-            "Share has expired. Extend the share expiration or create a new share. [Expired]"
+            "This share has expired. Ask the share owner to extend it. [Expired]"
         );
         assert_eq!(store.shares[0].status, "expired");
         assert!(!store.shares[0].enabled);
@@ -10256,7 +10345,10 @@ mod tests {
             .validate_for_invocation("paused", AppKind::Codex, None, 1_000_000)
             .unwrap_err();
         assert_eq!(rejection.reason, ShareRejectReason::Inactive);
-        assert!(rejection.formatted_message().contains("[Inactive]"));
+        assert_eq!(
+            rejection.formatted_message(),
+            "The owner has paused this share. Ask them to resume it. [Inactive]"
+        );
 
         let mut limited_input = codex_share_input("limited");
         limited_input.provider_id = "p-limited".to_string();

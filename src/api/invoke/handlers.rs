@@ -1798,6 +1798,8 @@ struct SaveProviderBundleShareCommand {
         Option<BTreeMap<String, crate::domain::sharing::router_contract::ShareUserGrantEdit>>,
     #[serde(default)]
     share_usage_edit: Option<ShareTotalUsageEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<bool>,
     #[serde(default)]
     allow_personal_credits: bool,
     #[serde(default)]
@@ -1990,6 +1992,21 @@ fn log_share_usage_edits(
     }
 }
 
+// Keep completions that landed during Router preflight on top of the correction.
+fn with_pending_usage(edit: ShareTotalUsageEdit, before: u64, current: u64) -> ShareTotalUsageEdit {
+    let base = match edit.action {
+        ShareUserUsageEditAction::Clear => 0,
+        ShareUserUsageEditAction::Set => match edit.tokens_used {
+            Some(value) => value,
+            None => return edit,
+        },
+    };
+    ShareTotalUsageEdit {
+        action: ShareUserUsageEditAction::Set,
+        tokens_used: Some(base.saturating_add(current.saturating_sub(before))),
+    }
+}
+
 fn log_share_total_usage_edit(share_id: &str, operator: Option<&str>, edit: &ShareTotalUsageEdit) {
     tracing::info!(
         share_id,
@@ -2123,14 +2140,12 @@ fn stage_provider_bundle_share(
                 .apply_share_total_usage_edit(&share.id, edit, applied_at_ms)
                 .map_err(map_share_patch_error)?;
             log_share_total_usage_edit(&share.id, operator, edit);
-            return Ok(Some(
-                store
-                    .get(&share.id)
-                    .cloned()
-                    .expect("Provider Bundle Share remains in the candidate store"),
-            ));
         }
-        return Ok(Some(share));
+        return Ok(if command.resume == Some(true) {
+            store.resume_after_limit_edit(&current, applied_at_ms)
+        } else {
+            store.get(&share.id).cloned()
+        });
     }
 
     let primary = bindings
@@ -2577,7 +2592,8 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
     let consent =
         preflight_share_save_with_router(state, &config, previous.as_ref(), &staged_share).await?;
 
-    let command_for_commit = command.clone();
+    let mut command_for_commit = command.clone();
+    let previous_total = previous.as_ref().map(|share| share.tokens_used);
     let bundle_keys_for_commit = bundle_keys.clone();
     let bindings_for_commit = bindings.clone();
     let enabled_apps_for_commit = enabled_apps.clone();
@@ -2609,6 +2625,11 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
                 }
             }
             let current = store.clone();
+            if command_for_commit.resume == Some(true) {
+                if let (Some(edit), Some(before), Some(share)) = (command_for_commit.share_usage_edit, previous_total, store.get(&staged_share_id)) {
+                    command_for_commit.share_usage_edit = Some(with_pending_usage(edit, before, share.tokens_used));
+                }
+            }
             let saved = stage_provider_bundle_share(
                 store,
                 &bundle_keys_for_commit,
@@ -2736,6 +2757,7 @@ pub(in crate::api) async fn web_save_provider_share(
             .unwrap_or_default();
     let user_usage_edits =
         web_optional_deserialize::<BTreeMap<String, ShareUserUsageEdit>>(value, "userUsageEdits")?;
+    let resume = web_optional_deserialize::<bool>(value, "resume")?.unwrap_or(false);
     let share_usage_edit =
         web_optional_deserialize::<ShareTotalUsageEdit>(value, "shareUsageEdit")?;
     // Fail fast, before the remote subdomain claim below can produce an
@@ -2773,23 +2795,25 @@ pub(in crate::api) async fn web_save_provider_share(
     let subdomain_changed = current.tunnel_subdomain.as_deref() != Some(subdomain.as_str());
     let was_running = current.enabled && current.status == "active";
 
+    let previous_total = current.tokens_used;
+    let patch = ShareSettingsPatch {
+        expected_account_cycle: expected_account_cycle.clone(),
+        description: Some(description),
+        free_access,
+        token_limit: Some(token_limit),
+        parallel_limit: Some(parallel_limit),
+        expires_at: Some(expires_at),
+        user_grants: Some(user_grants),
+        grok_media_policy,
+        ..ShareSettingsPatch::default()
+    };
     staged
-        .update_subdomain(&share_id, subdomain)
+        .update_subdomain(&share_id, subdomain.clone())
         .map_err(map_share_patch_error)?;
     staged
         .apply_settings_patch_with_usage(
             &share_id,
-            ShareSettingsPatch {
-                expected_account_cycle: expected_account_cycle.clone(),
-                description: Some(description),
-                free_access,
-                token_limit: Some(token_limit),
-                parallel_limit: Some(parallel_limit),
-                expires_at: Some(expires_at),
-                user_grants: Some(user_grants),
-                grok_media_policy,
-                ..ShareSettingsPatch::default()
-            },
+            patch.clone(),
             &usage_for_quota,
             crate::infra::time::now_ms() as i64,
         )
@@ -2844,49 +2868,48 @@ pub(in crate::api) async fn web_save_provider_share(
                 ));
             }
             let original = current.clone();
-            store
-                .replace_configured_share(candidate)
-                .map_err(map_share_patch_error)?;
+            // Apply the validated changes to live counters, never the preflight snapshot.
+            store.update_subdomain(&share_id, subdomain).map_err(map_share_patch_error)?;
+            let updated = store.apply_settings_patch_with_usage_edits(
+                &share_id, patch, user_usage_edits.as_ref(), usage, applied_at_ms, operator.as_deref(),
+            ).map_err(map_share_patch_error)?;
+            store.replace_configured_share(updated).map_err(map_share_patch_error)?;
             store.validate_account_reset_configuration(&share_id, usage, expected_account_cycle.as_ref()).map_err(map_share_patch_error)?;
             if let Some(edits) = user_usage_edits.as_ref() {
-                store
-                    .apply_user_usage_edits(
-                        &share_id,
-                        &original,
-                        edits,
-                        usage,
-                        applied_at_ms,
-                        operator.as_deref(),
-                    )
-                    .map_err(map_share_patch_error)?;
                 log_share_usage_edits(&share_id, operator.as_deref(), edits);
             }
-            if let Some(edit) = share_usage_edit.as_ref() {
+            if let Some(edit) = share_usage_edit {
+                let edit = if resume { with_pending_usage(edit, previous_total, original.tokens_used) } else { edit };
                 store
-                    .apply_share_total_usage_edit(&share_id, edit, applied_at_ms)
+                    .apply_share_total_usage_edit(&share_id, &edit, applied_at_ms)
                     .map_err(map_share_patch_error)?;
-                log_share_total_usage_edit(&share_id, operator.as_deref(), edit);
+                log_share_total_usage_edit(&share_id, operator.as_deref(), &edit);
             }
-            store
-                .rebuild_user_usage_from_history(&share_id, usage, applied_at_ms)
-                .map_err(map_share_patch_error)?;
-            store
-                .get(&share_id)
-                .cloned()
-                .ok_or_else(|| ApiError::not_found("share not found"))
+            if resume {
+                store.resume_after_limit_edit(&original, applied_at_ms)
+            } else {
+                store.get(&share_id).cloned()
+            }.ok_or_else(|| ApiError::not_found("share not found"))
         })
         .await
         .map_err(ApiError::internal)?
     })
     .await?;
     drop(reference_guard);
-    if subdomain_changed && was_running {
+    if resume && !crate::state::should_restore_share_tunnel(&saved) {
+        if was_running {
+            crate::state::stop_share_tunnel(state, &saved.id).await;
+        }
+    } else if subdomain_changed && was_running {
         crate::state::force_reconnect_share_tunnel(
             state.clone(),
             share_id.clone(),
             "share_subdomain_changed",
         )
         .await;
+    } else if resume {
+        crate::state::ensure_share_tunnel_running_for(state.clone(), &saved.id, "share_resumed")
+            .await;
     }
     let router_sync = sync_saved_share_to_router(state, &saved).await;
     let saved = state

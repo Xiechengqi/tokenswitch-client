@@ -17,6 +17,8 @@
 
 保存命令 `save_provider_bundle_share` 与 `save_provider_share` 更新已有 Share 时，请求缺省 `freeAccess` 表示保持当前值，不会把公开 Share 静默改回私有；新建 Share 缺省为私有。
 
+两条保存命令都接受可选的 `resume: true`。保存前因总额度用完或到期停止的分享（包括已过期但尚未收到请求的分享），只有在锁内确认新上限和到期时间均允许调用时才恢复。手动暂停的分享仍需从首页恢复。不带标记时沿用原保存规则。用 `shareUsageEdit: { "action": "clear" }` 清零分享总用量不影响个人用量、请求记录和账单。
+
 `userGrants` 是授权用户、来源和个人配额的唯一真值。人工授权只通过“授权用户与配额 / 添加授权用户”维护；不存在独立的“授权邮箱”输入框。
 
 Router Share Market 创建的 `manager=routerShareMarket` grant 由 Router 独占管理。普通 Share 编辑只能原样保留这些 grant；前端只读，Server 和 Router 后端均拒绝 Owner 伪造、修改或删除。

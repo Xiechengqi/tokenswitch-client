@@ -33,6 +33,7 @@ import { ShareDisplayStatusBadge } from "./ShareDisplayStatusBadge";
 import { ShareRequestLogTable, useShareRequestLogs } from "./ShareRequestLogTable";
 import {
   formatShareTokenUsage,
+  shareLimitStatus,
   formatUtcDateTime,
   getProviderCardShareDisplayStatus,
   getShareTunnelRuntimeStatus,
@@ -94,9 +95,9 @@ export function ShareCard({
   const isBusy = pendingAction === share.id;
   const tunnelDisplay = resolveShareTunnelInfo(share, tunnelConfig);
   const tunnelRuntimeStatus = getShareTunnelRuntimeStatus(share, tunnelStatus);
-  const displayStatus = disconnected || syncFailed ? "connection_error"
+  const displayStatus = shareLimitStatus(share).stopped ?? (disconnected || syncFailed ? "connection_error"
     : share.status === "active" && share.routerSync?.status === "pending" ? "connecting"
-    : getProviderCardShareDisplayStatus(share);
+    : getProviderCardShareDisplayStatus(share));
 
   const canDisable = isShareActionAllowed(
     share,

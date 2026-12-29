@@ -406,6 +406,7 @@ export interface SaveProviderShareParams {
   userGrants: ShareUserGrantMap;
   userUsageEdits?: ShareUserUsageEditMap;
   shareUsageEdit?: ShareTotalUsageEdit;
+  resume?: boolean;
 }
 
 /** Bundle-scoped Share payload; enabled Surface bindings are derived by the Server. */
@@ -436,6 +437,7 @@ export interface SaveProviderBundleShareParams {
   userQuotaConversions?: Record<string, ShareUserQuotaConversion>;
   valueUsageOperationId?: string;
   shareUsageEdit?: ShareTotalUsageEdit;
+  resume?: boolean;
 }
 
 export type ShareUserValueUsageInitializationMap = Record<string, {targetPicos: string; windowId: string; reason: string}>;

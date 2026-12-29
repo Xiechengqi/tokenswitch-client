@@ -525,6 +525,25 @@ describe("Provider Bundle sharing", () => {
     );
   });
 
+  it("requests resume for an extended expiry or raised limit but never for a manual pause or a description", async () => {
+    for (const status of ["active", "expired", "exhausted", "paused"]) {
+      const quota = status === "exhausted";
+      const existing = {
+        ...share({ codex: "bundle-1" }, 7, quota ? PERMANENT_EXPIRES_AT : "2022-12-29T00:00:00Z"),
+        status, tokensUsed: 4070, tokenLimit: quota ? 3140 : -1,
+      };
+      shareApiMock.saveProviderBundleShare.mockResolvedValue(existing);
+      const draft = createBundleShareDraft(existing);
+      draft.description = "edited";
+      await saveBundleShare("bundle-1", draft, existing);
+      expect(shareApiMock.saveProviderBundleShare.mock.calls.at(-1)?.[0]).not.toHaveProperty("resume");
+      if (quota) draft.tokenLimit = "100000";
+      else draft.expiry = "7d";
+      await saveBundleShare("bundle-1", draft, existing);
+      expect(shareApiMock.saveProviderBundleShare.mock.calls.at(-1)?.[0].resume).toBe(status === "paused" ? undefined : true);
+    }
+  });
+
   it("quick-resumes an existing Bundle Share without replacing its slug", async () => {
     const existing = {
       ...share({ claude: "bundle-1" }, 7),

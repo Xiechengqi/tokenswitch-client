@@ -28,7 +28,7 @@ export function bundleShareImpacts(
 ): BundleMarketImpact[] {
   const impacts: BundleMarketImpact[] = [];
   if (!enabled || !baseline || !share?.marketSale?.affectedBuyers) return impacts;
-  // Saving an expired or exhausted Share cannot turn it back on.
+  // An expired or exhausted Share is already down for buyers; saving can only bring it back.
   if (share.status !== "active" && share.status !== "paused") return impacts;
   if (tokenLimit > 0 && (!baseline.tokenLimit || tokenLimit < Number(baseline.tokenLimit))) {
     impacts.push({ kind: "limit", limit: tokenLimit, used: share.tokensUsed });

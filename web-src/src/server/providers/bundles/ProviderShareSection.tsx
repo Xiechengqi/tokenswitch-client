@@ -17,7 +17,8 @@ import { shareApi, type ShareRecord, type ShareUserPolicy } from "@/lib/api/shar
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { buildShareUserGrants, SHARE_TOKEN_PRESETS } from "@/utils/shareFormUtils";
-import { DEFAULT_PARALLEL_LIMIT, formatShareTokens } from "@/utils/shareUtils";
+import { fmtInt, getLocaleFromLanguage } from "@/components/usage/format";
+import { DEFAULT_PARALLEL_LIMIT, formatShareExpiry, formatShareTokens } from "@/utils/shareUtils";
 import {
   BUNDLE_SHARE_EXPIRY_PRESETS,
   GROK_MEDIA_OPERATIONS,
@@ -25,6 +26,7 @@ import {
   shareLimitState,
   isValidShareSlug,
   bundleShareGrantHandlers,
+  type bundleShareLimits,
   type ProviderBundleShareDraft,
 } from "./bundleShare";
 import { ConfigCard } from "./ConfigCard";
@@ -124,6 +126,7 @@ function ShareAccessModeField({
 }
 
 export const ProviderShareSection = memo(function ProviderShareSection({
+  limits: { saved, next, resume },
   syncStatus,
   loading,
   draft,
@@ -138,6 +141,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   accessError,
   onAccessErrorDismiss,
 }: {
+  limits: ReturnType<typeof bundleShareLimits>;
   syncStatus: string;
   loading: boolean;
   draft: ProviderBundleShareDraft;
@@ -207,6 +211,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
   const updateDraft = (patch: Partial<ProviderBundleShareDraft>) =>
     onChange((current) => ({ ...current, ...patch }));
   const tokenLimitValue = shareLimitState(draft.tokenLimit, draft.baseline?.tokenLimit);
+  const count = (n: number) => fmtInt(n, getLocaleFromLanguage(i18n.language));
   const tokenLimitInvalid = tokenLimitValue === "invalid";
   const parallelLimitState = shareLimitState(draft.parallelLimit, draft.baseline?.parallelLimit);
   const parallelLimitInvalid = parallelLimitState === "invalid";
@@ -250,6 +255,16 @@ export const ProviderShareSection = memo(function ProviderShareSection({
     >
       {loading ? null : draft.enabled || draft.baseline ? (
         <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2 [&>*]:min-w-0">
+          {saved.stopped && (
+            <div role="status" className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive [overflow-wrap:anywhere] md:col-span-2">
+              {saved.exhausted && <p>{t("shareLimits.quota")}</p>}
+              {saved.exhausted && saved.limit != null && <p>{t("shareLimits.total", { used: count(saved.used), limit: count(saved.limit) })}</p>}
+              {saved.expired && <p>{t("shareLimits.expiry", { date: Number.isFinite(saved.expiry) ? formatShareExpiry(saved.expiry, i18n.language, true) : "" })}</p>}
+              {!resume && next.exhausted && <p>{t("shareLimits.raise")}</p>}
+              {!resume && next.expired && <p>{t("shareLimits.extendHint")}</p>}
+              {draft.enabled && <p>{t(resume ? "shareLimits.ready" : "shareLimits.fix")}</p>}
+            </div>
+          )}
           {!draft.enabled && (
             <p className="text-xs text-muted-foreground md:col-span-2">{t("providerEdit.pausedHint")}</p>
           )}
@@ -419,12 +434,22 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                             value: formatShareTokens(tokenLimitValue, i18n.language),
                           })
                         : t("provider.share.tokenLimitHint")}
-                  {existingShare && (
-                    <span className="block text-muted-foreground">
-                      {t("providerBundle.marketEdit.used", { used: formatShareTokens(existingShare.tokensUsed, i18n.language) })}
-                    </span>
-                  )}
                 </p>
+                {draft.baseline && (
+                  <div className="space-y-1 text-xs text-muted-foreground">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>{t("bundleActions.used")} {count(saved.used)}
+                        {typeof tokenLimitValue === "number" && ` (${Number((saved.used * 100 / tokenLimitValue).toFixed(1))}%)`}
+                      </span>
+                      {draft.clearTotal && <span>{t("shareLimits.clearing")}</span>}
+                      {saved.used > 0 && <Button type="button" size="sm" variant="outline"
+                        onClick={() => updateDraft({ clearTotal: draft.clearTotal ? undefined : true })}>
+                        {t(draft.clearTotal ? "shareLimits.undo" : "shareLimits.clear")}
+                      </Button>}
+                    </div>
+                    {saved.used > 0 && <p>{t("shareLimits.clearHint")}</p>}
+                  </div>
+                )}
               </div>
               <div className="space-y-2">
                 <Label htmlFor="bundle-share-parallel-limit">{t("share.parallelLimit")}</Label>
@@ -490,6 +515,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 >
                   <SelectTrigger
                     className="h-auto min-h-9 whitespace-normal text-left [&>span]:min-w-0 [&>span]:line-clamp-none [&>span]:[overflow-wrap:anywhere]"
+                    id="bundle-share-expiry"
                     aria-labelledby="bundle-share-expiry-label"
                     aria-describedby="bundle-share-expiry-hint"
                   >
@@ -498,7 +524,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                   <SelectContent>
                     {currentExpiryMs != null ? (
                       <SelectItem value="current">
-                        {currentExpiryMs <= Date.now()
+                        {saved.expired
                           ? t("provider.share.expiryEnded", {
                               date: new Date(currentExpiryMs).toLocaleString(i18n.language),
                             })

@@ -19,6 +19,7 @@ import {
 } from "@/utils/shareFormUtils";
 import {
   DEFAULT_PARALLEL_LIMIT,
+  shareLimitStatus,
   PERMANENT_EXPIRES_AT,
   UNLIMITED_PARALLEL_LIMIT,
   UNLIMITED_TOKEN_LIMIT,
@@ -43,6 +44,7 @@ export interface ProviderBundleShareDraft {
     tokenLimit: string;
     parallelLimit: string;
   };
+  clearTotal?: boolean;
   enabled: boolean;
   subdomain: string;
   description: string;
@@ -352,6 +354,20 @@ function expiresAt(draft: ProviderBundleShareDraft): string {
   return new Date(anchor + preset.seconds * 1000).toISOString();
 }
 
+export function bundleShareLimits(draft: ProviderBundleShareDraft, share?: ShareRecord) {
+  const saved = shareLimitStatus(share);
+  const value = shareLimitState(draft.tokenLimit, draft.baseline?.tokenLimit);
+  const next = shareLimitStatus({
+    tokenLimit: value === "unlimited" ? -1 : Number(draft.tokenLimit),
+    tokensUsed: draft.clearTotal ? 0 : saved.used,
+    expiresAt: expiresAt(draft),
+  });
+  const changed = draft.clearTotal || draft.tokenLimit !== draft.baseline?.tokenLimit || draft.expiry !== draft.baseline?.expiry;
+  const resume = !!(draft.enabled && share && share.status !== "paused" && saved.stopped &&
+    changed && value !== "invalid" && !next.stopped);
+  return { saved, next, resume };
+}
+
 // These checks and conversions depend only on the draft. The editor runs
 // them before the first Provider write, including on a binding confirmation.
 export function prepareBundleShare(draft: ProviderBundleShareDraft) {
@@ -540,6 +556,8 @@ export async function saveBundleShare(
     shareId: draft.baseline?.shareId,
     expectedConfigRevision: draft.baseline?.configRevision,
     enabled: draft.enabled,
+    ...(bundleShareLimits(draft, existing).resume ? { resume: true } : {}),
+    ...(draft.clearTotal ? { shareUsageEdit: { action: "clear" as const } } : {}),
     // Every Share is publicly listed; the field only marks a Provider-managed Share.
     personalOnly: false,
     subdomain: subdomain || existing?.shareSlug || "",

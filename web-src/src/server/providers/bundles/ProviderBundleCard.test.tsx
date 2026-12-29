@@ -1,6 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { expect, it } from "vitest";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { OWNER_SCOPE, WorkspaceScope } from "@/lib/workspaceScope";
+import { expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { SubscriptionQuotaView } from "@/components/SubscriptionQuotaFooter";
 import type { SubscriptionQuota } from "@/types/subscription";
@@ -10,7 +13,7 @@ import type { ShareRecord } from "@/lib/api/share";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 
-function renderCard(share?: ShareRecord) {
+function cardBundle() {
   const apps = ["claude", "codex"];
   const bundle = {
     id: "test",
@@ -31,6 +34,11 @@ function renderCard(share?: ShareRecord) {
       ]),
     ),
   } as ProviderBundleView;
+  return bundle;
+}
+
+function renderCard(share?: ShareRecord) {
+  const bundle = cardBundle();
   const noop = () => {};
   const html = renderToStaticMarkup(
     <QueryClientProvider client={new QueryClient()}>
@@ -151,4 +159,60 @@ it("offers pricing only for eligible Shares and keeps the seat count on older Ro
   expect(marketInterruption(blocked.marketSale, i18n.getFixedT("zh"))).toBeUndefined();
   expect(renderCard({ ...blocked, marketSale: undefined }).textContent).toContain("已出租 1 个车位");
   expect(normalizeShareRecord({ id: "s", marketSale: {} })?.marketSale).toBeUndefined();
+});
+
+it("shows both stops, routes repairs and early warnings to their fields and respects tenant permissions", async () => {
+  await i18n.changeLanguage("zh");
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  const edit = vi.fn();
+  const noop = () => {};
+  const client = new QueryClient();
+  const render = async (status: string, used: number, hours: number, tenant = false) => {
+    const share = normalizeShareRecord({
+      id: "test", status, bindings: { codex: "test" }, subdomain: "test",
+      tokenLimit: 1000, tokensUsed: used, expiresAt: Date.now() + hours * 3600000,
+    })!;
+    await act(async () => root.render(
+      <QueryClientProvider client={client}>
+        <WorkspaceScope.Provider value={tenant ? { role: "tenant", commands: new Set() } : OWNER_SCOPE}>
+          <ProviderBundleCard bundle={cardBundle()} share={share} accounts={[]} onEditShare={edit}
+            onEdit={noop} onPrepareAccess={noop} onConnect={noop} onDiagnose={noop}
+            onClients={noop} onDelete={noop} onDuplicate={noop} />
+        </WorkspaceScope.Provider>
+      </QueryClientProvider>,
+    ));
+  };
+  const button = (label: string) => [...node.querySelectorAll("button")].find(b => b.textContent === label);
+  try {
+    await render("paused", 4070, -1);
+    expect(node.textContent).toContain("已用 4,070 / 上限 1,000");
+    expect(node.querySelectorAll("p.text-destructive")).toHaveLength(2);
+    expect(button("恢复接入")).toBeUndefined();
+    button("调整额度")!.click();
+    expect(edit).toHaveBeenLastCalledWith("quota");
+    await render("active", 0, -1);
+    expect(button("连接")).toBeUndefined();
+    expect(node.textContent).not.toContain("已接入");
+    button("延长时间")!.click();
+    expect(edit).toHaveBeenLastCalledWith("expiry");
+    await render("active", 920, 48);
+    button("总额度还剩 8%")!.click();
+    expect(edit).toHaveBeenLastCalledWith("quota");
+    button("2 天后到期")!.click();
+    expect(edit).toHaveBeenLastCalledWith("expiry");
+    await render("active", 999, 5);
+    expect(button("总额度还剩不到 1%")?.className).toContain("text-amber");
+    expect(button("5 小时后到期")).toBeTruthy();
+    await render("exhausted", 1000, 5, true);
+    expect(node.textContent).toContain("已停止调用");
+    expect(button("调整额度")).toBeUndefined();
+    expect(button("5 小时后到期")).toBeUndefined();
+    await render("paused", 10, 100);
+    expect(button("恢复接入")).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    await i18n.changeLanguage("en");
+  }
 });
