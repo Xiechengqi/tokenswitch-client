@@ -27,7 +27,7 @@ import {
   type UsageState,
 } from "@/types/usage";
 import { ClientStatsTable } from "./ClientStatsTable";
-import { getLocaleFromLanguage } from "./format";
+import { usageService, usageModel, getLocaleFromLanguage } from "./format";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
 import { RequestDetailPanel } from "./RequestDetailPanel";
@@ -163,7 +163,7 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
           </div>
 
           <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有供应商")}>
-            {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{item.providerName}</SelectItem>)}
+            {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{usageService(t, item).name}</SelectItem>)}
           </FilterSelect>
           <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有 Share")}>
             {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{item.shareName || item.shareSlug || item.shareId}</SelectItem>)}
@@ -174,7 +174,7 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
           <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
             {(facets?.models ?? []).filter((item) => app === "all" || item.app === app).map((item) => {
               const key = JSON.stringify([item.app, item.actualModel]);
-              return <SelectItem key={key} value={encoded(key)}>{item.app} · {item.actualModel}</SelectItem>;
+              return <SelectItem key={key} value={encoded(key)}>{item.app} · {usageModel(t, item.actualModel)}</SelectItem>;
             })}
           </FilterSelect>
           <FilterSelect value={encoded(outcome)} onChange={(value) => setOutcome(decoded(value) as UsageFilters["outcome"])} placeholder={t("usage.allOutcomes", "所有结果")}>

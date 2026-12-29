@@ -11,7 +11,7 @@ import { AgentClientName } from "@/components/AgentClientName";
 import { agentClientLabel } from "@/lib/agentClients";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, usageToken } from "@/types/usage";
-import { getLocaleFromLanguage, outcomeLabelKey } from "./format";
+import { usageService, usageModel, getLocaleFromLanguage, outcomeLabelKey } from "./format";
 
 interface RequestDetailPanelProps {
   requestId: string;
@@ -27,6 +27,7 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
   const response = useUsageRequest(requestId);
   const request = response.data?.data;
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
+  const service = request && usageService(t, request);
   const yes = t("usage.yes", "Yes");
   const no = t("usage.no", "No");
   const serviceTierDecision = request?.serviceTierDecision
@@ -65,11 +66,11 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
               <h3 className="mb-3 text-sm font-semibold">{t("usage.routeIdentity", "路由与身份")}</h3>
               <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 <Detail label={t("usage.surface", "应用接口")} value={request.app} />
-                <Detail label={t("usage.providerBundle", "供应商 Bundle")} value={`${request.providerName} · ${request.bundleId}`} mono />
+                <Detail label={t("usage.providerBundle", "服务")} value={[service?.name, service?.id].filter(Boolean).join(" · ")} mono />
                 <Detail label={t("usage.familyId", "供应商家族")} value={request.familyId} mono />
                 <Detail label={t("usage.supportedApps", "支持的应用接口")} value={request.supportedApps.map((app) => t(`usage.appFilter.${app}`, app)).join(", ")} />
-                <Detail label={t("usage.providerId", "Surface Provider ID")} value={request.providerId} mono />
-                <Detail label={t("usage.providerType", "供应商类型")} value={request.providerType} mono />
+                <Detail label={t("usage.providerId", "服务 ID")} value={service?.id && request.providerId} mono />
+                <Detail label={t("usage.providerType", "供应商类型")} value={service?.id && request.providerType} mono />
                 <Detail label={t("usage.profileId", "Profile ID")} value={request.profileId} mono />
                 <Detail label={t("usage.account", "上游账号")} value={request.accountDisplay} mono />
                 <Detail label={t("usage.accountRef", "账号引用")} value={request.accountRef} mono />
@@ -88,8 +89,8 @@ export function RequestDetailPanel({ requestId, onClose }: RequestDetailPanelPro
             <section>
               <h3 className="mb-3 text-sm font-semibold">{t("usage.modelPath", "模型路径")}</h3>
               <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                <Detail label={t("usage.requestedModel", "请求模型")} value={request.requestedModel || request.model} mono />
-                <Detail label={t("usage.actualModel", "实际上游模型")} value={request.actualModel || request.model} mono />
+                <Detail label={t("usage.requestedModel", "请求模型")} value={usageModel(t, request.requestedModel || request.model)} mono />
+                <Detail label={t("usage.actualModel", "实际上游模型")} value={usageModel(t, request.actualModel || request.model)} mono />
                 <Detail label={t("usage.actualModelSource", "模型决策来源")} value={request.actualModelSource} mono />
                 <Detail label={t("usage.requestedReasoningEffort", "请求推理等级")} value={request.requestedReasoningEffort} mono />
                 <Detail label={t("usage.effectiveReasoningEffort", "实际推理等级")} value={request.effectiveReasoningEffort} mono />

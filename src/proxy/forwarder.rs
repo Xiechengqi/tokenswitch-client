@@ -79,7 +79,7 @@ use crate::domain::sharing::shares::{ShareInvocationRejection, ShareRejectReason
 use crate::domain::usage::store::{
     usage_from_json_with_semantics, ImageUsageMetadata, InferenceOperation, InputTokenSemantics,
     RequestKind, ResponseModelEvidence, TokenUsage, UsageLogContext, UsageModelMetadata,
-    UsageOutcome, UsageRecordKind, UsageState,
+    UsageOutcome, UsageRecordKind, UsageRoute, UsageState,
 };
 use crate::infra::time::now_ms as current_time_ms;
 use crate::logging::{
@@ -1358,6 +1358,68 @@ fn retain_request_bytes(
     }
 }
 
+type SentRoute = Option<(String, Box<UsageRoute>)>;
+
+fn publish_failed_route(
+    state: &ServerState,
+    result: &Result<Response, ProxyError>,
+    sent_route: SentRoute,
+) {
+    if let (Err(error), Some((id, route))) = (result, sent_route) {
+        if error.status.is_server_error() {
+            state.enrich_audit_request(
+                &id,
+                AuditRequestDetails {
+                    usage_route: Some(route),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+fn observe_transport_error(sent: &mut SentRoute, error: &reqwest::Error) {
+    if let Some((_, route)) = sent {
+        // Connect timeouts can satisfy both predicates.
+        route.failure_kind = if error.is_timeout() {
+            Some("tokenswitch_upstream_timeout")
+        } else if error.is_connect() {
+            Some("upstream_connect_error")
+        } else if is_transport_failure(error) {
+            Some("transport_error")
+        } else {
+            None
+        };
+    }
+}
+
+fn is_transport_failure(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    if error.is_request() {
+        // hyper-util's local method, version and URI rejections have no underlying cause.
+        return error.source().and_then(|cause| cause.source()).is_some();
+    }
+    // reqwest 0.12.28 wraps chunk/bytes_stream failures in Decode, including
+    // Body from its timeout wrapper or a direct hyper I/O failure.
+    error.is_body()
+        || error.is_decode()
+            && anyhow::Chain::new(error).skip(1).any(|cause| {
+                cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_body)
+                    || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        )
+                    })
+            })
+}
+
 #[derive(Debug)]
 enum RequestMemoryResponseReadError {
     Upstream(crate::infra::http::BoundedResponseBodyError),
@@ -1365,6 +1427,14 @@ enum RequestMemoryResponseReadError {
 }
 
 impl RequestMemoryResponseReadError {
+    fn into_forward_error(self, sent: &mut SentRoute) -> ProxyError {
+        if let Self::Upstream(crate::infra::http::BoundedResponseBodyError::Request(error)) = &self
+        {
+            observe_transport_error(sent, error);
+        }
+        self.into_proxy_error()
+    }
+
     fn is_memory_exhausted(&self) -> bool {
         matches!(self, Self::Memory(error) if error.is_request_memory_exhausted())
     }
@@ -2893,9 +2963,11 @@ async fn forward_with_attempt(
 ) -> Result<Response, ProxyError> {
     let slot = attempt_context.timing.clone();
     let _timing_owner = slot.owner_guard();
+    let mut sent_route = None;
     let result = slot
         .run(forward_with_attempt_inner(
-            state,
+            &mut sent_route,
+            state.clone(),
             route,
             gemini_path,
             headers,
@@ -2903,6 +2975,7 @@ async fn forward_with_attempt(
             attempt_context,
         ))
         .await;
+    publish_failed_route(&state, &result, sent_route);
     match (result, slot.get()) {
         (Ok(response), Some(_)) => Ok(slot.response(response)),
         (Err(error), Some(timing)) => {
@@ -3023,6 +3096,7 @@ async fn preflight_codex_effort(
 }
 
 async fn forward_with_attempt_inner(
+    sent_route: &mut SentRoute,
     state: ServerState,
     route: ProxyRoute,
     gemini_path: Option<String>,
@@ -3044,6 +3118,7 @@ async fn forward_with_attempt_inner(
     )?;
     let mut value_generation_count = 0u32;
     'attempt: loop {
+        *sent_route = None;
         if let Some(delay) = attempt_context.pending_capacity_retry_delay.take() {
             if delay.is_zero() {
                 attempt_context.skip_capacity_retry_delay = true;
@@ -4940,6 +5015,30 @@ async fn forward_with_attempt_inner(
         execution
             .ensure_kimi_catalog_current(&state, kimi_catalog.as_ref())
             .await?;
+        // Local validation, quota admission and account selection are complete.
+        // The final attempt alone may fill a missing HTTP usage record.
+        if !request_context.is_health_check
+            && request_context.share_id.is_some()
+            && background_scope.is_none()
+            && !matches!(
+                stored.provider_type,
+                ProviderType::MuseOAuth | ProviderType::MuseWeb | ProviderType::DeepSeekAccount
+            )
+            && !headers.contains_key("x-tokenswitch-responses-websocket")
+            && route != ProxyRoute::ClaudeCountTokens
+        {
+            *sent_route = request_context.request_id.clone().map(|id| {
+                (
+                    id,
+                    Box::new(super::usage::usage_route(
+                        &stored,
+                        model_metadata(&adapter_request),
+                        &request_context,
+                        adapter_request.stream_requested,
+                    )),
+                )
+            });
+        }
         let send_timing = attempt_context.timing.get();
         if let Some(timing) = &send_timing {
             timing.mark(Milestone::SendStarted);
@@ -5069,6 +5168,7 @@ async fn forward_with_attempt_inner(
                     drop(share_invocation_guard);
                     continue 'attempt;
                 }
+                observe_transport_error(sent_route, &error);
                 return Err(ProxyError::upstream_request(error));
             }
         };
@@ -5231,7 +5331,7 @@ async fn forward_with_attempt_inner(
                     attempt_context.request_memory(),
                 )
                 .await
-                .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                .map_err(|error| error.into_forward_error(sent_route))?;
             let decoded = decode_response_body_with_memory(
                 &response_headers,
                 response_bytes,
@@ -5283,7 +5383,7 @@ async fn forward_with_attempt_inner(
                     attempt_context.request_memory(),
                 )
                 .await
-                .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                .map_err(|error| error.into_forward_error(sent_route))?;
             let original_decoded = decode_response_body_with_memory(
                 &response_headers,
                 original_bytes,
@@ -5503,7 +5603,7 @@ async fn forward_with_attempt_inner(
                             attempt_context.request_memory(),
                         )
                         .await
-                        .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                        .map_err(|error| error.into_forward_error(sent_route))?;
                     decode_response_body_with_memory(
                         &response_headers,
                         bytes,
@@ -5601,7 +5701,7 @@ async fn forward_with_attempt_inner(
                             attempt_context.request_memory(),
                         )
                         .await
-                        .map_err(RequestMemoryResponseReadError::into_proxy_error)?;
+                        .map_err(|error| error.into_forward_error(sent_route))?;
                     decode_response_body_with_memory(
                         &response_headers,
                         bytes,
@@ -5687,7 +5787,7 @@ async fn forward_with_attempt_inner(
                                         .await;
                                     continue 'attempt;
                                 }
-                                return Err(error.into_proxy_error());
+                                return Err(error.into_forward_error(sent_route));
                             }
                         };
                     decode_response_body_with_memory(
@@ -6204,6 +6304,9 @@ async fn forward_with_attempt_inner(
                             drop(share_invocation_guard);
                             settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                             continue 'attempt;
+                        }
+                        if let StreamReadError::Upstream(source) = &error {
+                            observe_transport_error(sent_route, source);
                         }
                         return Err(ProxyError {
                             status: StatusCode::from_u16(error.status_code())
@@ -7133,6 +7236,9 @@ async fn forward_with_attempt_inner(
                             drop(account_in_flight_guard);
                             drop(share_invocation_guard);
                             continue 'attempt;
+                        }
+                        if let StreamReadError::Upstream(source) = &error {
+                            observe_transport_error(sent_route, source);
                         }
                         return Err(ProxyError {
                             status: StatusCode::from_u16(error.status_code())
@@ -8401,7 +8507,7 @@ async fn forward_with_attempt_inner(
                         settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                         continue 'attempt;
                     }
-                    return Err(error.into_proxy_error());
+                    return Err(error.into_forward_error(sent_route));
                 }
             };
             let decoding_required =
@@ -31353,7 +31459,15 @@ async fn forward_claude_kiro_inner(
         receipt.begin_generation().await;
     }
     let mut value_attempt = None;
-    let result = forward_claude_kiro_inner_metered(options, &mut value_attempt, &mut receipt).await;
+    let mut sent_route = None;
+    let result = forward_claude_kiro_inner_metered(
+        options,
+        &mut value_attempt,
+        &mut receipt,
+        &mut sent_route,
+    )
+    .await;
+    publish_failed_route(&state, &result, sent_route);
     // The buffered receipt owns cancellation and every terminal path after admission.
     // Only pre-receipt failures need the standalone memory exhaustion record.
     if let Some(error) = result
@@ -31400,6 +31514,7 @@ async fn forward_claude_kiro_inner_metered(
     options: ClaudeKiroForwardOptions,
     value_attempt: &mut Option<crate::state::ValueAttemptGuard>,
     receipt: &mut Option<KiroFeatureReceipt>,
+    sent_route: &mut SentRoute,
 ) -> Result<Response, ProxyError> {
     let ClaudeKiroForwardOptions {
         state,
@@ -31505,6 +31620,7 @@ async fn forward_claude_kiro_inner_metered(
     let mut signature_replay: Option<kiro_provider::BoundPreparedRequest> = None;
     let mut predecoded_error = None;
     let (mut upstream, prepared, prepared_memory, first_frame_deadline) = loop {
+        *sent_route = None;
         let accounts = revalidate_execution_before_account_lease(
             &state,
             &execution,
@@ -31690,6 +31806,27 @@ async fn forward_claude_kiro_inner_metered(
         )
         .await?;
         super::value_metering::mark_sent(value_attempt);
+        if receipt.is_none()
+            && !request_context.is_health_check
+            && request_context.share_id.is_some()
+        {
+            *sent_route = request_context.request_id.clone().map(|id| {
+                (
+                    id,
+                    Box::new(super::usage::usage_route(
+                        &stored,
+                        routed_model_metadata(
+                            &response_model,
+                            &prepared.upstream_model_id,
+                            runtime_request.actual_model_source.as_deref(),
+                            "kiro_model_resolver",
+                        ),
+                        &request_context,
+                        stream_requested,
+                    )),
+                )
+            });
+        }
         observe_provider_test_model(&prepared.upstream_model_id);
         let upstream_result = if first_frame_timeout.is_some() {
             match (first_frame_timeout, first_frame_deadline) {
@@ -31728,6 +31865,7 @@ async fn forward_claude_kiro_inner_metered(
             Ok(upstream) => upstream,
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
+                observe_transport_error(sent_route, &error);
                 return Err(ProxyError::upstream_request(error));
             }
         };
@@ -31750,7 +31888,7 @@ async fn forward_claude_kiro_inner_metered(
                 request_memory.as_ref(),
             )
             .await
-            .map_err(|e| e.into_proxy_error())?;
+            .map_err(|e| e.into_forward_error(sent_route))?;
             let decoded = decode_response_body_with_memory(
                 &headers,
                 bytes,
@@ -32009,7 +32147,7 @@ async fn forward_claude_kiro_inner_metered(
             }
             Err(error) => {
                 record_provider_outcome(&state, &stored, ProviderOutcome::NetworkFailure).await;
-                return Err(error.into_proxy_error());
+                return Err(error.into_forward_error(sent_route));
             }
         };
         match decode_response_body_with_memory(

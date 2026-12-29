@@ -19,7 +19,7 @@ import {
   type UsageFilters,
   type UsageRangeSelection,
 } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage, outcomeLabelKey } from "./format";
+import { fmtInt, usageService, usageModel, getLocaleFromLanguage, outcomeLabelKey } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
@@ -77,19 +77,23 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "查询失败")}</TableCell></TableRow>
             ) : rows.length === 0 ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
-            ) : rows.map((row) => (
-              <TableRow key={row.requestId} className="cursor-pointer" onClick={() => onSelect(row.requestId)}>
-                <TableCell className="whitespace-nowrap text-xs">{new Date(row.startedAtMs).toLocaleString(locale)}</TableCell>
-                <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={17} /><span className="text-xs">{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
-                <TableCell className="max-w-[210px]"><div className="truncate text-sm" title={row.providerName}>{row.providerName}</div><div className="truncate font-mono text-[11px] text-muted-foreground" title={row.bundleId}>{row.bundleId}</div></TableCell>
-                <TableCell className="max-w-[220px] truncate font-mono text-xs" title={row.actualModel || row.requestedModel || row.model || "unknown"}>{row.actualModel || row.requestedModel || row.model || "unknown"}</TableCell>
-                <TableCell className="max-w-[180px] truncate font-mono text-xs" title={row.userEmail || row.accountDisplay || "-"}>{row.userEmail || row.accountDisplay || "-"}</TableCell>
-                <TableCell className="text-right tabular-nums">{row.usageState === "observed" ? fmtInt(requestProcessedTokens(row), locale) : t(`usage.usageState.${row.usageState}`, row.usageState)}</TableCell>
-                <TableCell className="text-right tabular-nums">{row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-"}</TableCell>
-                <TableCell className="text-right tabular-nums">{row.attemptCount}</TableCell>
-                <TableCell><span className={row.outcome === "success" ? "text-emerald-600 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
-              </TableRow>
-            ))}
+            ) : rows.map((row) => {
+              const service = usageService(t, row);
+              const model = usageModel(t, row.actualModel || row.requestedModel || row.model);
+              return (
+                <TableRow key={row.requestId} className="cursor-pointer" onClick={() => onSelect(row.requestId)}>
+                  <TableCell className="whitespace-nowrap text-xs">{new Date(row.startedAtMs).toLocaleString(locale)}</TableCell>
+                  <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={17} /><span className="text-xs">{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
+                  <TableCell className="max-w-[210px]"><div className="truncate text-sm" title={service.name}>{service.name}</div><div className="truncate font-mono text-[11px] text-muted-foreground" title={service.id}>{service.id}</div></TableCell>
+                  <TableCell className="max-w-[220px] truncate font-mono text-xs" title={model}>{model}</TableCell>
+                  <TableCell className="max-w-[180px] truncate font-mono text-xs" title={row.userEmail || row.accountDisplay || "-"}>{row.userEmail || row.accountDisplay || "-"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.usageState === "observed" ? fmtInt(requestProcessedTokens(row), locale) : t(`usage.usageState.${row.usageState}`, row.usageState)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.attemptCount}</TableCell>
+                  <TableCell><span className={row.outcome === "success" ? "text-emerald-600 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       </div>

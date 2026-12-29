@@ -71,7 +71,8 @@ pub(in crate::api) struct UsageRequestView {
 }
 
 impl From<UsageLog> for UsageRequestView {
-    fn from(log: UsageLog) -> Self {
+    fn from(mut log: UsageLog) -> Self {
+        log.fallback_receipt = None;
         use crate::domain::usage::traffic::{classify, Traffic};
         let service_failure_reason = match classify(&log) {
             Traffic::Failure(reason) => Some(reason),

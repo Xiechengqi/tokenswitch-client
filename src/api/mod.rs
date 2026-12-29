@@ -7380,6 +7380,7 @@ mod grok_catalog_provider_tests {
     include!("devin_tests.rs");
     include!("buddy_catalog_tests.rs");
     include!("gemini_bound_catalog_tests.rs");
+    include!("route_failure_tests.rs");
     include!("muse_share_tests.rs");
     include!("codex_share_catalog_tests.rs");
 

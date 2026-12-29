@@ -69,6 +69,9 @@ pub fn classify(log: &UsageLog) -> Traffic {
         && log.usage_state != UsageState::NotApplicable
         && log.error_message.is_none();
     match log.failure_kind.as_deref() {
+        // Also used for local transformations. Only a typed transport error
+        // distinguishes a failed connection from these other 502 responses.
+        Some("tokenswitch_forward_failed") => Ignore,
         Some(
             "missingCredential"
             | "account_requires_relogin"
@@ -183,6 +186,40 @@ mod tests {
         );
         log.failure_kind = kind.map(str::to_string);
         log
+    }
+
+    #[test]
+    fn only_typed_transport_failures_count_before_response() {
+        for (status, kind, expected) in [
+            (
+                502,
+                "upstream_connect_error",
+                Traffic::Failure(FailureReason::Network),
+            ),
+            (
+                502,
+                "tokenswitch_upstream_timeout",
+                Traffic::Failure(FailureReason::Timeout),
+            ),
+            (
+                504,
+                "tokenswitch_timeout",
+                Traffic::Failure(FailureReason::Timeout),
+            ),
+            (502, "tokenswitch_forward_failed", Traffic::Ignore),
+            (502, "tokenswitch_request_memory_exhausted", Traffic::Ignore),
+            (400, "tokenswitch_invalid_request", Traffic::Ignore),
+        ] {
+            let mut log = request(status, Some(kind));
+            log.usage_state = UsageState::Missing;
+            log.upstream_duration_ms = 0;
+            log.error_message = Some("tokenswitch_forward_failed".into());
+            assert_eq!(classify(&log), expected, "{kind}");
+            for id in ["unresolved-route", "pending-route"] {
+                log.provider_id = id.into();
+                assert_eq!(classify(&log), Traffic::Ignore);
+            }
+        }
     }
 
     #[test]

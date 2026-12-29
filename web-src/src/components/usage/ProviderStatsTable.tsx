@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useProviderBundles } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage } from "./format";
+import { fmtInt, usageService, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = {
   claude: "claude",
@@ -56,30 +56,33 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : (
-            rows.map((row) => (
-              <TableRow key={row.bundleId}>
-                <TableCell>
-                  <div className="font-medium">{row.providerName}</div>
-                  <div className="max-w-[260px] truncate font-mono text-xs text-muted-foreground" title={row.bundleId}>{row.bundleId}</div>
-                </TableCell>
-                <TableCell>
-                  <div className="flex min-w-[120px] items-center gap-2">
-                    {row.supportedApps.map((app) => (
-                      <span key={app} title={t(`usage.appFilter.${app}`, app)}>
-                        <ProviderIcon icon={APP_ICONS[app]} name={app} size={18} />
-                      </span>
-                    ))}
-                  </div>
-                  <div className="mt-1 text-xs text-muted-foreground">
-                    {row.surfaces.map((surface) => `${surface.app}: ${surface.metrics.requestCount}`).join(" · ")}
-                  </div>
-                </TableCell>
-                <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
-                <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
-                <TableCell className="text-right tabular-nums">{row.metrics.successRate.toFixed(1)}%</TableCell>
-                <TableCell className="text-right tabular-nums">{row.metrics.averageEndToEndMs == null ? "-" : `${Math.round(row.metrics.averageEndToEndMs)} ms`}</TableCell>
-              </TableRow>
-            ))
+            rows.map((row) => {
+              const service = usageService(t, row);
+              return (
+                <TableRow key={row.bundleId}>
+                  <TableCell>
+                    <div className="font-medium">{service.name}</div>
+                    <div className="max-w-[260px] truncate font-mono text-xs text-muted-foreground" title={service.id}>{service.id}</div>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex min-w-[120px] items-center gap-2">
+                      {row.supportedApps.map((app) => (
+                        <span key={app} title={t(`usage.appFilter.${app}`, app)}>
+                          <ProviderIcon icon={APP_ICONS[app]} name={app} size={18} />
+                        </span>
+                      ))}
+                    </div>
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      {row.surfaces.map((surface) => `${surface.app}: ${surface.metrics.requestCount}`).join(" · ")}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.metrics.successRate.toFixed(1)}%</TableCell>
+                  <TableCell className="text-right tabular-nums">{row.metrics.averageEndToEndMs == null ? "-" : `${Math.round(row.metrics.averageEndToEndMs)} ms`}</TableCell>
+                </TableRow>
+              );
+            })
           )}
         </TableBody>
       </Table>

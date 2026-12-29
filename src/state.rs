@@ -15239,6 +15239,16 @@ impl ServerStateInner {
         request_id: &str,
         update: impl FnOnce(&mut UsageLog),
     ) -> anyhow::Result<Option<UsageLog>> {
+        self.update_usage_log_when(request_id, |_| true, update)
+            .await
+    }
+
+    async fn update_usage_log_when(
+        &self,
+        request_id: &str,
+        should_update: impl FnOnce(&UsageLog) -> bool,
+        update: impl FnOnce(&mut UsageLog),
+    ) -> anyhow::Result<Option<UsageLog>> {
         let workspace = self
             .codex_workspace_rebind_transactions
             .clone()
@@ -15249,6 +15259,9 @@ impl ServerStateInner {
         let Some(mut updated) = self.usage_for_update(request_id).await? else {
             return Ok(None);
         };
+        if !should_update(&updated) {
+            return Ok(Some(updated));
+        }
         update(&mut updated);
         let append = self.prepare_usage_change(updated).await?;
         self.commit_usage_append(append, (workspace, commit))
@@ -15334,7 +15347,9 @@ impl ServerStateInner {
         attempt_count: u32,
         interrupted: bool,
         failure_kind: Option<String>,
+        route: Option<Box<crate::domain::usage::store::UsageRoute>>,
     ) {
+        let mut route = route.filter(|_| !interrupted && status_code >= 500);
         let outcome = if interrupted {
             UsageOutcome::Interrupted
         } else {
@@ -15342,8 +15357,19 @@ impl ServerStateInner {
         };
         let duration_ms = completed_at_ms.saturating_sub(started_at_ms);
         let update_failure_kind = failure_kind.clone();
+        let sent = route.is_some();
+        let mut skipped = false;
+        let should_update = |log: &UsageLog| {
+            skipped = log.fallback_receipt.is_some();
+            !skipped
+        };
         match self
-            .update_usage_log(&request_id, |log| {
+            .update_usage_log_when(&request_id, should_update, |log| {
+                let admission = log.provider_id == "pending-route"
+                    && log.failure_kind.as_deref() == Some("quota_admission")
+                    && log.usage_state == UsageState::Pending
+                    && log.share_counter_tokens.is_none()
+                    && log.quota_tokens() == 0;
                 // A media submission accepts a task. HTTP completion, late cancellation
                 // or a lost response must never replace the worker's durable outcome.
                 if log.openai_background.is_some()
@@ -15411,9 +15437,15 @@ impl ServerStateInner {
                 }
                 log.usage_revision = log.usage_revision.saturating_add(1);
                 log.reset_router_sync_state();
+                if admission {
+                    if let Some(route) = route.take() {
+                        log.attribute_failure(*route);
+                    }
+                }
             })
             .await
         {
+            Ok(Some(_)) if skipped => return,
             Ok(Some(log)) => {
                 self.notify_router_share_log_sync();
                 self.emit_event(
@@ -15422,7 +15454,9 @@ impl ServerStateInner {
                         .app(app)
                         .message("request_finalized"),
                 );
-                self.recover_provider_health_from_traffic(&log).await;
+                if log.fallback_receipt.is_none() {
+                    self.recover_provider_health_from_traffic(&log).await;
+                }
                 return;
             }
             Ok(None) => {}
@@ -15482,8 +15516,11 @@ impl ServerStateInner {
             failure_kind,
             ..UsageLogContext::default()
         });
+        if let Some(route) = route {
+            log.attribute_failure(*route);
+        }
         if let Err(error) = self.push_usage_log(log).await {
-            tracing::warn!(request_id, error = %error, "failed to persist unresolved Usage request");
+            tracing::warn!(request_id, error = %error, "failed to persist fallback Usage request");
             return;
         }
         self.notify_router_share_log_sync();
@@ -15491,7 +15528,11 @@ impl ServerStateInner {
             ServerEvent::new("usage.created", "usage")
                 .id(request_id)
                 .app(app)
-                .message("unresolved_route"),
+                .message(if sent {
+                    "request_finalized"
+                } else {
+                    "unresolved_route"
+                }),
         );
     }
 
@@ -26827,6 +26868,7 @@ pub(crate) async fn share_request_log_entry(
     state: &ServerState,
     log: &UsageLog,
 ) -> Option<ShareRequestLogEntry> {
+    let log = &*log.settlement_view();
     let share_id = log.share_id.clone()?;
     let share = state
         .shares
@@ -30126,6 +30168,7 @@ mod tests {
                 1,
                 false,
                 None,
+                None,
             )
             .await;
 
@@ -30148,6 +30191,7 @@ mod tests {
                 2,
                 false,
                 Some("upstream".to_string()),
+                None,
             )
             .await;
 
@@ -34371,6 +34415,7 @@ mod tests {
                     now + round * 10 + 5,
                     1,
                     false,
+                    None,
                     None,
                 )
                 .await;
