@@ -1,3 +1,7 @@
+/* Keep the market confirmation's description aligned with its details on mobile. */
+[role="dialog"] > div:has(+ .provider-market-edit-details) {
+  text-align: left;
+}
 .model-policy-merge-option {
   display: grid;
   grid-template-columns: 1rem minmax(0, 1fr);

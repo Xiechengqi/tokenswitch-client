@@ -820,16 +820,21 @@ async fn preflight_share_subdomain(
     let http = state.http_client().await;
     crate::clients::router::client::reserve_share_subdomain(&http, config, share_id, subdomain)
         .await
-        .map_err(|error| {
-            if error
-                .downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
-                .is_some_and(|rejection| rejection.status == 409)
-            {
-                ApiError::conflict_code("SHARE_SUBDOMAIN_CONFLICT", error.to_string())
-            } else {
-                ApiError::bad_gateway(error.to_string())
-            }
-        })
+        .map_err(share_subdomain_preflight_error)
+}
+
+fn share_subdomain_preflight_error(error: anyhow::Error) -> ApiError {
+    const HAS_TENANTS: &str = "SHARE_SUBDOMAIN_HAS_TENANTS";
+    let Some(rejection) = error
+        .downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
+        .filter(|rejection| rejection.status == 409)
+    else {
+        return ApiError::bad_gateway(error.to_string());
+    };
+    if rejection.code != HAS_TENANTS {
+        return ApiError::conflict_code("SHARE_SUBDOMAIN_CONFLICT", error.to_string());
+    }
+    ApiError::conflict_code(HAS_TENANTS, &rejection.message).with_details(rejection.details.clone())
 }
 
 async fn cancel_share_save_intents(

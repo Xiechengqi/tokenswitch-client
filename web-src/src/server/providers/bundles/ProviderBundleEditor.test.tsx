@@ -181,13 +181,13 @@ describe("Provider editor disclosures", () => {
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
 
-  function listedBundle(whole = false) {
+  function listedBundle(whole = false, affectedBuyers = whole ? 1 : 2) {
     const bundle = fixture();
     const share = normalizeShareRecord({
       id: "listed", bindings: { codex: bundle.id }, ownerEmail: "owner@example.com",
       status: "active", shareSlug: "listed", configRevision: 1,
       marketSale: {
-        affectedBuyers: whole ? 1 : 2,
+        affectedBuyers,
         daily: { status: "active", canList: false, soldDailyUsd: 10, totalDailyUsd: 10, whole },
         token: { status: "active", canList: false, coefficientPpm: 1_000_000 },
         dailyUrl: "https://example.org/d", tokenUrl: "https://example.org/t",
@@ -204,6 +204,103 @@ describe("Provider editor disclosures", () => {
     expect(mocks.applyBundleRebind).not.toHaveBeenCalled();
     expect(mocks.shareSave).not.toHaveBeenCalled();
   }
+
+  const address = (container: Element) => container.querySelector<HTMLInputElement>("#bundle-share-subdomain")!;
+  const generate = (container: Element) =>
+    container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("server.auth.generateSubdomain")}"]`)!;
+
+  it("locks the saved address and generator and describes the paying buyer count", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(listedBundle(true));
+      await openPanel(view.container, "#bundle-card-share");
+      const input = address(view.container);
+      expect(input.disabled).toBe(true);
+      expect(generate(view.container).disabled).toBe(true);
+      const note = document.getElementById(input.getAttribute("aria-describedby")!);
+      expect(note?.textContent).toBe(i18n.t("providerBundle.shareAddressBuyers", { count: 1 }));
+      expect(note).toBe(input.parentElement!.nextElementSibling);
+      expectNoWrites();
+    } finally { await view.close(); }
+  });
+
+  it("warns only while the saved address would change without paying buyers", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(listedBundle(false, 0));
+      await openPanel(view.container, "#bundle-card-share");
+      const input = address(view.container);
+      const warning = i18n.t("providerBundle.shareAddressChange");
+      expect(input.disabled).toBe(false);
+      expect(generate(view.container).disabled).toBe(false);
+      expect(view.container.textContent).not.toContain(warning);
+      await act(async () => generate(view.container).click());
+      expect(input.value).toBe("generated-demo");
+      expect(input.parentElement!.nextElementSibling?.textContent).toBe(warning);
+      for (const value of ["listed", "  listed  ", ""]) {
+        await act(async () => inputValue(input, value));
+        expect(view.container.textContent).not.toContain(warning);
+      }
+      expectNoWrites();
+    } finally { await view.close(); }
+  });
+
+  it("lets an address edited before a buyer arrived be put back, then locks it", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(listedBundle(false, 0));
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(address(view.container), "next-address"));
+      await view.render(listedBundle(false, 1), OWNER_SCOPE, {}, false);
+      const input = address(view.container);
+      expect(input.value).toBe("next-address");
+      expect(input.disabled).toBe(false);
+      expect(generate(view.container).disabled).toBe(true);
+      expect(view.container.textContent).toContain(i18n.t("providerBundle.shareAddressBuyers", { count: 1 }));
+      await act(async () => inputValue(input, "listed"));
+      expect(input.disabled).toBe(true);
+      expectNoWrites();
+    } finally { await view.close(); }
+  });
+
+  it("does not warn when choosing the first address for a new share", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { duplicate: true });
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(address(view.container), "first-address"));
+      expect(view.container.textContent).not.toContain(i18n.t("providerBundle.shareAddressChange"));
+      expect(address(view.container).hasAttribute("aria-describedby")).toBe(false);
+    } finally { await view.close(); }
+  });
+
+  it("keeps the draft and shows a Router rental refusal below the address after saving the provider", async () => {
+    const view = editorFixture();
+    const bundle = listedBundle(false, 0);
+    mocks.shareSave.mockRejectedValue(new HttpResponseError('{"tenants":1}', 409, {
+      code: "SHARE_SUBDOMAIN_HAS_TENANTS", details: { tenants: 1 },
+    }));
+    try {
+      await view.render(bundle);
+      await act(async () => inputValue(view.container.querySelector("#bundle-field-name")!, "Renamed"));
+      await openPanel(view.container, "#bundle-card-share");
+      await act(async () => inputValue(address(view.container), "next-address"));
+      await act(async () => saveButton().click());
+      const input = address(view.container);
+      const reason = i18n.t("providerBundle.shareAddressRented");
+      const error = document.getElementById(input.getAttribute("aria-describedby")!);
+      expect(mocks.upsertBundle).toHaveBeenCalledBefore(mocks.shareSave);
+      expect(mocks.shareSave).toHaveBeenCalledWith(expect.objectContaining({ subdomain: "next-address" }));
+      expect(input.value).toBe("next-address");
+      expect(error?.textContent).toBe(reason);
+      expect(error).toBe(input.parentElement!.nextElementSibling);
+      expect(view.container.textContent).not.toContain('{"tenants":1}');
+      expect(mocks.toastError).toHaveBeenCalledWith(i18n.t("providerBundle.shareSaveFailed", { error: reason }));
+      expect(mocks.onSaved).not.toHaveBeenCalled();
+      await act(async () => inputValue(input, "listed"));
+      expect(input.hasAttribute("aria-describedby")).toBe(false);
+    } finally { await view.close(); }
+  });
 
   it("includes the market confirmation and its placeholders in all four languages", () => {
     for (const language of ["en", "ja", "zh", "zh-TW"]) {

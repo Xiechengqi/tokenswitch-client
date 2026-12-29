@@ -58,6 +58,10 @@ const providerBundleKeys = [
   "stepFamily",
   "stepSupply",
   "stepShare",
+  "shareAddressBuyers",
+  "shareAddressChange",
+  "shareAddressRented",
+  "shareAddressUnavailable",
   "gapCredential",
   "validation.accountRequired",
 ] as const;

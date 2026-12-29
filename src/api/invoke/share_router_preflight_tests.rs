@@ -670,6 +670,34 @@ async fn share_read_reports_snapshot_sync_without_changing_export() {
     assert_eq!(retry["routerSync"]["message"], "retrying");
 }
 
+fn subdomain_conflict(code: &str) -> ApiError {
+    let body = json!({"code": code, "message": "Cannot rename", "details": {"tenants": 2}});
+    let rejection = crate::clients::router::client::RouterCodedRejection::from_response(
+        "Share save intent",
+        reqwest::StatusCode::CONFLICT,
+        &body.to_string(),
+    )
+    .unwrap();
+    share_subdomain_preflight_error(rejection.into())
+}
+
+#[test]
+fn subdomain_preflight_preserves_tenant_code_and_details() {
+    let error = subdomain_conflict("SHARE_SUBDOMAIN_HAS_TENANTS");
+    assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code, Some("SHARE_SUBDOMAIN_HAS_TENANTS"));
+    assert_eq!(error.details.as_deref(), Some(&json!({"tenants": 2})));
+    assert_eq!(error.message, "Cannot rename");
+}
+
+#[test]
+fn subdomain_preflight_keeps_other_router_conflicts_generic() {
+    let error = subdomain_conflict("OTHER_CONFLICT");
+    assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(error.code, Some("SHARE_SUBDOMAIN_CONFLICT"));
+    assert!(error.details.is_none());
+}
+
 #[tokio::test]
 async fn public_upsert_publishes_only_after_local_durability() {
     let state = fixture_state("share-upsert-persist-first").await;

@@ -19,6 +19,7 @@ import {
   saveBundleShare,
   bundleShareSaveNotice,
   shareAccessErrorKey,
+  shareSubdomainErrorKey,
   type BundleShareSaveAttempt,
 } from "./bundleShare";
 import {
@@ -109,6 +110,9 @@ export function useProviderSave({
   }, [shareDraft]);
   const [saveConfirmation, setSaveConfirmation] = useState<BundleSaveConfirmation | null>(null);
   const [shareAccessError, setShareAccessError] = useState<string | null>(null);
+  const [subdomainError, setSubdomainError] = useState<string | null>(null);
+  useEffect(() => setSubdomainError(null), [shareDraft.subdomain, shareDraft.baseline]);
+
   const submit = async (confirmation?: BundleSaveConfirmation) => {
     if (savingRef.current || mergingPolicies) return;
     setPublishError(undefined);
@@ -152,6 +156,7 @@ export function useProviderSave({
     savingRef.current = true;
     setSaving(true);
     setShareAccessError(null);
+    setSubdomainError(null);
     const session = readWebSessionToken();
     let providerSaved = false;
     try {
@@ -252,14 +257,16 @@ export function useProviderSave({
         setValidation(conflict);
         focusIssue(conflict);
       }
-      // The Router refused (or could not confirm) the access mode before
-      // anything was saved; the reason belongs beside the access field.
-      const accessErrorKey = error instanceof HttpResponseError ? shareAccessErrorKey(error.code) : null;
-      const accessError = accessErrorKey ? t(accessErrorKey) : null;
-      if (accessError) setShareAccessError(accessError);
+      // The Provider may already be saved when the Router refuses a Share field.
+      const code = error instanceof HttpResponseError ? error.code : undefined;
+      const addressKey = shareSubdomainErrorKey(code);
+      const fieldKey = addressKey ?? shareAccessErrorKey(code);
+      const fieldError = fieldKey ? t(fieldKey) : null;
+      if (addressKey) setSubdomainError(fieldError);
+      else if (fieldError) setShareAccessError(fieldError);
       const message =
-        accessError ?? conflict?.message ?? (error instanceof Error ? error.message : String(error));
-      if (tenant && providerSaved && shareDraft.enabled && !conflict && !accessError) {
+        fieldError ?? conflict?.message ?? (error instanceof Error ? error.message : String(error));
+      if (tenant && providerSaved && shareDraft.enabled && !conflict && !fieldError) {
         setPublishError(message);
         openShare();
         return;
@@ -274,8 +281,8 @@ export function useProviderSave({
             : isBundleRefreshConflict(error)
               ? t("providerBundle.saveConflict", { error: message })
               : message;
-      setSaveError(conflict || accessError ? null : failure);
-      if (providerSaved && !conflict) openShare();
+      setSaveError(conflict || fieldError ? null : failure);
+      if (providerSaved && !conflict) openShare(addressKey ? "bundle-share-subdomain" : undefined);
       toast.error(failure);
     } finally {
       savingRef.current = false;
@@ -297,6 +304,7 @@ export function useProviderSave({
     setSaveError,
     saveConfirmation,
     setSaveConfirmation,
+    subdomainError,
     shareAccessError:
       matchingReceipt?.status === "rejected" && sync?.status === "synced" ? null : shareAccessError,
     setShareAccessError,

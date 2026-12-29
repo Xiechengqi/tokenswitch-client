@@ -1398,6 +1398,10 @@
       "save": "仍要保存"
     },
     "shareSaveFailed": "供应商已保存，接入设置保存失败。请重试。{{error}}",
+    "shareAddressBuyers": "有 {{count}} 位付费买家在用这个地址，不能改。先停售，等租期都结束后再改。",
+    "shareAddressChange": "保存后旧地址立刻失效，也不能再改回来。正在用它的人都要换成新地址。",
+    "shareAddressRented": "还有人在租用或试用这份分享，不能改地址。先停售，等租期和试用都结束后再改。",
+    "shareAddressUnavailable": "这个地址不可用，请换一个。",
     "shareRouterRejected": "Router 未接受接入设置，请检查后重试。{{error}}",
     "shareRouterPending": "已保存到本机，等待同步到 Router",
     "shareFreeAccessMarketConflict": "此分享在 Router 上仍有挂售或租约，不能改为公开免费。请先停止挂售并等租约结束。",
