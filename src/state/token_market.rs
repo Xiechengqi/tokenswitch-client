@@ -17,6 +17,8 @@ use anyhow::{ensure, Context};
 /// Router without listings: grants stay readable, but nothing is for sale.
 const LISTING: u16 = 19;
 
+pub(crate) mod search;
+
 pub(crate) fn identity(config: &ServerConfig) -> Option<(String, String)> {
     let installation = &config.registered_router_identity()?.installation_id;
     let host = config
@@ -343,6 +345,7 @@ impl ServerStateInner {
             );
         }
         p.validated_market = Some(TokenMarketConsent {
+            allow_web_search: ctx.market_web_search,
             lifecycle: ctx.operation_id.clone(),
             targets: ctx.market_targets.clone(),
             email,
@@ -354,7 +357,12 @@ impl ServerStateInner {
     }
 
     /// Called only after signature and exact method, path and body verification.
-    pub(crate) async fn accept_market_context(&self, ctx: &IngressContext, body: &[u8]) -> bool {
+    pub(crate) async fn accept_market_context(
+        &self,
+        ctx: &IngressContext,
+        body: &[u8],
+        search: &mut bool,
+    ) -> bool {
         let Some(email) = ctx.user_email.as_ref() else {
             return ctx.token_market.is_none();
         };
@@ -402,9 +410,14 @@ impl ServerStateInner {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
             return false;
         };
-        if buyer_api(ctx) != Some("responses") {
+        let api = buyer_api(ctx).unwrap_or_default();
+        *search = search::requested(&v);
+        if !search::valid(&v, api, *search) {
+            return false;
+        }
+        if api != "responses" {
             return valid_payload(&v, &meta.model, buyer_api(ctx).unwrap_or(""))
-                && self.market_binding_current(ctx).await;
+                && self.market_binding_current(ctx, *search).await;
         }
         if v["model"].as_str() != Some(&meta.model)
             || v["store"] != false
@@ -422,10 +435,10 @@ impl ServerStateInner {
         {
             return false;
         }
-        self.market_binding_current(ctx).await
+        self.market_binding_current(ctx, *search).await
     }
 
-    async fn market_binding_current(&self, ctx: &IngressContext) -> bool {
+    async fn market_binding_current(&self, ctx: &IngressContext, search: bool) -> bool {
         let Some(meta) = ctx.token_market.as_ref() else {
             return false;
         };
@@ -457,6 +470,7 @@ impl ServerStateInner {
             return false;
         };
         let providers = self.providers.read().await;
+        let accounts = self.accounts.read().await;
         let shares = self.shares.read().await;
         // This is a read-only recheck, not a second invocation. Other
         // requests may have exhausted the quota while we were queued.
@@ -474,6 +488,14 @@ impl ServerStateInner {
         let Some(s) = shares.get(id) else {
             return false;
         };
+        if search
+            && (!search::consented(s, &market, &installation)
+                || !providers
+                    .runtime_plan(app, &meta.provider_id)
+                    .is_some_and(|p| search::supported(&p, api, &accounts)))
+        {
+            return false;
+        }
         if !s.enabled
             || s.status != "active"
             || s.free_access
@@ -531,26 +553,27 @@ impl ServerStateInner {
     }
 }
 
-/// Only tools the buyer runs. Hosted tools would run, and bill, inside the
-/// seller's account. The Router removes them; this is the seller's own check.
+/// The only non-local exception is a validated top-level search declaration.
 fn buyer_tools_only(body: &serde_json::Value) -> bool {
     use serde_json::Value;
-    fn local(list: &Value, nested: bool) -> bool {
+    fn local(list: &Value, nested: bool, search: bool) -> bool {
         list.as_array().is_some_and(|tools| {
             tools.iter().all(|t| match t["type"].as_str() {
                 Some("function" | "custom") => t["name"] != "image_gen.imagegen",
+                Some("web_search") => search,
                 Some("local_shell") => !nested,
                 Some("tool_search") => !nested && t["execution"] == "client",
                 Some("namespace") => {
-                    !nested && t["name"] != "image_gen" && local(&t["tools"], true)
+                    !nested && t["name"] != "image_gen" && local(&t["tools"], true, false)
                 }
                 _ => false,
             })
         })
     }
-    let declared = |v: &Value| v.get("tools").is_none_or(|t| local(t, false));
+    let declared = |v: &Value| v.get("tools").is_none_or(|t| local(t, false, false));
     let input = &body["input"];
-    declared(body)
+    search::valid(body, "responses", search::requested(body))
+        && body.get("tools").is_none_or(|t| local(t, false, true))
         && body
             .get("include")
             .is_none_or(|v| v == &serde_json::json!(["reasoning.encrypted_content"]))
@@ -640,24 +663,26 @@ fn valid_payload(doc: &serde_json::Value, model: &str, format: &str) -> bool {
     if format == "responses" {
         return buyer_tools_only(doc);
     }
-    doc.get("tools").is_none_or(|tools| {
-        tools.as_array().is_some_and(|items| {
-            items.iter().all(|t| match format {
-                "messages" => {
-                    t.get("type").is_none_or(|s| s == "custom")
-                        && t["name"].is_string()
-                        && t["input_schema"].is_object()
-                }
-                "chat" => t["type"] == "function" && t["function"]["name"].is_string(),
-                "gemini" => t.as_object().is_some_and(|o| {
-                    o.len() == 1
-                        && (t["functionDeclarations"].is_array()
-                            || t["function_declarations"].is_array())
-                }),
-                _ => false,
+    search::valid(doc, format, search::requested(doc))
+        && doc.get("tools").is_none_or(|tools| {
+            tools.as_array().is_some_and(|items| {
+                items.iter().all(|t| match format {
+                    "messages" if t["type"] == "web_search_20250305" => true,
+                    "messages" => {
+                        t.get("type").is_none_or(|s| s == "custom")
+                            && t["name"].is_string()
+                            && t["input_schema"].is_object()
+                    }
+                    "chat" => t["type"] == "function" && t["function"]["name"].is_string(),
+                    "gemini" => t.as_object().is_some_and(|o| {
+                        o.len() == 1
+                            && (t["functionDeclarations"].is_array()
+                                || t["function_declarations"].is_array())
+                    }),
+                    _ => false,
+                })
             })
         })
-    })
 }
 
 fn allowed(p: &crate::domain::sharing::router_contract::ShareAppProvider, model: &str) -> bool {
@@ -875,6 +900,7 @@ pub(crate) struct ExecutionGate {
     ctx: IngressContext,
     fingerprint: String,
     wire: Wire,
+    search: bool,
     sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -920,10 +946,15 @@ pub(crate) enum MarketSend<'a> {
     Dedicated(Wire),
 }
 impl MarketSend<'_> {
+    #[cfg(test)]
     fn matches(self, wire: Wire, model: &str) -> bool {
+        self.allowed(wire, model, false)
+    }
+    fn allowed(self, wire: Wire, model: &str, search: bool) -> bool {
         let (body, url) = match self {
             Self::Dedicated(kind) => {
-                return wire == kind
+                return !search
+                    && wire == kind
                     && matches!(
                         kind,
                         Wire::Zen
@@ -939,6 +970,9 @@ impl MarketSend<'_> {
         let Ok(doc) = serde_json::from_slice::<serde_json::Value>(body) else {
             return false;
         };
+        if search::requested(&doc) != search {
+            return false;
+        }
         let format = match wire {
             Wire::Chat => "chat",
             Wire::Messages => "messages",
@@ -1008,6 +1042,7 @@ impl ServerStateInner {
         &self,
         ctx: &IngressContext,
         received: std::time::Instant,
+        search: bool,
     ) -> Option<ExecutionGate> {
         let meta = ctx.token_market.as_ref()?;
         let p = self
@@ -1017,6 +1052,7 @@ impl ServerStateInner {
             .runtime_plan(market_app(buyer_api(ctx)?)?, &meta.provider_id)?;
         let wire = contract::route(&p, buyer_api(ctx)?)?;
         Some(ExecutionGate {
+            search,
             received,
             ctx: ctx.clone(),
             fingerprint: p.runtime_fingerprint.clone(),
@@ -1060,7 +1096,7 @@ impl ServerStateInner {
             || provider != meta.provider_id
             || fingerprint != gate.fingerprint
             || model != Some(meta.model.as_str())
-            || !outgoing.matches(gate.wire, &meta.model)
+            || !outgoing.allowed(gate.wire, &meta.model, gate.search)
         {
             return false;
         }
@@ -1068,7 +1104,7 @@ impl ServerStateInner {
             return false;
         };
         let _guard = self.share_lifecycle.lock().await;
-        if !self.market_binding_current(&gate.ctx).await {
+        if !self.market_binding_current(&gate.ctx, gate.search).await {
             return false;
         }
         let providers = self.providers.read().await;

@@ -1007,9 +1007,19 @@ impl ServerStateInner {
         }
         // Market authority follows the entitlement. The request fingerprint
         // above still protects against a runtime change during this request.
-        if let Some(grant) = market {
-            anyhow::ensure!(
+        let token = grant.filter(|g| g.role == "token_market");
+        if let Some(grant) = market.or(token) {
+            let allowed = if token.is_some() {
+                super::token_market::search::active()
+                    && share
+                        .token_market
+                        .as_ref()
+                        .is_some_and(|c| c.allow_web_search == Some(true) && c.email == grant.email)
+            } else {
                 grant.market_web_search()
+            };
+            anyhow::ensure!(
+                allowed
                     && operations == [ShareOperation::WebSearch]
                     && crate::domain::sharing::shares::share_app_api_enabled(share, app)
                     && (grant.policy.allowed_apps.is_empty()
@@ -1037,7 +1047,7 @@ impl ServerStateInner {
             );
             // Metered requests verify the exact price and Codex limits in the
             // reservation transaction. Whole rentals have no such reservation.
-            if grant.policy.value_quota.is_some() {
+            if token.is_none() && grant.policy.value_quota.is_some() {
                 return Ok(());
             }
             let (_, snapshot) = tariff(&self.config_dir, config, share)?
@@ -1052,6 +1062,12 @@ impl ServerStateInner {
                 let mut billed = plan.clone();
                 codex_tools::activate(&mut billed, &share.id, &grant.email, installation).is_ok()
                     && codex_tools::verified_plan(&price.resources, &billed)
+            } else if token.is_some() {
+                crate::domain::usage::value_pricing::price_resources(
+                    &price.resources,
+                    &plan.quantities,
+                )
+                .is_ok_and(|n| n > 0)
             } else {
                 price
                     .resources

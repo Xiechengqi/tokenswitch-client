@@ -4181,6 +4181,7 @@ async fn forward_with_attempt_inner(
                         .as_deref()
                         .is_some_and(|s| s.starts_with("req_image_test_"));
                 let auto = value_metering
+                    && !crate::state::token_market::active()
                     && (billed_codex_tools || test)
                     && client_video.is_none()
                     && !codex_request_intent.parent_present
@@ -4782,6 +4783,7 @@ async fn forward_with_attempt_inner(
                     } else {
                         value_pricing::resource_request_plan(&body, operation)
                     };
+                    crate::state::token_market::search::bound(&mut plan,&body,app);
                     if let Some((scope, _, _, _)) = &muse_request {
                         // The outbound body contains the upstream ID. Capability
                         // history is indexed by the signed ID seen by the Share.

@@ -744,6 +744,8 @@ pub struct SharePolicy {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenMarketConsent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_web_search: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<super::router_contract::MarketTarget>,
     #[serde(default)]
@@ -8410,6 +8412,7 @@ mod tests {
             .upsert_with_capacity(codex_share_input(id), Some("pool".into()))
             .unwrap();
         let consent = TokenMarketConsent {
+            allow_web_search: Some(true),
             targets: vec![],
             lifecycle: "test".into(),
             email: email.into(),
@@ -8431,6 +8434,17 @@ mod tests {
         let applied = store.apply_settings_patch(id, edit(0, true)).unwrap();
         assert_eq!(applied.user_grants[email].role, "token_market");
         assert!(consent.matches(&applied, "installation"));
+        let mut old = serde_json::to_value(&consent).unwrap();
+        assert_eq!(
+            old.as_object_mut().unwrap().remove("allowWebSearch"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            serde_json::from_value::<TokenMarketConsent>(old)
+                .unwrap()
+                .allow_web_search,
+            None
+        );
         assert!(!consent.matches(&applied, "new-installation"));
         for change_owner in [false, true] {
             let mut changed = applied.clone();
@@ -9693,6 +9707,7 @@ mod tests {
                 actor: None,
                 requires_configured_support: None,
                 token_market_email: None,
+                market_web_search: None,
                 market_targets: vec![],
             }),
             support: Some(ShareSupport {
@@ -9747,6 +9762,7 @@ mod tests {
                 actor: None,
                 requires_configured_support: None,
                 token_market_email: None,
+                market_web_search: None,
                 market_targets: vec![],
             }),
             user_usage_edits: Some(BTreeMap::from([(

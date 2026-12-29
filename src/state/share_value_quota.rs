@@ -1407,6 +1407,9 @@ impl ServerStateInner {
         let (Some(id), Some(email)) = (&context.share_id, &context.user_email) else {
             return false;
         };
+        if super::token_market::active() {
+            return super::token_market::search::active();
+        }
         self.shares
             .read()
             .await
@@ -1945,6 +1948,14 @@ impl ServerStateInner {
                 policies.push(crate::domain::usage::value_pricing::codex_tools::POLICY);
             }
         }
+        if policies.contains(&"api-equivalent-v2") && self.token_market_version().await >= 19 {
+            policies.push("tokenMarketSearchV1");
+            payload["tokenMarketSearchShares"] = self
+                .market_search_shares(
+                    policies.contains(&crate::domain::usage::value_pricing::codex_tools::POLICY),
+                )
+                .await;
+        }
         if self.daily_quota_router_negotiated().await {
             policies.push(daily::CAPABILITY);
             if policies.contains(&"api-equivalent-v2") {
@@ -1983,7 +1994,10 @@ impl ServerStateInner {
             if response.status() != reqwest::StatusCode::BAD_REQUEST
                 || payload
                     .as_object_mut()
-                    .and_then(|p| p.remove("dailyWebSearchShares"))
+                    .and_then(|p| {
+                        p.remove("tokenMarketSearchShares")
+                            .or_else(|| p.remove("dailyWebSearchShares"))
+                    })
                     .is_none()
             {
                 return Ok(response);

@@ -3011,6 +3011,14 @@ fn resource_usage_for_log(
         .is_some_and(|usage| usage.estimated);
     let mut estimated = evidence_estimated;
     for (key, risk) in &plan.quantities {
+        if let Some(n) = crate::domain::usage::value_pricing::market_search::quantity(
+            key,
+            log.value_resources.as_ref(),
+            *risk,
+        ) {
+            quantities.insert(key.clone(), n);
+            continue;
+        }
         let base = key.split('/').next().unwrap_or(key);
         // A single base counter cannot prove counts at two qualified prices.
         let unique_base = !partial
