@@ -1302,15 +1302,11 @@ impl ResponsesSseInspector {
                     }
                     reject_conflicting_completed_status(&value)?;
                     self.reported_model.observe_event_value(&value);
-                    if responses_event_is_filtered(
+                    if !project_visible_responses_event(
                         self.event_visibility,
                         declared_event.as_deref(),
-                        &value,
+                        &mut value,
                     ) {
-                        crate::metrics::record_responses_sse_transport(
-                            "event_visibility",
-                            "filtered_private_event",
-                        );
                         continue;
                     }
                     if self.check_empty
@@ -1433,6 +1429,34 @@ impl ResponsesSseInspector {
         }
         Some(failure)
     }
+}
+
+/// The one downstream boundary for upstream Responses events. Returns `false`
+/// for an event the caller must not see. The metadata event that native Codex
+/// clients may see also carries the account's quota headers, so drop those.
+pub(super) fn project_visible_responses_event(
+    visibility: ResponsesEventVisibility,
+    declared_event: Option<&str>,
+    value: &mut Value,
+) -> bool {
+    if responses_event_is_filtered(visibility, declared_event, value) {
+        crate::metrics::record_responses_sse_transport(
+            "event_visibility",
+            "filtered_private_event",
+        );
+        return false;
+    }
+    if visibility == ResponsesEventVisibility::NativeCodexClient
+        && [declared_event, value.get("type").and_then(Value::as_str)]
+            .contains(&Some("codex.response.metadata"))
+    {
+        if let Some(headers) = value.get_mut("headers").and_then(Value::as_object_mut) {
+            headers.retain(|name, _| {
+                !crate::domain::accounts::codex_quota::quota_header(&name.to_ascii_lowercase())
+            });
+        }
+    }
+    true
 }
 
 fn responses_event_is_filtered(
@@ -2629,6 +2653,10 @@ mod tests {
             if visibility == ResponsesEventVisibility::StandardClient {
                 assert!(metadata.normalized.is_empty());
             }
+            assert_eq!(
+                String::from_utf8_lossy(&metadata.normalized).contains("used-percent"),
+                visibility == ResponsesEventVisibility::Unfiltered
+            );
             let failed = inspector.push_normalized(b"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"overloaded\"}}}\n\n").unwrap();
             assert!(matches!(
                 failed.observations.as_slice(),

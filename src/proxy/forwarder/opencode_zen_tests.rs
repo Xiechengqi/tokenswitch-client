@@ -1131,6 +1131,34 @@ async fn opencode_zen_rejects_hosted_tools_and_history_before_generation() {
 }
 
 #[tokio::test]
+async fn opencode_zen_reports_a_parent_as_lost_history() {
+    for (fields, status) in [
+        (json!({"previous_response_id":"resp_1"}), 409),
+        (json!({"previous_response_id":7}), 400),
+        (json!({"store":true}), 400),
+    ] {
+        let mut body = json!({"model":"chat-free","input":"hello"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let state = forwarder_test_state("zen-parent-preflight");
+        let mut options = zen_test_options(&state, body).await;
+        options.route = ProxyRoute::CodexResponses;
+        let error = forward_opencode_zen_at(options, "http://127.0.0.1:9")
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, status, "{error}");
+        assert!(!error.retryable());
+        if status == 409 {
+            assert_eq!(error.error_code(), "previous_response_not_found");
+            assert_eq!(error.error_param(), Some("previous_response_id"));
+        } else {
+            assert_ne!(error.error_code(), "previous_response_not_found");
+        }
+    }
+}
+
+#[tokio::test]
 async fn opencode_zen_fixed_codex_stale_catalog_returns_retryable_preflight() {
     use super::super::opencode_zen as zen;
     let _lock = zen::CATALOG_TEST_LOCK.lock().await;

@@ -37,7 +37,7 @@ Share 的签名个人记录默认沿用 v1。仅在请求明确携带 `Accept: a
 
 入口协议与模型的上游协议独立。使用 Server 自有 transforms 与 stateful stream bridge，覆盖 Messages/Chat/Responses 三入口 × 三上游协议 × 流/非流的 18 个基础组合。请求转换保留 system/instructions、工具调用 ID、工具结果与历史，响应转换遵循入口格式，Chat 的 created 使用统一兼容边界。
 
-本 Driver 不实现 Responses 持久化资源；`store:true` 和 `previous_response_id` 显式拒绝，调用方须提供完整历史。目录发布受审的文本和工具能力，图片遵循上面的独立检测规则。
+本 Driver 不实现 Responses 持久化资源；`store:true` 返回 400。有效的 `previous_response_id` 返回 409 `previous_response_not_found`，调用方须去掉该 ID 并提供完整历史。目录发布受审的文本和工具能力，图片遵循上面的独立检测规则。
 
 Codex CLI 的 Responses 客户端封装与生成控制分别处理。`client_metadata` 只接受字符串值对象或 null，作为会话和窗口记账信息在出站前移除。`reasoning.summary=auto` 与 `text.verbosity=medium` 兼容上游默认行为。`include=["reasoning.encrypted_content"]` 是可选输出投影，仅在原生 Responses 保留。原生 Responses 在新鲜推理声明下保留 summary。显式推理摘要、JSON Schema 与 strict 工具按实际协议和模型能力校验。
 

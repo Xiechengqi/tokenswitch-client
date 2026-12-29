@@ -1071,6 +1071,10 @@ Buddy 模型把所有 system 消息并入开头的系统提示。客户端每轮
 
 [按模型推理策略](../../src/proxy/codebuddy_runtime/reasoning.rs)受产品、站点、身份修订和模型 ID 限制。当前 Registry 策略 `buddy_upstream_default_v1` 使用账号目录默认值与顶层 `reasoning_effort`。嵌套编码和客户指定推理档位有独立的离线用例，尚无受审绑定启用。禁用推理还须满足可关闭、非强制和允许档位三项证据。诊断分开记录请求档位与实际档位。
 
+### Responses 历史
+
+上游不保存 Responses 对话。请求带有效的 `previous_response_id` 时，在生成前返回 409 `previous_response_not_found`，参数为 `previous_response_id`，调用方须去掉该 ID 并发送完整历史。经 Router 的 WebSocket 第二轮同样如此，连接保持可用。`conversation`、`item_reference` 和类型错误的 ID 返回 400。
+
 ### 流终态和工具
 
 错误识别只读供应商信封和 choice 的显式错误字段。带非空完整 message 的增量帧会失败。CodeBuddy 和 WorkBuddy 收到 `finish_reason` 为 `abort`、`aborted`、`network_error` 或 `error` 时，保留生成失败并尝试读取纯用量。未知原因同样失败，立即停止读取。显式失败后最多等待 120 毫秒，在 64 KiB 缓冲、4 个事件和 16 个后续传输块内收集独立计量尾帧。不得释放错误后的输出或工具。成功仍要求合法 finish、一次 DONE 和干净 EOF。

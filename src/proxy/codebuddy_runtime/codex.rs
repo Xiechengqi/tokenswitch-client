@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 use crate::domain::codebuddy::BUDDY_CODEX_CLI_PREAMBLE;
+use crate::proxy::ProxyError;
 
 const BUDDY_CODEX_PREAMBLE: &str =
     "You are a helpful coding assistant. You are expected to be precise, safe, and helpful.";
@@ -34,17 +35,28 @@ pub(super) fn normalize_buddy_codex_instructions_map(input: &mut Map<String, Val
 }
 
 /// The Buddy Chat upstream does not store a Responses conversation.
-pub(crate) fn validate_buddy_response_history(input: &Value) -> Result<(), String> {
-    for field in ["previous_response_id", "conversation"] {
-        if input
+pub(crate) fn validate_buddy_response_history(input: &Value) -> Result<(), ProxyError> {
+    let present = |field: &str| {
+        input
             .get(field)
-            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
-        {
-            return Err(format!(
+            .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    };
+    // A well-formed parent is a lost history, not a malformed request. The 409
+    // tells the caller to drop the ID and resend the full conversation.
+    if present("previous_response_id").is_some_and(Value::is_string) {
+        return Err(ProxyError::codex_parent_unavailable());
+    }
+    for field in ["previous_response_id", "conversation"] {
+        if present(field).is_some() {
+            return Err(ProxyError::bad_request(format!(
                 "Buddy Responses does not support {field}. Send the full conversation in input."
-            ));
+            )));
         }
     }
+    validate_buddy_history_items(input).map_err(ProxyError::bad_request)
+}
+
+fn validate_buddy_history_items(input: &Value) -> Result<(), String> {
     let items = match input.get("input") {
         Some(Value::Array(items)) => items.as_slice(),
         Some(item @ Value::Object(_)) => std::slice::from_ref(item),
@@ -99,6 +111,30 @@ mod tests {
             );
             input["input"][0]["call_id"] = json!("a");
             assert!(validate_buddy_response_history(&input).is_ok());
+        }
+    }
+
+    #[test]
+    fn buddy_responses_reports_a_parent_as_lost_history() {
+        let error = validate_buddy_response_history(
+            &json!({"previous_response_id":"resp_1","input":[{"type":"item_reference","id":"a"}]}),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, 409);
+        assert_eq!(error.error_code(), "previous_response_not_found");
+        assert_eq!(error.error_param(), Some("previous_response_id"));
+        for bad in [
+            json!({"previous_response_id":7}),
+            json!({"conversation":"conv_1"}),
+        ] {
+            assert_eq!(
+                validate_buddy_response_history(&bad).unwrap_err().status,
+                400
+            );
+        }
+        for absent in [json!(null), json!(""), json!(" ")] {
+            validate_buddy_response_history(&json!({"previous_response_id":absent,"input":"hi"}))
+                .unwrap();
         }
     }
 

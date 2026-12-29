@@ -288,6 +288,8 @@ OpenAI OAuth 供应商的功能开关中有两项与此相关：
 
 每个 POST 对应一个 `response.create`，使用该轮 Router 请求号重新准入、计量和结算。上游按原生规则从空闲池选取连接，两个下游连接即使声明同一个 session 也有各自的连接归属。逐轮状态通过帧内 `client_metadata` 传递。此路径不做 HTTP 自动上下文压缩。只有能独立执行的请求在可能写出前才允许桥内 HTTP 回退。上游以 404、405 或 426 拒绝 WebSocket 握手时同样改走 HTTP。
 
+上游事件先由 Client 读取账号额度，再按 SSE 的可见事件闭集交给调用者。被过滤的事件不算首个事件，也不触发响应头。
+
 错误按 HTTP 路径的规则交付。向客户端发出首个事件前，限流、计费、容量、父 ID 失效，以及带 4xx/5xx `status` 的 `type:error` 帧转为相应 HTTP 状态。`context_length_exceeded`、`invalid_prompt`、`cyber_policy` 等其余 `response.failed` 始终作为 SSE 终态原样交付，保留错误码。`response.created` 等生命周期事件最多扣留约 40 ms，随后发出响应头和这些事件，不等待首个文本。放行后的失败只以 SSE 终态结束，不再重试。首内容截止时间不因放行而延长。改走 HTTP 回退后只返回回退请求的错误，不返回先前的握手错误。
 
 #### 签名会话和中断
@@ -363,7 +365,7 @@ Router 通过已认证的健康检查协商 `x-tokenswitch-internal-responses-se
 
 - 工具和 response-format schema 的清洗只发生在 schema-aware 节点。活动 `\p{}`、`\P{}` 与 octal NUL `\0` pattern 会被删除；偶数反斜线、文本 `\u005c0`、合法 `\x00`、description/default/enum 中的同名内容原样保留。`/text/format/schema` 与 `/text/format/json_schema/schema` 共用同一有界归一化：composition branch 只裁剪不可见的 required key，纯 object 在完全没有字段来源时才删除 orphan required，`$ref`/`$dynamicRef` 节点保持 opaque。
 - Codex OAuth 最终 sanitizer 只删除 `input[*]` item 顶层的 `internal_chat_message_metadata_passthrough`、`author`、`recipient`、`prompt_cache_breakpoint`，以及协议定义的 `content[*]`/`output[*]` part 上的 `prompt_cache_breakpoint`。普通嵌套 JSON、文本、arguments、字符串 output、顺序和顶层非 input 数据不会递归改写；Responses、Compact、WebSocket 与 WS→HTTP fallback 使用同一规则。
-- SSE framing 同时校验 declared `event` 与 JSON payload `type`。标准客户端只接收公开 Responses 事件闭集；通过官方 Codex identity 识别的原生客户端也只额外接收 `codex.response.metadata`。`responsesapi.*`、`codex.rate_limits`、其他私有/未知 `codex.*` 与任一名字不一致的伪装帧均被过滤，公开 error/terminal 仍保留。
+- SSE framing 同时校验 declared `event` 与 JSON payload `type`。标准客户端只接收公开 Responses 事件闭集；通过官方 Codex identity 识别的原生客户端也只额外接收 `codex.response.metadata`。`responsesapi.*`、`codex.rate_limits`、其他私有/未知 `codex.*` 与任一名字不一致的伪装帧均被过滤，公开 error/terminal 仍保留。交给原生客户端的 `codex.response.metadata` 会去掉账号套餐、额度窗口和积分头。Router WebSocket 转发的 POST 使用同一规则。
 - Responses→Chat 的连续工具轮只复用最近一次真实 reasoning；新 reasoning 会替换缓存，user/system 边界会清空。没有真实内容时不添加字段，绝不生成 `[reasoning unavailable]` 占位文本。
 - JSON、SSE、WebSocket 和 WS→HTTP fallback 会有界记录上游自报 model、来源、与实发 model 的 mismatch，以及首帧/终态冲突。终态声明优先；WebSocket 只有真实终态才提交，断流和取消不提交中间观察。字段只写本地 UsageLog/Web API，不覆盖 `actualModel`，不改变响应、路由、计费、retry/fallback，也不扩展 Router Share usage payload。
 

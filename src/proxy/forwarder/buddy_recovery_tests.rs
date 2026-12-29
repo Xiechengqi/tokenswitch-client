@@ -172,7 +172,12 @@ fn buddy_missing_conversation_and_multiple_candidates_fail_before_generation() {
                     )
                     .await
                     .unwrap_err();
-                    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+                    if key == "previous_response_id" {
+                        assert_eq!(error.status, StatusCode::CONFLICT);
+                        assert_eq!(error.error_code(), "previous_response_not_found");
+                    } else {
+                        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+                    }
                     assert!(error.message.contains(key));
                 }
             }
