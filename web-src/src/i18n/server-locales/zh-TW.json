@@ -1528,6 +1528,7 @@
     "probeUse": "使用 {{model}} 測試",
     "policyUnavailable": "綁定的供應商無法使用，請重新載入策略以核對目前的綁定。",
     "requestFilter": "請求模型篩選",
+    "openRouterHint": "全部透傳。自動補全模型名稱，保留所選型號和版本。",
     "filter_off": "未設定模型時全部透傳",
     "filter_allowlist": "白名單",
     "filter_denylist": "黑名單",

@@ -12,7 +12,7 @@
 | 覆盖 Family | OpenRouter |
 | 反代边界 | 显式绑定 Provider/账号；不做账号池、跨账号 failover 或按额度切换 |
 
-OpenRouter 是静态 Key 上游。Claude Profile 使用 Anthropic Messages，Codex Profile 使用 OpenAI Responses；不能用参考项目的默认 Chat 配置替代本仓 Profile 事实。
+新建 OpenRouter 服务时，Claude 和 Codex 默认使用客户端选择的模型。已保存的服务沿用原设置。
 
 ## Family 与驱动事实
 
@@ -24,9 +24,9 @@ OpenRouter 是静态 Key 上游。Claude Profile 使用 Anthropic Messages，Cod
 
 ## 反代功能
 
-- Claude Surface 走 `http.anthropic_messages`，Codex Surface 走 `http.openai_responses`。
-- 凭据由 Provider 持有，支持固定模型或透传策略。
-- 目录与连接测试使用同一 runtime plan。
+- Claude 使用 Messages，Codex 使用 Responses。两个接口共用一个 API Key。
+- 默认检测模型分别为 `anthropic/claude-haiku-4.5` 和 `openai/gpt-5.6-luna`。连接命令不会指定这两个自动检测模型。
+- 切回固定模式后，Codex 预填 `openai/gpt-5.4`。编辑或复制已有服务会保留原来的固定模型。
 
 ## 请求路径
 
@@ -43,16 +43,14 @@ flowchart LR
 
 ## 实现架构
 
-- Rust Provider Registry 以 Family、Profile、Driver 三层声明身份、App Surface、上游协议、认证方式与能力；转发热路径不读取外部参考项目。
-- `src/domain/providers/runtime.rs` 把已保存 Provider 解析成不可变 runtime plan，`src/proxy/forwarder.rs` 在请求开始时捕获 Provider、账号、凭据和 revision 的 BindingSnapshot。
-- 协议适配、SSE/JSON 转换、严格终态、取消所有权、usage 记录和有限恢复都在 `src/proxy/` 内完成；首个 401 只允许同账号刷新后有界重放。
-- OpenRouter 没有专用 OAuth runtime；复杂性集中在通用 HTTP driver、协议转换和模型路由策略。
+- 先用请求中的模型名检查名单，再按设置选定模型。转发和健康检测都在 `src/proxy/provider_ops.rs` 中补全最后发送的模型名。
+- `src/proxy/openrouter_model_map.rs` 为 Claude、GPT 和 o 系列、Gemini 分别补上 `anthropic/`、`openai/`、`google/`。
+- Claude 名称去掉末尾的 `[1m]` 和八位日期，版本号使用小数点。例如 `claude-haiku-4-5-20251001` 会变成 `anthropic/claude-haiku-4.5`。
 
 ## 协议原理
 
-- 同一 API Key 不意味两个 Surface 使用同一上游协议。
-- 模型能力取决于上游模型与本仓 adapter 交集，不用参考目录外推 tools。
-- 错误透传和 usage 以所选协议为准。
+- 已含斜杠的名称和无法识别的名称保持原样。保留 `:free`、`:nitro` 等后缀，不改换型号或版本。
+- 只改发送的请求，不改保存的设置。请求记录分别显示原始名称和实际发送的名称。
 
 ## 外部参考与采纳边界
 
@@ -64,9 +62,8 @@ flowchart LR
 
 ## 验收状态与边界
 
-- 离线 fixture 只证明本仓实现的本地合同；真实账号、区域、模型 entitlement、价格和延迟必须各自由 live receipt 关闭，不能由参考项目或 mock 提升为真实通过。
-- 请求始终使用 Share 明确绑定的 Provider 与账号；不会因 quota、并发、cooldown 或上游错误切换到其他账号或供应商。
-- 真实 key 的模型可用性、价格和限流以 OpenRouter receipt 为准。
+- 检查普通请求、流式请求和健康检测。旧服务中固定的 `gpt-5.4` 应发为 `openai/gpt-5.4`。
+- 公开目录只用于核对名称。推理接口和真实密钥尚未验证。
 
 ## 深入合同与证据
 

@@ -6534,6 +6534,32 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn openrouter_health_probe_qualifies_model_after_splitting_effort() {
+        let state = provider_api_test_state("openrouter-probe");
+        let (execution, mut rx, server) = proxy::openrouter_probe_fixture(&state).await;
+        let result = Box::pin(test_provider_inner(
+            &state,
+            execution,
+            &TestProviderQuery {
+                app: AppKind::Codex,
+                network: Some(true),
+                timeout_ms: Some(2_000),
+                model: Some("gpt-5.6-luna@low".into()),
+                test_prompt: None,
+                stream: Some(false),
+            },
+        ))
+        .await
+        .unwrap();
+        server.abort();
+        assert!(result.ok);
+        let wire = rx.try_recv().unwrap();
+        assert_eq!(wire["model"], "openai/gpt-5.6-luna");
+        assert_eq!(wire["reasoning"]["effort"], "low");
+        assert_eq!(result.actual_model.as_deref(), Some("openai/gpt-5.6-luna"));
+    }
+
     async fn install_codebuddy_execution(
         state: &ServerState,
         base_url: String,

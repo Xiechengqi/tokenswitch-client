@@ -1531,6 +1531,7 @@
     "probeUse": "Test with {{model}}",
     "policyUnavailable": "The bound Provider is unavailable. Reload the policy to check the current binding.",
     "requestFilter": "Request model filter",
+    "openRouterHint": "All models pass through. Names are completed automatically without changing the selected model or version.",
     "filter_off": "All models pass through",
     "filter_allowlist": "Allowlist",
     "filter_denylist": "Denylist",

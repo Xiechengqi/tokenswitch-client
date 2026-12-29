@@ -55,6 +55,7 @@ Run the checks manually at:
 - Bundle name, Family identity, OAuth/managed account, shared credentials, common endpoint, shared driver options, test configuration, Provider-level timeouts, and Access and permissions controls remain at Bundle level.
 - At 1360 and 390 px, create a Custom service with just a name, address and Key. All three APIs share unrestricted passthrough. Check an upstream listing only `relay-model`. The amber summary and each API warning must wrap without horizontal scrolling. With one API enabled the warning appears in the result. Save remains available.
 - Use the warning action. Only that API switches to a fixed model. Focus moves to the empty required input. Select a checked model and save. Verify that missing default test models use listed alternatives, manual choices survive, and editing or copying a saved service preserves its fixed models.
+- [ ] 在 1360 和 390 像素宽度下新建 OpenRouter 服务，确认新建页、保存内容和首页摘要均为 Claude / Codex 全部透传，连接命令不含自动检测模型，切回固定时 Codex 预填 `openai/gpt-5.4`，编辑或复制旧服务保留原模型。
 - [ ] 在 1360 和 390 像素宽度下，用模拟账号新建 GitHub Copilot 和 Kiro 服务。核对默认设置、保存内容和首页摘要，页面不横向溢出。两个服务都按接口设置，不筛选请求。Copilot 显示「Claude / Codex · 全部透传」，Kiro 显示「Claude · 全部透传 · Codex → claude-sonnet-4-8」。
 - [ ] 选账号后，可从模型目录加入白名单。切回固定时，Copilot 的 Claude、Codex 分别预填 `claude-sonnet-5`、`gpt-5.5`，Kiro 的 Claude 预填 `claude-sonnet-4-8`。保存后编辑或复制，固定模型不变。
 - [ ] 在 1360 和 390 像素宽度下核对首页。无需悬停即可读到检测原因、相对时间和下一步，待复查为黄色。连续失败或需要重新登录时只显示对应提示。分享总览的异常标签旁有原因。

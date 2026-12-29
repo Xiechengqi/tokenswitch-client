@@ -818,6 +818,7 @@ impl ProviderExecution {
             .clone()
             .or_else(|| request_model(&request.body))
             .or_else(|| request.model.clone());
+        let mut rewrite_body = false;
         match &self.plan.model_policy {
             RuntimeModelPolicy::Passthrough { .. } => {
                 if request.requested_model.is_none() {
@@ -846,14 +847,26 @@ impl ProviderExecution {
                 } else {
                     upstream_model
                 };
-                if runtime_model_is_body_field(self) {
-                    request.body = replace_request_model(&request.body, upstream_model)?;
-                }
+                rewrite_body = runtime_model_is_body_field(self);
                 request.requested_model = requested;
                 request.model = Some(upstream_model.to_string());
                 request.actual_model = Some(upstream_model.to_string());
                 request.actual_model_source = Some("runtime_plan_single_model".to_string());
             }
+        }
+        if self.stored.provider_type == ProviderType::OpenRouter {
+            if let Some(model) = request.actual_model.as_ref() {
+                let normalized = super::openrouter_model_map::normalize(model);
+                if normalized != *model {
+                    request.model = Some(normalized.clone());
+                    request.actual_model = Some(normalized);
+                    request.actual_model_source = Some("openrouter_model_normalization".into());
+                    rewrite_body = true;
+                }
+            }
+        }
+        if let Some(model) = request.actual_model.as_deref().filter(|_| rewrite_body) {
+            request.body = replace_request_model(&request.body, model)?;
         }
         Ok(())
     }
@@ -1850,6 +1863,30 @@ mod tests {
             &allowed
         )
         .is_err());
+    }
+
+    #[test]
+    fn openrouter_qualifies_gemini_path_model_after_chat_conversion() {
+        let mut execution = execution_with_auth(
+            RuntimeAuthRef::Missing,
+            UpstreamProtocol::OpenAiChat,
+            json!({"modelMapping":{"mode":"passthrough"}}),
+            0,
+        );
+        execution.stored.app = AppKind::Gemini;
+        execution.stored.provider_type = ProviderType::OpenRouter;
+        let mut request = adapters::adapter_for(AppKind::Gemini, ProviderType::OpenRouter)
+            .transform_request_for_route(
+                bytes::Bytes::from_static(br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#),
+                &execution.stored,
+                ProxyRoute::Gemini,
+                Some("models/gemini-3.5-flash:generateContent"),
+            )
+            .unwrap();
+        execution.enforce_model_policy(&mut request).unwrap();
+        assert_eq!(request.requested_model.as_deref(), Some("gemini-3.5-flash"));
+        let wire: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(wire["model"], "google/gemini-3.5-flash");
     }
 
     #[test]

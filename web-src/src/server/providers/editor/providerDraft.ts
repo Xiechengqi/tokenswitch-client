@@ -139,7 +139,7 @@ export function createDraftForProfile(
     settingsConfig.modelMapping = { mode: "passthrough" };
   } else {
     const upstreamModel =
-      profile.defaultUpstreamModel ?? readUpstreamModel(settingsConfig) ?? "";
+      defaultSingleModel(profile) || readUpstreamModel(settingsConfig) || "";
     settingsConfig.modelMapping = { mode: "single", upstreamModel };
     setSingleModel(settingsConfig, profile.app, upstreamModel);
   }
@@ -253,8 +253,12 @@ export function readModelPolicy(
   return profile.modelPolicy;
 }
 
-export function defaultSingleModel(profile: ProviderRegistryProfile): string {
-  return profile.defaultUpstreamModel ?? "";
+export function defaultSingleModel(profile?: ProviderRegistryProfile): string {
+  // The Registry also supplies the fallback for older fixed services.
+  if (profile?.profileId === "codex.openrouter") {
+    return readUpstreamModel(providerPresetForProfile(profile)?.settingsConfig ?? {}) ?? "";
+  }
+  return profile?.defaultUpstreamModel ?? "";
 }
 
 export function endpointEnvironmentKey(app: CoreProviderApp): string {

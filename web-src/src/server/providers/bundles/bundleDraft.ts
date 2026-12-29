@@ -33,6 +33,7 @@ import {
 } from "@/server/providerRegistry";
 import {
   createDraftForProfile,
+  defaultSingleModel,
   profileAllowsEndpointEditing,
   readEndpoint,
   readModelPolicy,
@@ -502,7 +503,7 @@ export function defaultUpstreamModelForFamily(
 ): string {
   return (
     modelControlProfilesForFamily(family)
-      .map((profile) => profile.defaultUpstreamModel)
+      .map(defaultSingleModel)
       .find(Boolean) ?? ""
   );
 }
@@ -618,8 +619,8 @@ function surfaceFromResource(
   const upstreamModel =
     runtime?.modelPolicy.mode === "single"
       ? runtime.modelPolicy.upstreamModel
-      : profile.compatibilityProviderType === "devin_oauth" && modelPolicy === "passthrough"
-        ? profile.defaultUpstreamModel ?? ""
+      : modelPolicy === "passthrough" && (profile.compatibilityProviderType === "devin_oauth" || profile.profileId === "codex.openrouter")
+        ? defaultSingleModel(profile)
         : family.familyId === "family.custom_http" && modelPolicy === "passthrough"
           ? "" // Never offer the Registry's dated model as a choice.
           : readUpstreamModel(settings) ?? profile.defaultUpstreamModel ?? "";
@@ -729,6 +730,7 @@ export const passthroughProbes: Record<string, Partial<Record<CoreProviderApp, s
   "family.custom_http": { claude: "", codex: "", gemini: "" },
   "family.github_copilot": { claude: "claude-haiku-4.5", codex: "gpt-5-mini" },
   "family.kiro_oauth": { claude: "claude-haiku-4.5" },
+  "family.openrouter": { claude: "anthropic/claude-haiku-4.5", codex: "openai/gpt-5.6-luna" },
 };
 
 export function createProviderBundleDraft(
@@ -1007,7 +1009,7 @@ export function changeModelPolicyScope(
         policy,
         policy === "single"
           ? draft.upstreamModel.trim() ||
-              (draft.familyId === "family.custom_http" ? "" : surface.upstreamModel || profile.defaultUpstreamModel || "")
+              (draft.familyId === "family.custom_http" ? "" : surface.upstreamModel || defaultSingleModel(profile))
           : surface.upstreamModel,
       );
     }),

@@ -34,6 +34,23 @@ import {
 } from "./bundleDraft";
 import { createDraftForSelectedFamily } from "./bundleDefaults";
 
+it("writes unrestricted OpenRouter passthrough with qualified probes on both interfaces", () => {
+  const draft = createDraftForSelectedFamily(familyById("family.openrouter")!);
+  const write = toProviderBundleWriteDraft(draft);
+  expect(write.modelPolicyScope).toBe("per_app");
+  expect(write.surfaces.map((s) => [s.app, s.enabled, s.modelPolicy, s.upstreamModel])).toEqual([
+    ["claude", true, "passthrough", undefined],
+    ["codex", true, "passthrough", undefined],
+  ]);
+  for (const item of [write, ...write.surfaces]) expect(item.requestFilter).toBeUndefined();
+  expect(write.surfaceTestModels).toEqual({
+    claude: "anthropic/claude-haiku-4.5", codex: "openai/gpt-5.6-luna",
+  });
+  for (const app of ["claude", "codex"] as const) {
+    expect(bundleProbeModel(draft, app, "global").effectiveModel).toBe(write.surfaceTestModels?.[app]);
+  }
+});
+
 it("writes unrestricted Copilot and Kiro defaults with explicit passthrough probes", () => {
   for (const id of ["github_copilot", "kiro_oauth"]) {
     const copilot = id === "github_copilot";

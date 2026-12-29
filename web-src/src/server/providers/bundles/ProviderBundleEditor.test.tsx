@@ -954,6 +954,22 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("prefills the qualified Codex model when switching OpenRouter to fixed", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.create("family.openrouter");
+      await openPanel(container, "#bundle-card-surfaces");
+      await openPanel(container, "#bundle-app-codex");
+      expect(container.textContent).toContain(i18n.t("providerBundle.openRouterHint"));
+      await selectTab(control("providerBundle.modelSingle"));
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel-codex")!.value)
+        .toBe("openai/gpt-5.4");
+    } finally {
+      await view.close();
+    }
+  });
+
   it.each(["github_copilot", "kiro_oauth"] as const)("offers account models for %s allowlists and saves the original fixed defaults", async (product) => {
     const view = editorFixture();
     const { container } = view;

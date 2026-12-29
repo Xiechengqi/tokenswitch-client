@@ -39654,6 +39654,7 @@ pub(crate) mod tests {
     include!("forwarder/codex_images_policy_tests.rs");
     include!("forwarder/claude_timing_tests.rs");
     include!("forwarder/r5_timing_tests.rs");
+    include!("forwarder/openrouter_tests.rs");
     include!("forwarder/deepseek_settlement_tests.rs");
     include!("forwarder/deepseek_codex_tests.rs");
     include!("forwarder/claude_r5_tests.rs");

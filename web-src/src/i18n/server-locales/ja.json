@@ -1528,6 +1528,7 @@
     "probeUse": "{{model}} でテスト",
     "policyUnavailable": "接続先のプロバイダーを利用できません。ポリシーを再読み込みしてください。",
     "requestFilter": "リクエストモデルの絞り込み",
+    "openRouterHint": "すべてのモデルを通します。選んだモデルとバージョンを変えずに名前を補完します。",
     "filter_off": "未設定の場合は全モデルを通す",
     "filter_allowlist": "許可リスト",
     "filter_denylist": "拒否リスト",

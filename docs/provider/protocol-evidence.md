@@ -1,5 +1,11 @@
 # Protocol evidence policy
 
+## 2026-12-29 · OpenRouter 模型名
+
+本轮提供的公开目录和 `/api/v1/models/{id}/endpoints` 实测显示，`gpt-5.4` 和 `claude-sonnet-5-5` 返回 404，`openai/gpt-5.4`、`openai/gpt-6.2-sol`、`anthropic/claude-sonnet-5.5` 和 `anthropic/claude-sonnet-5-5` 返回 200。`anthropic/claude-haiku-4-5-20251001` 返回 404，`anthropic/claude-haiku-4.5` 返回 200。
+
+转发和健康检测按最终选定的模型补全厂商名。已有路径的名称保持原样。公开目录无法证明推理接口是否接受裸名，未用真实密钥验证推理、权限或费用。
+
 ## 2026-12-29 · Claude 搜索子请求和 Fast 额度
 
 只读核对 CLIProxyAPI `d7cf8b619` 中 `internal/runtime/executor/claude_executor_beta_policy_test.go` 的两种 Fast 额度拒绝。Server 使用本地请求级限流信号，保留真实窗口和模型限流的原有处理。

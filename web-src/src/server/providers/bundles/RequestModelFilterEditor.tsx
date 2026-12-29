@@ -9,12 +9,14 @@ import { validRequestModelId, type DraftRequestModelFilter } from "./bundleDraft
 
 export function RequestModelFilterEditor({
   id: fieldId,
+  passthroughHint,
   value,
   onChange,
   candidates,
   savedScopes,
 }: {
   id?: string;
+  passthroughHint?: string;
   value?: DraftRequestModelFilter;
   onChange: (filter?: DraftRequestModelFilter) => void;
   candidates: string[];
@@ -79,7 +81,7 @@ export function RequestModelFilterEditor({
           </TabsList>
         </Tabs>
         {!models.length && !id && (
-          <span className="text-xs text-muted-foreground">{t("providerBundle.filter_off")}</span>
+          <span className="text-xs text-muted-foreground">{passthroughHint ?? t("providerBundle.filter_off")}</span>
         )}
       </div>
       {(models.length > 0 || id) && (

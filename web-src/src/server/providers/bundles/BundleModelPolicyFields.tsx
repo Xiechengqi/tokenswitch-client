@@ -13,6 +13,7 @@ import {
   type ProviderFamilySpec,
   type ProviderModelPolicy,
 } from "@/server/providerRegistry";
+import { defaultSingleModel } from "@/server/providers/editor/providerDraft";
 import { APP_LABELS, AppLogo } from "./bundleApps";
 import { DetailPopover } from "./DetailPopover";
 import { BuddyReasoningNotice } from "./BuddyModelSelector";
@@ -83,6 +84,7 @@ function ModelFields({
   policy,
   allowed,
   defaultModel,
+  passthroughHint,
   app,
   fixedApps,
   requestApps,
@@ -93,6 +95,7 @@ function ModelFields({
   policy: Policy;
   allowed: ProviderModelPolicy[];
   defaultModel: string;
+  passthroughHint?: string;
   app?: CoreProviderApp;
   fixedApps: CoreProviderApp[];
   requestApps: CoreProviderApp[];
@@ -180,6 +183,7 @@ function ModelFields({
       {policy.modelPolicy === "passthrough" && (
         <RequestModelFilterEditor
           id={"bundle-field-modelPolicy" + suffix}
+          passthroughHint={passthroughHint}
           candidates={catalogs.requestCandidates(requestApps)}
           savedScopes={catalogs.requestSavedScopes(requestApps)}
           value={policy.requestFilter}
@@ -223,6 +227,7 @@ export function BundleModelPolicyFields({
   const shared = multi && sharedSurfaces.length > 0;
   const required = requiresPerAppModelPolicy(family);
   const custom = family.familyId === "family.custom_http";
+  const passthroughHint = family.familyId === "family.openrouter" ? t("providerBundle.openRouterHint") : undefined;
   const scopeLabel = global ? "providerBundle.modelScopeGlobal" : "providerBundle.modelScopePerApp";
   const updateSurface = (app: CoreProviderApp, patch: Partial<BundleSurfaceEditorDraft>) =>
     setDraft((current) => ({
@@ -235,6 +240,7 @@ export function BundleModelPolicyFields({
       policy={draft}
       allowed={modelPoliciesForFamily(family)}
       defaultModel={custom ? "" : defaultUpstreamModelForFamily(family)}
+      passthroughHint={passthroughHint}
       fixedApps={sharedSurfaces
         .filter((s) => s.enabled && modelPoliciesForSurface(s).includes("single"))
         .map((s) => s.app)}
@@ -372,7 +378,8 @@ export function BundleModelPolicyFields({
                 <ModelFields
                   policy={effective}
                   allowed={allowed}
-                  defaultModel={custom ? "" : profileById(surface.profileId)?.defaultUpstreamModel ?? ""}
+                  defaultModel={custom ? "" : defaultSingleModel(profileById(surface.profileId))}
+                  passthroughHint={passthroughHint}
                   app={app}
                   fixedApps={[app]}
                   requestApps={[app]}
