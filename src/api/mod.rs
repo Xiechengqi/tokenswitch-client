@@ -1893,14 +1893,15 @@ pub(super) async fn validate_router_share_surface(
     headers: &HeaderMap,
     app: AppKind,
 ) -> Result<(String, ShareInFlightGuard), proxy::ProxyError> {
-    validate_router_asset_surface(state, headers, app, false).await
+    // Only catalog reads and local input-token estimates use this entry point.
+    validate_router_asset_surface(state, headers, app, true).await
 }
 
 async fn validate_router_asset_surface(
     state: &ServerState,
     headers: &HeaderMap,
     app: AppKind,
-    chat_image: bool,
+    allow_value_quota: bool,
 ) -> Result<(String, ShareInFlightGuard), proxy::ProxyError> {
     let share_id = headers
         .get("x-tokenswitch-share-id")
@@ -1915,9 +1916,8 @@ async fn validate_router_asset_surface(
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    // Reading a previously billed artifact is not a new generation. Retain
-    // the current grant, binding and concurrency checks for USD users.
-    let (_, guard) = if chat_image {
+    // The same grant, binding and concurrency checks apply to free reads.
+    let (_, guard) = if allow_value_quota {
         proxy::validate_and_acquire_share_invocation_value_operation(
             state, share_id, app, user_email,
         )
@@ -7477,11 +7477,6 @@ mod grok_catalog_provider_tests {
             staged.provider_type,
         )
         .await;
-        let menu =
-            signed_catalog_get(&state, "gemini-filter", "/v1beta/models", StatusCode::OK).await;
-        let models = menu["models"].as_array().unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["name"], "models/Allowed");
         let request=Request::builder().method("POST").uri("/v1beta/models/Allowed:batchEmbedContents").header("content-type","application/json")
             .body(Body::from(json!({"requests":[{"model":"models/Other","content":{"parts":[{"text":"hello"}]}}]}).to_string())).unwrap();
         let signed = router_ingress_request(request, "filtered-batch", Some("gemini-filter")).await;
@@ -7489,6 +7484,36 @@ mod grok_catalog_provider_tests {
         assert_eq!(
             response["error"]["details"][0]["metadata"]["upstreamSent"],
             "false"
+        );
+        set_catalog_value_quota(&state, "gemini-filter").await;
+        let generic = signed_catalog_get(
+            &state,
+            "gemini-filter",
+            "/v1/models?app=gemini",
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(generic["data"][0]["id"], "Allowed");
+        let menu =
+            signed_catalog_get(&state, "gemini-filter", "/v1beta/models", StatusCode::OK).await;
+        let models = menu["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["name"], "models/Allowed");
+        // Embeddings produce billable output but have no USD metering on this route.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/Allowed:embedContent")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"content":{"parts":[{"text":"hello"}]}}).to_string(),
+            ))
+            .unwrap();
+        let signed =
+            router_ingress_request(request, "unmetered-embedding", Some("gemini-filter")).await;
+        let denied = request_json(&state, signed, StatusCode::SERVICE_UNAVAILABLE).await;
+        assert_eq!(
+            denied["error"]["details"][0]["metadata"]["code"],
+            "quota_unavailable"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         server.abort();
@@ -7544,6 +7569,7 @@ mod grok_catalog_provider_tests {
                 json!({"model":"text-a","input":"hello"}).to_string(),
             ))
             .unwrap();
+        set_catalog_value_quota(&state, "catalog-share").await;
         let signed = router_ingress_request(request, "allowed-count", Some("catalog-share")).await;
         assert_eq!(
             request_json(&state, signed, StatusCode::OK).await["estimated"],
@@ -7554,6 +7580,75 @@ mod grok_catalog_provider_tests {
         let share = shares.get("catalog-share").unwrap();
         assert_eq!((share.requests_count, share.tokens_used), (0, 0));
         server.abort();
+    }
+
+    async fn set_catalog_value_quota(state: &ServerState, id: &str) {
+        state
+            .mutate_shares_immediate(|shares| {
+                let share = shares.shares.iter_mut().find(|s| s.id == id).unwrap();
+                let grant = share.user_grants.get_mut("owner@example.com").unwrap();
+                grant.policy.value_quota = Some(
+                    serde_json::from_value(json!({
+                        "limitUsdMicros":"1000000", "tariffPolicyId":"api-equivalent-v2"
+                    }))
+                    .unwrap(),
+                );
+            })
+            .await
+            .unwrap();
+        assert!(
+            state
+                .share_uses_value_quota(id, Some("owner@example.com"))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_access_preserves_rental_trial_and_grant_checks() {
+        let state = catalog_test_state("catalog-grants");
+        configure_test_router(&state).await;
+        configure_test_share(&state, "access", AppKind::Codex).await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tokenswitch-share-id", "access".parse().unwrap());
+        headers.insert(
+            "x-tokenswitch-user-email",
+            "buyer@example.com".parse().unwrap(),
+        );
+        for (phase, used, expired, enabled, allowed) in [
+            ("paid", 0, false, true, true),
+            ("trial", 0, false, true, true),
+            ("trial", 10, false, true, false),
+            ("paid", 0, true, true, false),
+            ("paid", 0, false, false, false),
+        ] {
+            state
+                .mutate_shares_immediate(|shares| {
+                    let share = shares.shares.iter_mut().find(|s| s.id == "access").unwrap();
+                    share.enabled = enabled;
+                    let email = "buyer@example.com";
+                    share.user_grants.insert(
+                        email.into(),
+                        serde_json::from_value(json!({
+                            "email": email, "role":"shareto","entitlementId":"rent",
+                            "policy":{"expiresAt":expired.then_some(1)}
+                        }))
+                        .unwrap(),
+                    );
+                    share.market_entitlements.insert("rent".into(),serde_json::from_value(json!({
+                    "email": email, "phase": phase, "active":true, "trialScopeId":"scope",
+                    "trialTokenLimit":10,"trialTokensUsed":used,"usageRevision":1,"appliedAtMs":1
+                })).unwrap());
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                validate_router_share_surface(&state, &headers, AppKind::Codex)
+                    .await
+                    .is_ok(),
+                allowed,
+                "{phase} {used} {expired} {enabled}"
+            );
+        }
     }
 
     include!("zen_catalog_tests.rs");
