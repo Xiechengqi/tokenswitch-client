@@ -479,6 +479,7 @@ export async function saveBundleShare(
     providerRevision: number;
     session: string | null;
     attempt: { current: BundleShareSaveAttempt | undefined };
+    prepared?: ReturnType<typeof prepareBundleShare>;
   },
 ): Promise<ShareRecord | undefined> {
   const assertSession = () => {
@@ -511,7 +512,7 @@ export async function saveBundleShare(
   }
   if (retry) retry.attempt.current = undefined;
 
-  const { subdomain, tokenLimit, parallelLimit, expiry, userGrants, userGrantEdits, userUsageEdits, bankedResetExpiryLeadMinutes, initializations, conversions, baseline, grantEdits, changesPermissions, changesCoverage } = prepareBundleShare(draft);
+  const { subdomain, tokenLimit, parallelLimit, expiry, userGrants, userGrantEdits, userUsageEdits, bankedResetExpiryLeadMinutes, initializations, conversions, baseline, grantEdits, changesPermissions, changesCoverage } = retry?.prepared ?? prepareBundleShare(draft);
   if (draft.enabled) {
     assertSession();
     const preflight = await shareApi.preflightProviderBundleShare(bundleId);

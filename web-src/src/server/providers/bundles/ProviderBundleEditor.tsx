@@ -283,6 +283,9 @@ function saveDialogText(confirmation: BundleSaveConfirmation | null, t: TFunctio
 
   const { title, lines, details } = bundleMarketText(market, t);
   if (preview) details.push(t("providerBundle.rebindTitle"), rebind);
+  if (market.impacts.some(({ kind }) => kind === "limit" || kind === "expiry")) {
+    details.push(t("providerBundle.marketEdit.resume"));
+  }
   return {
     title,
     message: lines.join("\n\n"),

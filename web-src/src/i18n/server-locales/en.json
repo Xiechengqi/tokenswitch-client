@@ -1385,6 +1385,11 @@
     "rebindConfirm": "Confirm and save",
     "rebindShares": "Affected shares: {{count}}. New requests will use the new configuration after saving.",
     "marketEdit": {
+      "used": "{{used}} used",
+      "stopNow": "The new total token limit is {{limit}}. You’ve already used {{used}}. As soon as you save, everyone will lose access, including you.",
+      "remaining": "The new total token limit is {{limit}}. You’ve used {{used}}, leaving {{left}}. When that runs out, everyone will lose access, including you.",
+      "expiry": "This Share will expire on {{date}}. Everyone will lose access then, including you.",
+      "resume": "You may need to refund buyers for the downtime. To restore access, change the limit or expiry first, then turn the Share back on in the Client.",
       "buyers_one": "{{count}} paying buyer is using this service",
       "buyers": "{{count}} paying buyers are using this service",
       "pause": "Metered sales will pause",

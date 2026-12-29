@@ -4,6 +4,7 @@ import type { ShareRecord } from "@/lib/api/share";
 import { PERMANENT_EXPIRES_AT } from "@/utils/shareUtils";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
 import i18n from "@/i18n";
+import { bundleShareImpacts } from "./bundleMarketImpact";
 
 const shareApiMock = vi.hoisted(() => ({
   delete: vi.fn(),
@@ -26,6 +27,7 @@ import {
   enableBundleShare,
   isValidShareSlug,
   MalformedValueQuotaGrantError,
+  prepareBundleShare,
   saveBundleShare,
   shareForBundle,
   shareLimitInput,
@@ -63,6 +65,73 @@ function share(
 }
 
 describe("Provider Bundle sharing", () => {
+  function limitReview(tokenLimit = -1, expiresAt = PERMANENT_EXPIRES_AT, buyers = 1) {
+    const saved = share({ codex: "bundle-1" }, 1, expiresAt);
+    saved.tokenLimit = tokenLimit;
+    saved.tokensUsed = 810_703;
+    saved.marketSale = {
+      affectedBuyers: buyers, daily: { status: "unlisted", canList: false },
+      token: { status: "unlisted", canList: false }, dailyUrl: "", tokenUrl: "",
+    };
+    const draft = createBundleShareDraft(saved);
+    const review = () => bundleShareImpacts(saved, draft.enabled, prepareBundleShare(draft));
+    return { saved, draft, review };
+  }
+
+  it("warns when setting or lowering a total token limit", () => {
+    for (const previous of [-1, 1_200_000]) {
+      const { draft, review } = limitReview(previous);
+      draft.tokenLimit = "800000";
+      expect(review()).toEqual([{ kind: "limit", limit: 800_000, used: 810_703 }]);
+    }
+  });
+
+  it("warns when replacing permanent access or moving expiry earlier", () => {
+    vi.useFakeTimers().setSystemTime(new Date("2026-12-29T12:00:00Z"));
+    for (const previous of [PERMANENT_EXPIRES_AT, "2026-12-29T14:00:00Z"]) {
+      const { draft, review } = limitReview(-1, previous);
+      draft.expiry = "1h";
+      expect(review()).toEqual([{ kind: "expiry", at: "2026-12-29T13:00:00.000Z" }]);
+    }
+  });
+
+  it("skips unchanged, raised, extended, removed and restored limits", () => {
+    vi.useFakeTimers().setSystemTime(new Date("2026-12-29T12:00:00Z"));
+    const { draft, review } = limitReview(900_000, "2026-12-29T14:00:00Z");
+    expect(review()).toEqual([]);
+    draft.tokenLimit = "1000000";
+    draft.expiry = "6h";
+    expect(review()).toEqual([]);
+    draft.tokenLimit = "";
+    draft.expiry = "permanent";
+    expect(review()).toEqual([]);
+    draft.tokenLimit = "900000";
+    draft.expiry = "current";
+    expect(review()).toEqual([]);
+  });
+
+  it("skips new shares, shares without paying buyers and shares saved off", () => {
+    for (const mode of ["new", "unrented", "off"]) {
+      const { draft, review } = limitReview(-1, PERMANENT_EXPIRES_AT, mode === "unrented" ? 0 : 1);
+      if (mode === "new") draft.baseline = undefined;
+      draft.enabled = mode !== "off";
+      draft.tokenLimit = "800000";
+      draft.expiry = "1h";
+      expect(review()).toEqual([]);
+    }
+  });
+
+  it("only warns on reactivation when the save can turn the Share back on", () => {
+    const { saved, draft, review } = limitReview();
+    draft.tokenLimit = "800000";
+    for (const status of ["expired", "exhausted"]) {
+      saved.status = status;
+      expect(review()).toEqual([]);
+    }
+    saved.status = "paused";
+    expect(review()).toHaveLength(1);
+  });
+
   it("does not treat dynamic quota refreshes as administrator edits", () => {
     const previous: NonNullable<ShareRecord["userGrants"]> = { "u@example.com": { email: "u@example.com", active: true,
       role: "shareto", policy: { tokenPeriod: "accountReset", tokenLimit: 100 },
