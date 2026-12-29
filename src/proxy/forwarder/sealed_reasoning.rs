@@ -101,6 +101,15 @@ fn has_sealed_field(body: &Bytes) -> bool {
     std::str::from_utf8(body).is_ok_and(|s| s.contains("encrypted_content"))
 }
 
+// The adapter itself asks for `reasoning.encrypted_content`, so the name alone
+// says nothing about the history the caller sent.
+fn has_sealed_item(body: &Bytes) -> bool {
+    if !has_sealed_field(body) {
+        return false;
+    }
+    serde_json::from_slice::<Value>(body).is_ok_and(|mut value| strip(&mut value, |_| true) > 0)
+}
+
 type Hash = [u8; 32];
 type Stamp = (Instant, u64);
 const PER_ACCOUNT: usize = 4096;
@@ -273,7 +282,7 @@ impl History {
     // An image heartbeat commits the downstream before the first upstream
     // event. Keep the existing buffered path available until rejection is ruled out.
     pub(super) fn needs_preflight(&self, body: &Bytes) -> bool {
-        self.removed > 0 || has_sealed_field(body)
+        self.removed > 0 || has_sealed_item(body)
     }
     pub(super) fn annotate(&self, response: &mut Response) {
         if self.removed > 0 {
@@ -509,6 +518,24 @@ mod tests {
             ));
         }
         assert!(http_rejection(StatusCode::BAD_REQUEST, payload.as_bytes()));
+    }
+
+    #[test]
+    fn only_a_sealed_item_delays_the_image_heartbeat() {
+        let preflight = |body: Value| {
+            History::default().needs_preflight(&serde_json::to_vec(&body).unwrap().into())
+        };
+        let include = json!(["reasoning.encrypted_content"]);
+        assert!(!preflight(json!({"input":"draw","include":include})));
+        assert!(!preflight(
+            json!({"input":[{"type":"message","content":"encrypted_content"}],"include":include})
+        ));
+        assert!(!preflight(
+            json!({"input":[{"type":"compaction","encrypted_content":"A"}]})
+        ));
+        assert!(preflight(
+            json!({"input":[{"type":"reasoning","encrypted_content":"A"}],"include":include})
+        ));
     }
 
     #[test]
