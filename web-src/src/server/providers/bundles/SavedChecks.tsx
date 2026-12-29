@@ -13,6 +13,10 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
+import { useProviderHealth } from "@/lib/query/providerHealth";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
+import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
+import { checkReason, healthAdvice, healthDetails, healthReason } from "@/components/providers/healthExplanation";
 import { useModelTest } from "@/hooks/useModelTest";
 import { useStreamCheck } from "@/hooks/useStreamCheck";
 import type { StreamCheckResult } from "@/lib/api/model-test";
@@ -27,17 +31,6 @@ import { zenModelCatalogKey } from "./ZenModelSelector";
 type CheckKind = "network" | "model" | "images" | "tools";
 
 const CHECK_ICONS = { network: Wifi, model: Cpu, images: ImageIcon, tools: Wrench } as const;
-
-// Same mapping as the health badge: raw categories become short, translated reasons.
-const FAILURE_REASONS: Record<string, string> = {
-  auth: "auth",
-  timeout: "timeout",
-  modelNotFound: "modelNotFound",
-  rateLimit: "rateLimit",
-  quotaBlocked: "quotaBlocked",
-  network: "networkError",
-  upstream: "serverError",
-};
 
 function defaultApp(bundle: ProviderBundleView): CoreProviderApp | undefined {
   return bundle.enabledApps.includes(bundle.testApp) ? bundle.testApp : bundle.enabledApps[0];
@@ -105,6 +98,10 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
   const { t } = useTranslation();
   const client = useQueryClient();
   const resource = bundle.enabledApps.includes(app) ? bundle.surfaces[app] : undefined;
+  const { role, commands } = useWorkspaceScope();
+  const { data: health } = useProviderHealth(
+    !commands || commands.has("get_provider_health") ? resource?.provider.id ?? "" : "", app,
+  );
   const zen = bundle.familyId === "family.opencode_zen";
   // Provider diagnostics use the saved probe, independent of a one-shot Share test.
   const needsZenModel =
@@ -146,12 +143,12 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
   }
 
   const checks: { kind: CheckKind; run: (signal: AbortSignal) => Promise<StreamCheckResult | null> }[] = [];
-  if (network)
+  if (network && (!commands || commands.has("stream_check_provider")))
     checks.push({
       kind: "network",
       run: (signal) => checkProvider(network.provider.id, bundle.name, signal),
     });
-  if (model) {
+  if (model && (!commands || commands.has("model_test_provider"))) {
     checks.push({
       kind: "model",
       run: (signal) =>
@@ -167,6 +164,20 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
 
   return (
     <div className="space-y-3">
+      {resource && health?.checked_at && (
+        <section className="min-w-0 space-y-1.5 rounded-lg border p-3 text-xs [overflow-wrap:anywhere]">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong>{t("health.lastCheck")}</strong>
+            <ProviderHealthBadge health={health} />
+            {healthReason(health, t)}
+          </div>
+          {health.status === "unhealthy" && <p>{healthAdvice(health, resource, t)}</p>}
+          <p className="text-muted-foreground">{healthDetails(health, t).join(" · ")}</p>
+          {role === "owner" && health.status === "unhealthy" && health.last_error && (
+            <pre className="select-text whitespace-pre-wrap break-all rounded bg-muted p-2">{health.last_error}</pre>
+          )}
+        </section>
+      )}
       {checks.length > 0 && (
         <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
           {checks.map(({ kind, run }) => {
@@ -232,7 +243,7 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
 function CheckResult({ kind, result }: { kind: CheckKind; result: StreamCheckResult | null }) {
   const { t } = useTranslation();
   const ok = !!result?.success;
-  const reason = result?.errorCategory && FAILURE_REASONS[result.errorCategory];
+  const reason = checkReason(result?.errorCategory);
   return (
     <div
       role="status"
@@ -245,14 +256,14 @@ function CheckResult({ kind, result }: { kind: CheckKind; result: StreamCheckRes
         {ok ? <CheckCircle2 className="size-3.5" /> : <XCircle className="size-3.5" />}
         {t(ok ? (kind === "network" ? "bundleActions.reachable" : "connection.ok") : "connection.failed")}
       </span>
-      {!ok && reason && <span>{t("bundleActions." + reason)}</span>}
+      {!ok && reason !== "unknown" && <span>{t(`usage.serviceFailure.${reason}`)}</span>}
       <span className="flex flex-wrap gap-x-3 font-mono text-muted-foreground">
         {result?.httpStatus && <span>HTTP {result.httpStatus}</span>}
         {result?.modelUsed && <span className="break-all">{result.modelUsed}</span>}
         {result?.responseTimeMs != null && <span>{result.responseTimeMs} ms</span>}
-        {!ok && result?.errorCategory && !reason && <span className="break-all">{result.errorCategory}</span>}
+        {!ok && result?.errorCategory && reason === "unknown" && <span className="break-all">{result.errorCategory}</span>}
       </span>
-      {!ok && !reason && result?.message && (
+      {!ok && reason === "unknown" && result?.message && (
         <span className="basis-full break-all font-mono text-muted-foreground">{result.message}</span>
       )}
     </div>

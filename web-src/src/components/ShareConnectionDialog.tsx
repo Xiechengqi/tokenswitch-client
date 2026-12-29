@@ -95,7 +95,7 @@ export function ShareConnectionDialog({
   const enabled = canConnect(share);
   const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
   const info = query.data;
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = useState<string | undefined>(diagnose ? bundle?.testApp : undefined);
   const content = useRef<HTMLDivElement>(null);
   const snippet = info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
   const unavailable =

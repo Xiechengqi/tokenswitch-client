@@ -1098,7 +1098,7 @@ function ActiveProviderBundleEditor({
             : health?.status === "degraded"
               ? t("health.degraded")
               : health?.status === "unhealthy"
-                ? t("health.unavailable")
+                ? t(health.confirmation_pending ? "health.confirmationPending" : "health.unavailable")
                 : t("health.notChecked"),
     },
     advanced: { tone: issueTone("advanced") ?? "off" },

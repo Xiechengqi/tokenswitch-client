@@ -1,3 +1,5 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { providerHealthKeys } from "@/lib/query/providerHealth";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +22,7 @@ vi.mock("sonner", () => ({
 
 let container: HTMLDivElement;
 let root: Root;
+let client: QueryClient;
 let modelTest: ReturnType<typeof useModelTest>;
 function Harness() {
   modelTest = useModelTest("codex");
@@ -33,7 +36,8 @@ beforeEach(async () => {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => root.render(<Harness />));
+  client = new QueryClient();
+  await act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>));
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -208,3 +212,17 @@ it.each(["tools", "images"] as const)(
     expect(mocks.testProvider).toHaveBeenCalledExactlyOnceWith("codex", "zen", diagnostic);
   },
 );
+
+it("refreshes health after a failed or cancelled model check", async () => {
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  const controller = new AbortController();
+  mocks.testProvider.mockResolvedValueOnce(failed).mockImplementationOnce(async () => {
+    controller.abort();
+    throw new Error("cancelled");
+  });
+  await act(async () => {
+    await modelTest.testProvider("p", "Service");
+    await modelTest.testProvider("p", "Service", undefined, controller.signal);
+  });
+  expect(invalidate.mock.calls).toEqual(Array(2).fill([{ queryKey: providerHealthKeys.app("codex") }]));
+});
