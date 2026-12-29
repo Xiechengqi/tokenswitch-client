@@ -1913,6 +1913,7 @@
       "routerSignInDescription": "在 Router 帳號頁管理密碼與登入方式。要登出帳號，請在 Router 使用者選單中選擇「登出」。"
     },
     "serverVersion": {
+      "interruptionWarning": "目前有 {{count}} 個請求正在進行，40 秒內未完成的會中斷。",
       "adminFallbackHint": "目前僅顯示基礎版本資訊；線上升級需伺服器支援升級介面。",
       "checkUpdateAvailable": "目前版本是 {{current}}，最新版本是 {{latest}}，可點擊「升級」安裝（{{size}}）",
       "checkUpdateFailed": "檢查更新失敗：{{error}}",
@@ -1925,18 +1926,18 @@
       "processUptime": "目前程序執行時間",
       "restart": "重啟",
       "restartAfterUpgrade": "升級後立即重啟",
-      "restartConfirmMessage": "確定要重啟 tokenswitch-client 嗎？重啟期間管理頁面和代理服務將暫時無法使用。",
+      "restartConfirmMessage": "現在重新啟動嗎？服務會短暫中斷。",
       "restartConfirmTitle": "確認重啟",
       "restartNotObserved": "重啟失敗：服務仍由原程序實例提供，未完成執行環境重建。",
       "restartScheduled": "已安排重啟，正在等待服務恢復…",
       "rollback": "回復版本",
-      "rollbackConfirmMessage": "將使用升級前備份的二進位檔（/tmp/tokenswitch-client.bak）取代目前安裝並重新啟動服務。",
+      "rollbackConfirmMessage": "將退回升級前的版本並重新啟動。",
       "rollbackConfirmTitle": "確認回復版本",
       "rollbackScheduled": "已安排回復版本，正在等待服務恢復…",
       "streamDisconnected": "升級日誌串流已斷開",
       "title": "目前版本",
       "upgrade": "升級",
-      "upgradeConfirmMessage": "將從 GitHub Release 下載最新 tokenswitch-client 二進位並替換目前安裝。",
+      "upgradeConfirmMessage": "將下載最新版本，重新啟動後生效。",
       "upgradeConfirmTitle": "確認升級",
       "upgradeFailed": "升級失敗，請查看升級日誌",
       "upgradeLogTitle": "升級過程",
@@ -2038,14 +2039,18 @@
       "title": "放棄未儲存的設定？"
     },
     "upgradePolicy": {
-      "autoUpgradeDescription": "Periodically check GitHub Releases and upgrade only when the local version is behind.",
-      "autoUpgradeTitle": "Auto upgrade",
+      "rolledBack": "你已退回，不會自動裝回版本 {{commit}}。後續新版本會照常升級。",
+      "failed": "版本 {{commit}} 無法啟動，已退回，不會再自動安裝。後續新版本會照常升級。",
+      "restarting": "新版本 {{commit}} 已下載，即將自動重新啟動，最晚 {{deadline}}。",
+      "waiting": "新版本 {{commit}} 已下載，等 {{count}} 個請求完成後自動重新啟動，最晚 {{deadline}}。",
+      "autoUpgradeDescription": "有新版時先下載，等沒有請求時再重新啟動，最多等 6 小時。",
+      "autoUpgradeTitle": "自動升級",
       "delegateDescription": "When enabled, the router owner can force-upgrade this server from Router Web.",
       "delegateTitle": "Allow router owner to upgrade",
-      "description": "Control router-delegated upgrades and background auto-upgrade checks.",
+      "description": "設定自動升級和代為升級。",
       "intervalDescription": "Default 60 minutes, minimum 5 minutes.",
       "intervalTitle": "Auto-check interval (minutes)",
-      "title": "Upgrade Policy"
+      "title": "升級策略"
     },
     "serverStorage": {
       "title": "資料儲存",

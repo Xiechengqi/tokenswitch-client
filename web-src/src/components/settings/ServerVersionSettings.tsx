@@ -334,9 +334,10 @@ export function ServerVersionSettings() {
   const [loading, setLoading] = useState(true);
   const [refreshError, setRefreshError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [upgradeConfirmOpen, setUpgradeConfirmOpen] = useState(false);
-  const [restartConfirmOpen, setRestartConfirmOpen] = useState(false);
-  const [rollbackConfirmOpen, setRollbackConfirmOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState<{
+    action: "upgrade" | "restart" | "rollback";
+    count?: number;
+  } | null>(null);
   const [upgradeLogOpen, setUpgradeLogOpen] = useState(false);
   const [upgradeLogs, setUpgradeLogs] = useState<UpgradeLogEntry[]>([]);
   const [upgradeOutcome, setUpgradeOutcome] = useState<UpgradeOutcome>(null);
@@ -741,7 +742,7 @@ export function ServerVersionSettings() {
 
   const handleUpgrade = useCallback(
     async (restartAfter: boolean) => {
-      setUpgradeConfirmOpen(false);
+      setConfirmation(null);
       setBusy("upgrade");
       setUpgradeLogs([]);
       upgradeLogsRef.current = [];
@@ -787,7 +788,7 @@ export function ServerVersionSettings() {
   );
 
   const handleRestart = useCallback(async () => {
-    setRestartConfirmOpen(false);
+    setConfirmation(null);
     setBusy("restart");
     try {
       const runtime = await loadRuntimeVersionInfo();
@@ -813,7 +814,7 @@ export function ServerVersionSettings() {
   }, [refresh, t]);
 
   const handleRollback = useCallback(async () => {
-    setRollbackConfirmOpen(false);
+    setConfirmation(null);
     setBusy("rollback");
     try {
       const runtime = await loadRuntimeVersionInfo();
@@ -837,6 +838,23 @@ export function ServerVersionSettings() {
       setBusy(null);
     }
   }, [refresh, t]);
+
+  async function openConfirmation(action: "upgrade" | "restart" | "rollback") {
+    // Open at once; the request count is filled in when the server answers.
+    setConfirmation({ action });
+    const latest = await loadAdminRuntimeVersionInfo().catch(() => undefined);
+    if (latest?.activeRequests === undefined) return;
+    setConfirmation((current) =>
+      current?.action === action
+        ? { ...current, count: latest.activeRequests }
+        : current,
+    );
+  }
+
+  const count = confirmation?.count;
+  const warning = count && count > 0
+    ? "\n" + t("settings.serverVersion.interruptionWarning", { count })
+    : "";
 
   const restartPending = info?.restartPending ?? false;
   const rollbackAvailable = info?.rollbackAvailable ?? false;
@@ -1068,7 +1086,7 @@ export function ServerVersionSettings() {
                   size="sm"
                   className="h-9"
                   disabled={busy !== null || tenantUpgradeRunning}
-                  onClick={() => setRollbackConfirmOpen(true)}
+                  onClick={() => void openConfirmation("rollback")}
                 >
                   {busy === "rollback" ? (
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1083,7 +1101,7 @@ export function ServerVersionSettings() {
                 size="sm"
                 className="h-9"
                 disabled={upgradeDisabled}
-                onClick={() => setUpgradeConfirmOpen(true)}
+                onClick={() => void openConfirmation("upgrade")}
               >
                 {busy === "upgrade" ? (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1103,7 +1121,7 @@ export function ServerVersionSettings() {
                   tenantUpgradeRunning ||
                   !info?.processInstanceId
                 }
-                onClick={() => setRestartConfirmOpen(true)}
+                onClick={() => void openConfirmation("restart")}
               >
                 {busy === "restart" ? (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -1151,37 +1169,37 @@ export function ServerVersionSettings() {
       </Collapsible>
 
       <ConfirmDialog
-        isOpen={upgradeConfirmOpen}
+        isOpen={confirmation?.action === "upgrade"}
         variant="info"
         title={t("settings.serverVersion.upgradeConfirmTitle")}
-        message={t("settings.serverVersion.upgradeConfirmMessage")}
+        message={t("settings.serverVersion.upgradeConfirmMessage") + warning}
         confirmText={t("settings.serverVersion.upgrade")}
         checkboxLabel={
           tenant ? undefined : t("settings.serverVersion.restartAfterUpgrade")
         }
         checkboxDefaultChecked
         onConfirm={handleUpgrade}
-        onCancel={() => setUpgradeConfirmOpen(false)}
+        onCancel={() => setConfirmation(null)}
       />
 
       <ConfirmDialog
-        isOpen={restartConfirmOpen}
+        isOpen={confirmation?.action === "restart"}
         variant="info"
         title={t("settings.serverVersion.restartConfirmTitle")}
-        message={t("settings.serverVersion.restartConfirmMessage")}
+        message={t("settings.serverVersion.restartConfirmMessage") + warning}
         confirmText={t("settings.serverVersion.restart")}
         onConfirm={() => handleRestart()}
-        onCancel={() => setRestartConfirmOpen(false)}
+        onCancel={() => setConfirmation(null)}
       />
 
       <ConfirmDialog
-        isOpen={rollbackConfirmOpen}
+        isOpen={confirmation?.action === "rollback"}
         variant="destructive"
         title={t("settings.serverVersion.rollbackConfirmTitle")}
-        message={t("settings.serverVersion.rollbackConfirmMessage")}
+        message={t("settings.serverVersion.rollbackConfirmMessage") + warning}
         confirmText={t("settings.serverVersion.rollback")}
         onConfirm={() => handleRollback()}
-        onCancel={() => setRollbackConfirmOpen(false)}
+        onCancel={() => setConfirmation(null)}
       />
 
       <Dialog

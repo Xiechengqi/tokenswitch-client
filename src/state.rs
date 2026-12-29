@@ -6828,6 +6828,27 @@ impl ServerStateInner {
         );
         Ok(guard)
     }
+    pub(crate) fn workspace_can_view_upgrade(&self, task_id: &str) -> bool {
+        let (_, grant, live) = self.market_workspace.access();
+        if let Some(grant) = grant {
+            live && task_id.starts_with(&format!("lease-{}-", grant.lease_id))
+        } else {
+            !self.market_workspace.management_locked() && !task_id.starts_with("lease-")
+        }
+    }
+
+    // Caller holds market_workspace.commands and has checked its authority.
+    pub(crate) async fn restart_service(
+        &self,
+    ) -> Result<String, crate::self_update::version::SelfUpdateError> {
+        let schedule = crate::self_update::restart::restart_from_detected_service(
+            &self.market_workspace.root,
+            self.bind_addr,
+        )?;
+        self.upgrade.clear_restart_pending().await;
+        Ok(schedule.operation_id)
+    }
+
     pub(crate) async fn client_update_in_progress(&self) -> bool {
         self.lifecycle_stopping()
             || self.upgrade.busy().await
@@ -27936,6 +27957,7 @@ mod tests {
             target_commit_id: Some("aabbccddeeff".into()),
             failure: None,
             restart_after: true,
+            auto_staged_at: None,
             updated_at: "2026-08-11T10:00:01Z".into(),
         };
         let fingerprint = installation_upgrade_task_fingerprint(&snapshot);

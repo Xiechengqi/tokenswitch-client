@@ -9469,6 +9469,7 @@ pub(crate) async fn forward_admitted_responses_ws(
         prepare_responses_bridge(&state, &headers, ingress_route, request_context, execution)
             .await?;
     let response = ws.on_upgrade(move |socket| async move {
+        permit.upgraded_to_websocket();
         let _transfer = permit;
         let _downstream_connection_guard = downstream_connection_guard;
         let _share_invocation_guard = share_invocation_guard;
@@ -15269,6 +15270,7 @@ struct ResponsesWebsocketBridgeOptions {
 }
 
 struct ResponsesWebsocketUsageTurn {
+    _request: Option<crate::infra::resources::ModelRequest>,
     state: ServerState,
     stored: StoredProvider,
     request_context: UsageLogContext,
@@ -15497,6 +15499,8 @@ impl ResponsesWebsocketUsageTurn {
         connection_id: &str,
         runtime_fingerprint: Option<&str>,
     ) -> Result<Self, ProxyError> {
+        // Signed POST turns already hold their own HTTP inference permit.
+        let request = (!codex_ws_turn::active()).then(crate::infra::resources::ModelRequest::start);
         let capability_binding = state
             .providers
             .read()
@@ -15566,6 +15570,7 @@ impl ResponsesWebsocketUsageTurn {
             pending_audit.disarm();
         }
         Ok(Self {
+            _request: request,
             state: state.clone(),
             stored: stored.clone(),
             request_context,

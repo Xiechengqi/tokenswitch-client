@@ -109,7 +109,7 @@ async fn web_invoke_dispatch(
         }
         "get_admin_version_info" => {
             if state.market_workspace.access().1.is_some() {
-                return Ok(json!({"build":build_info()}));
+                return Ok(json!(crate::api::self_update::tenant_version(state).await));
             }
             let check_remote = args
                 .get("checkRemote")

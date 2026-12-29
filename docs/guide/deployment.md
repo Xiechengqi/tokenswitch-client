@@ -139,6 +139,9 @@ Web 管理端的一键升级使用同文件系统 staging 和持久 rollback：
 - staging：`/usr/local/bin/.tokenswitch-client.new`
 - rollback：`/usr/local/bin/tokenswitch-client.bak`
 - 任务状态：`<config-dir>/upgrade-state.json`
+- 自动跳过的版本：`<config-dir>/upgrade-skip.json`
+
+自动升级先下载，连续 10 秒没有请求时重启，最多等 6 小时。关闭自动升级会保留已下载的版本。重新打开后继续按原期限等待。主动回滚或启动失败并成功恢复后，自动升级会跳过退回的版本。仍可手动安装。
 
 release binary 和 checksum 下载请求使用目标 commit 作为 cache key。下载后必须通过 release `.sha256`、`--help`、staged binary `version --json` commit 校验和 `doctor --startup-contracts-only` 只读启动契约预检，全部成功后才允许停止当前服务，避免 mutable `latest` CDN 返回上一版资产或带有不完整 Provider/Web Session registry 的 binary 进入替换阶段。该 doctor 模式只读取并验证 embedded registry 与既有 config/providers/accounts/shares/usage/tunnels，重建内存 runtime index；不检查目录可写性、不绑定端口、不写回状态。预检在替换前运行，此时 SQLite 仍是旧 binary 的 schema，因此接受目标 binary 能迁移的全部旧版本（迁移仍只在新进程启动时执行），只拒绝高于目标 binary 的 schema。失败时升级日志会写出未通过的检查项及原因。
 

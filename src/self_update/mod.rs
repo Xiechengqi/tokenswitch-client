@@ -1,3 +1,4 @@
+pub(crate) mod auto;
 pub mod restart;
 pub mod shutdown;
 pub mod uninstall;

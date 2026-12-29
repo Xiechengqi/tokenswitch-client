@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::auto::{self, SkipReason};
 use crate::self_update::version::{
     is_containerized, run_command_with_timeout, SelfUpdateError, BINARY_INSTALL_PATH,
     BINARY_ROLLBACK_PATH, BINARY_STAGING_PATH, SERVICE_NAME, SERVICE_UNIT,
@@ -356,7 +357,7 @@ fn restart_install_path(has_pending_upgrade: bool, current_exe: PathBuf) -> Path
     }
 }
 
-fn pending_upgrade(config_dir: &Path) -> Option<(String, String)> {
+pub(crate) fn pending_upgrade(config_dir: &Path) -> Option<(String, String)> {
     pending_upgrade_at(config_dir, Path::new(BINARY_STAGING_PATH))
 }
 
@@ -699,6 +700,21 @@ fn run_update_helper_inner_with_timeout(
         ),
     };
     if let Ok(new_pid) = replacement_result {
+        // Publish before marking the operation complete. The replacement
+        // scheduler may already be running by the time we finish probing it.
+        match spec.mode {
+            HelperMode::Rollback => {
+                if let Some(commit) = &spec.previous_commit {
+                    auto::remember(&spec.config_dir, commit, SkipReason::RolledBack);
+                }
+            }
+            HelperMode::InstallStaged => {
+                if let Some(commit) = &spec.expected_commit {
+                    auto::clear_installed(&spec.config_dir, commit);
+                }
+            }
+            HelperMode::RestartOnly => {}
+        }
         update_restart_operation(
             &spec.config_dir,
             &spec.operation_id,
@@ -750,6 +766,16 @@ fn run_update_helper_inner_with_timeout(
             Some(source) => match (|| -> anyhow::Result<()> {
                 std::fs::copy(source, &spec.staging_path)?;
                 install_staged_binary(&spec.staging_path, &spec.install_path)?;
+                // Fence the restored process's first automatic check, including
+                // the time before start_process has recorded its PID.
+                update_restart_operation(
+                    &spec.config_dir,
+                    &spec.operation_id,
+                    "running",
+                    "rollback_starting",
+                    "starting previous version",
+                    None,
+                )?;
                 let mut rollback_process = start_process(spec, task_deadline)?;
                 wait_for_expected_version(
                     spec,
@@ -761,10 +787,17 @@ fn run_update_helper_inner_with_timeout(
                 .map(|_| ())
                 .map_err(anyhow::Error::msg)
             })() {
-                Ok(()) => (
-                    "rollback_succeeded",
-                    "rollback passed health checks".to_string(),
-                ),
+                Ok(()) => {
+                    if matches!(spec.mode, HelperMode::InstallStaged) {
+                        if let Some(commit) = &spec.expected_commit {
+                            auto::remember(&spec.config_dir, commit, SkipReason::Failed);
+                        }
+                    }
+                    (
+                        "rollback_succeeded",
+                        "rollback passed health checks".to_string(),
+                    )
+                }
                 Err(error) => ("rollback_failed", format!("rollback failed: {error}")),
             },
             None => (
@@ -1712,6 +1745,7 @@ mod tests {
             target_commit_id: Some("abcdef012345".into()),
             failure: None,
             restart_after: false,
+            auto_staged_at: None,
             updated_at: String::new(),
         };
         let state_path = dir.join("upgrade-state.json");
@@ -1879,6 +1913,21 @@ mod tests {
 
     #[test]
     fn standalone_helper_rolls_back_exited_replacement_and_persists_diagnostics() {
+        run_standalone_case(HelperMode::InstallStaged, false);
+    }
+
+    #[test]
+    fn standalone_helper_records_only_successful_manual_rollback() {
+        run_standalone_case(HelperMode::Rollback, true);
+        run_standalone_case(HelperMode::Rollback, false);
+    }
+
+    #[test]
+    fn standalone_helper_clears_skip_after_healthy_manual_install() {
+        run_standalone_case(HelperMode::InstallStaged, true);
+    }
+
+    fn run_standalone_case(mode: HelperMode, healthy: bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -1896,10 +1945,23 @@ mod tests {
         let spec_path = dir.join(HELPER_SPEC_FILENAME);
         let replacement_executable = b"#!/bin/sh\nexit 0\n";
         let rollback_executable = b"#!/bin/sh\nsleep 2\n";
+        let manual = matches!(mode, HelperMode::Rollback);
+        let target = if healthy {
+            rollback_executable.as_slice()
+        } else {
+            replacement_executable.as_slice()
+        };
         for (path, executable) in [
             (&install_path, rollback_executable.as_slice()),
-            (&staging_path, replacement_executable.as_slice()),
-            (&rollback_path, rollback_executable.as_slice()),
+            (&staging_path, target),
+            (
+                &rollback_path,
+                if manual {
+                    target
+                } else {
+                    rollback_executable.as_slice()
+                },
+            ),
         ] {
             std::fs::write(path, executable).unwrap();
             let mut permissions = std::fs::metadata(path).unwrap().permissions();
@@ -1907,14 +1969,23 @@ mod tests {
             std::fs::set_permissions(path, permissions).unwrap();
         }
         let task_id = "rollback-diagnostics";
+        let commit = if healthy {
+            "aaaaaaaaaaaa"
+        } else {
+            "bbbbbbbbbbbb"
+        };
+        if healthy && !manual {
+            auto::remember(&dir, commit, SkipReason::Failed);
+        }
         let snapshot = crate::self_update::upgrade::UpgradeStatusSnapshot {
             task_id: task_id.into(),
             status: crate::self_update::upgrade::UpgradeStatus::Running,
             restart_pending: false,
             logs: Vec::new(),
-            target_commit_id: Some("bbbbbbbbbbbb".into()),
+            target_commit_id: Some(commit.into()),
             failure: None,
             restart_after: true,
+            auto_staged_at: None,
             updated_at: String::new(),
         };
         std::fs::write(
@@ -1940,7 +2011,12 @@ mod tests {
                             .unwrap_or(42);
                         let ready = String::from_utf8_lossy(&request).starts_with("GET /ready ");
                         let body = if ready {
-                            serde_json::json!({"ok":true,"processId":pid}).to_string()
+                            let ok = healthy
+                                || !manual
+                                || std::fs::read(server_dir.join("tokenswitch-client"))
+                                    .unwrap_or_default()
+                                    == rollback_executable;
+                            serde_json::json!({"ok":ok,"processId":pid}).to_string()
                         } else {
                             serde_json::json!({"commitId":"aaaaaaaaaaaa","processId":pid})
                                 .to_string()
@@ -1981,14 +2057,21 @@ mod tests {
         .unwrap();
         let spec = UpdateHelperSpec {
             operation_id,
-            task_id: Some(task_id.into()),
-            mode: HelperMode::InstallStaged,
+            task_id: (!manual).then(|| task_id.into()),
+            mode,
             strategy: RestartStrategy::Standalone,
             service_unit: None,
             parent_pid: u32::MAX,
             health_addr,
-            expected_commit: Some("bbbbbbbbbbbb".into()),
-            previous_commit: None,
+            expected_commit: (!manual).then(|| commit.into()),
+            previous_commit: Some(
+                if healthy {
+                    "bbbbbbbbbbbb"
+                } else {
+                    "aaaaaaaaaaaa"
+                }
+                .into(),
+            ),
             config_dir: dir.clone(),
             server_args: Vec::new(),
             install_path: install_path.clone(),
@@ -1996,38 +2079,52 @@ mod tests {
             rollback_path,
         };
 
-        let error =
-            run_update_helper_inner_with_timeout(&spec_path, &spec, Duration::from_millis(100))
-                .expect_err("exited replacement must roll back");
-        assert!(error.to_string().contains("replacement exited"));
-        let persisted: crate::self_update::upgrade::UpgradeStatusSnapshot =
-            serde_json::from_slice(&std::fs::read(dir.join("upgrade-state.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            persisted.status,
-            crate::self_update::upgrade::UpgradeStatus::Failed
-        );
-        assert_eq!(
-            persisted
-                .failure
-                .as_ref()
-                .map(|value| value.failure_code.as_str()),
-            Some("replacement_exited")
-        );
-        assert!(persisted.logs.iter().any(|entry| entry
-            .message
-            .contains("replacement exited with exit status: 0; rollback passed health checks")));
-        let operation = read_restart_operation(&dir).unwrap();
-        assert_eq!(operation.status, "failed");
-        assert_eq!(operation.stage, "rollback_succeeded");
-        assert_eq!(
-            operation.failure_code.as_deref(),
-            Some("replacement_exited")
-        );
-        assert_eq!(operation.exit_code, Some(0));
-        assert!(operation.message.contains("rollback passed health checks"));
-        assert_eq!(std::fs::read(&install_path).unwrap(), rollback_executable);
-
+        let result =
+            run_update_helper_inner_with_timeout(&spec_path, &spec, Duration::from_secs(1));
+        let record = auto::read_skip(&dir);
+        if healthy || manual {
+            assert_eq!(result.is_ok(), healthy);
+            if healthy && manual {
+                let skip = record.unwrap();
+                assert_eq!(skip.reason, SkipReason::RolledBack);
+                assert_eq!(skip.commit_id, "bbbbbbbbbbbb");
+            } else {
+                assert!(record.is_none());
+            }
+        } else {
+            let skip = record.unwrap();
+            assert_eq!(skip.reason, SkipReason::Failed);
+            assert_eq!(skip.commit_id, "bbbbbbbbbbbb");
+            let error = result.expect_err("exited replacement must roll back");
+            assert!(error.to_string().contains("replacement exited"));
+            let persisted: crate::self_update::upgrade::UpgradeStatusSnapshot =
+                serde_json::from_slice(&std::fs::read(dir.join("upgrade-state.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                persisted.status,
+                crate::self_update::upgrade::UpgradeStatus::Failed
+            );
+            assert_eq!(
+                persisted
+                    .failure
+                    .as_ref()
+                    .map(|value| value.failure_code.as_str()),
+                Some("replacement_exited")
+            );
+            assert!(persisted.logs.iter().any(|entry| entry.message.contains(
+                "replacement exited with exit status: 0; rollback passed health checks"
+            )));
+            let operation = read_restart_operation(&dir).unwrap();
+            assert_eq!(operation.status, "failed");
+            assert_eq!(operation.stage, "rollback_succeeded");
+            assert_eq!(
+                operation.failure_code.as_deref(),
+                Some("replacement_exited")
+            );
+            assert_eq!(operation.exit_code, Some(0));
+            assert!(operation.message.contains("rollback passed health checks"));
+            assert_eq!(std::fs::read(&install_path).unwrap(), rollback_executable);
+        }
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);

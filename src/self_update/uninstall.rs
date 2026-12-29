@@ -47,6 +47,7 @@ fn owned_file(name: &str) -> bool {
             | "provider-health.json"
             | "upgrade-helper.json"
             | "upgrade-state.json"
+            | "upgrade-skip.json"
             | "restart-operation.json"
             | "startup-state.json"
             | "server-store-migration.json"

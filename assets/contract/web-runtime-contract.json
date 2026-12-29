@@ -1413,7 +1413,7 @@
       "implemented": true,
       "feature": "settings",
       "endpoint": "GET /api/admin/version",
-      "notes": "Web invoke bridge for admin version/upgrade metadata. Pass checkRemote=true to query GitHub Releases; default is local runtime info only."
+      "notes": "Local version info by default. Owners may pass checkRemote=true to query GitHub Releases. Optional activeRequests counts active model requests, excluding idle WebSockets. Optional autoUpgrade contains status=waiting with commitId and deadline, or status=skipped with commitId, reason (failed or rolledBack) and at. Times are RFC 3339. Tenant responses retain build and only add these summaries. Restart, upgrade and rollback confirmations read a fresh local count on open and show the 40-second warning only for a positive count."
     },
     {
       "name": "restart_server_service",

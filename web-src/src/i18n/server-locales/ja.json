@@ -1913,6 +1913,7 @@
       "routerSignInDescription": "パスワードとログイン方法は Router のアカウントページで管理します。ログアウトするには Router のユーザーメニューで「ログアウト」を選択してください。"
     },
     "serverVersion": {
+      "interruptionWarning": "現在 {{count}} 件のリクエストを処理中です。40 秒以内に完了しない場合は中断されます。",
       "adminFallbackHint": "基本バージョン情報のみ表示しています。オンラインアップグレードにはサーバーのアップグレード API が必要です。",
       "checkUpdateAvailable": "現在のバージョンは {{current}}、最新は {{latest}} です。「アップグレード」をクリックしてインストールできます（{{size}}）。",
       "checkUpdateFailed": "更新の確認に失敗しました：{{error}}",
@@ -1925,18 +1926,18 @@
       "processUptime": "現在のプロセス稼働時間",
       "restart": "再起動",
       "restartAfterUpgrade": "アップグレード後すぐに再起動",
-      "restartConfirmMessage": "tokenswitch-client を再起動しますか？再起動中は管理画面とプロキシサービスが一時的に利用できなくなります。",
+      "restartConfirmMessage": "今すぐ再起動しますか？サービスが一時的に停止します。",
       "restartConfirmTitle": "再起動の確認",
       "restartNotObserved": "再起動に失敗しました。サーバーは以前のプロセスインスタンスで動作しています。",
       "restartScheduled": "再起動をスケジュールしました。サービスの復旧を待機中…",
       "rollback": "ロールバック",
-      "rollbackConfirmMessage": "アップグレード前のバックアップバイナリ（/tmp/tokenswitch-client.bak）で現在のインストールを置き換え、サービスを再起動します。",
+      "rollbackConfirmMessage": "更新前のバージョンに戻して再起動します。",
       "rollbackConfirmTitle": "ロールバックの確認",
       "rollbackScheduled": "ロールバックを開始しました。サービスの復旧を待機中…",
       "streamDisconnected": "アップグレードログストリームが切断されました",
       "title": "現在のバージョン",
       "upgrade": "アップグレード",
-      "upgradeConfirmMessage": "GitHub Releases から最新の tokenswitch-client バイナリをダウンロードし、現在のインストールを置き換えます。",
+      "upgradeConfirmMessage": "最新版をダウンロードします。再起動後に反映されます。",
       "upgradeConfirmTitle": "アップグレードの確認",
       "upgradeFailed": "アップグレードに失敗しました。ログを確認してください。",
       "upgradeLogTitle": "アップグレード進行状況",
@@ -2038,14 +2039,18 @@
       "title": "未保存の設定を破棄しますか？"
     },
     "upgradePolicy": {
-      "autoUpgradeDescription": "Periodically check GitHub Releases and upgrade only when the local version is behind.",
-      "autoUpgradeTitle": "Auto upgrade",
+      "rolledBack": "元の版に戻したため、バージョン {{commit}} は自動で再インストールしません。次の新版から通常どおり更新します。",
+      "failed": "バージョン {{commit}} が起動せず、元に戻しました。この版の自動インストールは見送り、次の新版から通常どおり更新します。",
+      "restarting": "バージョン {{commit}} をダウンロードしました。まもなく自動で再起動します。最終期限は {{deadline}} です。",
+      "waiting": "バージョン {{commit}} をダウンロードしました。{{count}} 件の処理が終わり次第、遅くとも {{deadline}} に自動で再起動します。",
+      "autoUpgradeDescription": "新版をダウンロードし、処理中のリクエストがなくなるまで最長 6 時間待ってから再起動します。",
+      "autoUpgradeTitle": "自動更新",
       "delegateDescription": "When enabled, the router owner can force-upgrade this server from Router Web.",
       "delegateTitle": "Allow router owner to upgrade",
-      "description": "Control router-delegated upgrades and background auto-upgrade checks.",
+      "description": "自動更新と代理更新を設定します。",
       "intervalDescription": "Default 60 minutes, minimum 5 minutes.",
       "intervalTitle": "Auto-check interval (minutes)",
-      "title": "Upgrade Policy"
+      "title": "更新設定"
     },
     "serverStorage": {
       "title": "データストレージ",

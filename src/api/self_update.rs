@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::error::ApiError;
 use crate::api::session::{require_event_session, require_session, router_web_user_email};
 use crate::build_info::{build_info, BuildInfo};
+use crate::self_update::auto;
 use crate::self_update::restart::{
     restart_from_detected_service, rollback_from_backup_and_restart,
 };
@@ -37,6 +38,86 @@ pub(in crate::api) struct AdminVersionResponse {
     pub upgrade_capable: bool,
     pub service: crate::self_update::version::ServiceStatus,
     pub latest: crate::self_update::version::LatestReleaseMeta,
+    #[serde(flatten)]
+    activity: UpgradeActivity,
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeActivity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_requests: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_upgrade: Option<AutoUpgrade>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum AutoUpgrade {
+    Waiting {
+        commit_id: String,
+        deadline: chrono::DateTime<chrono::Utc>,
+    },
+    Skipped(auto::Skipped),
+}
+
+async fn upgrade_activity(state: &ServerState, latest: Option<&str>) -> UpgradeActivity {
+    let latest = state.upgrade.observe_release(latest);
+    let mut activity = UpgradeActivity {
+        active_requests: Some(crate::infra::resources::model_activity().0),
+        auto_upgrade: None,
+    };
+    if !state
+        .config
+        .read()
+        .await
+        .upgrade_policy
+        .auto_upgrade_enabled
+    {
+        return activity;
+    }
+    let root = &state.market_workspace.root;
+    if state.upgrade.is_restart_pending().await {
+        if let Some((task, commit_id)) = crate::self_update::restart::pending_upgrade(root) {
+            if let Some(handle) = state.upgrade.current().await.filter(|h| {
+                h.task_id == task
+                    && state.workspace_can_view_upgrade(&task)
+                    && auto::valid_commit(&commit_id)
+            }) {
+                activity.auto_upgrade =
+                    handle.auto_staged_at.get().map(|at| AutoUpgrade::Waiting {
+                        commit_id,
+                        deadline: *at + auto::MAX_WAIT,
+                    });
+            }
+        }
+    } else if let Some(skip) = auto::read_skip(root) {
+        if latest
+            .as_deref()
+            .is_none_or(|id| crate::self_update::version::commits_equal(id, &skip.commit_id))
+        {
+            activity.auto_upgrade = Some(AutoUpgrade::Skipped(skip));
+        }
+    }
+    activity
+}
+
+#[derive(Serialize)]
+pub(super) struct TenantVersionResponse {
+    build: BuildInfo,
+    #[serde(flatten)]
+    activity: UpgradeActivity,
+}
+
+pub(super) async fn tenant_version(state: &ServerState) -> TenantVersionResponse {
+    TenantVersionResponse {
+        build: build_info(),
+        activity: upgrade_activity(state, None).await,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,27 +174,24 @@ pub(in crate::api) struct AdminUpgradeStatusResponse {
 pub(in crate::api) async fn build_admin_runtime_version_response(
     state: &ServerState,
 ) -> AdminVersionResponse {
-    let upgrade_capable = ensure_binary_writable().is_ok();
-    AdminVersionResponse {
-        build: build_info(),
-        binary_path: BINARY_INSTALL_PATH,
-        rollback_path: BINARY_ROLLBACK_PATH,
-        rollback_available: rollback_available(),
-        process_id: std::process::id(),
-        process_instance_id: state.process_instance_id.clone(),
-        uptime_secs: state.started_at.elapsed().as_secs(),
-        restart_pending: state.upgrade.is_restart_pending().await,
-        upgrade_capable,
-        service: crate::self_update::version::detect_service_status(),
-        latest: crate::self_update::version::default_latest_release_meta(),
-    }
+    version_with_latest(
+        state,
+        crate::self_update::version::default_latest_release_meta(),
+    )
+    .await
 }
 
 pub(in crate::api) async fn build_admin_version_response(
     state: &ServerState,
 ) -> AdminVersionResponse {
     let client = state.http_client().await;
-    let latest = fetch_latest_release_meta(&client).await;
+    version_with_latest(state, fetch_latest_release_meta(&client).await).await
+}
+
+async fn version_with_latest(
+    state: &ServerState,
+    latest: crate::self_update::version::LatestReleaseMeta,
+) -> AdminVersionResponse {
     let upgrade_capable = ensure_binary_writable().is_ok();
     AdminVersionResponse {
         build: build_info(),
@@ -126,6 +204,7 @@ pub(in crate::api) async fn build_admin_version_response(
         restart_pending: state.upgrade.is_restart_pending().await,
         upgrade_capable,
         service: crate::self_update::version::detect_service_status(),
+        activity: upgrade_activity(state, latest.commit_id.as_deref()).await,
         latest,
     }
 }
@@ -176,12 +255,7 @@ pub(in crate::api) async fn admin_restart(
 
 /// Restart the installed service and report the operation the Router polls.
 pub(in crate::api) async fn restart_service(state: &ServerState) -> Result<String, ApiError> {
-    let schedule = map_self_update_error(restart_from_detected_service(
-        &state.market_workspace.root,
-        state.bind_addr,
-    ))?;
-    state.upgrade.clear_restart_pending().await;
-    Ok(schedule.operation_id)
+    map_self_update_error(state.restart_service().await)
 }
 
 /// `POST /_ctl/process/shutdown`: the Router asks this Client to exit and stay
@@ -573,12 +647,7 @@ pub(super) async fn start_authorized_upgrade(
 }
 
 pub(super) fn workspace_can_view_upgrade(state: &ServerState, task_id: &str) -> bool {
-    let (_, grant, live) = state.market_workspace.access();
-    if let Some(grant) = grant {
-        live && task_id.starts_with(&format!("lease-{}-", grant.lease_id))
-    } else {
-        !state.market_workspace.management_locked() && !task_id.starts_with("lease-")
-    }
+    state.workspace_can_view_upgrade(task_id)
 }
 
 pub(in crate::api) async fn admin_upgrade_stream(
@@ -735,4 +804,79 @@ async fn emit_done_if_finished(
         "restartPending": *restart_pending.lock().await,
     });
     Some(Event::default().event("done").data(payload.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::self_update::version::{default_latest_release_meta, ServiceManager, ServiceStatus};
+
+    #[test]
+    fn admin_version_preserves_existing_fields_and_omits_absent_activity() {
+        let mut response = AdminVersionResponse {
+            build: build_info(),
+            binary_path: BINARY_INSTALL_PATH,
+            rollback_path: BINARY_ROLLBACK_PATH,
+            rollback_available: false,
+            process_id: 42,
+            process_instance_id: "instance".into(),
+            uptime_secs: 10,
+            restart_pending: true,
+            upgrade_capable: true,
+            service: ServiceStatus {
+                manager: ServiceManager::Nohup,
+                active: true,
+                unit_name: None,
+                active_state: None,
+                unit_file_state: None,
+            },
+            latest: default_latest_release_meta(),
+            activity: UpgradeActivity::default(),
+        };
+        let old = serde_json::to_value(&response).unwrap();
+        assert_eq!(old["commitId"], build_info().commit_id);
+        assert_eq!(old["restartPending"], true);
+        assert!(old.get("activeRequests").is_none());
+        assert!(old.get("autoUpgrade").is_none());
+        let deadline = chrono::Utc::now() + auto::MAX_WAIT;
+        response.activity = UpgradeActivity {
+            active_requests: Some(3),
+            auto_upgrade: Some(AutoUpgrade::Waiting {
+                commit_id: "abc1234".into(),
+                deadline,
+            }),
+        };
+        let mut value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["activeRequests"].take(), 3);
+        assert_eq!(
+            value["autoUpgrade"],
+            serde_json::json!({"status":"waiting","commitId":"abc1234","deadline":deadline})
+        );
+        value.as_object_mut().unwrap().remove("autoUpgrade");
+        value.as_object_mut().unwrap().remove("activeRequests");
+        assert_eq!(value, old);
+    }
+
+    #[test]
+    fn tenant_version_only_adds_count_and_skip_summary_to_build() {
+        let at = chrono::Utc::now();
+        let response = TenantVersionResponse {
+            build: build_info(),
+            activity: UpgradeActivity {
+                active_requests: Some(0),
+                auto_upgrade: Some(AutoUpgrade::Skipped(auto::Skipped {
+                    commit_id: "abc1234".into(),
+                    reason: auto::SkipReason::RolledBack,
+                    at,
+                })),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "build":build_info(), "activeRequests":0,
+                "autoUpgrade":{"status":"skipped","commitId":"abc1234","reason":"rolledBack","at":at}
+            })
+        );
+    }
 }

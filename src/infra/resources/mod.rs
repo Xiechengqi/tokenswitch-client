@@ -39,11 +39,52 @@ impl Work {
 #[error("Client is busy with another memory-intensive operation")]
 pub(crate) struct Busy;
 
+// A WebSocket keeps its memory permit between turns. Track work separately
+// and remember even requests that finish between scheduler polls.
+static MODEL_ACTIVITY: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+
+pub(crate) fn model_activity() -> (usize, Duration) {
+    let mut activity = MODEL_ACTIVITY.lock().unwrap();
+    let idle = if activity.0 == 0 {
+        activity.1.get_or_insert_with(Instant::now).elapsed()
+    } else {
+        Duration::ZERO
+    };
+    (activity.0, idle)
+}
+
+#[derive(Debug)]
+pub(crate) struct ModelRequest(());
+
+impl ModelRequest {
+    pub(crate) fn start() -> Self {
+        MODEL_ACTIVITY.lock().unwrap().0 += 1;
+        Self(())
+    }
+}
+
+impl Drop for ModelRequest {
+    fn drop(&mut self) {
+        let mut activity = MODEL_ACTIVITY.lock().unwrap();
+        activity.0 -= 1;
+        if activity.0 == 0 {
+            activity.1 = Some(Instant::now());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Permit {
     _units: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
     kind: Work,
+    request: Mutex<Option<ModelRequest>>,
+}
+
+impl Permit {
+    pub(crate) fn upgraded_to_websocket(&self) {
+        self.request.lock().unwrap().take();
+    }
 }
 
 impl Drop for Permit {
@@ -247,6 +288,7 @@ fn rejected(kind: Work, pressure: bool) -> Busy {
 fn grant(kind: Work, units: OwnedSemaphorePermit, slot: OwnedSemaphorePermit) -> Permit {
     metrics::gauge!("tokenswitch_edge_active","work"=>kind.name()).increment(1.0);
     Permit {
+        request: Mutex::new((kind == Work::Inference).then(ModelRequest::start)),
         _units: units,
         _slot: slot,
         kind,

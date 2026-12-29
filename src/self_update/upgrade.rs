@@ -115,6 +115,8 @@ pub struct UpgradeStatusSnapshot {
     pub failure: Option<UpgradeFailureDiagnostic>,
     #[serde(default)]
     pub restart_after: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_staged_at: Option<chrono::DateTime<Utc>>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -129,10 +131,12 @@ pub struct UpgradeHandle {
     target_commit_id: Arc<Mutex<Option<String>>>,
     failure: Arc<Mutex<Option<UpgradeFailureDiagnostic>>>,
     restart_after: bool,
+    pub(crate) auto_staged_at: Arc<std::sync::OnceLock<chrono::DateTime<Utc>>>,
 }
 
 pub struct UpgradeRegistry {
     inner: Mutex<Option<UpgradeHandle>>,
+    latest_release: std::sync::Mutex<Option<String>>,
     state_path: PathBuf,
 }
 
@@ -169,8 +173,18 @@ impl UpgradeRegistry {
         };
         Ok(Self {
             inner: Mutex::new(handle),
+            latest_release: Default::default(),
             state_path,
         })
+    }
+
+    // Local version queries must not undo the result of a remote check.
+    pub(crate) fn observe_release(&self, latest: Option<&str>) -> Option<String> {
+        let mut observed = self.latest_release.lock().unwrap();
+        if let Some(commit) = latest {
+            *observed = Some(commit.to_owned());
+        }
+        observed.clone()
     }
 
     fn lease_archive_path(&self, task_id: &str) -> Option<PathBuf> {
@@ -281,6 +295,7 @@ impl UpgradeRegistry {
             target_commit_id: Arc::new(Mutex::new(None)),
             failure: Arc::new(Mutex::new(None)),
             restart_after: options.restart_after,
+            auto_staged_at: Default::default(),
         };
         write_snapshot_atomic(&self.state_path, &snapshot_from_handle(&handle).await)?;
         *guard = Some(handle.clone());
@@ -690,6 +705,14 @@ async fn run_upgrade(
     )
     .await;
 
+    // The release asset may have changed since the metadata request.
+    if actor == "auto-upgrade" && super::auto::should_skip(config_dir, &target_commit) {
+        cleanup_tmp(target);
+        return Err(SelfUpdateError::Forbidden(
+            "automatic installation skipped".into(),
+        ));
+    }
+
     if !options.force && commits_equal(&target_commit, crate::build_info::build_info().commit_id) {
         cleanup_tmp(target);
         emit(
@@ -771,6 +794,9 @@ async fn run_upgrade(
         .await;
         Ok(UpgradeRunOutcome::AwaitingRestart)
     } else {
+        if actor == "auto-upgrade" {
+            let _ = handle.auto_staged_at.set(Utc::now());
+        }
         *handle.restart_pending.lock().await = true;
         emit(
             registry,
@@ -1186,6 +1212,7 @@ async fn snapshot_from_handle(handle: &UpgradeHandle) -> UpgradeStatusSnapshot {
         target_commit_id: handle.target_commit_id.lock().await.clone(),
         failure: handle.failure.lock().await.clone(),
         restart_after: handle.restart_after,
+        auto_staged_at: handle.auto_staged_at.get().copied(),
         updated_at: Utc::now().to_rfc3339(),
     }
 }
@@ -1201,16 +1228,30 @@ fn handle_from_snapshot(snapshot: UpgradeStatusSnapshot) -> UpgradeHandle {
         target_commit_id: Arc::new(Mutex::new(snapshot.target_commit_id)),
         failure: Arc::new(Mutex::new(snapshot.failure)),
         restart_after: snapshot.restart_after,
+        auto_staged_at: Arc::new(snapshot.auto_staged_at.map(Into::into).unwrap_or_default()),
     }
 }
 
 fn reconcile_snapshot_with_running_binary(snapshot: &mut UpgradeStatusSnapshot) {
+    reconcile_stage(snapshot, Path::new(BINARY_STAGING_PATH));
+}
+
+fn reconcile_stage(snapshot: &mut UpgradeStatusSnapshot, staging: &Path) {
     let running = crate::build_info::build_info().commit_id;
     let target_matches = snapshot
         .target_commit_id
         .as_deref()
         .is_some_and(|target| crate::self_update::version::commits_equal(target, running));
-    if target_matches && !snapshot.restart_pending {
+    if snapshot.restart_pending && snapshot.auto_staged_at.is_some() {
+        // A crash between the final staging log and the success snapshot
+        // still leaves a verified, backed up package ready to install.
+        if staging.is_file() {
+            snapshot.status = UpgradeStatus::Success;
+        } else {
+            snapshot.restart_pending = false;
+            snapshot.status = UpgradeStatus::Failed;
+        }
+    } else if target_matches && !snapshot.restart_pending {
         snapshot.status = UpgradeStatus::Success;
         snapshot.restart_pending = false;
         append_recovery_log(
@@ -1468,6 +1509,7 @@ mod tests {
             target_commit_id: Some("abc1234".into()),
             failure: None,
             restart_after: false,
+            auto_staged_at: None,
             updated_at: Utc::now().to_rfc3339(),
         };
         write_snapshot_atomic(&path, &snapshot).unwrap();
@@ -1569,6 +1611,7 @@ mod tests {
             target_commit_id: Some(crate::build_info::build_info().commit_id.to_string()),
             failure: None,
             restart_after: true,
+            auto_staged_at: None,
             updated_at: String::new(),
         };
         reconcile_snapshot_with_running_binary(&mut applied);
@@ -1583,6 +1626,7 @@ mod tests {
             target_commit_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
             failure: None,
             restart_after: false,
+            auto_staged_at: None,
             updated_at: String::new(),
         };
         reconcile_snapshot_with_running_binary(&mut staged);
@@ -1597,10 +1641,59 @@ mod tests {
             target_commit_id: None,
             failure: None,
             restart_after: true,
+            auto_staged_at: None,
             updated_at: String::new(),
         };
         reconcile_snapshot_with_running_binary(&mut interrupted);
         assert_eq!(interrupted.status, UpgradeStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn reload_resumes_automatic_stage_but_old_pending_files_remain_manual() {
+        use crate::self_update::auto::{decide, Action};
+        let mut snapshot: UpgradeStatusSnapshot = serde_json::from_value(serde_json::json!({
+            "taskId":"test", "status":"success", "restartPending":true, "logs":[],
+            "targetCommitId":"abc1234"
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let action = |s: &UpgradeStatusSnapshot| {
+            decide(
+                true,
+                s.restart_pending,
+                s.auto_staged_at,
+                (1, Duration::ZERO),
+                now,
+            )
+        };
+        assert_eq!(action(&snapshot), Action::Hold);
+        let staged = now - chrono::TimeDelta::hours(2);
+        snapshot.auto_staged_at = Some(staged);
+        let mut loaded = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let file = std::env::temp_dir().join(new_task_id());
+        std::fs::write(&file, b"staged").unwrap();
+        reconcile_stage(&mut loaded, &file);
+        let handle = handle_from_snapshot(loaded);
+        let mut resumed = snapshot_from_handle(&handle).await;
+        assert_eq!(resumed.auto_staged_at, Some(staged));
+        assert_eq!(action(&resumed), Action::Wait);
+        std::fs::remove_file(&file).unwrap();
+        reconcile_stage(&mut resumed, &file);
+        assert_eq!(action(&resumed), Action::Check);
+    }
+
+    #[test]
+    fn download_failure_does_not_create_a_skip_record() {
+        let dir = std::env::temp_dir().join(new_task_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot: UpgradeStatusSnapshot = serde_json::from_value(serde_json::json!({
+            "taskId":"test","status":"failed","restartPending":false,"logs":[]
+        }))
+        .unwrap();
+        write_snapshot_atomic(&dir.join(STATE_FILENAME), &snapshot).unwrap();
+        UpgradeRegistry::load(&dir).unwrap();
+        assert!(crate::self_update::auto::read_skip(&dir).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

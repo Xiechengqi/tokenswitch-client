@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { Loader2, Shield } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -23,6 +24,7 @@ import {
 } from "@/lib/query/marketWorkspace";
 import { useIsTenant } from "@/lib/workspaceScope";
 import { useHostLock } from "@/components/settings/HostLocked";
+import { loadAdminRuntimeVersionInfo } from "@/lib/server-legacy-api";
 import type { UpgradePolicy } from "@/types";
 
 /**
@@ -49,6 +51,33 @@ export function ServerUpgradePolicySettings() {
           DEFAULT_UPGRADE_POLICY.autoUpgradeCheckIntervalMinutes,
       }
     : owner.policy;
+  // The version card seeds this query. Refresh locally while the policy is on.
+  const version = useQuery({
+    queryKey: ["adminVersion"],
+    queryFn: ({ signal }) => loadAdminRuntimeVersionInfo(signal),
+    enabled: (query) => policy.autoUpgradeEnabled && !!query.state.data,
+    refetchInterval: (query) =>
+      query.state.data?.autoUpgrade?.status === "waiting" ? 5_000 : 30_000,
+    retry: false,
+  });
+  const status = policy.autoUpgradeEnabled && !version.isError
+    ? version.data?.autoUpgrade
+    : undefined;
+  const count = version.data?.activeRequests;
+  const commit = status?.commitId.slice(0, 7);
+  let summary = "";
+  if (status?.status === "waiting" && count != null) {
+    const date = new Date(status.deadline);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const deadline = `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    summary = count > 0
+      ? t("settings.upgradePolicy.waiting", { commit, count, deadline })
+      : t("settings.upgradePolicy.restarting", { commit, deadline });
+  } else if (status?.status === "skipped") {
+    summary = status.reason === "failed"
+      ? t("settings.upgradePolicy.failed", { commit })
+      : t("settings.upgradePolicy.rolledBack", { commit });
+  }
   const isLoading = tenant ? workspace.isPending : owner.isLoading;
   const saveMutation = tenant ? tenantSave : ownerSave;
   const busy = saveMutation.isPending;
@@ -76,7 +105,7 @@ export function ServerUpgradePolicySettings() {
         value="upgradePolicy"
         className="rounded-xl glass-card overflow-hidden"
       >
-        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
           <div className="flex min-w-0 flex-1 items-center gap-3">
             <Shield className="h-5 w-5 shrink-0 text-violet-500" />
             <div className="min-w-0 space-y-1 text-left">
@@ -85,10 +114,8 @@ export function ServerUpgradePolicySettings() {
                   defaultValue: "升级策略",
                 })}
               </h3>
-              <p className="text-xs font-normal text-muted-foreground">
-                {t("settings.upgradePolicy.description", {
-                  defaultValue: "控制 Router 代升级与后台自动检查更新行为。",
-                })}
+              <p className="whitespace-normal [overflow-wrap:anywhere] text-xs font-normal text-muted-foreground">
+                {summary || t("settings.upgradePolicy.description")}
               </p>
             </div>
           </div>
@@ -136,7 +163,7 @@ export function ServerUpgradePolicySettings() {
                 <p className="text-xs text-muted-foreground">
                   {t("settings.upgradePolicy.autoUpgradeDescription", {
                     defaultValue:
-                      "定时检查 GitHub Releases，仅当本地版本落后于最新版本时才执行升级。",
+                      "有新版时先下载，等没有请求时再重启，最多等 6 小时。",
                   })}
                 </p>
               </div>

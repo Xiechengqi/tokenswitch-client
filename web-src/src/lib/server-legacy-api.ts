@@ -902,6 +902,10 @@ export interface RuntimeVersionInfo extends BuildInfo {
 }
 
 export interface AdminVersionInfo extends BuildInfo {
+  activeRequests?: number;
+  autoUpgrade?:
+    | { status: "waiting"; commitId: string; deadline: string }
+    | { status: "skipped"; commitId: string; reason: "failed" | "rolledBack"; at: string };
   binaryPath: string;
   rollbackPath: string;
   rollbackAvailable: boolean;

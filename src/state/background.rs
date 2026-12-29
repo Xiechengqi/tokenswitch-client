@@ -1,4 +1,9 @@
 use super::*;
+use crate::self_update::{
+    auto::{self, Action},
+    restart,
+    upgrade::UpgradeStatus,
+};
 
 // Independent of the backup interval, including when automatic backups are
 // disabled. The blocking worker holds the restore gate even if the async
@@ -228,47 +233,118 @@ pub fn spawn_periodic_backups(state: ServerState) {
 
 pub fn spawn_auto_upgrade_scheduler(state: ServerState) {
     tokio::spawn(async move {
-        loop {
+        let mut next_check = Instant::now();
+        while !state.is_shutting_down() {
             let (enabled, interval_minutes) = {
                 let config = state.config.read().await;
+                let policy = &config.upgrade_policy;
                 (
-                    config.upgrade_policy.auto_upgrade_enabled,
-                    config
-                        .upgrade_policy
-                        .auto_upgrade_check_interval_minutes
-                        .max(5),
+                    policy.auto_upgrade_enabled,
+                    policy.auto_upgrade_check_interval_minutes.max(5),
                 )
             };
-            if enabled {
-                if let Err(error) = run_auto_upgrade_tick(&state).await {
-                    tracing::warn!(error = %error, "auto upgrade tick failed");
+            let task = state.upgrade.current().await;
+            let staged = task.as_ref().and_then(|h| h.auto_staged_at.get().copied());
+            let pending = state.upgrade.is_restart_pending().await;
+            let action = auto::decide(
+                enabled,
+                pending,
+                staged,
+                crate::infra::resources::model_activity(),
+                chrono::Utc::now(),
+            );
+            let delay = match action {
+                Action::Wait => 1,
+                Action::Restart => {
+                    if let Err(error) = restart_auto_upgrade(&state).await {
+                        tracing::warn!(%error, "automatic restart deferred");
+                    }
+                    30
                 }
-                sleep(Duration::from_secs(interval_minutes * 60)).await;
-            } else {
-                sleep(Duration::from_secs(60)).await;
-            }
+                Action::Hold => 10,
+                Action::Check if Instant::now() >= next_check => {
+                    if restart::restart_in_progress(&state.market_workspace.root) {
+                        1
+                    } else {
+                        if let Err(error) = run_auto_upgrade_tick(&state).await {
+                            tracing::warn!(%error, "auto upgrade tick failed");
+                        }
+                        next_check = Instant::now() + Duration::from_secs(interval_minutes * 60);
+                        1
+                    }
+                }
+                Action::Check => {
+                    if let Some(task) = task {
+                        if *task.status.lock().await == UpgradeStatus::Running {
+                            sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                    }
+                    next_check
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        .clamp(1, 60)
+                }
+            };
+            sleep(Duration::from_secs(delay)).await;
         }
     });
+}
+
+async fn restart_auto_upgrade(state: &ServerState) -> anyhow::Result<()> {
+    let _command = state.market_workspace.commands.lock().await;
+    let root = &state.market_workspace.root;
+    // client_update_in_progress includes our own pending task. Require that
+    // exact successful stage on disk as well as in the live registry.
+    let Some((id, _)) = restart::pending_upgrade(root) else {
+        return Ok(());
+    };
+    let Some(task) = state.upgrade.current().await else {
+        return Ok(());
+    };
+    if state.lifecycle_stopping()
+        || restart::restart_in_progress(root)
+        || !state.workspace_can_view_upgrade(&id)
+        || task.task_id != id
+        || *task.status.lock().await != UpgradeStatus::Success
+    {
+        return Ok(());
+    }
+    let enabled = state
+        .config
+        .read()
+        .await
+        .upgrade_policy
+        .auto_upgrade_enabled;
+    if auto::decide(
+        enabled,
+        *task.restart_pending.lock().await,
+        task.auto_staged_at.get().copied(),
+        crate::infra::resources::model_activity(),
+        chrono::Utc::now(),
+    ) == Action::Restart
+    {
+        state.restart_service().await?;
+    }
+    Ok(())
 }
 
 async fn run_auto_upgrade_tick(state: &ServerState) -> anyhow::Result<()> {
     if let Err(error) = report_installation_upgrade_status(state).await {
         tracing::debug!(error = %error, "auto upgrade status report failed");
     }
-    if state.upgrade.is_restart_pending().await {
+    if state.client_update_in_progress().await {
         return Ok(());
-    }
-    if let Some(handle) = state.upgrade.current().await {
-        if matches!(
-            *handle.status.lock().await,
-            crate::self_update::upgrade::UpgradeStatus::Running
-        ) {
-            return Ok(());
-        }
     }
     let client = state.http_client().await;
     let latest = crate::self_update::version::fetch_latest_release_meta(&client).await;
-    if !latest.update_available {
+    state.upgrade.observe_release(latest.commit_id.as_deref());
+    if !latest.update_available
+        || latest
+            .commit_id
+            .as_deref()
+            .is_some_and(|id| auto::should_skip(&state.market_workspace.root, id))
+    {
         return Ok(());
     }
     if crate::self_update::version::ensure_binary_writable().is_err() {
@@ -295,7 +371,7 @@ async fn run_auto_upgrade_tick(state: &ServerState) -> anyhow::Result<()> {
         .start(
             client,
             Some("auto-upgrade".to_string()),
-            true,
+            false,
             false,
             state.bind_addr,
         )

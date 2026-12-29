@@ -4177,6 +4177,7 @@ mod tests {
                 diagnostic: "replacement exited with status 1".into(),
             }),
             restart_after: true,
+            auto_staged_at: None,
             updated_at: "2026-08-11T10:00:01Z".into(),
         };
 
