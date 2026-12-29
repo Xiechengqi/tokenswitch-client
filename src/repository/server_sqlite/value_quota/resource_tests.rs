@@ -1109,6 +1109,11 @@ fn market_daily_search_debits_observed_calls_once_and_stops_at_the_daily_limit()
         };
         let (mut conn, owner, window, quota, rev) = hosted_fixture(key, rate, limit);
         let scope = market_scope(&owner);
+        conn.execute(
+            "INSERT INTO value_quota_coverage(scope,collected_from_ms) VALUES(?1,0)",
+            [scope.key().unwrap()],
+        )
+        .unwrap();
         let tx = conn.transaction().unwrap();
         let a = if hosted {
             hosted_admission(&scope, &window, &quota, &rev, "daily", key, 2)
