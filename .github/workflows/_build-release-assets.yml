@@ -112,6 +112,7 @@ jobs:
           cargo test --locked registration_cannot_silently_replace_a_known_client_identity --lib
           cargo test --locked workspace_nonces --lib
           cargo test --locked repository::server_sqlite::schema::tests --lib
+          cargo test --locked startup_contract_doctor --lib
           cargo test --locked opening_usd --lib
           cargo test --locked domain::usage::value_pricing:: --lib
           cargo test --locked value_quota --lib

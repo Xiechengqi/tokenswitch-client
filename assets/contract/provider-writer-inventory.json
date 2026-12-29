@@ -5,7 +5,7 @@
   "currentSourceEvidence": [
     {
       "path": "src/admin.rs",
-      "sha256": "16b1aa6350e5a4b8bdcc2ae3decaaa04f21609f90206f5ac34a549e6e27317a4"
+      "sha256": "c8e891f2591a28b99290367347b60b1965973ab014a48e9ed756c97144f80f0e"
     },
     {
       "path": "src/api/invoke/dispatch.rs",
@@ -49,7 +49,7 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "2774669359f0c7d730bf6eb3de0e6b5c4608c528be8947284734d56b1fbd08ed"
+      "sha256": "fc450e7caaf6530fb971db4e21865d344c7a85a4cdc4950b0c0dabfba356e674"
     },
     {
       "path": "src/state.rs",
