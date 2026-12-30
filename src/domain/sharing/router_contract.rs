@@ -616,6 +616,11 @@ pub struct ShareUserGrant {
 pub(crate) const MAX_DAILY_QUOTA_PARALLEL: u32 = 10;
 
 impl ShareUserGrant {
+    pub(crate) fn active_market_grant(&self) -> bool {
+        self.active
+            && (self.manager == ShareGrantManager::RouterShareMarket || self.role == "token_market")
+    }
+
     pub(crate) fn effective_parallel_limit(&self) -> Option<u32> {
         if self.manager == ShareGrantManager::RouterShareMarket && self.policy.value_quota.is_some()
         {
@@ -1686,7 +1691,11 @@ pub fn descriptor_for_share_with_accounts_and_usage(
             .unwrap_or_else(|| share.id.clone()),
         owner_email: share.owner_email.clone(),
         description: share.description.clone(),
-        personal_only: share.personal_only,
+        personal_only: if share.owner_only {
+            Some(true)
+        } else {
+            share.personal_only
+        },
         free_access: share.free_access,
         subdomain: share
             .tunnel_subdomain

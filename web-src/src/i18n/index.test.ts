@@ -244,6 +244,18 @@ describe("i18n resources", () => {
     (language) => {
       for (const key of [
         "common.apply",
+        "share.ownerOnly.title",
+        "share.ownerOnly.hint",
+        "share.ownerOnly.restore",
+        "share.ownerOnly.market",
+        "share.ownerOnly.summary",
+        "share.ownerOnly.current",
+        "share.ownerOnly.users",
+        "share.ownerOnly.public",
+        "usage.blockReason.owner_only",
+        "usage.blockAction.owner_only",
+        "usage.blockAlert.owner_only",
+        "usage.blockAlert.owner_only_one",
         "share.userLimit.reloadShare",
         "share.userLimit.remoteChanged",
       ]) {

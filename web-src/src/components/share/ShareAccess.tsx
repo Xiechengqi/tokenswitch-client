@@ -11,19 +11,22 @@ export function ShareAccess({ share }: { share: ShareRecord }) {
   const seats = authorized.filter(g => g.manager === "routerShareMarket").length;
   const sale = share.marketSale;
   const listed = !!sale && [sale.daily, sale.token].some(({ status }) => status !== "unlisted");
-  // What is on the market is not "only me"; the sale line below says who else.
-  const accessNote = [
+  const paused = authorized.filter(g => g.manager !== "routerShareMarket" && g.role === "shareto").length;
+  const accessNote = (share.ownerOnly ? [
+    t("share.ownerOnly.current"),
+    share.freeAccess ? t("share.ownerOnly.public") : paused > 0 && t("share.ownerOnly.users", { count: paused }),
+  ] : [
     share.freeAccess
       ? t("share.freeAccess.public")
       : authorized.length
         ? t("providerEdit.grants", { count: authorized.length })
         : !listed && t("bundleActions.onlyMe"),
     seats > 0 && !share.wholeRental && !sale && t("bundleActions.seats", { count: seats }),
-  ].filter(Boolean).join(" · ");
+  ]).filter(Boolean).join(" · ");
 
   return (
     <>
-      {accessNote && (!share.routerSync || share.routerSync.status === "synced") && (
+      {accessNote && (share.ownerOnly || !share.routerSync || share.routerSync.status === "synced") && (
         <p className="text-xs text-muted-foreground">
           {accessNote}
         </p>

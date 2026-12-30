@@ -115,6 +115,18 @@ function saleCard(daily: object, token: object = unlisted, affectedBuyers = 0) {
   })!;
 }
 
+it("shows which access is on hold while keeping market sales visible", async () => {
+  await i18n.changeLanguage("zh");
+  const share = normalizeShareRecord({ id: "s", status: "active", ownerOnly: true,
+    userGrants: { "alice@example.com": { active: true }, "inactive@example.com": { active: false } } })!;
+  expect(renderCard(share).textContent).toContain("目前只给自己用 · 1 位授权用户暂停");
+  expect(renderCard({ ...share, freeAccess: true }).textContent).toContain("目前只给自己用 · 公开访问暂停");
+  const listed = renderCard({ ...saleCard({ status: "active", whole: true, soldDailyUsd: 1, totalDailyUsd: 1 }), ownerOnly: true });
+  expect(listed.textContent).toContain("目前只给自己用");
+  expect(listed.textContent).not.toContain("授权用户暂停");
+  expect(listed.textContent).toContain("已整租");
+});
+
 it("links each market to its seller page, with localized discounts and interruption counts", async () => {
   const share = saleCard(
     { status: "active", whole: false, soldDailyUsd: 45, totalDailyUsd: 120 },
@@ -241,6 +253,7 @@ it("routes active share blocks to the right control or filtered history and hide
     for (const [reason, text, target] of [
       ["user_exhausted", "alice@example.com 的额度已用完", { email }],
       ["user_expired", "alice@example.com 的授权已到期", { email }],
+      ["owner_only", "只给站长自己用，alice@example.com 暂时无法调用", "ownerOnly"],
       ["unauthorized", "alice@example.com 不在授权名单里", "addUser"],
       ["app_not_allowed", "alice@example.com 不能用这个接口", { email }],
       ["user_parallel_limit", "alice@example.com 超过个人并发上限 1", { email }],

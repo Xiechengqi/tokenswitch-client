@@ -259,7 +259,7 @@ export function ProviderBundleCard({
   const blocks = !tenant && share && (!commands || commands.has("list_shares"))
     ? blockedCallers?.filter(row => row.active && row.shareId === share.id &&
         (isParallelBlock(row.reason) ? row.count >= 3 && row.limit != null :
-          ["user_exhausted", "user_expired", "unauthorized", "app_not_allowed"].includes(row.reason)) &&
+          ["user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed"].includes(row.reason)) &&
         share.userGrants[row.userEmail]?.manager !== "routerShareMarket")
     : undefined;
   const first = blocks?.[0];
@@ -270,6 +270,7 @@ export function ProviderBundleCard({
     open: blocks.length > 1
       ? onOpenUsage && (() => onOpenUsage({ shareId: share.id, failure: "blocked" }))
       : adjustShare && (() => adjustShare(first.reason === "share_parallel_limit" ? "parallel" :
+          first.reason === "owner_only" ? "ownerOnly" :
           first.reason === "unauthorized" ? "addUser" : { email: first.userEmail })),
   };
   const limits = shareLimitStatus(share);

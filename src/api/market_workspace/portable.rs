@@ -40,6 +40,8 @@ struct Link {
     slug: String,
     settings: UpsertShareInput,
     personal_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owner_only: bool,
     owner_policy: Option<ShareUserPolicy>,
     capabilities: Option<ShareCapabilityPolicy>,
     owner_capabilities: Option<ShareCapabilityPolicy>,
@@ -113,6 +115,7 @@ impl Link {
             slug,
             settings,
             personal_only: s.personal_only,
+            owner_only: s.owner_only,
             owner_policy: s.user_grants.get(owner).map(|g| g.policy.clone()),
             capabilities: s.capability_policy.clone().map(portable_policy),
             owner_capabilities: s
@@ -318,6 +321,7 @@ impl Portable {
             validate_share_import(&share).map_err(|_| anyhow::anyhow!("binding"))?;
             let policy = &mut shares.shares.last_mut().context("share")?.policy;
             policy.personal_only = link.personal_only;
+            policy.owner_only = link.owner_only;
             policy.capability_policy = link.capabilities;
             if let Some(capabilities) = link.owner_capabilities {
                 policy.grant_capabilities =

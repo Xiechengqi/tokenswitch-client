@@ -204,7 +204,7 @@ describe("Provider editor disclosures", () => {
     const email = "alice@example.com";
     mocks.realGrants = true;
     try {
-      for (const [initialSection, id] of [[{ email }, "search"], ["addUser", "add"], ["parallel", "parallel-limit"]] as const) {
+      for (const [initialSection, id] of [[{ email }, "search"], ["addUser", "add"], ["parallel", "parallel-limit"], ["ownerOnly", "owner-only"]] as const) {
         await view.render(bundle, OWNER_SCOPE, { initialSection });
         await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-share-" + id));
         expect(view.container.querySelector<HTMLInputElement>("#bundle-share-search")?.value).toBe(id === "search" ? email : "");
@@ -289,6 +289,81 @@ describe("Provider editor disclosures", () => {
   const address = (container: Element) => container.querySelector<HTMLInputElement>("#bundle-share-subdomain")!;
   const generate = (container: Element) =>
     container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("server.auth.generateSubdomain")}"]`)!;
+
+  it("stages Just me for now with the access summary and explains a market conflict", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    await i18n.changeLanguage("zh");
+    mocks.realGrants = true;
+    mocks.shares = [normalizeShareRecord({ id: "mine", bindings: { codex: bundle.id },
+      status: "active", shareSlug: "my-share", configRevision: 1, personalOnly: true })!];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    mocks.shareSave.mockRejectedValue(new HttpResponseError("share_owner_only_in_market", 409,
+      { code: "share_owner_only_in_market" }));
+    try {
+      await view.render(bundle);
+      await openPanel(view.container, "#bundle-card-share");
+      const toggle = view.container.querySelector<HTMLButtonElement>("#bundle-share-owner-only")!;
+      expect(toggle?.getAttribute("aria-checked")).toBe("false");
+      expect(view.container.querySelector('label[for="bundle-share-owner-only"]')?.textContent).toBe("先只给自己用");
+      expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent)
+        .toBe("打开后别人暂时不能调用，授权名单和额度都保留，关掉就恢复。");
+      expect(saveButton().disabled).toBe(true);
+      await act(async () => toggle.click());
+      expect(saveButton().disabled).toBe(false);
+      expect(view.container.querySelector("#bundle-nav-access")?.textContent).toContain("只给自己用");
+      expect(view.container.textContent).toContain("现在只有你能用。关掉下面的开关后按这里的设置恢复。");
+      expect(view.container.textContent).not.toContain(i18n.t("share.freeAccess.privateHint"));
+      expect(view.container.textContent).not.toContain(i18n.t("share.userLimit.privateHint"));
+      await act(async () => toggle.click());
+      expect(saveButton().disabled).toBe(true);
+      await act(async () => toggle.click());
+      expectNoWrites();
+      await act(async () => saveButton().click());
+      expect(mocks.shareSave.mock.calls[0][0]).toMatchObject({ ownerOnly: true, personalOnly: false });
+      expect(view.container.querySelector("#bundle-share-access-error")?.textContent)
+        .toBe("正在市场出租或出售，不能打开，以免影响付费用户。");
+      expect(view.container.textContent).not.toContain("share_owner_only_in_market");
+    } finally { mocks.realGrants = false; await view.close(); await i18n.changeLanguage("en"); }
+  });
+
+  it("locks Just me for now for market grants or listings but allows turning it off", async () => {
+    const view = editorFixture();
+    try {
+      const bundle = listedBundle(false, 0);
+      const listed = mocks.shares![0];
+      for (const extra of [
+        { marketSale: listed.marketSale },
+        { userGrants: { buyer: { manager: "routerShareMarket" } } },
+        { userGrants: { buyer: { role: "token_market" } } },
+        { marketSale: listed.marketSale, ownerOnly: true },
+      ]) {
+        mocks.shares = [normalizeShareRecord({ ...listed, marketSale: undefined, ...extra })!];
+        await view.render(bundle);
+        await openPanel(view.container, "#bundle-card-share");
+        const toggle = view.container.querySelector<HTMLButtonElement>("#bundle-share-owner-only")!;
+        expect(toggle?.disabled).toBe(!extra.ownerOnly);
+        if (!extra.ownerOnly) expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent)
+          .toBe(i18n.t("share.ownerOnly.market"));
+      }
+    } finally { await view.close(); }
+  });
+
+  it("summarizes Just me for now on the folded share card", async () => {
+    const view = editorFixture();
+    await i18n.changeLanguage("en");
+    try {
+      await view.create("family.custom_http");
+      await openPanel(view.container, "#bundle-card-share");
+      const toggle = view.container.querySelector<HTMLButtonElement>("#bundle-share-owner-only")!;
+      expect(view.container.textContent).toContain("Just me for now");
+      await act(async () => toggle.click());
+      const card = view.container.querySelector<HTMLButtonElement>("#bundle-card-share")!;
+      await act(async () => card.click());
+      expect(card.textContent).toContain(i18n.t("share.ownerOnly.summary"));
+      expect(card.textContent).not.toContain(i18n.t("providerEdit.private"));
+    } finally { await view.close(); }
+  });
 
   it("locks the saved address and generator and describes the paying buyer count", async () => {
     const view = editorFixture();

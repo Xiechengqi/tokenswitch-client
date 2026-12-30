@@ -72,6 +72,10 @@ fn request(grant: &Grant, id: &str) -> Move {
 }
 
 fn data() -> Value {
+    portable_data(false)
+}
+
+fn portable_data(owner_only: bool) -> Value {
     let mut providers = ProviderStore::default();
     for name in ["second", "first"] {
         providers.upsert(AppKind::Claude,Provider{id:name.into(),name:name.into(),settings_config:json!({"env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai/api","ANTHROPIC_AUTH_TOKEN":SECRET}}),category:None,meta:None,extra:Default::default()});
@@ -85,10 +89,28 @@ fn data() -> Value {
     shares.upsert(serde_json::from_value(json!({"id":"share-1","app":"claude","providerId":"first",
         "providerType":providers.providers[1].provider_type,"ownerEmail":"tenant@example.com","description":"kept","parallelLimit":2,
         "enabledApps":["claude"],"tunnelSubdomain":"prefix--oldhost","freeAccess":true})).unwrap()).unwrap();
+    shares.shares[0].owner_only = owner_only;
     serde_json::to_value(
         Portable::snapshot(&Uuid::new_v4().to_string(), &providers, &accounts, &shares).unwrap(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn portable_owner_only_round_trip_including_legacy_backup() {
+    let (_state, grant) = tenant_state();
+    for enabled in [false, true] {
+        let data = portable_data(enabled);
+        assert_eq!(
+            data["shares"][0].get("ownerOnly"),
+            enabled.then_some(&Value::Bool(true))
+        );
+        let backup: Portable = serde_json::from_value(data).unwrap();
+        let (graph, _) = backup
+            .build(&grant, ShareStore::default(), &[1; 32])
+            .unwrap();
+        assert_eq!(graph.shares.shares[0].owner_only, enabled);
+    }
 }
 
 #[tokio::test]

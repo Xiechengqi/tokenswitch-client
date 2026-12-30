@@ -33223,6 +33223,7 @@ fn share_rejection_to_proxy_error(rejection: ShareInvocationRejection) -> ProxyE
             StatusCode::CONFLICT
         }
         ShareRejectReason::Unauthorized
+        | ShareRejectReason::OwnerOnly
         | ShareRejectReason::AppNotAllowed
         | ShareRejectReason::Inactive
         | ShareRejectReason::Expired

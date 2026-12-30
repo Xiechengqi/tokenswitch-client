@@ -1749,6 +1749,8 @@ struct SaveProviderBundleShareCommand {
     /// older page that still sends it is not rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_only: Option<bool>,
     #[serde(default)]
     capability_policy: Option<crate::domain::sharing::capabilities::ShareCapabilityPolicy>,
     #[serde(default)]
@@ -2036,6 +2038,28 @@ fn provider_bundle_share_apps(
     }
 }
 
+fn owner_only_market_conflict(sale: &Value) -> bool {
+    sale["daily"]["status"] == "active"
+        || sale["token"]["status"] == "active"
+        || sale["affectedBuyers"].as_u64().is_some_and(|n| n > 0)
+}
+
+fn check_owner_only(current: &Share, sale: Option<&Value>) -> Result<(), ApiError> {
+    if !current.owner_only
+        && (current
+            .user_grants
+            .values()
+            .any(ShareUserGrant::active_market_grant)
+            || sale.is_some_and(owner_only_market_conflict))
+    {
+        return Err(ApiError::conflict_code(
+            "share_owner_only_in_market",
+            "This share is rented or listed for sale.",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_provider_bundle_share(
     store: &mut ShareStore,
@@ -2046,6 +2070,7 @@ fn stage_provider_bundle_share(
     bundle_name: &str,
     owner_email: &str,
     command: &SaveProviderBundleShareCommand,
+    market_sale: Option<&Value>,
     create_share_id: Option<&str>,
     usage: &crate::domain::usage::store::UsageStore,
     applied_at_ms: i64,
@@ -2081,16 +2106,21 @@ fn stage_provider_bundle_share(
         .map(|binding| binding.app)
         .collect::<BTreeSet<_>>();
     if let Some(current) = current {
+        // Recheck live grants under the commit lock after Router preflight.
+        if command.owner_only == Some(true) {
+            check_owner_only(&current, market_sale)?;
+        }
         // The Share keeps its own exposed Apps (a Router edit may have narrowed
         // them); the Bundle's Surface switches only limit what is callable.
         // Every Share is publicly listed. The field now only marks a
         // Provider-managed Share; a legacy `true` is cleared on save.
-        store
+        let target = store
             .shares
             .iter_mut()
             .find(|s| s.id == current.id)
-            .expect("existing bundle share")
-            .personal_only = Some(false);
+            .expect("existing bundle share");
+        target.personal_only = Some(false);
+        target.owner_only = command.owner_only.unwrap_or(current.owner_only);
         let share_apps = provider_bundle_share_apps(&current, &bound_apps, enabled_apps);
         let share = store
             .replace_bundle_configuration_with_usage(
@@ -2195,6 +2225,7 @@ fn stage_provider_bundle_share(
         .find(|s| s.id == share.id)
         .expect("created bundle share");
     created.personal_only = Some(false);
+    created.owner_only = command.owner_only.unwrap_or(false);
     if let Some(edits) = command.user_usage_edits.as_ref() {
         let original = store
             .get(&share.id)
@@ -2343,7 +2374,15 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
             "Router must negotiate accountResetV1",
         ));
     }
+    // Quota refresh can update grant projections. Reject known conflicts before it.
+    let mut sale = None;
     if let Some(id) = &command.share_id {
+        if command.owner_only == Some(true) {
+            sale = state.market_sale(&state.config_snapshot().await, id).await;
+            if let Some(share) = state.shares.read().await.get(id) {
+                check_owner_only(share, sale.as_ref())?;
+            }
+        }
         state
             .refresh_share_account_quota(id)
             .await
@@ -2549,6 +2588,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
         &bundle_name,
         &owner_email,
         &command,
+        sale.as_ref(),
         None,
         &usage,
         crate::infra::time::now_ms() as i64,
@@ -2617,6 +2657,11 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
     let has_value_initializations = value_initializations.is_some();
     let staged_share_id = staged_share.id.clone();
     let saved = commit_share_save(state, [consent], async {
+        let sale = match &previous {
+            Some(share) if command.owner_only == Some(true) && !share.owner_only =>
+                state.market_sale(&config, &share.id).await,
+            _ => None,
+        };
         match state
         .try_mutate_share_quota_with_value_initializations(value_initializations, move |store, current_usage, applied_at_ms| {
             if let Some((operation_id, fingerprint)) = &initialization_operation {
@@ -2639,6 +2684,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
                 &bundle_name_for_commit,
                 &owner_email_for_commit,
                 &command_for_commit,
+                sale.as_ref(),
                 create_share_id.as_deref(),
                 current_usage,
                 applied_at_ms,

@@ -513,6 +513,7 @@ mod route_failures {
         let cases = [
             (UserExhausted, "You have used up your token limit for this share. Ask the share owner to raise it. [UserExhausted]"),
             (UserExpired, "Your access to this share has expired. Ask the share owner to extend it. [UserExpired]"),
+            (OwnerOnly, "The owner is keeping this share to themselves for now. Your access and quota are kept. Ask them to open it again. [OwnerOnly]"),
             (Unauthorized, "This user is not authorized to invoke the Share. [Unauthorized]"),
             (AppNotAllowed, "This market entitlement does not include the codex API. [AppNotAllowed]"),
             (UserParallelLimit, "Your Share user concurrency limit has been reached (1/1). Wait for an in-flight request to finish."),
@@ -548,6 +549,7 @@ mod route_failures {
                     grant.policy.token_period = ShareTokenPeriod::AccountReset;
                     grant.policy.token_limit = Some(1);
                 }
+                OwnerOnly => share.owner_only = true,
                 Unauthorized => {}
             }
             if reason != Unauthorized {
@@ -630,6 +632,8 @@ mod route_failures {
                 reason.as_str().unwrap()
             );
             let page = usage_page(&state, &query).await;
+            assert_eq!(page["data"]["metrics"]["serviceFailureCount"], 0);
+            assert_eq!(page["data"]["metrics"]["blockedCount"], 1);
             let row = &page["data"]["blockedCallers"][0];
             assert_eq!(row["reason"], reason);
             assert_eq!(row["active"], true);

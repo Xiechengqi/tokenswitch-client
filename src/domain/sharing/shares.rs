@@ -716,6 +716,8 @@ pub struct SharePolicy {
     /// Absent on legacy Shares. Free access and active listings override discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_only: bool,
     #[serde(default)]
     pub token_limit: Option<u64>,
     #[serde(default)]
@@ -774,6 +776,7 @@ impl Default for SharePolicy {
             parallel_limit: None,
             expires_at: None,
             personal_only: None,
+            owner_only: false,
             free_access: false,
             allow_personal_credits: false,
             auto_consume_banked_reset: false,
@@ -1567,6 +1570,7 @@ impl ShareStore {
                 parallel_limit: input.parallel_limit,
                 expires_at: input.expires_at,
                 personal_only: existing_policy.personal_only,
+                owner_only: existing_policy.owner_only,
                 free_access: input.free_access.unwrap_or(false),
                 allow_personal_credits: input
                     .allow_personal_credits
@@ -2186,6 +2190,20 @@ impl ShareStore {
             return Err(ShareInvocationRejection {
                 reason: ShareRejectReason::Unauthorized,
                 message: "This user is not authorized to invoke the Share.".to_string(),
+                status_changed: false,
+                concurrency: None,
+            });
+        }
+        if share.owner_only
+            && !normalized_user_email
+                .as_deref()
+                .zip(share.owner_email.as_deref())
+                .is_some_and(|(email, owner)| email.eq_ignore_ascii_case(owner.trim()))
+            && !user_grant.is_some_and(ShareUserGrant::active_market_grant)
+        {
+            return Err(ShareInvocationRejection {
+                reason: ShareRejectReason::OwnerOnly,
+                message: "The owner is keeping this share to themselves for now. Your access and quota are kept. Ask them to open it again.".into(),
                 status_changed: false,
                 concurrency: None,
             });
@@ -3963,6 +3981,10 @@ impl ShareStore {
         let mut imported = 0;
         for mut share in shares {
             let existing = candidate.get(&share.id);
+            // A restore can seed a new Share, but cannot override a live access decision.
+            if let Some(old) = existing {
+                share.owner_only = old.owner_only;
+            }
             share.capability_policy = existing.and_then(|old| old.capability_policy.clone());
             share.grant_capabilities = existing
                 .map(|old| old.grant_capabilities.clone())
@@ -4561,6 +4583,7 @@ pub enum ShareRejectReason {
     UnsupportedApp,
     UserIdentityRequired,
     Unauthorized,
+    OwnerOnly,
     AppNotAllowed,
     Inactive,
     Expired,
@@ -4579,6 +4602,7 @@ impl ShareRejectReason {
             Self::UnsupportedApp => "UnsupportedApp",
             Self::UserIdentityRequired => "UserIdentityRequired",
             Self::Unauthorized => "Unauthorized",
+            Self::OwnerOnly => "OwnerOnly",
             Self::AppNotAllowed => "AppNotAllowed",
             Self::Inactive => "Inactive",
             Self::Expired => "Expired",
@@ -9593,6 +9617,116 @@ mod tests {
             .unwrap_err();
         assert_eq!(rejection.reason, ShareRejectReason::Exhausted);
         assert_eq!(store.get("user-quota").unwrap().status, "exhausted");
+    }
+
+    #[test]
+    fn owner_only_checks_authorization_before_personal_limits_and_preserves_usage() {
+        let mut input = codex_share_input("mine");
+        input.token_limit = Some(100);
+        let user = "alice@example.com";
+        for email in [user, "daily@example.com", "token@example.com"] {
+            add_manual_shareto(&mut input, email);
+        }
+        let mut store = ShareStore::default();
+        store.upsert(input).unwrap();
+        let now = test_timestamp_ms(2026, 7, 19, 12, 0);
+        store.record_user_invocation_result("mine", Some(user), 5, now);
+        let share = &mut store.shares[0];
+        share.personal_only = Some(true);
+        share
+            .user_grants
+            .get_mut("daily@example.com")
+            .unwrap()
+            .manager = ShareGrantManager::RouterShareMarket;
+        share.user_grants.get_mut("token@example.com").unwrap().role = "token_market".into();
+        let legacy = json!(share);
+        assert!(legacy.get("ownerOnly").is_none());
+        assert!(!serde_json::from_value::<Share>(legacy).unwrap().owner_only);
+        let check = |store: &ShareStore, email: Option<&str>| {
+            store
+                .check_for_invocation("mine", AppKind::Codex, email, now)
+                .map_err(|e| e.reason)
+        };
+        assert!(check(&store, Some(user)).is_ok());
+        let before = json!(store.shares[0].user_grants);
+        store.shares[0].owner_only = true;
+        assert_eq!(json!(store.shares[0])["ownerOnly"], true);
+        for email in [
+            " OWNER@EXAMPLE.com ",
+            "daily@example.com",
+            "token@example.com",
+        ] {
+            assert!(check(&store, Some(email)).is_ok());
+        }
+        assert_eq!(
+            check(&store, Some(user)).unwrap_err(),
+            ShareRejectReason::OwnerOnly
+        );
+        assert_eq!(
+            check(&store, Some("other@example.com")).unwrap_err(),
+            ShareRejectReason::Unauthorized
+        );
+        store.shares[0].free_access = true;
+        assert_eq!(
+            check(&store, Some("other@example.com")).unwrap_err(),
+            ShareRejectReason::OwnerOnly
+        );
+        assert_eq!(
+            check(&store, None).unwrap_err(),
+            ShareRejectReason::UserIdentityRequired
+        );
+        store.shares[0].free_access = false;
+        store.shares[0].owner_only = false;
+        assert!(check(&store, Some(user)).is_ok());
+        assert_eq!(json!(store.shares[0].user_grants), before);
+        assert_eq!(store.shares[0].tokens_used, 5);
+    }
+
+    #[test]
+    fn owner_only_survives_legacy_writes_import_rebinding_and_owner_change() {
+        let mut store = ShareStore::default();
+        let backup = store.upsert(codex_share_input("mine")).unwrap();
+        store.shares[0].owner_only = true;
+        assert!(store.upsert(codex_share_input("mine")).unwrap().owner_only);
+        assert!(
+            store
+                .apply_settings_patch(
+                    "mine",
+                    ShareSettingsPatch {
+                        free_access: Some(true),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .owner_only
+        );
+        store.import_shares(vec![backup]).unwrap();
+        assert!(store.shares[0].owner_only);
+        store.bind_all_to_client_owner("next@example.com").unwrap();
+        assert!(store
+            .check_for_invocation("mine", AppKind::Codex, Some("next@example.com"), 1)
+            .is_ok());
+        assert_eq!(
+            store
+                .check_for_invocation("mine", AppKind::Codex, Some("owner@example.com"), 1)
+                .unwrap_err()
+                .reason,
+            ShareRejectReason::OwnerOnly
+        );
+        store.pause("mine").unwrap();
+        assert!(
+            store
+                .update_binding(
+                    "mine",
+                    ShareBinding {
+                        app: AppKind::Codex,
+                        provider_id: "p2".into(),
+                        provider_type: ProviderType::Codex
+                    }
+                )
+                .unwrap()
+                .owner_only
+        );
     }
 
     #[test]

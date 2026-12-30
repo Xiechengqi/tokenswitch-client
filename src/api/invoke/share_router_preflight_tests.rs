@@ -1109,3 +1109,143 @@ fn clear_during_resume_preserves_usage_added_after_preflight() {
     };
     assert_eq!(with_pending_usage(edit, 12, 25).tokens_used, Some(13));
 }
+
+#[tokio::test]
+async fn owner_only_save_preserves_grants_revision_and_descriptor_contract() {
+    use crate::domain::sharing::router_contract::descriptor_for_share;
+    let state = fixture_state("owner-only").await;
+    let mut command = bundle_command(None);
+    command["userGrants"] = json!({"alice@example.com":{"email":"alice@example.com","role":"shareto","active":true,"policy":{"tokenLimit":100}}});
+    command["userUsageEdits"] = json!({"alice@example.com":{"action":"set","targetTokens":5}});
+    let share = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!share.owner_only);
+    state.refresh_share_account_quota(&share.id).await.unwrap();
+    let before = stored_share(&state, &share.id).await;
+    let providers = state.providers.read().await.clone();
+    let mut command = bundle_command(Some(&before));
+    let typed: SaveProviderBundleShareCommand = serde_json::from_value(command.clone()).unwrap();
+    assert!(json!(typed).get("ownerOnly").is_none());
+    command["ownerOnly"] = json!(true);
+    let opened = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.owner_only);
+    assert_eq!(opened.config_revision, before.config_revision + 1);
+    let descriptor = json!(descriptor_for_share(&opened, &providers));
+    assert_eq!(descriptor["personalOnly"], true);
+    assert!(descriptor.get("ownerOnly").is_none());
+    let narrowed = state
+        .apply_router_share_settings_patch_immediate(&share.id, claude_only_patch())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(narrowed.owner_only);
+    let saved = web_save_provider_bundle_share(&state, &bundle_command(Some(&narrowed)), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.owner_only);
+    let mut command = bundle_command(Some(&saved));
+    command["ownerOnly"] = json!(false);
+    command["description"] = json!("also edited");
+    let restored = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.config_revision, saved.config_revision + 1);
+    assert!(!restored.owner_only);
+    assert_eq!(
+        descriptor_for_share(&restored, &providers).personal_only,
+        Some(false)
+    );
+    assert_eq!(json!(restored.user_grants), json!(before.user_grants));
+    assert_eq!(restored.tokens_used, before.tokens_used);
+}
+
+#[tokio::test]
+async fn owner_only_market_guard_only_blocks_turning_on() {
+    use crate::domain::sharing::router_contract::ShareGrantManager;
+    for sale in [
+        json!({"daily":{"status":"active"}}),
+        json!({"token":{"status":"active"}}),
+        json!({"affectedBuyers":1}),
+    ] {
+        assert!(owner_only_market_conflict(&sale));
+    }
+    assert!(!owner_only_market_conflict(
+        &json!({"daily":{"status":"paused"},"affectedBuyers":0})
+    ));
+    let state = fixture_state("owner-only-market").await;
+    let share = create_bundle_share(&state).await;
+    let mut command = bundle_command(Some(&share));
+    command["ownerOnly"] = json!(true);
+    for daily in [true, false] {
+        state
+            .mutate_shares_debounced(|s| {
+                let mut grant = ShareUserGrant {
+                    email: "buyer@example.com".into(),
+                    role: "token_market".into(),
+                    active: true,
+                    ..Default::default()
+                };
+                if daily {
+                    grant.manager = ShareGrantManager::RouterShareMarket;
+                    grant.role = "shareto".into();
+                    grant.entitlement_id = Some("seat".into());
+                }
+                s.shares[0].user_grants.insert(grant.email.clone(), grant);
+            })
+            .await;
+        let before = json!(*state.shares.read().await);
+        let error = web_save_provider_bundle_share(&state, &command, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.code, Some("share_owner_only_in_market"));
+        assert_eq!(json!(*state.shares.read().await), before);
+    }
+    state
+        .mutate_shares_debounced(|s| {
+            s.shares[0]
+                .user_grants
+                .get_mut("buyer@example.com")
+                .unwrap()
+                .active = false
+        })
+        .await;
+    let opened = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(opened.owner_only);
+    state
+        .mutate_shares_debounced(|s| {
+            s.shares[0]
+                .user_grants
+                .get_mut("buyer@example.com")
+                .unwrap()
+                .active = true
+        })
+        .await;
+    let mut command = bundle_command(Some(&opened));
+    command["ownerOnly"] = json!(true);
+    command["description"] = json!("updated");
+    let saved = web_save_provider_bundle_share(&state, &command, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.owner_only);
+    let mut command = bundle_command(Some(&saved));
+    command["ownerOnly"] = json!(false);
+    assert!(
+        !web_save_provider_bundle_share(&state, &command, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_only
+    );
+}

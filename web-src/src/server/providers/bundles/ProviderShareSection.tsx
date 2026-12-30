@@ -22,6 +22,7 @@ import { DEFAULT_PARALLEL_LIMIT, formatShareExpiry, formatShareTokens } from "@/
 import {
   BUNDLE_SHARE_EXPIRY_PRESETS,
   GROK_MEDIA_OPERATIONS,
+  shareAccessSummary,
   shareLimitInput,
   shareLimitState,
   isValidShareSlug,
@@ -57,11 +58,13 @@ function defaultBundleUserPolicy(draft: ProviderBundleShareDraft): ShareUserPoli
  */
 function ShareAccessModeField({
   value,
+  ownerOnly,
   onChange,
   disabled,
   error,
 }: {
   value: boolean;
+  ownerOnly: boolean;
   onChange: (freeAccess: boolean) => void;
   disabled?: boolean;
   /** Why the Router refused this access mode, shown under the choice. */
@@ -114,7 +117,7 @@ function ShareAccessModeField({
         })}
       </div>
       <p className="text-xs text-muted-foreground">
-        {value ? t("share.freeAccess.publicHint") : t("share.freeAccess.privateHint")}
+        {t(ownerOnly ? "share.ownerOnly.restore" : value ? "share.freeAccess.publicHint" : "share.freeAccess.privateHint")}
       </p>
       {error ? (
         <p id="bundle-share-access-error" role="alert" className="text-xs text-destructive">
@@ -194,7 +197,14 @@ export const ProviderShareSection = memo(function ProviderShareSection({
     [defaultUserPolicy, draft.userGrants, normalizedOwnerEmail],
   );
   const slug = draft.subdomain.trim();
-  const buyers = existingShare?.marketSale?.affectedBuyers ?? 0;
+  const sale = existingShare?.marketSale;
+  const buyers = sale?.affectedBuyers ?? 0;
+  const ownerOnlyLocked = !existingShare?.ownerOnly && !draft.ownerOnly && (
+    buyers > 0 || sale?.daily.status === "active" || sale?.token.status === "active" ||
+    Object.values(existingShare?.userGrants ?? {}).some(
+      g => g.active !== false && (g.manager === "routerShareMarket" || g.role === "token_market"),
+    )
+  );
   // An edit made before the buyer count arrived stays editable, so it can be undone.
   const slugChanged = Boolean(existingShare?.shareSlug && slug && slug !== existingShare.shareSlug);
   const slugLocked = buyers > 0 && !slugChanged;
@@ -235,8 +245,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
           ? syncStatus
           : [
               !draft.enabled && t(draft.baseline ? "providerEdit.paused" : "providerEdit.noShare"),
-              (draft.enabled || draft.baseline) &&
-                (draft.freeAccess ? t("providerEdit.public") : t("providerEdit.private")),
+              (draft.enabled || draft.baseline) && t(shareAccessSummary(draft)),
               (draft.enabled || draft.baseline) &&
                 t("providerEdit.grants", {
                   count: Object.values(displayedUserGrants).filter(
@@ -365,6 +374,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
             <ShareSubheading id="bundle-share-access-title" title={t("share.freeAccess.title")} />
             <ShareAccessModeField
               value={draft.freeAccess}
+              ownerOnly={draft.ownerOnly}
               disabled={disabled}
               error={accessError}
               onChange={(freeAccess) => {
@@ -372,6 +382,24 @@ export const ProviderShareSection = memo(function ProviderShareSection({
                 updateDraft({ freeAccess });
               }}
             />
+            <div className="flex items-start gap-3">
+              <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+                <Label htmlFor="bundle-share-owner-only">{t("share.ownerOnly.title")}</Label>
+                <p id="bundle-share-owner-only-hint" className="text-xs text-muted-foreground">
+                  {t(ownerOnlyLocked ? "share.ownerOnly.market" : "share.ownerOnly.hint")}
+                </p>
+              </div>
+              <Switch
+                id="bundle-share-owner-only"
+                aria-describedby="bundle-share-owner-only-hint"
+                checked={draft.ownerOnly}
+                disabled={disabled || ownerOnlyLocked}
+                onCheckedChange={(ownerOnly) => {
+                  onAccessErrorDismiss?.();
+                  updateDraft({ ownerOnly });
+                }}
+              />
+            </div>
           </div>
           <div className="space-y-3 border-t border-border-default/70 pt-4 md:col-span-2">
             <ShareSubheading
@@ -562,6 +590,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
               configRevision={draft.baseline?.configRevision}
               disabled={disabled}
               freeAccess={draft.freeAccess}
+              ownerOnly={draft.ownerOnly}
               value={displayedUserGrants}
               ownerEmail={normalizedOwnerEmail}
               defaultPolicy={defaultUserPolicy}

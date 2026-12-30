@@ -8,7 +8,7 @@
 
 ## 1. 最终访问模型
 
-普通 Share 只有两个 Owner 可编辑的访问状态：
+普通分享有两种基础访问方式，站长还可以临时限制其他人的调用。
 
 | `freeAccess` | 访问语义 |
 | --- | --- |
@@ -16,6 +16,16 @@
 | `true` | 公开免费。任何持有效 Router 用户 API Token 的已登录用户都可以调用；匿名请求仍被拒绝。若调用者另有活动 grant，个人 Token、并发、周期和到期策略仍优先生效。 |
 
 保存命令 `save_provider_bundle_share` 与 `save_provider_share` 更新已有 Share 时，请求缺省 `freeAccess` 表示保持当前值，不会把公开 Share 静默改回私有；新建 Share 缺省为私有。
+
+### 先只给自己用
+
+开关随供应商编辑页底部的保存生效。打开后保留私有或公开免费设置、授权名单、额度和已用量，已开始的请求继续完成。关闭后立即按保存的设置恢复。分享地址、隧道和启用状态保持不变。
+
+- 本机字段为 `SharePolicy.owner_only`，JSON 键为 `ownerOnly`。缺省为关，关闭时不写入分享或迁移备份。只有 `save_provider_bundle_share` 可编辑，不传则保留。重新绑定和更换站长保留开关，判断身份时以当前站长为准。
+- 仅从关到开时检查市场。活动的 `manager=routerShareMarket` 或 `role=token_market` 授权、已知 `marketSale.daily.status` 或 `token.status` 为 `active`、`affectedBuyers > 0` 均会返回 409 `share_owner_only_in_market`。取不到市场信息时只看本机活动授权。已开启后可以修改其他设置，也可以随时关闭。
+- `personalOnly` 在本机仍标记供应商管理的分享，旧值为真不会启用限制。同步时只复用描述已有的 `personalOnly`，打开时发 `true`，关闭时发原字段值。Router 据此限制按量市场供货和挂售。`ShareDescriptor` 不增加 `ownerOnly` 字段。
+
+### 配额与恢复
 
 两条保存命令都接受可选的 `resume: true`。保存前因总额度用完或到期停止的分享（包括已过期但尚未收到请求的分享），只有在锁内确认新上限和到期时间均允许调用时才恢复。手动暂停的分享仍需从首页恢复。不带标记时沿用原保存规则。用 `shareUsageEdit: { "action": "clear" }` 清零分享总用量不影响个人用量、请求记录和账单。
 
@@ -94,19 +104,20 @@ Share Market 自身的免费/付费 listing、seat、subscription、grant/revoke
 2. Router 校验目标 App 已绑定且启用。
 3. 私有 Share 校验 Owner 或活动 canonical grant；公开免费 Share 允许任意已认证 Router 用户。
 4. Router 把已验证、规范化的用户邮箱写入签名 ingress context。
-5. Server 再次要求已认证身份；私有 Share重验 canonical grant，公开免费 Share 允许任意已认证身份。
-6. Server 应用个人 grant 的到期、Token、周期和并发限制；Share 总限制始终是上限。
+5. Server 在 `ShareStore::check_for_invocation` 检查身份和授权。缺少身份仍返回 `UserIdentityRequired`，私有分享未授权仍返回 `Unauthorized`。
+6. 同一处在个人额度检查前判断 `ownerOnly`。邮箱去除首尾空格并忽略大小写。站长和活动的两类市场授权继续走原有检查，包括开关打开后才成交的授权。其他已授权用户和公开免费访问者收到 403 `OwnerOnly`。请求记录归入 `blocked / owner_only`，不计服务失败。关闭后复查将此原因标记为已处理。
+7. Server 应用个人授权的到期、Token、周期和并发限制，分享总限制始终有效。
 
 任何旧 ACL 数据库列、调用方自报邮箱、Gateway owner email 或匿名请求都不能绕过这条链路。
 
 ## 6. UI 规则
 
 - Share 新建、Provider 快速开启和 Provider Bundle 新建一律默认私有；
-- 普通编辑只显示“公开免费使用”复选框；
+- 供应商编辑页在“私有 / 公开免费”下方显示“先只给自己用”。开启时摘要显示“只给自己用”。
 - 不再提供单独的出售开关、授权邮箱输入框、卖家定价项或 Token Market 选择器；
 - 人工 ShareTo 使用“添加授权用户”。市场使用单独的只读角色，链接直达 Router 挂售页。
 - 只有当前绑定 Router 的规范化保留地址受限，其他域名同名用户仍可按普通用户授权。
-- Share 卡片显示“私有 / 公开免费”，授权摘要只从活动 `userGrants` 派生；
+- 首页卡片根据活动授权显示访问摘要。开启开关时显示“目前只给自己用”，并注明暂停的人工授权人数或公开访问状态。市场出售行照常显示。
 - Router Share Market grant 显示来源标记且只读。
 - 用户周期用量的官方额度重置场景、`userUsageEdits` 保存协议和重基线公式见 [用户周期用量重基线](user-usage-rebase.md)。
 

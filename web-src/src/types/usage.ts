@@ -56,7 +56,7 @@ export interface UsageSurface {
 }
 
 export const BLOCK_REASONS = [
-  "user_exhausted", "user_expired", "unauthorized", "app_not_allowed", "user_parallel_limit",
+  "user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed", "user_parallel_limit",
   "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable",
 ] as const;
 export type BlockReason = typeof BLOCK_REASONS[number];

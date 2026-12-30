@@ -485,6 +485,7 @@ export function normalizeShareRecord(raw: unknown): ShareRecord | null {
     name: readString(record, "name", "displayName", "display_name") ?? id,
     ownerEmail: readString(record, "ownerEmail", "owner_email") ?? "",
     description: readString(record, "description") ?? null,
+    ownerOnly: readBool(record, "ownerOnly", "owner_only") ?? false,
     personalOnly: readBool(record, "personalOnly", "personal_only") ?? undefined,
     freeAccess: normalizeFreeAccess(record),
     grantCapabilityPolicy: readBool(record, "grantCapabilityPolicy", "grant_capability_policy") ?? false,

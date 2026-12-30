@@ -27,7 +27,7 @@ import {
 import i18n from "@/i18n";
 import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 
-export type ShareFocus = "quota" | "expiry" | "parallel" | "addUser" | { email: string };
+export type ShareFocus = "quota" | "expiry" | "parallel" | "ownerOnly" | "addUser" | { email: string };
 
 export interface ProviderBundleShareDraft {
   capabilityPolicy?:ShareCapabilityPolicy;
@@ -51,6 +51,7 @@ export interface ProviderBundleShareDraft {
   subdomain: string;
   description: string;
   freeAccess: boolean;
+  ownerOnly: boolean;
   tokenLimit: string;
   parallelLimit: string;
   expiry: ProviderBundleShareExpiry;
@@ -140,6 +141,7 @@ export const SHARE_FREE_ACCESS_ROUTER_UNAVAILABLE = "SHARE_FREE_ACCESS_ROUTER_UN
 
 /** The i18n key of an access-mode error, shown beside the access field. */
 export function shareAccessErrorKey(code: string | null | undefined): string | null {
+  if (code === "share_owner_only_in_market") return "share.ownerOnly.market";
   if (code === SHARE_FREE_ACCESS_MARKET_CONFLICT) {
     return "providerBundle.shareFreeAccessMarketConflict";
   }
@@ -186,6 +188,10 @@ export function shareForBundle(
   return shares?.find((share) =>
     Object.values(share.bindings).some((providerId) => providerId === bundleId),
   );
+}
+
+export function shareAccessSummary(draft: ProviderBundleShareDraft) {
+  return draft.ownerOnly ? "share.ownerOnly.summary" : draft.freeAccess ? "providerEdit.public" : "providerEdit.private";
 }
 
 export function createBundleShareDraft(
@@ -237,6 +243,7 @@ export function createBundleShareDraft(
     subdomain: share?.shareSlug ?? "",
     description: share?.description ?? "",
     freeAccess: share?.freeAccess ?? false,
+    ownerOnly: share?.ownerOnly ?? false,
     tokenLimit,
     parallelLimit,
     expiry,
@@ -565,6 +572,7 @@ export async function saveBundleShare(
     subdomain: subdomain || existing?.shareSlug || "",
     description: draft.description.trim() || undefined,
     freeAccess: draft.freeAccess,
+    ownerOnly: draft.ownerOnly,
     tokenLimit,
     parallelLimit,
     expiresAt: expiry,

@@ -70,7 +70,7 @@ import { useProviderDraft } from "./useProviderDraft";
 import { useProviderSave } from "./useProviderSave";
 import type { BundleSaveConfirmation } from "./bundleSave";
 import { cn } from "@/lib/utils";
-import { bundleShareLimits, createBundleShareDraft, type ShareFocus } from "./bundleShare";
+import { bundleShareLimits, createBundleShareDraft, shareAccessSummary, type ShareFocus } from "./bundleShare";
 import {
   automaticBundleProbeApp,
   bundleValidationIssues,
@@ -195,6 +195,7 @@ const INITIAL_SECTIONS = {
   share: "access",
   parallel: "access",
   addUser: "access",
+  ownerOnly: "access",
   quota: "access",
   expiry: "access",
   clients: "access",
@@ -578,6 +579,8 @@ function ActiveProviderBundleEditor({
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
     } else if (typeof initialSection === "object") {
       openShare("bundle-share-search");
+    } else if (initialSection === "ownerOnly") {
+      openShare("bundle-share-owner-only");
     } else if (initialSection === "addUser" || initialSection === "parallel") {
       openShare(initialSection === "addUser" ? "bundle-share-add" : "bundle-share-parallel-limit");
     } else if (initialSection === "quota" || initialSection === "expiry") {
@@ -762,7 +765,7 @@ function ActiveProviderBundleEditor({
     .filter(Boolean)
     .join(" · ");
   const impacts = persisted && providerDirty ? providerChangeWarnings(baseline, draft, t) : [];
-  if (shareDraft.enabled && shareDraft.freeAccess && !existingShare?.freeAccess)
+  if (shareDraft.enabled && !shareDraft.ownerOnly && shareDraft.freeAccess && (!existingShare?.freeAccess || existingShare.ownerOnly))
     impacts.push(t("providerEdit.impactPublic"));
   const custom = family.endpointScope === "surface";
   const connectionCard = (
@@ -1102,7 +1105,7 @@ function ActiveProviderBundleEditor({
           ? t("providerEdit.noShare")
           : !shareDraft.enabled
             ? t("providerEdit.paused")
-            : t(shareDraft.freeAccess ? "providerEdit.public" : "providerEdit.private"),
+            : t(shareAccessSummary(shareDraft)),
     },
     health: {
       tone:
@@ -1356,11 +1359,13 @@ function ActiveProviderBundleEditor({
         {!persisted && !showFamilyStep && (
           <span className="text-xs text-muted-foreground">
             {t(
-              shareDraft.freeAccess
-                ? "providerEdit.impactPublic"
-                : !Object.keys(shareDraft.userGrants).length
-                  ? "bundleActions.personalHint"
-                  : "providerBundle.stepShare",
+              shareDraft.ownerOnly
+                ? "share.ownerOnly.summary"
+                : shareDraft.freeAccess
+                  ? "providerEdit.impactPublic"
+                  : !Object.keys(shareDraft.userGrants).length
+                    ? "bundleActions.personalHint"
+                    : "providerBundle.stepShare",
             )}
           </span>
         )}

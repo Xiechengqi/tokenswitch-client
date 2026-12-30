@@ -120,8 +120,9 @@ Run the checks manually at:
 - “Authorized users and quotas” is the only manual ShareTo editor. Adding/removing a user updates `userGrants`; no second email list can diverge. In public-free mode these entries remain individual quota overrides rather than an exclusive allowlist.
 - Router Share Market-managed grants are labelled and read-only. Saving ordinary Share settings preserves them even when other authorized users are added, edited, batch-edited, or removed.
 - Switching to public-free while the Router reports an active Share Market listing/subscription fails visibly and leaves the Share private; after all market entitlements are released, the same save can succeed.
-- Share cards and read-only views summarize access as Private or Public free and derive the authorized-user list from active `userGrants`, not legacy ACL projections.
+- With Just me for now off, Share cards and read-only views summarize access as Private or Public free and derive the authorized-user list from active `userGrants`, not legacy ACL projections.
 - Managed access has no stop or delete action. Paused legacy access requires explicit resumption. Restoring transport never resumes expired or exhausted access.
+- [ ] 在 390 像素宽度下检查“访问方式”下的“先只给自己用”。开关有名称和说明，无横向溢出。切换后底部保存才生效，摘要与首页卡片同步更新。分别验证私有和公开免费访问，站长能用，其他普通用户被挡。关闭并保存后恢复访问，授权名单、额度和已用量保留。正在出租或挂售时不能开启，已有付费授权仍可用。
 - Share connect info can be inspected without exposing excluded client-only features.
 - Automatic Share monitoring selects one probe-capable App from the Share's own enabled bindings in fixed Codex → Claude → Gemini order. A Claude-only Share does not cause an extra unused Codex Bundle probe. Router-driven monitoring and the local fallback reuse an identical runtime's half-hour observation; historical other-App records remain history. Manual per-App connection tests remain available and do not change automatic selection. Local tests do not imply deployed Router or upstream acceptance.
 - The full Shares page scrolls vertically to the bottom at both target viewports; expanding settings or request logs does not leave content clipped below the shell.

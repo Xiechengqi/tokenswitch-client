@@ -136,6 +136,7 @@ type ShareUserGrantsEditorProps = {
   disabled?: boolean;
   /** Public Share: rows are personal limits, not who may call it. */
   freeAccess?: boolean;
+  ownerOnly?: boolean;
   onChange: (value: ShareUserGrantMap) => void;
 };
 
@@ -369,6 +370,7 @@ export function ShareUserGrantsEditor({
   savedGrants = value,
   disabled,
   freeAccess = false,
+  ownerOnly = false,
   onChange,
 }: ShareUserGrantsEditorProps) {
   const marketEmails = useMemo(
@@ -1168,7 +1170,7 @@ export function ShareUserGrantsEditor({
     <div className="min-w-0 space-y-3 md:col-span-2">
       <ShareSubheading
         title={t("share.userLimit.title")}
-        description={freeAccess ? t("share.userLimit.publicHint") : t("share.userLimit.privateHint")}
+        description={!ownerOnly && t(freeAccess ? "share.userLimit.publicHint" : "share.userLimit.privateHint")}
         action={<>
           {selecting ? (
             <Button
