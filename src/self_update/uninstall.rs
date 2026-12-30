@@ -50,6 +50,7 @@ fn owned_file(name: &str) -> bool {
             | "upgrade-skip.json"
             | "restart-operation.json"
             | "startup-state.json"
+            | "server-store-check.json"
             | "server-store-migration.json"
             | "server-store-activation-request.json"
             | "universal-providers.json"

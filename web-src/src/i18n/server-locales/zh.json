@@ -1905,6 +1905,7 @@
       "title": "用量刷新设置"
     },
     "backupManager": {
+      "databaseIntegrityWarning": "数据库检查发现损坏，请先用备份恢复，再重启 Client。",
       "confirmMessage": "恢复“{{name}}”（{{time}}）？这之后的改动都会丢失。恢复前会先备份当前数据。",
       "confirmTitle": "确认恢复备份",
       "createBackup": "立即备份",

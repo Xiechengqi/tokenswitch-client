@@ -121,6 +121,16 @@ pub struct UpgradeStatusSnapshot {
     pub updated_at: String,
 }
 
+impl UpgradeStatusSnapshot {
+    pub(crate) fn decode(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut snapshot: Self = serde_json::from_slice(bytes)?;
+        if snapshot.status != UpgradeStatus::Failed {
+            snapshot.failure = None;
+        }
+        Ok(snapshot)
+    }
+}
+
 #[derive(Clone)]
 pub struct UpgradeHandle {
     pub task_id: String,
@@ -153,8 +163,7 @@ impl UpgradeRegistry {
             match std::fs::read(&state_path)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
-                    serde_json::from_slice::<UpgradeStatusSnapshot>(&bytes)
-                        .map_err(|error| error.to_string())
+                    UpgradeStatusSnapshot::decode(&bytes).map_err(|error| error.to_string())
                 }) {
                 Ok(mut snapshot) => {
                     reconcile_snapshot_with_running_binary(&mut snapshot);
@@ -207,7 +216,7 @@ impl UpgradeRegistry {
             return Ok(None);
         };
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+            Ok(bytes) => UpgradeStatusSnapshot::decode(&bytes)
                 .map(Some)
                 .map_err(|e| SelfUpdateError::Internal(format!("read archived upgrade: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -309,6 +318,7 @@ impl UpgradeRegistry {
             match result {
                 Ok(UpgradeRunOutcome::AwaitingRestart) => {}
                 Ok(UpgradeRunOutcome::Complete) => {
+                    *task_handle.failure.lock().await = None;
                     *task_handle.status.lock().await = UpgradeStatus::Success;
                     if let Err(error) = registry.persist(&task_handle).await {
                         warn!(error = %error, "persist completed upgrade failed");
@@ -350,7 +360,7 @@ impl UpgradeRegistry {
             Ok(bytes) => bytes,
             Err(_) => return,
         };
-        let snapshot: UpgradeStatusSnapshot = match serde_json::from_slice(&bytes) {
+        let snapshot = match UpgradeStatusSnapshot::decode(&bytes) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 warn!(error = %error, "refresh persisted upgrade state failed");
@@ -1204,13 +1214,18 @@ fn progress_pct(step: usize, within_step: u8) -> u8 {
 }
 
 async fn snapshot_from_handle(handle: &UpgradeHandle) -> UpgradeStatusSnapshot {
+    let status = *handle.status.lock().await;
     UpgradeStatusSnapshot {
         task_id: handle.task_id.clone(),
-        status: *handle.status.lock().await,
+        status,
         restart_pending: *handle.restart_pending.lock().await,
         logs: handle.history.lock().await.clone(),
         target_commit_id: handle.target_commit_id.lock().await.clone(),
-        failure: handle.failure.lock().await.clone(),
+        failure: if status == UpgradeStatus::Failed {
+            handle.failure.lock().await.clone()
+        } else {
+            None
+        },
         restart_after: handle.restart_after,
         auto_staged_at: handle.auto_staged_at.get().copied(),
         updated_at: Utc::now().to_rfc3339(),
@@ -1242,23 +1257,27 @@ fn reconcile_stage(snapshot: &mut UpgradeStatusSnapshot, staging: &Path) {
         .target_commit_id
         .as_deref()
         .is_some_and(|target| crate::self_update::version::commits_equal(target, running));
-    if snapshot.restart_pending && snapshot.auto_staged_at.is_some() {
+    if target_matches {
+        if snapshot.status != UpgradeStatus::Success || snapshot.restart_pending {
+            append_recovery_log(
+                snapshot,
+                UpgradeLogLevel::Success,
+                "replacement binary started successfully",
+            );
+        }
+        snapshot.status = UpgradeStatus::Success;
+        snapshot.restart_pending = false;
+        snapshot.failure = None;
+    } else if snapshot.restart_pending && snapshot.auto_staged_at.is_some() {
         // A crash between the final staging log and the success snapshot
         // still leaves a verified, backed up package ready to install.
         if staging.is_file() {
             snapshot.status = UpgradeStatus::Success;
+            snapshot.failure = None;
         } else {
             snapshot.restart_pending = false;
             snapshot.status = UpgradeStatus::Failed;
         }
-    } else if target_matches && !snapshot.restart_pending {
-        snapshot.status = UpgradeStatus::Success;
-        snapshot.restart_pending = false;
-        append_recovery_log(
-            snapshot,
-            UpgradeLogLevel::Success,
-            "replacement binary started successfully",
-        );
     } else if snapshot.status == UpgradeStatus::Running {
         snapshot.status = UpgradeStatus::Failed;
         append_recovery_log(
@@ -1269,7 +1288,6 @@ fn reconcile_stage(snapshot: &mut UpgradeStatusSnapshot, staging: &Path) {
     } else if snapshot.status == UpgradeStatus::Success
         && snapshot.target_commit_id.is_some()
         && !snapshot.restart_pending
-        && !target_matches
     {
         snapshot.status = UpgradeStatus::Failed;
         append_recovery_log(
@@ -1351,7 +1369,7 @@ pub fn record_helper_outcome_with_diagnostic(
 ) -> anyhow::Result<()> {
     let path = config_dir.join(STATE_FILENAME);
     let bytes = std::fs::read(&path)?;
-    let mut snapshot: UpgradeStatusSnapshot = serde_json::from_slice(&bytes)?;
+    let mut snapshot = UpgradeStatusSnapshot::decode(&bytes)?;
     if snapshot.task_id != task_id {
         anyhow::bail!("upgrade helper task id does not match persisted task");
     }
@@ -1599,6 +1617,30 @@ mod tests {
         assert_eq!(cgroup_v2_path(root, "0::/\n"), Some(root.to_path_buf()));
         assert_eq!(cgroup_v2_path(root, "0::/../../tmp\n"), None);
         assert_eq!(cgroup_v2_path(root, "2:memory:/legacy\n"), None);
+    }
+
+    #[test]
+    fn successful_recovery_and_legacy_snapshots_drop_stale_diagnostics() {
+        let mut raw = serde_json::json!({
+            "taskId":"manual","status":"failed","restartPending":true,"logs":[],
+            "targetCommitId":crate::build_info::build_info().commit_id,
+            "failure":{"failureCode":"startup_stalled","stage":"startup","diagnostic":"timeout"}
+        });
+        let mut snapshot =
+            UpgradeStatusSnapshot::decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(snapshot.failure.is_some());
+        reconcile_snapshot_with_running_binary(&mut snapshot);
+        assert_eq!(snapshot.status, UpgradeStatus::Success);
+        assert!(!snapshot.restart_pending && snapshot.failure.is_none());
+        for status in ["success", "running"] {
+            raw["status"] = serde_json::json!(status);
+            assert!(
+                UpgradeStatusSnapshot::decode(&serde_json::to_vec(&raw).unwrap())
+                    .unwrap()
+                    .failure
+                    .is_none()
+            );
+        }
     }
 
     #[test]

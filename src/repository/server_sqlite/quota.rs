@@ -317,14 +317,19 @@ pub(super) fn validate_usage_log(
 }
 
 pub(super) fn reconcile_usage(connection: &mut Connection) -> anyhow::Result<()> {
+    let indexed = recovery::current(connection)?.is_some();
     history::recover_usage_batches(
         connection,
         "quota_reconciliation",
-        "SELECT u.rowid FROM usage_records u WHERE u.request_id>?1
+        if indexed {
+            recovery::MISSING
+        } else {
+            "SELECT u.rowid FROM usage_records u WHERE u.request_id>?1
          AND json_extract(u.payload_json,'$.quotaAttribution') IS NOT NULL
          AND coalesce(json_extract(u.payload_json,'$.recordKind'),'user_inference')!='health_probe'
          AND NOT EXISTS(SELECT 1 FROM quota_usage_entries q WHERE q.request_id=u.request_id AND coalesce(q.through_revision,q.usage_revision)>=u.usage_revision)
-         ORDER BY u.request_id LIMIT ?2",
+         ORDER BY u.request_id LIMIT ?2"
+        },
         |tx, log| upsert_log(tx, &log),
     )
 }
@@ -333,8 +338,13 @@ pub(super) fn recover_pending(connection: &mut Connection) -> anyhow::Result<()>
     let transaction = connection.transaction()?;
     let mut ledger = metadata(&transaction)?;
     let changed = {
-        let mut statement=transaction.prepare(
-            "SELECT q.payload_json,q.payload_sha256 FROM quota_usage_entries q WHERE q.archive_id IS NULL AND json_extract(q.payload_json,'$.pending')=1 AND NOT EXISTS(SELECT 1 FROM quota_usage_entries newer WHERE newer.request_id=q.request_id AND newer.usage_revision>q.usage_revision)")?;
+        let source = if recovery::current(&transaction)?.is_some() {
+            "meta m CROSS JOIN quota_usage_entries q ON q.request_id=m.value WHERE m.key GLOB 'restart:quota:*' AND"
+        } else {
+            "quota_usage_entries q WHERE"
+        };
+        let mut statement=transaction.prepare(&format!(
+            "SELECT q.payload_json,q.payload_sha256 FROM {source} q.archive_id IS NULL AND json_extract(q.payload_json,'$.pending')=1 AND NOT EXISTS(SELECT 1 FROM quota_usage_entries newer WHERE newer.request_id=q.request_id AND newer.usage_revision>q.usage_revision)"))?;
         let mut rows = statement.query([])?;
         let mut changed = false;
         while let Some(row) = rows.next()? {
@@ -568,6 +578,7 @@ fn insert(transaction: &Transaction<'_>, entry: &QuotaUsageEntry) -> anyhow::Res
         )? == 1,
         "quota storage missing"
     );
+    recovery::track(transaction, "quota", &entry.request_id, entry.pending)?;
     advance_revision(transaction, entry, &digest)
 }
 
@@ -597,7 +608,7 @@ pub(super) fn upsert_log(transaction: &Transaction<'_>, log: &UsageLog) -> anyho
             advance_revision(transaction, entry, &digest)?;
         }
     }
-    Ok(())
+    recovery::track(transaction, "missing", &log.request_id, false)
 }
 
 pub(super) fn merge(

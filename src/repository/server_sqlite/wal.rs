@@ -75,12 +75,16 @@ pub(super) fn checkpoint_after_share(
             return Ok(());
         }
     }
-    // This connection is done writing. Never wait for another lock or
-    // unlink a WAL ourselves. The next Share commit can try again.
+    try_checkpoint(connection)
+}
+
+/// Only for finished writers. TRUNCATE with a busy timeout can hold the
+/// writer lock while waiting for a long reader. Backup barriers are separate.
+pub(super) fn try_checkpoint(connection: rusqlite::Connection) -> anyhow::Result<()> {
     connection.busy_timeout(std::time::Duration::ZERO)?;
     let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy != 0 {
-        tracing::debug!("deferring Share WAL checkpoint while database is busy");
+        tracing::debug!("deferring WAL checkpoint while database is busy");
     }
     Ok(())
 }
@@ -156,6 +160,9 @@ pub(super) fn validate_wal_if_present(database: &Path) -> anyhow::Result<()> {
     let mut frame = vec![0_u8; usize::try_from(frame_size)?];
     let frame_count = (length - 32) / frame_size;
     for index in 0..frame_count {
+        if index > 0 && index.is_multiple_of(256) {
+            crate::infra::startup::advance("database_wal", 256);
+        }
         reader
             .read_exact(&mut frame)
             .with_context(|| format!("read SQLite WAL frame {}", index + 1))?;

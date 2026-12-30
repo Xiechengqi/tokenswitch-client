@@ -29,6 +29,8 @@
 | 审计日志缓冲 | `<config-dir>/log/audit-events.jsonl` 是 Router 上传前的本地 spool；单文件达到 16 MiB 后轮转并保留最近 7 个备份，上传端按 cursor 增量读取且 batch 不跨 boot stream，cursor 通过私有临时文件写入、`fsync`、原子替换和父目录同步持久化；Router 不可用时按上限留存并指数退避重试；spool writer 遇到临时文件错误会保留待写事件并自动退避恢复，队列或 writer 不可用时新的推理请求保持 fail-closed，已接纳请求的 terminal 事件即使采集开关随后关闭或 writer 暂时降级仍会排队等待恢复，恢复后补记脱敏状态事件；规范化 Router API 地址或 installation 任一变化，以及 cursor 缺失或损坏时，都会先隔离既有 backlog，避免日志跨 Client 或跨 Router 泄露 |
 | Prometheus | `GET /metrics` 暴露账号并发、通用 retry/failover、Codex WS cache/fallback、Responses Lite/metadata/routing/文本 keepalive、Codex 限流作用域、Previous Response cache、图片 capability/心跳/静默时间、Provider outcome、warm-refresh 和版本闸门指标；公网部署需在反向代理层限制访问 |
 
+升级任务只在失败时附带 `failure`。上报失败从 2 秒开始指数退避，最多等 5 分钟。Router 返回 400、409 或 422 时直接等 5 分钟。任务或内容变化后在下次轮询立即发送，单独更新时间不会重置退避。
+
 升级任务向 Router 回报状态时，`/metrics` 额外暴露两个低基数指标，用于发现 Client 已完成升级但 Router 状态未收敛的问题：
 
 - `tokenswitch_router_upgrade_task_reports_total{outcome="success|failure"}`：升级任务回执尝试次数。

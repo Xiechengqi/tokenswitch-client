@@ -29,6 +29,7 @@
 | `usage/` | 首次 SQLite 迁移前的用量账目；提交后移入只读 migration backup | 部分 |
 | `server-store.sqlite3` | providers/accounts/shares/usage 的事务型权威库与加密回滚 blob | 是 |
 | `server-store-migration.json` | SQLite schema、源摘要与 authority 状态 marker | 否 |
+| `server-store-check.json` | 后台全库检查断点、时间和结果，详见[启动恢复与历史用量](startup-recovery.md) |
 | `server-store-activation-request.json` | Web 管理端提交的一次性 authority 切换请求（`pending`／`failed`），下次启动消费 | 否 |
 | `account-reset-restore-fence.json` | 恢复前独立持久化的quota stream/用券安全栅栏，不进入备份且禁止manifest覆盖 | 否 |
 | `share-value-quota-restore-fence.json` | USD 等值恢复安全边界；独立于备份，旧窗口不按零放行 | 含额度身份 |
@@ -146,7 +147,7 @@ config → providers → accounts → usage → shares → ui_settings → sessi
 - `provider_accounts`、`shares`、`share_bindings` 使用 foreign key 校验 Provider/Account/Share 图；
 - `usage_records` 以 request id 为主键，按创建时间和 Share 建索引，payload 保留未知扩展字段；可兼容的 `usage_query_schema_v1` 扩展增加派生查询列及 Provider/探测身份/导出序列索引，独立 checksum 与索引在同一事务安装，不提升基础 schema 版本，v10 起的 writer 均可维护这些派生索引；
 - `usage_start_exceptions_idx` 仅保存开始和创建时间不一致的记录，用于缩小报表查询的读取范围。首次创建会读取旧记录。它与 Provider 统计索引都由 SQLite 在原写入事务中维护，无需修改已校验的迁移。
-- 所有部署为非探测记录增加 `usage_provider_statistics_idx_v2` 表达式索引。保留原有扩展校验值与旧索引。运行时核对新索引的 SQL 定义，测试检查 SQLite 指令是否直接读取索引中的字段。
+- 新建及低版本迁移时为非探测记录增加 `usage_provider_statistics_idx_v2` 表达式索引。保留原有扩展校验值与旧索引。已有 v14 库核对已安装索引的 SQL 定义，缺少时沿用旧索引，测试检查 SQLite 指令是否直接读取索引中的字段。
 - `quota_usage_entries` 按request/revision保存精简账项、唯一watermark、来源/用户/开始毫秒索引与payload SHA256；metadata digest及完整水位连续性另校验，详情replace不删除精简账；
 - v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金；
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；
@@ -173,7 +174,7 @@ Client 启动约 90 秒后开始整理已提交的 SQLite 库，独立于自动�
 所有时间写入 SQLite 时使用 Unix 毫秒并限制在 signed 64-bit 范围。所有 generation
 必须非负且不会在导入时重编号。数据库开启 `foreign_keys=ON`、`trusted_schema=OFF`、
 WAL、`synchronous=FULL`、5 秒 busy timeout 和 1000 page auto-checkpoint；这些参数是
-schema v1 的明确崩溃合同，后续只能凭故障/性能数据修改。常规连接按当前内存上限设置 512 KiB 至 4 MiB 的页缓存，内存紧张时新连接收缩至 256 KiB。启动完整性检查单独使用 4 MiB 页缓存，完成后关闭连接再恢复和预热。临时排序使用磁盘。
+schema v1 的明确崩溃合同，后续只能凭故障/性能数据修改。常规连接按当前内存上限设置 512 KiB 至 4 MiB 的页缓存，内存紧张时新连接收缩至 256 KiB。同步全检使用独立的 4 MiB 页缓存。正常启动将历史全检延后至就绪 3 分钟后，后台检查连接的页缓存各为 512 KiB。临时排序使用磁盘。
 
 服务就绪前为已提交的 SQLite 权威库保留一个空闲只读连接。它完成一次读取后立即结束读事务，避免每个短连接关闭时都触发最后连接检查点。用量和 Share 写入仍在各自的事务中逐笔同步到 WAL。每次 Share 提交后检查 WAL 大小。达到当前页缓存的两倍（512 KiB 至 2 MiB）或 500 帧时，尝试通过 SQLite 执行 `wal_checkpoint(TRUNCATE)`。该操作不等待被占用的锁。遇到读事务阻塞时，允许后续提交重试检查点，已提交的业务事务不会因此重试。单笔大事务和并发写入可能超过这个软目标，1,000 页自动检查点保持生效。`journal_size_limit=0` 仅在新一代事务提交时截去旧帧。中途退出仍可能留下不完整帧或旧盐值，启动时对这些日志拒绝加载并保留原件。在线备份、还原前检查点和完整性检查保持生效。还原操作在持有写入锁时释放空闲连接，在新库重载成功后重新打开。影子库和离线迁移沿用原有连接生命周期。
 

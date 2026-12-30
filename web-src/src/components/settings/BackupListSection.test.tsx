@@ -96,8 +96,20 @@ describe("BackupListSection", () => {
 
   it("shows the last and next automatic backup", async () => {
     await render();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.textContent).toContain(`上次自动备份：${date(time)} · 下次：${date(time + 100000)}`);
     expect(container.textContent).toContain("手动备份和改过名的备份不会自动删除。");
+  });
+
+  it("shows the localized integrity warning even when automatic backups are off", async () => {
+    list.status.nextAutomaticAtMs = null;
+    list.status.databaseIntegrityWarning = "SQLite verification failed";
+    await render();
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toBe("数据库检查发现损坏，请先用备份恢复，再重启 Client。");
+    await act(async () => { await i18n.changeLanguage("en"); });
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toBe("The database check found corruption. Restore from a backup before restarting Client.");
   });
 
   it("shows the first scheduled backup with an empty list", async () => {

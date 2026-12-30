@@ -514,16 +514,21 @@ pub(super) fn recover_interrupted(
     }
     let now = crate::infra::time::now_ms();
     let mut sequence = next_export_sequence(&connection)?.saturating_sub(1);
+    let indexed = recovery::current(&connection)?.is_some();
     recover_usage_batches(
         &mut connection,
         "usage_recovery",
-        "SELECT rowid FROM usage_records
+        if indexed {
+            recovery::PENDING
+        } else {
+            "SELECT rowid FROM usage_records
          WHERE request_id>?1 AND record_kind='user_inference'
          AND (json_extract(payload_json,'$.usageState')='pending'
               OR json_extract(payload_json,'$.outcome')='pending'
               OR (json_extract(payload_json,'$.failureKind')='server_restarted'
                   AND json_extract(payload_json,'$.streamStatus') IN ('pending','streaming')))
-         ORDER BY request_id LIMIT ?2",
+         ORDER BY request_id LIMIT ?2"
+        },
         |transaction, mut log| {
             ensure!(log.is_user_inference(), "invalid pending Usage kind");
             if !log.needs_restart_recovery() {
@@ -552,6 +557,13 @@ pub(super) fn recover_interrupted(
 }
 
 pub(super) fn next_export_sequence(connection: &Connection) -> anyhow::Result<u64> {
+    if let Some(index) = recovery::current(connection)? {
+        let max = to_sql_u64(index.max_export_sequence)?;
+        return Ok(u64::try_from(
+            max.checked_add(1)
+                .context("Usage export sequence overflow")?,
+        )?);
+    }
     let next: i64 = connection.query_row(
         "SELECT coalesce(max(coalesce(router_export_sequence,0)),0)+1 FROM usage_records",
         [],

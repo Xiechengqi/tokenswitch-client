@@ -27,7 +27,9 @@ pub(crate) mod archive;
 pub(crate) mod capability_context;
 pub(crate) mod counters;
 mod history;
+pub(crate) mod integrity;
 pub(crate) mod openai_tasks;
+mod recovery;
 pub(crate) use history::persist_router_delivery;
 pub(crate) mod market_termination;
 mod payload;
@@ -326,7 +328,10 @@ pub(crate) fn upgrade_schema(config_dir: &Path) -> anyhow::Result<()> {
         database.is_file(),
         "SQLite migration marker has no database; restore a complete backup"
     );
+    // Check durable crash frames before SQLite can recover or discard them.
+    crate::infra::startup::advance("database_wal", 0);
     validate_wal_if_present(&database)?;
+    crate::infra::startup::advance("database_schema", 0);
     let connection = open_database(&database, false)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
@@ -801,13 +806,44 @@ pub(crate) fn load_runtime(config_dir: &Path) -> anyhow::Result<AuthoritativeSto
 }
 
 fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<AuthoritativeStores> {
+    let upgrading =
+        read_marker(config_dir)?.is_some_and(|m| i64::from(m.schema_version) != SCHEMA_VERSION);
     upgrade_schema(config_dir)?;
     let marker = read_marker(config_dir)?.context("SQLite migration marker is missing")?;
     ensure!(
         marker.authority == AuthorityState::Committed,
         "SQLite authority is not committed"
     );
-    let recovery = verify_committed_database(config_dir, &marker)?;
+    let recovery =
+        if runtime && !upgrading && !integrity::requires_check(config_dir).unwrap_or(false) {
+            let mut connection = open_database(&database_path(config_dir), false)?;
+            verify_identity(&connection, &marker)?;
+            validate_core(&connection)?;
+            recovery::prepare(&mut connection)?
+        } else {
+            let verified = verify_committed_database(config_dir, &marker)?;
+            if runtime {
+                // Rebuild derived data after repair, even if a restored store
+                // happens to have the same generation number.
+                let mut connection = open_database(&database_path(config_dir), false)?;
+                let tx = connection.transaction()?;
+                recovery::invalidate(&tx)?;
+                tx.commit()?;
+                let index = recovery::prepare(&mut connection)?;
+                ensure!(
+                    index.max_export_sequence == verified.max_export_sequence
+                        && index.pending == verified.pending
+                        && index.attributed == verified.attributed,
+                    "SQLite recovery projection disagrees with validated history"
+                );
+                if let Err(error) = integrity::verified(config_dir) {
+                    tracing::warn!(%error,"failed to save SQLite verification result");
+                }
+                index
+            } else {
+                verified
+            }
+        };
 
     crate::infra::startup::advance("usage_recovery", 0);
     history::recover_interrupted(config_dir, &recovery)?;
@@ -967,7 +1003,7 @@ pub(crate) fn persist_providers(
     transaction
         .commit()
         .context("commit Provider SQLite transaction")?;
-    checkpoint_database(&connection)?;
+    wal::try_checkpoint(connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1033,7 +1069,7 @@ fn persist_accounts_with_hook(
     transaction
         .commit()
         .context("commit Account SQLite transaction")?;
-    checkpoint_database(&connection)?;
+    wal::try_checkpoint(connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1220,7 +1256,7 @@ pub(crate) fn persist_reference_graph(
     transaction
         .commit()
         .context("commit reference graph SQLite transaction")?;
-    checkpoint_database(&connection)?;
+    wal::try_checkpoint(connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1329,6 +1365,7 @@ pub(crate) fn replace_usage_records(config_dir: &Path, usage: &UsageStore) -> an
     assert_committed(config_dir)?;
     let connection = open_database(&database_path(config_dir), false)?;
     replace_usage_records_in_connection(&connection, usage)?;
+    wal::try_checkpoint(connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1339,7 +1376,7 @@ pub(crate) fn checkpoint_authority(config_dir: &Path) -> anyhow::Result<()> {
     checkpoint_database(&connection)
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct UsageRecovery {
     max_export_sequence: u64,
     pending: bool,
@@ -1376,28 +1413,7 @@ fn usage_generation(connection: &Connection) -> anyhow::Result<Option<String>> {
         .optional()?)
 }
 
-fn verify_committed_database(
-    config_dir: &Path,
-    marker: &MigrationMarker,
-) -> anyhow::Result<UsageRecovery> {
-    let database = database_path(config_dir);
-    let connection = open_database(&database, true)?;
-    // integrity_check probes every index. Keep the baseline cache on this
-    // single short-lived verifier, then close it before recovery and prewarm.
-    connection.pragma_update(None, "cache_size", -4096)?;
-    crate::infra::startup::advance("database_integrity", 0);
-    connection.progress_handler(
-        50_000,
-        Some(|| {
-            crate::infra::startup::advance("database_integrity", 50_000);
-            false
-        }),
-    );
-    let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    ensure!(
-        integrity == "ok",
-        "committed SQLite integrity_check failed: {integrity}"
-    );
+fn verify_identity(connection: &Connection, marker: &MigrationMarker) -> anyhow::Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         version == SCHEMA_VERSION,
@@ -1420,27 +1436,10 @@ fn verify_committed_database(
         source_digest == marker.source_digest,
         "committed SQLite marker/source digest mismatch"
     );
-    connection.progress_handler(0, None::<fn() -> bool>);
-    crate::infra::startup::advance("payload_validation", 0);
-    let recovery = validate_payload_digests(&connection)?;
-    let fk_error: Option<(String, i64)> = connection
-        .query_row("PRAGMA foreign_key_check", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
-    ensure!(
-        fk_error.is_none(),
-        "committed SQLite foreign-key graph is invalid"
-    );
-    Ok(recovery)
+    Ok(())
 }
 
-fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageRecovery> {
-    let mut recovery = UsageRecovery {
-        generation: usage_generation(connection)?,
-        ..Default::default()
-    };
-    quota::validate(connection)?;
+fn validate_core(connection: &Connection) -> anyhow::Result<()> {
     for table in ["providers", "shares"] {
         let mut statement =
             connection.prepare(&format!("SELECT payload_json,payload_sha256 FROM {table}"))?;
@@ -1459,6 +1458,89 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
             );
         }
     }
+    let mut statement = connection.prepare("SELECT payload_json,payload_sha256 FROM accounts")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (payload, expected_sha) = row?;
+        ensure!(
+            sha256_hex(payload.as_bytes()) == expected_sha,
+            "SQLite accounts payload digest mismatch"
+        );
+        let value: Value =
+            serde_json::from_str(&payload).context("decode encrypted SQLite Account payload")?;
+        ensure_account_payload_secrets_are_encrypted(&value)?;
+    }
+    Ok(())
+}
+
+fn verify_committed_database(
+    config_dir: &Path,
+    marker: &MigrationMarker,
+) -> anyhow::Result<UsageRecovery> {
+    let database = database_path(config_dir);
+    let connection = open_database(&database, true)?;
+    // integrity_check probes every index. Keep the baseline cache on this
+    // single short-lived verifier, then close it before recovery and prewarm.
+    connection.pragma_update(None, "cache_size", -4096)?;
+    crate::infra::startup::advance("database_integrity", 0);
+    connection.progress_handler(
+        50_000,
+        Some(|| {
+            crate::infra::startup::advance("database_integrity", 50_000);
+            false
+        }),
+    );
+    let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    ensure!(
+        integrity == "ok",
+        "committed SQLite integrity_check failed: {integrity}"
+    );
+    verify_identity(&connection, marker)?;
+    connection.progress_handler(0, None::<fn() -> bool>);
+    crate::infra::startup::advance("payload_validation", 0);
+    let recovery = validate_payload_digests(&connection)?;
+    let fk_error: Option<(String, i64)> = connection
+        .query_row("PRAGMA foreign_key_check", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    ensure!(
+        fk_error.is_none(),
+        "committed SQLite foreign-key graph is invalid"
+    );
+    Ok(recovery)
+}
+
+fn validate_usage_row(
+    connection: &Connection,
+    row: &rusqlite::Row<'_>,
+    reader: &mut archive::Reader,
+    quota_reader: &mut quota::Reader,
+    modern: bool,
+) -> anyhow::Result<UsageLog> {
+    let log = reader.row(connection, row, 0)?;
+    if row.get::<_, Option<i64>>(2)?.is_some() {
+        ensure!(
+            log.usage_revision == row.get::<_, u64>(4)?
+                && log.created_at_ms == row.get::<_, u64>(5)? as u128
+                && Some(&log.provider_id) == row.get::<_, Option<String>>(6)?.as_ref()
+                && log.share_id == row.get::<_, Option<String>>(7)?,
+            "Usage archive identity mismatch"
+        );
+    }
+    quota::validate_usage_log(quota_reader, connection, &log, modern)?;
+    Ok(log)
+}
+
+fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageRecovery> {
+    let mut recovery = UsageRecovery {
+        generation: usage_generation(connection)?,
+        ..Default::default()
+    };
+    quota::validate(connection)?;
+    validate_core(connection)?;
     // Restore validation is read-only, including pre-archive backups.
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mut reader = archive::Reader::verifying();
@@ -1480,37 +1562,19 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
             crate::infra::startup::advance("payload_validation", 256);
         }
         index += 1;
-        let log = reader.row(connection, row, 0)?;
-        if row.get::<_, Option<i64>>(2)?.is_some() {
-            ensure!(
-                log.usage_revision == row.get::<_, u64>(4)?
-                    && log.created_at_ms == row.get::<_, u64>(5)? as u128
-                    && Some(&log.provider_id) == row.get::<_, Option<String>>(6)?.as_ref()
-                    && log.share_id == row.get::<_, Option<String>>(7)?,
-                "Usage archive identity mismatch"
-            );
-        }
-        quota::validate_usage_log(&mut quota_reader, connection, &log, version >= 14)?;
+        let log = validate_usage_row(
+            connection,
+            row,
+            &mut reader,
+            &mut quota_reader,
+            version >= 14,
+        )?;
         recovery.max_export_sequence = recovery.max_export_sequence.max(log.router_export_sequence);
         recovery.attributed |= log.quota_attribution.is_some();
         recovery.pending |= log.needs_restart_recovery();
     }
     if version >= 13 {
         ensure!(!connection.query_row("SELECT EXISTS(SELECT 1 FROM usage_archive_blocks b WHERE NOT EXISTS(SELECT 1 FROM usage_records WHERE archive_id=b.id))",[],|r|r.get::<_,bool>(0))?,"orphan Usage archive");
-    }
-    let mut statement = connection.prepare("SELECT payload_json,payload_sha256 FROM accounts")?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (payload, expected_sha) = row?;
-        ensure!(
-            sha256_hex(payload.as_bytes()) == expected_sha,
-            "SQLite accounts payload digest mismatch"
-        );
-        let value: Value =
-            serde_json::from_str(&payload).context("decode encrypted SQLite Account payload")?;
-        ensure_account_payload_secrets_are_encrypted(&value)?;
     }
     Ok(recovery)
 }
@@ -1937,6 +2001,7 @@ fn import_share_rows(
 }
 
 fn upsert_usage_row(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> {
+    recovery::before_upsert(transaction, log)?;
     let payload_json = serde_json::to_string(log)?;
     let block = log
         .share_block
@@ -1979,6 +2044,7 @@ fn replace_usage_records_in_connection(
     let transaction = connection
         .unchecked_transaction()
         .context("begin Usage SQLite replace")?;
+    recovery::invalidate(&transaction)?;
     transaction.execute("DELETE FROM usage_records", [])?;
     transaction.execute("DELETE FROM usage_archive_blocks", [])?;
     for log in &usage.logs {
@@ -1988,10 +2054,7 @@ fn replace_usage_records_in_connection(
     // Detail replacement must not delete pinned exact revisions.
     quota::merge(&transaction, &usage.quota_ledger)?;
     bump_repository_generation(&transaction)?;
-    transaction
-        .commit()
-        .context("commit Usage SQLite replace")?;
-    checkpoint_database(connection)
+    transaction.commit().context("commit Usage SQLite replace")
 }
 
 fn load_usage_logs(connection: &Connection) -> anyhow::Result<Vec<UsageLog>> {
@@ -2022,6 +2085,9 @@ fn upsert_legacy_blob(
 }
 
 fn bump_repository_generation(transaction: &Transaction<'_>) -> anyhow::Result<()> {
+    transaction.execute(
+        "UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)
+         WHERE key='restart:generation' AND value=(SELECT value FROM meta WHERE key='repository_generation')", [])?;
     transaction.execute(
         "INSERT INTO meta(key,value) VALUES('repository_generation','1')
          ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",
@@ -2694,7 +2760,7 @@ mod tests {
     use crate::domain::providers::model::ProviderType;
     use crate::domain::usage::store::{TokenUsage, UsageModelMetadata};
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "tokenswitch-client-sqlite-{label}-{}",
             rand::random::<u64>()
@@ -2771,7 +2837,7 @@ mod tests {
         accounts
     }
 
-    fn usage_log(sequence: usize) -> UsageLog {
+    pub(super) fn usage_log(sequence: usize) -> UsageLog {
         let mut log = UsageLog::new(
             crate::domain::providers::model::AppKind::Codex,
             "provider-1".to_string(),

@@ -88,6 +88,7 @@ export interface BackupEntry {
 export interface BackupList {
   backups: BackupEntry[];
   status: {
+    databaseIntegrityWarning?: string;
     lastAutomaticAtMs: number | null;
     nextAutomaticAtMs: number | null;
     lastFailure: { atMs: number; reason: string } | null;

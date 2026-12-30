@@ -18,9 +18,9 @@ const RESTART_OPERATION_FILENAME: &str = "restart-operation.json";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 const STARTUP_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const TOTAL_RESTART_TIMEOUT: Duration = Duration::from_secs(14 * 60);
-/// A start that commits the SQLite authority does so before it listens, so
-/// its first health answer can take much longer than a plain restart's.
-const MIGRATION_HEALTH_TIMEOUT: Duration = Duration::from_secs(600);
+// Stop the replacement, restore the binary and still allow at least the
+// legacy health window after two service-manager commands.
+const ROLLBACK_RESERVE: Duration = Duration::from_secs(5 * 60);
 const PROCESS_GRACEFUL_TIMEOUT: Duration = Duration::from_secs(45);
 const PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_DETECTION_TIMEOUT: Duration = Duration::from_secs(3);
@@ -365,8 +365,10 @@ fn pending_upgrade_at(config_dir: &Path, staging_path: &Path) -> Option<(String,
     if !staging_path.is_file() {
         return None;
     }
-    let snapshot: crate::self_update::upgrade::UpgradeStatusSnapshot =
-        serde_json::from_slice(&std::fs::read(config_dir.join("upgrade-state.json")).ok()?).ok()?;
+    let snapshot = crate::self_update::upgrade::UpgradeStatusSnapshot::decode(
+        &std::fs::read(config_dir.join("upgrade-state.json")).ok()?,
+    )
+    .ok()?;
     if snapshot.status != crate::self_update::upgrade::UpgradeStatus::Success
         || !snapshot.restart_pending
     {
@@ -618,27 +620,15 @@ pub fn run_update_helper(spec_path: &Path) -> anyhow::Result<()> {
 }
 
 fn run_update_helper_inner(spec_path: &Path, spec: &UpdateHelperSpec) -> anyhow::Result<()> {
-    run_update_helper_inner_with_timeout(spec_path, spec, health_timeout_for(&spec.config_dir))
+    run_update_helper_inner_with_timeout(spec_path, spec, TOTAL_RESTART_TIMEOUT)
 }
 
-/// Stopping a replacement that is still migrating would leave the Server down
-/// (a restart-only helper has nothing to roll back to), so wait longer when
-/// the next start will commit or roll forward the SQLite authority.
-fn health_timeout_for(config_dir: &Path) -> Duration {
-    use crate::repository::server_sqlite;
-    let request_pending = server_sqlite::read_activation_request(config_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|request| request.status == server_sqlite::ActivationRequestStatus::Pending);
-    let roll_forward = server_sqlite::read_marker(config_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|marker| marker.authority == server_sqlite::AuthorityState::Prepared);
-    if request_pending || roll_forward {
-        MIGRATION_HEALTH_TIMEOUT
-    } else {
-        HEALTH_TIMEOUT
-    }
+fn startup_wait_left(budget: Duration, elapsed: Duration, idle: Option<Duration>) -> Duration {
+    let remaining = budget.saturating_sub(elapsed);
+    remaining.min(match idle {
+        Some(age) => STARTUP_IDLE_TIMEOUT.saturating_sub(age),
+        None => HEALTH_TIMEOUT.saturating_sub(elapsed),
+    })
 }
 
 fn run_update_helper_inner_with_timeout(
@@ -679,7 +669,13 @@ fn run_update_helper_inner_with_timeout(
             anyhow::bail!("install staged binary failed: {error}; {recovery}");
         }
     }
-    let (mut started_process, restart_error) = match start_process(spec, task_deadline) {
+    let replacement_deadline = if rollback_source.is_some() {
+        task_deadline - ROLLBACK_RESERVE
+    } else {
+        task_deadline
+    };
+    let starting_ms = crate::infra::time::now_ms();
+    let (mut started_process, restart_error) = match start_process(spec, replacement_deadline) {
         Ok(child) => (child, None),
         Err(error) => (None, Some(error)),
     };
@@ -696,7 +692,8 @@ fn run_update_helper_inner_with_timeout(
             started_process.as_mut(),
             spec.expected_commit.as_deref(),
             Some(spec.parent_pid),
-            health_timeout.min(task_deadline.saturating_duration_since(Instant::now())),
+            starting_ms,
+            health_timeout.min(replacement_deadline.saturating_duration_since(Instant::now())),
         ),
     };
     if let Ok(new_pid) = replacement_result {
@@ -756,6 +753,24 @@ fn run_update_helper_inner_with_timeout(
             Some(replacement_failure.upgrade_diagnostic()),
         )?;
     }
+    if replacement_failure.failure_code == "startup_in_progress"
+        && matches!(spec.mode, HelperMode::RestartOnly | HelperMode::Rollback)
+    {
+        let message = if matches!(spec.mode, HelperMode::Rollback) {
+            "旧版本仍在启动，已保留进程，请稍后检查就绪状态"
+        } else {
+            "进程仍在启动，请稍后检查就绪状态"
+        };
+        update_restart_operation(
+            &spec.config_dir,
+            &spec.operation_id,
+            "failed",
+            "startup_in_progress",
+            message,
+            None,
+        )?;
+        anyhow::bail!(message);
+    }
     stop_replacement_process(spec, started_process.as_mut(), task_deadline).map_err(|error| {
         anyhow::anyhow!(
             "replacement failed: {replacement_error}; stopping replacement failed: {error}"
@@ -763,7 +778,7 @@ fn run_update_helper_inner_with_timeout(
     })?;
     let (rollback_stage, rollback_result) =
         match rollback_source.as_deref().filter(|path| path.exists()) {
-            Some(source) => match (|| -> anyhow::Result<()> {
+            Some(source) => match (|| -> anyhow::Result<bool> {
                 std::fs::copy(source, &spec.staging_path)?;
                 install_staged_binary(&spec.staging_path, &spec.install_path)?;
                 // Fence the restored process's first automatic check, including
@@ -776,18 +791,30 @@ fn run_update_helper_inner_with_timeout(
                     "starting previous version",
                     None,
                 )?;
+                let rollback_ms = crate::infra::time::now_ms();
                 let mut rollback_process = start_process(spec, task_deadline)?;
                 wait_for_expected_version(
                     spec,
                     rollback_process.as_mut(),
                     spec.previous_commit.as_deref(),
                     started_process.as_ref().map(std::process::Child::id),
-                    HEALTH_TIMEOUT.min(task_deadline.saturating_duration_since(Instant::now())),
+                    rollback_ms,
+                    task_deadline.saturating_duration_since(Instant::now()),
                 )
-                .map(|_| ())
-                .map_err(anyhow::Error::msg)
+                .map(|_| true)
+                .or_else(|failure| {
+                    if failure.failure_code == "startup_in_progress" {
+                        Ok(false)
+                    } else {
+                        Err(anyhow::Error::msg(failure))
+                    }
+                })
             })() {
-                Ok(()) => {
+                Ok(false) => (
+                    "rollback_still_starting",
+                    "旧版本仍在启动，已保留进程，请稍后检查就绪状态".to_string(),
+                ),
+                Ok(true) => {
                     if matches!(spec.mode, HelperMode::InstallStaged) {
                         if let Some(commit) = &spec.expected_commit {
                             auto::remember(&spec.config_dir, commit, SkipReason::Failed);
@@ -1084,10 +1111,11 @@ fn wait_for_expected_version(
     mut child: Option<&mut std::process::Child>,
     expected_commit: Option<&str>,
     replaced_pid: Option<u32>,
+    started_at_ms: u128,
     timeout: Duration,
 ) -> Result<u32, ReplacementFailure> {
-    let deadline = Instant::now() + timeout;
-    let started_at_ms = crate::infra::time::now_ms();
+    let started = Instant::now();
+    let hard_deadline = started + timeout;
     let expected_pid = child.as_ref().map(|child| child.id());
     let mut last_error = "version endpoint did not respond".to_string();
     let mut last_progress: Option<(String, String, u64)> = None;
@@ -1095,7 +1123,7 @@ fn wait_for_expected_version(
     let mut last_phase = "health_check".to_owned();
     let mut stalled = false;
     let mut initialization_failed = false;
-    while Instant::now() < deadline {
+    while Instant::now() < hard_deadline {
         if let Some(failure) = replacement_exited(spec, child.as_deref_mut()) {
             return Err(
                 failure.with_startup_phase(last_progress.as_ref().map(|_| last_phase.as_str()))
@@ -1103,6 +1131,7 @@ fn wait_for_expected_version(
         }
         if let Some(progress) =
             read_startup_progress(spec, expected_pid, expected_commit, started_at_ms)
+                .filter(|p| Some(p.process_id) != replaced_pid)
         {
             let key = (
                 progress.instance_id.clone(),
@@ -1130,11 +1159,14 @@ fn wait_for_expected_version(
                 initialization_failed = true;
                 break;
             }
-            if progress.status == "starting" && last_advance.elapsed() >= STARTUP_IDLE_TIMEOUT {
-                stalled = true;
-                break;
-            }
         }
+        let idle = last_progress.as_ref().map(|_| last_advance.elapsed());
+        let left = startup_wait_left(timeout, started.elapsed(), idle);
+        if left.is_zero() {
+            stalled = idle.is_some_and(|age| age >= STARTUP_IDLE_TIMEOUT);
+            break;
+        }
+        let deadline = (Instant::now() + left).min(hard_deadline);
         match probe_replacement_ready(
             spec.health_addr,
             expected_commit,
@@ -1151,11 +1183,17 @@ fn wait_for_expected_version(
     if let Some(failure) = replacement_exited(spec, child) {
         return Err(failure.with_startup_phase(last_progress.as_ref().map(|_| last_phase.as_str())));
     }
+    let advancing = last_progress.is_some()
+        && last_advance.elapsed() < STARTUP_IDLE_TIMEOUT
+        && read_startup_progress(spec, expected_pid, expected_commit, started_at_ms)
+            .is_some_and(|p| p.status == "starting" && Some(p.process_id) != replaced_pid);
     Err(ReplacementFailure {
         failure_code: if initialization_failed {
             "startup_failed"
         } else if stalled {
             "startup_stalled"
+        } else if advancing {
+            "startup_in_progress"
         } else {
             "health_check_timeout"
         }
@@ -1164,7 +1202,7 @@ fn wait_for_expected_version(
         exit_code: None,
         diagnostic: bounded_diagnostic(&format!(
             "health/version checks timed out after {}s; last probe: {last_error}",
-            timeout.as_secs()
+            started.elapsed().as_secs()
         )),
     })
 }
@@ -1575,31 +1613,25 @@ mod tests {
     }
 
     #[test]
-    fn health_window_widens_only_while_a_migration_is_due() {
-        use crate::repository::server_sqlite::{
-            clear_activation_request, write_activation_request, ActivationRequest,
-            ActivationRequestStatus,
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "tokenswitch-client-migration-health-{}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(health_timeout_for(&dir), HEALTH_TIMEOUT);
-        let mut request = ActivationRequest {
-            status: ActivationRequestStatus::Pending,
-            requested_at_ms: 1,
-            requested_by: "owner@example.com".into(),
-            failed_at_ms: None,
-            error: None,
-        };
-        write_activation_request(&dir, &request).unwrap();
-        assert_eq!(health_timeout_for(&dir), MIGRATION_HEALTH_TIMEOUT);
-        request.status = ActivationRequestStatus::Failed;
-        write_activation_request(&dir, &request).unwrap();
-        assert_eq!(health_timeout_for(&dir), HEALTH_TIMEOUT);
-        clear_activation_request(&dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn startup_wait_follows_live_progress_within_each_budget() {
+        let secs = Duration::from_secs;
+        let replacement = TOTAL_RESTART_TIMEOUT - ROLLBACK_RESERVE;
+        for budget in [replacement, ROLLBACK_RESERVE] {
+            assert_eq!(
+                startup_wait_left(budget, secs(181), Some(secs(3))),
+                secs(42)
+            );
+            assert_eq!(
+                startup_wait_left(budget, secs(55), Some(secs(45))),
+                Duration::ZERO
+            );
+            assert_eq!(startup_wait_left(budget, secs(179), None), secs(1));
+            assert_eq!(startup_wait_left(budget, secs(180), None), Duration::ZERO);
+            assert_eq!(
+                startup_wait_left(budget, budget, Some(secs(1))),
+                Duration::ZERO
+            );
+        }
     }
 
     #[test]
@@ -1903,6 +1935,7 @@ mod tests {
             None,
             spec.expected_commit.as_deref(),
             None,
+            crate::infra::time::now_ms(),
             Duration::from_millis(10),
         )
         .expect_err("unbound health address must time out");

@@ -1907,6 +1907,7 @@
       "title": "Usage refresh settings"
     },
     "backupManager": {
+      "databaseIntegrityWarning": "The database check found corruption. Restore from a backup before restarting Client.",
       "confirmMessage": "Restore “{{name}}” ({{time}})? All later changes will be lost. Your current data will be backed up first.",
       "confirmTitle": "Confirm Restore",
       "createBackup": "Backup Now",

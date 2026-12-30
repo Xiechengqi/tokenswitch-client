@@ -183,6 +183,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
 
     state.runtime_wal.retain(&state.config_dir);
     crate::infra::startup::ready();
+    state.spawn_store_check();
     let restoring = state.clone();
     tokio::spawn(async move {
         crate::state::restore_tunnels(restoring).await;
@@ -1736,9 +1737,17 @@ fn web_dist_missing_response() -> Response {
 
 async fn health(State(state): State<ServerState>) -> Json<HealthResponse> {
     let degraded = state.credential_persistence_degraded();
+    let database_integrity_warning =
+        crate::repository::server_sqlite::integrity::warning(&state.config_dir)
+            .unwrap_or(Some("SQLite verification status unavailable"));
     Json(HealthResponse {
         ok: true,
-        status: if degraded { "degraded" } else { "healthy" },
+        database_integrity_warning,
+        status: if degraded || database_integrity_warning.is_some() {
+            "degraded"
+        } else {
+            "healthy"
+        },
         credential_persistence_degraded: degraded,
         config_dir: state.config_dir.display().to_string(),
         web_dist_dir: state

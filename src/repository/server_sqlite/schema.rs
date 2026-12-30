@@ -522,6 +522,18 @@ pub(super) fn migrate_to_current(connection: &Connection) -> anyhow::Result<()> 
     if !has_share_block(connection)? {
         connection.execute("ALTER TABLE usage_records ADD COLUMN share_block TEXT", [])?;
     }
+    // A current v14 database may predate these optional indexes. Building
+    // either parses the entire history. Its original query plans still work.
+    if version == super::SCHEMA_VERSION {
+        if has_statistics_index(connection)? {
+            verify_statistics_index(connection)?;
+        }
+        anyhow::ensure!(!connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_start_exceptions_idx')",
+            [], |r| r.get::<_,bool>(0))? || has_start_exceptions_index(connection)?,
+            "Usage start exception index definition mismatch");
+        return Ok(());
+    }
     install_statistics_index(connection)?;
     connection.execute(
         &format!("CREATE INDEX IF NOT EXISTS {START_EXCEPTIONS}"),
@@ -560,11 +572,26 @@ pub(super) fn has_start_exceptions_index(connection: &Connection) -> anyhow::Res
 /// Keep the original extension intact so the previous binary can reopen it.
 /// SQLite maintains both indexes in the same transaction as each payload.
 pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Result<()> {
-    const INDEX: &str = "usage_provider_statistics_idx_v2 ON usage_records(\
-        provider_id,app,created_at_ms,+status_code,+duration_ms_text) WHERE is_health_check=0";
     connection
-        .execute(&format!("CREATE INDEX IF NOT EXISTS {INDEX}"), [])
+        .execute(
+            &format!("CREATE INDEX IF NOT EXISTS {STATISTICS_INDEX}"),
+            [],
+        )
         .context("install Provider statistics index")?;
+    verify_statistics_index(connection)
+}
+
+pub(super) fn has_statistics_index(c: &Connection) -> anyhow::Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_provider_statistics_idx_v2')",
+    )?
+    .query_row([], |r| r.get(0))?)
+}
+
+const STATISTICS_INDEX: &str = "usage_provider_statistics_idx_v2 ON usage_records(\
+        provider_id,app,created_at_ms,+status_code,+duration_ms_text) WHERE is_health_check=0";
+
+fn verify_statistics_index(connection: &Connection) -> anyhow::Result<()> {
     // SQLite removes IF NOT EXISTS when persisting the schema. Detect a name
     // collision instead of accepting a different projection or predicate.
     let installed: String = connection.query_row(
@@ -573,7 +600,7 @@ pub(super) fn install_statistics_index(connection: &Connection) -> anyhow::Resul
         |row| row.get(0),
     )?;
     anyhow::ensure!(
-        installed == format!("CREATE INDEX {INDEX}"),
+        installed == format!("CREATE INDEX {STATISTICS_INDEX}"),
         "Provider statistics index definition mismatch"
     );
     Ok(())

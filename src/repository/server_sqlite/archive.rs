@@ -334,7 +334,14 @@ pub(super) fn provider_statistics(
     cutoff: i64,
 ) -> anyhow::Result<ProviderUsageStatistics> {
     let end = cutoff.saturating_add((HOUR - cutoff % HOUR) % HOUR);
-    let mut q = c.prepare_cached(history::PROVIDER_STATISTICS_SQL)?;
+    let mut q = if schema::has_statistics_index(c)? {
+        c.prepare_cached(history::PROVIDER_STATISTICS_SQL)?
+    } else {
+        c.prepare_cached(&history::PROVIDER_STATISTICS_SQL.replace(
+            "usage_provider_statistics_idx_v2",
+            "usage_provider_statistics_idx",
+        ))?
+    };
     let mut rows = q.query(params![provider, app, cutoff, end])?;
     let mut stats = ProviderUsageStatistics::default();
     while let Some(r) = rows.next()? {

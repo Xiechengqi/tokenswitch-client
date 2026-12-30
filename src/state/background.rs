@@ -5,6 +5,56 @@ use crate::self_update::{
     upgrade::UpgradeStatus,
 };
 
+impl ServerStateInner {
+    pub(crate) fn spawn_store_check(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(180);
+            loop {
+                sleep(wait).await;
+                if state.lifecycle_stopping() {
+                    return;
+                }
+                wait = Duration::from_secs(60);
+                if crate::infra::resources::constrained() {
+                    continue;
+                }
+                // Check admission without monopolizing the background slot
+                // needed by periodic backups and archive maintenance.
+                drop(crate::infra::resources::background().await);
+                let worker = state.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    // Keep the guard on the blocking thread through connection
+                    // close and cursor publication, even if the task is cancelled.
+                    let Ok(_reader) = worker.store_check_gate.try_read() else {
+                        return Ok(wait);
+                    };
+                    if worker.lifecycle_stopping() || crate::infra::resources::constrained() {
+                        return Ok(wait);
+                    }
+                    let state = worker.clone();
+                    crate::repository::server_sqlite::integrity::tick(
+                        &worker.config_dir,
+                        // Tokio's fair RwLock refuses new readers as soon as a
+                        // backup or restore queues for exclusive access.
+                        move || {
+                            state.lifecycle_stopping()
+                                || state.store_check_gate.try_read().is_err()
+                                || restart::draining(&state.market_workspace.root)
+                        },
+                    )
+                })
+                .await;
+                match result {
+                    Ok(Ok(next)) => wait = next,
+                    Ok(Err(error)) => tracing::warn!(%error, "SQLite verification deferred"),
+                    Err(error) => tracing::warn!(%error, "SQLite verification worker failed"),
+                }
+            }
+        });
+    }
+}
+
 // Independent of the backup interval, including when automatic backups are
 // disabled. The blocking worker holds the restore gate even if the async
 // wrapper is cancelled. Never hold the foreground Usage gate for compression.
@@ -400,12 +450,75 @@ const UPGRADE_TASK_REPORT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const UPGRADE_TASK_RUNNING_REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const UPGRADE_TASK_REPORT_WARNING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+const UPGRADE_REPORT_MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct UpgradeReportSchedule {
+    fingerprint: String,
+    next: Option<Instant>,
+    failures: u32,
+}
+
+impl UpgradeReportSchedule {
+    fn due(&mut self, fingerprint: String, now: Instant) -> bool {
+        if self.fingerprint != fingerprint {
+            self.fingerprint = fingerprint;
+            self.failures = 0;
+            self.next = Some(now);
+        }
+        self.next.is_some_and(|next| now >= next)
+    }
+
+    fn reported(&mut self, running: bool, now: Instant) {
+        self.failures = 0;
+        self.next = running.then_some(now + UPGRADE_TASK_RUNNING_REPORT_INTERVAL);
+    }
+
+    fn failed(&mut self, status: Option<u16>, now: Instant) {
+        let delay = if matches!(status, Some(400 | 409 | 422)) {
+            UPGRADE_REPORT_MAX_BACKOFF
+        } else {
+            (UPGRADE_TASK_REPORT_POLL_INTERVAL * (1 << self.failures.min(8)))
+                .min(UPGRADE_REPORT_MAX_BACKOFF)
+        };
+        self.failures = self.failures.saturating_add(1);
+        self.next = Some(now + delay);
+    }
+}
+
+#[test]
+fn upgrade_report_backoff_resets_on_change_and_caps_retries() {
+    let start = Instant::now();
+    let mut schedule = UpgradeReportSchedule::default();
+    let mut attempts = Vec::new();
+    for t in 0..3600 {
+        let now = start + Duration::from_secs(t);
+        if schedule.due("running".into(), now) {
+            attempts.push(t);
+            schedule.failed(None, now);
+        }
+    }
+    assert_eq!(&attempts[..5], &[0, 2, 6, 14, 30]);
+    assert!(attempts.len() <= 20);
+    let now = start + Duration::from_secs(3600);
+    for status in [400, 409, 422] {
+        let key = format!("failed-{status}");
+        assert!(schedule.due(key.clone(), now));
+        schedule.failed(Some(status), now);
+        assert!(!schedule.due(key.clone(), now + Duration::from_secs(299)));
+        assert!(schedule.due(key, now + Duration::from_secs(300)));
+    }
+    assert!(schedule.due("success".into(), now));
+    schedule.failed(Some(503), now);
+    assert!(schedule.due("success".into(), now + Duration::from_secs(2)));
+    schedule.reported(false, now);
+    assert!(!schedule.due("success".into(), now + Duration::from_secs(3600)));
+}
+
 pub fn spawn_installation_upgrade_task_reporter(state: ServerState) {
     tokio::spawn(async move {
         let mut shutdown = state.subscribe_shutdown();
-        let mut last_reported_fingerprint = None::<String>;
-        let mut last_running_report = None::<Instant>;
-        let mut consecutive_failures = 0_u64;
+        let mut schedule = UpgradeReportSchedule::default();
         let mut last_failure_warning = None::<Instant>;
         loop {
             if *shutdown.borrow() {
@@ -417,13 +530,7 @@ pub fn spawn_installation_upgrade_task_reporter(state: ServerState) {
                     snapshot.status,
                     crate::self_update::upgrade::UpgradeStatus::Running
                 );
-                let running_report_due = running
-                    && last_running_report.is_none_or(|reported| {
-                        reported.elapsed() >= UPGRADE_TASK_RUNNING_REPORT_INTERVAL
-                    });
-                if last_reported_fingerprint.as_deref() != Some(fingerprint.as_str())
-                    || running_report_due
-                {
+                if schedule.due(fingerprint, Instant::now()) {
                     let report_task_id = snapshot.task_id.clone();
                     let report_status = snapshot.status;
                     let config = state.config_snapshot().await;
@@ -434,16 +541,16 @@ pub fn spawn_installation_upgrade_task_reporter(state: ServerState) {
                         {
                             Ok(()) => {
                                 crate::metrics::record_router_upgrade_task_report("success");
-                                last_reported_fingerprint = Some(fingerprint);
-                                consecutive_failures = 0;
+                                schedule.reported(running, Instant::now());
                                 last_failure_warning = None;
-                                if running {
-                                    last_running_report = Some(Instant::now());
-                                }
                             }
                             Err(error) => {
                                 crate::metrics::record_router_upgrade_task_report("failure");
-                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                let status = error
+                                    .downcast_ref::<reqwest::StatusCode>()
+                                    .map(|s| s.as_u16());
+                                schedule.failed(status, Instant::now());
+                                let consecutive_failures = schedule.failures;
                                 let warning_due = last_failure_warning.is_none_or(|warning| {
                                     warning.elapsed() >= UPGRADE_TASK_REPORT_WARNING_INTERVAL
                                 });

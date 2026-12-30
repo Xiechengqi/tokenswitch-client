@@ -560,3 +560,66 @@ fn large_history_storage_measurement() -> anyhow::Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn restart_index_matches_full_walk_across_archive_pending_and_rollback() -> anyhow::Result<()> {
+    use crate::domain::usage::{
+        quota_ledger::QuotaAttribution,
+        store::{UsageOutcome, UsageState},
+    };
+    let mut c = database();
+    let mut cold = log(1);
+    cold.router_export_sequence = 101;
+    let mut open = log(3);
+    open.reset_router_sync_state();
+    open.usage_state = UsageState::Pending;
+    open.outcome = UsageOutcome::Pending;
+    open.quota_attribution = Some(QuotaAttribution {
+        source_ref: "source".into(),
+        source_epoch: 1,
+        bucket_id: "cycle".into(),
+        started_at_ms: i64::try_from(open.started_at_ms)?,
+    });
+    seed(&mut c, [cold, log(2), open.clone()]);
+    assert_eq!(sweep(&mut c, &policy()), 2);
+    let index = recovery::prepare(&mut c)?;
+    assert!(index.attributed && index.pending);
+    assert_eq!(index.max_export_sequence, 101);
+    assert_eq!(index, validate_payload_digests(&c)?);
+    quota::reconcile_usage(&mut c)?;
+    let mut full = quota::load(&c)?;
+    assert!(full.recover_pending());
+    quota::recover_pending(&mut c)?;
+    assert_eq!(quota::load(&c)?.recovery_required, full.recovery_required);
+    assert_eq!(recovery::prepare(&mut c)?, validate_payload_digests(&c)?);
+
+    let mut next = log(4);
+    next.share_id = None;
+    next.router_export_sequence = 234;
+    let tx = c.transaction()?;
+    upsert_usage_row(&tx, &next)?;
+    bump_repository_generation(&tx)?;
+    tx.commit()?;
+    assert_eq!(
+        recovery::current(&c)?.unwrap(),
+        validate_payload_digests(&c)?
+    );
+    // A v14 rollback writer knows only the original generation.
+    c.execute(
+        "UPDATE meta SET value='999' WHERE key='repository_generation'",
+        [],
+    )?;
+    assert!(recovery::current(&c)?.is_none());
+    assert_eq!(recovery::prepare(&mut c)?, validate_payload_digests(&c)?);
+    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        14
+    );
+    c.execute(
+        "UPDATE usage_records SET payload_sha256='bad' WHERE request_id=?",
+        [&next.request_id],
+    )?;
+    assert!(request(&c, &next.request_id).is_err());
+    Ok(())
+}

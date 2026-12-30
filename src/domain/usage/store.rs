@@ -1213,6 +1213,22 @@ impl UsageStore {
         Self::load_with_recovery_persistence(config_dir, false)
     }
 
+    pub(crate) fn validate_manifest(config_dir: &Path) -> anyhow::Result<()> {
+        let manifest = load_usage_manifest(config_dir)?;
+        anyhow::ensure!(
+            (1..=USAGE_SCHEMA_VERSION).contains(&manifest.schema_version),
+            "unsupported Usage schema version {}; expected {}",
+            manifest.schema_version,
+            USAGE_SCHEMA_VERSION
+        );
+        anyhow::ensure!(
+            manifest.detail_retention_days == USAGE_DETAIL_RETENTION_DAYS as u16,
+            "Usage detail retention does not match the Server contract"
+        );
+
+        Ok(())
+    }
+
     fn load_with_recovery_persistence(
         config_dir: &Path,
         persist_recovery: bool,
@@ -1232,17 +1248,7 @@ impl UsageStore {
             return Ok(store);
         }
 
-        let manifest = load_usage_manifest(config_dir)?;
-        anyhow::ensure!(
-            (1..=USAGE_SCHEMA_VERSION).contains(&manifest.schema_version),
-            "unsupported Usage schema version {}; expected {}",
-            manifest.schema_version,
-            USAGE_SCHEMA_VERSION
-        );
-        anyhow::ensure!(
-            manifest.detail_retention_days == USAGE_DETAIL_RETENTION_DAYS as u16,
-            "Usage detail retention does not match the Server contract"
-        );
+        Self::validate_manifest(config_dir)?;
 
         let snapshot_exists = path.exists();
         let mut store: UsageStore = if snapshot_exists {

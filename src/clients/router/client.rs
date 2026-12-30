@@ -3607,7 +3607,9 @@ pub async fn report_installation_upgrade_task(
     let body = read_bounded_router_error_body(response)
         .await
         .unwrap_or_else(|error| error.to_string());
-    bail!("router installation upgrade task report failed: {status}: {body}")
+    Err(anyhow::Error::msg(status).context(format!(
+        "router installation upgrade task report failed: {status}: {body}"
+    )))
 }
 
 pub async fn report_installation_status(

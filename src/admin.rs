@@ -323,12 +323,21 @@ fn validate_config_stores_with_mode(cli: &Cli, read_only: bool) -> anyhow::Resul
     } else {
         ShareStore::load_or_default(&config_dir)?
     };
-    let usage_count = if committed {
-        crate::repository::server_sqlite::usage_record_count(&config_dir)?
+    let usage_count = if read_only && committed {
+        // The staged binary runs alongside the old process. The three core
+        // readers above already checked authority and schema compatibility.
+        None
+    } else if committed {
+        Some(crate::repository::server_sqlite::usage_record_count(
+            &config_dir,
+        )?)
     } else if read_only {
-        UsageStore::load_read_only(&config_dir)?.logs.len()
+        if crate::domain::usage::store::usage_directory(&config_dir).exists() {
+            UsageStore::validate_manifest(&config_dir)?;
+        }
+        None
     } else {
-        UsageStore::load_or_default(&config_dir)?.logs.len()
+        Some(UsageStore::load_or_default(&config_dir)?.logs.len())
     };
     let data_path = |legacy| {
         if committed {
@@ -356,11 +365,7 @@ fn validate_config_stores_with_mode(cli: &Cli, read_only: bool) -> anyhow::Resul
             data_path(shares_path(&config_dir)),
             Some(shares.shares.len()),
         )?,
-        store_summary(
-            "usage",
-            data_path(usage_path(&config_dir)),
-            Some(usage_count),
-        )?,
+        store_summary("usage", data_path(usage_path(&config_dir)), usage_count)?,
         store_summary(
             "tunnels",
             tunnels_path(&config_dir),
@@ -440,7 +445,7 @@ fn doctor_report(cli: &Cli, check_port: bool, startup_contracts_only: bool) -> D
             report.ok(
                 "stores",
                 format!(
-                    "all configured JSON stores parsed under {}",
+                    "startup store contracts checked under {}",
                     config_dir.display()
                 ),
             );

@@ -248,6 +248,11 @@ export function BackupListSection({
         </div>
       </div>
 
+      {status?.databaseIntegrityWarning && (
+        <p role="alert" className="text-sm font-medium text-destructive">
+          {t("settings.backupManager.databaseIntegrityWarning")}
+        </p>
+      )}
       {status && (
         <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]" role="status">
           {status.nextAutomaticAtMs == null

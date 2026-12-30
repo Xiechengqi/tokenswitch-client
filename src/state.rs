@@ -1145,6 +1145,8 @@ pub(crate) struct BackupFailure {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackupStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database_integrity_warning: Option<&'static str>,
     last_automatic_at_ms: Option<u128>,
     next_automatic_at_ms: Option<u128>,
     last_failure: Option<BackupFailure>,
@@ -1168,6 +1170,9 @@ pub struct ServerStateInner {
     // Serializes every filesystem operation under backups/ before persistent
     // store locks are acquired for a consistent snapshot or restore.
     backup_operations: AsyncMutex<()>,
+    // A backup needs a complete checkpoint and a restore replaces the files.
+    // Neither can overlap a verifier, but ordinary archive work can.
+    store_check_gate: RwLock<()>,
     // Persistent store locks and commit gates follow:
     // config -> providers -> accounts -> usage -> shares -> ui_settings.
     config_persistence: StorePersistenceCoordinator,
@@ -6902,6 +6907,7 @@ impl ServerStateInner {
         expected_policy: Option<ui_settings::BackupPolicy>,
     ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
         let _backup_operation = self.backup_operations.lock().await;
+        let _pause_check = self.store_check_gate.write().await;
         self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;
         let _provider_commit = self.provider_commits.lock().await;
@@ -6979,6 +6985,9 @@ impl ServerStateInner {
         policy: ui_settings::BackupPolicy,
     ) -> BackupStatus {
         let mut status = self.periodic_backup_status.lock().unwrap().clone();
+        status.database_integrity_warning =
+            crate::repository::server_sqlite::integrity::warning(&self.config_dir)
+                .unwrap_or_default();
         // A successful run in this process supersedes even a future-dated
         // manifest left by a clock rollback.
         status.last_automatic_at_ms = status.last_automatic_at_ms.or_else(|| {
@@ -8178,6 +8187,7 @@ impl ServerStateInner {
             request_body_limits,
             codex_quota_observer: codex_quota::CodexQuotaObserver::default(),
             backup_operations: AsyncMutex::new(()),
+            store_check_gate: RwLock::new(()),
             config_persistence: StorePersistenceCoordinator::default(),
             config: RwLock::new(config),
             providers: RwLock::new(providers),
@@ -9752,6 +9762,7 @@ impl ServerStateInner {
         let _maintenance =
             crate::infra::resources::start(crate::infra::resources::Work::Maintenance)?;
         let _backup_operation = self.backup_operations.lock().await;
+        let _pause_check = self.store_check_gate.write().await;
         anyhow::ensure!(!self.lifecycle_stopping(), "Client is stopping");
         self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;

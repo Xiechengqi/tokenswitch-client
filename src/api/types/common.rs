@@ -7,6 +7,8 @@ use serde::Serialize;
 pub(in crate::api) struct HealthResponse {
     pub(in crate::api) ok: bool,
     pub(in crate::api) status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) database_integrity_warning: Option<&'static str>,
     pub(in crate::api) credential_persistence_degraded: bool,
     pub(in crate::api) config_dir: String,
     pub(in crate::api) web_dist_dir: Option<String>,
