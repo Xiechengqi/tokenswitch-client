@@ -19,7 +19,9 @@ const ACTIVE: usize = 2;
 const ADMITTED: usize = ACTIVE + 1;
 const QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(360);
+// Router waits up to 600s for the first byte of a non-streaming response.
+// The tunnel must stay open longer so Router can return its timeout response.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(660);
 
 struct Capacity {
     admitted: Semaphore,
@@ -689,6 +691,12 @@ mod tests {
         let error = late.forward("127.0.0.1:0").await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         closed(channel).await;
+    }
+
+    #[test]
+    fn idle_timeout_exceeds_router_first_byte_timeout() {
+        let router_persistent_start = Duration::from_secs(600);
+        assert!(IDLE_TIMEOUT > router_persistent_start);
     }
 
     #[tokio::test]
