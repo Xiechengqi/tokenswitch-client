@@ -121,6 +121,10 @@ Server 普通未协商 descriptor 保持 Share Contract v7；accountReset 及其
 - v15 支持 `tokenMarketV1` 市场角色和授权。新版 Router 允许查看、撤销，不能给 v15 派新单。
 - v16 的新交易另行协商 `tokenMarketV2`、`tokenMarketSourceV1` 和 `tokenMarketListingV1`。见[站内按量市场](../share/access-policy.md)。
 
+普通设置的 `expectedAccountCycle` 与 `userUsageEdits[email].expectedAccountCycle` 按[账号重置周期](../share/account-reset.md)校验。流、来源、epoch、桶和周期 ID 必须一致，起止各允许相差至多 60 秒，终点有无必须一致。Client 接受同一窗口的旧修订，写入当前周期。只有同周期终点偏移达到 5 秒才修正已知终点。换算票据单独校验签名窗口、计量起点和金额证据。
+
+同步保存收到 `QUOTA_CYCLE_CONFLICT` 时，Router 可将所有同窗预期换成冲突响应的当前周期，仅重发一次。操作 ID、配置版本和授权版本不变。Client 按实际接受的补丁签发回执。真实重置、窗口越界或再次冲突保留 409，用户重新预览后另行提交。
+
 账号周期动态视图不进入静态fingerprint/configRevision/generation；当前复用完整descriptor同步/ACK，Notify及30秒周期持续重放，并非独立精确quota水位ACK。Router按stream、source/epoch、cycle顺序/修订与usage水位合并，允许合法下降修正，不用历史max复活旧周期；恢复换stream全量握手并退休旧流。详情和运维限制见[账号重置周期](../share/account-reset.md)。
 
 Router 的 quota 解析拒绝未知字段，因此契约扩展必须先升级 Router，再升级写出新字段的 Server。Share 控制面线格式及严格性规则以 `tokenswitch-router/docs/architecture/protocol.md` §§7、12 为准。

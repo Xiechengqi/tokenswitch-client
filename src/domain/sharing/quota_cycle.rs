@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 pub const QUOTA_CYCLE_SCHEMA: u16 = 1;
 pub const CODEX_WEEK_MS: i64 = 604_800_000;
+const WINDOW_TOLERANCE_MS: u64 = 60_000;
+const END_JITTER_MS: u64 = 5_000;
 
 /// A window start inferred from `end - duration` must exceed the current
 /// cycle start by more than this tolerance before it is accepted as evidence
@@ -140,6 +142,19 @@ impl AccountQuotaCycle {
             && self.source_epoch == other.source_epoch
             && self.bucket_id == other.bucket_id
             && self.cycle_id == other.cycle_id
+    }
+
+    pub fn same_window(&self, other: &Self) -> bool {
+        self.same_cycle(other) && self.matches_bounds(other.starts_at_ms, other.ends_at_ms)
+    }
+
+    pub(crate) fn matches_bounds(&self, start: i64, end: Option<i64>) -> bool {
+        self.starts_at_ms.abs_diff(start) <= WINDOW_TOLERANCE_MS
+            && match (self.ends_at_ms, end) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= WINDOW_TOLERANCE_MS,
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -681,7 +696,11 @@ impl QuotaCycleLedger {
         // contradictory inference must never overwrite a confirmed early
         // reset, and never regresses it either: the freshness guards above
         // reject observations older than what advanced the cycle.
-        let changed = cycle.ends_at_ms != Some(observation.ends_at_ms);
+        // Keep next_boundary_ms as upstream evidence for redemption. Debounce
+        // only the projected end, after checking both ways a cycle can roll.
+        let changed = cycle
+            .ends_at_ms
+            .is_none_or(|end| end.abs_diff(observation.ends_at_ms) >= END_JITTER_MS);
         if changed {
             cycle.ends_at_ms = Some(observation.ends_at_ms);
             cycle.cycle_revision = cycle.cycle_revision.saturating_add(1);
@@ -1100,6 +1119,78 @@ mod tests {
             )
             .unwrap();
         (ledger, source, fence)
+    }
+
+    #[test]
+    fn end_jitter_refreshes_without_moving_the_reference_end() {
+        let (mut ledger, source, fence) = initialized();
+        let initial = ledger.source(&source).unwrap().cycle.clone().unwrap();
+        let observe = |ledger: &mut QuotaCycleLedger, now, end| {
+            assert!(ledger
+                .observe(
+                    &source,
+                    &fence,
+                    &QuotaWindowObservation {
+                        bucket_id: initial.bucket_id.clone(),
+                        starts_at_ms: Some(initial.starts_at_ms),
+                        ends_at_ms: end,
+                        duration_ms: None,
+                        observed_at_ms: now,
+                        basis: QuotaTimeBasis::UpstreamWindow,
+                    }
+                )
+                .unwrap());
+        };
+        for i in 1..=200 {
+            observe(
+                &mut ledger,
+                2_000 + i,
+                if i % 2 == 0 { 11_000 } else { 9_000 },
+            );
+        }
+        let current = ledger.source(&source).unwrap().cycle.as_ref().unwrap();
+        assert_eq!(current.ends_at_ms, initial.ends_at_ms);
+        assert_eq!(current.cycle_revision, initial.cycle_revision);
+        assert_eq!(current.observed_at_ms, 2_200);
+        for i in 1..=6 {
+            observe(&mut ledger, 2_200 + i, 10_000 + 1_000 * i);
+        }
+        let current = ledger.source(&source).unwrap().cycle.as_ref().unwrap();
+        assert_eq!(current.ends_at_ms, Some(15_000));
+        assert_eq!(current.cycle_revision, initial.cycle_revision + 1);
+        assert!(ledger.advance_source_due(&source, 15_000).unwrap());
+        assert_eq!(
+            ledger
+                .source(&source)
+                .unwrap()
+                .cycle
+                .as_ref()
+                .unwrap()
+                .starts_at_ms,
+            15_000
+        );
+    }
+
+    #[test]
+    fn window_requires_identity_and_both_bounds_within_a_minute() {
+        let (ledger, source, _) = initialized();
+        let initial = ledger.source(&source).unwrap().cycle.as_ref().unwrap();
+        let mut other = initial.clone();
+        other.cycle_revision += 1;
+        other.starts_at_ms += 60_000;
+        other.ends_at_ms = Some(70_000);
+        assert!(initial.same_window(&other));
+        other.starts_at_ms += 1;
+        assert!(!initial.same_window(&other));
+        other.starts_at_ms -= 1;
+        other.ends_at_ms = Some(70_001);
+        assert!(!initial.same_window(&other));
+        other.ends_at_ms = None;
+        assert!(!initial.same_window(&other));
+        assert!(other.same_window(&other));
+        other.ends_at_ms = initial.ends_at_ms;
+        other.source_epoch += 1;
+        assert!(!initial.same_window(&other));
     }
 
     #[test]
