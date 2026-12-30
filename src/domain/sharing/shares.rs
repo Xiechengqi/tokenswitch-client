@@ -1245,9 +1245,7 @@ impl ShareStore {
             .cycle
             .as_ref()
             .ok_or_else(|| SharePatchError::Invalid("ACCOUNT_RESET_NOT_READY".into()))?;
-        if expected.is_none_or(|expected| {
-            !expected.same_cycle(cycle) || expected.cycle_revision != cycle.cycle_revision
-        }) {
+        if expected.is_none_or(|expected| !expected.same_window(cycle)) {
             return Err(SharePatchError::QuotaCycleConflict {
                 current: Box::new(cycle.clone()),
             });
@@ -3686,9 +3684,11 @@ impl ShareStore {
                     .account_quota_cycle
                     .as_ref()
                     .ok_or_else(|| SharePatchError::Invalid("ACCOUNT_RESET_NOT_READY".into()))?;
-                if edit.expected_account_cycle.as_ref().is_none_or(|expected| {
-                    !expected.same_cycle(cycle) || expected.cycle_revision != cycle.cycle_revision
-                }) {
+                if edit
+                    .expected_account_cycle
+                    .as_ref()
+                    .is_none_or(|expected| !expected.same_window(cycle))
+                {
                     return Err(SharePatchError::QuotaCycleConflict {
                         current: Box::new(cycle.clone()),
                     });
@@ -8354,6 +8354,85 @@ mod tests {
                 .cycle_sequence,
             2
         );
+    }
+
+    #[test]
+    fn account_policy_and_usage_accept_old_revision_but_never_cross_a_reset() {
+        use super::super::quota_cycle::{QuotaTimeBasis, QuotaWindowObservation};
+        let (mut store, usage, source, fence) = account_quota_fixture();
+        let email = "a@example.com";
+        let grant = &store.get("quota-share").unwrap().user_grants[email];
+        let old = grant.account_quota_cycle.clone().unwrap();
+        let mut policy = grant.policy.clone();
+        policy.token_limit = Some(200);
+        let policy_patch = ShareSettingsPatch {
+            user_grant_edits: Some(
+                serde_json::from_value(json!({
+                    email: {"expectedRevision":grant.revision,"policy":policy}
+                }))
+                .unwrap(),
+            ),
+            expected_account_cycle: Some(old.clone()),
+            ..Default::default()
+        };
+        let usage_patch = ShareSettingsPatch {
+            user_usage_edits: Some(
+                serde_json::from_value(json!({
+                    email: {"action":"set","targetTokens":5,"expectedAccountCycle":old}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        store
+            .quota_cycle_ledger
+            .observe(
+                &source,
+                &fence,
+                &QuotaWindowObservation {
+                    bucket_id: old.bucket_id.clone(),
+                    starts_at_ms: Some(old.starts_at_ms),
+                    ends_at_ms: 16_000,
+                    duration_ms: None,
+                    observed_at_ms: 3_000,
+                    basis: QuotaTimeBasis::UpstreamWindow,
+                },
+            )
+            .unwrap();
+        let current = store
+            .quota_cycle_ledger
+            .source(&source)
+            .unwrap()
+            .cycle
+            .clone()
+            .unwrap();
+        assert_ne!(current.cycle_revision, old.cycle_revision);
+        for patch in [policy_patch, usage_patch] {
+            let saved = store
+                .clone()
+                .apply_settings_patch_with_usage("quota-share", patch.clone(), &usage, 3_001)
+                .unwrap();
+            assert_eq!(
+                saved.user_grants[email].account_quota_cycle.as_ref(),
+                Some(&current)
+            );
+            let mut reset = store.clone();
+            reset
+                .quota_cycle_ledger
+                .apply_reset(
+                    &source,
+                    &fence,
+                    "new",
+                    4_000,
+                    4_001,
+                    QuotaTimeBasis::PublicAnnouncement,
+                )
+                .unwrap();
+            assert!(matches!(
+                reset.apply_settings_patch_with_usage("quota-share", patch, &usage, 4_002),
+                Err(SharePatchError::QuotaCycleConflict { .. })
+            ));
+        }
     }
 
     #[test]

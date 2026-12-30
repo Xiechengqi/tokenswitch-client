@@ -34,7 +34,7 @@ streamIncarnation 区分恢复后的同步流；cycleSequence/cycleId 标识新�
 
 第一版不声明任何可离线无限外推的 recurring adapter。已知下一边界只推进一次，标 knownNaturalBoundary/stale，随后 end 为空；无法推进的过期周期标 stale/`cycle_expired`（见“投影状态、可选周期与后台刷新”）；不会断网每周凭空重置或将自然月换算成三十天。
 
-窗口翻滚检测分两级证据。上游显式给出的窗口起点是权威证据，任意前移都推进周期，不设容差。Codex 等来源不报告窗口起点，此时 `end − duration` 的推断起点在上游自报窗长下是算术证据：推断起点超过当前周期起点 300 秒（`INFERRED_WINDOW_START_TOLERANCE_MS`）即判定提前翻滚并推进周期，事件记 `upstream:<start>`。容差只吸收兑换回执与上游真实窗起点之间的处理噪声（生产实测约 13 秒），真实提前重置的偏差以小时/天计，不受影响。终点修正必须先经此判断，不得先把新终点当同周期修正吞并、擦除翻滚证据；终点后移但推断起点未超过容差时仍按同周期修正并只升 cycleRevision。兑换回执的 provisional 边界同样用推断起点精制：推断起点不晚于回执时刻时把周期起点细化为推断起点，落在容差内时仅清除 provisional 标记、保留保守回执时刻。
+窗口翻滚检测分两级证据。上游显式给出的窗口起点是权威证据，任意前移都推进周期，不设容差。Codex 等来源不报告窗口起点，此时 `end − duration` 的推断起点在上游自报窗长下是算术证据：推断起点超过当前周期起点 300 秒（`INFERRED_WINDOW_START_TOLERANCE_MS`）即判定提前翻滚并推进周期，事件记 `upstream:<start>`。容差只吸收兑换回执与上游真实窗起点之间的处理噪声（生产实测约 13 秒），真实提前重置的偏差以小时/天计，不受影响。终点修正必须先经此判断，不得先把新终点当同周期修正吞并、擦除翻滚证据；确认仍在同一周期后，终点与该周期已存终点相差小于 5 秒时只更新观测新鲜度，保留原终点和 `cycleRevision`。累计偏移达到 5 秒或原终点未知时才更新终点并提高修订号。`next_boundary_ms` 仍记录最新上游边界，供已知边界判断使用。兑换回执的 provisional 边界同样用推断起点精制：推断起点不晚于回执时刻时把周期起点细化为推断起点，落在容差内时仅清除 provisional 标记、保留保守回执时刻。
 
 精简账本保存不可变来源/开始毫秒、稳定 metering ID、累计 Token revisions 和持久化水位。详情与精简 revision 沿用同次 usage commit；准入前先 durable pending，崩溃遗留的不明使用不能等于零。按 source/epoch/bucket/share/user 建 scope 索引，SQL 另有来源/毫秒索引；当前查询仍遍历目标用户历史 records，尚非时间树 O(log n) 查询。没有新增 Token 预留系统，在途仍可能超额。
 
@@ -200,13 +200,17 @@ Router reader v2..v16（账号周期最低 v8），拼车市场最低 v5，站�
 
 后台账号额度循环（最长 60 秒一轮）对在用账号周期的 Share 及用券后等待新截止的来源检查额度。慢速轮次也为尚无投影的启用中 Codex Share 初始化本地来源。已有普通策略的投影可从持久化观测更新。上游探测沿用冷却和退避。
 
-Server invoke `preview_share_account_reset`、HTTP账号周期preview与控制 `/_ctl/preview_account_reset`、Router管理preview贯通。双端单用户/批量逐人预览、冻结cycle CAS、隐藏清理anchor、开放终点/时间依据/同步质量/容量告警、草稿与动态分离；市场合同只读。
+Server invoke `preview_share_account_reset`、HTTP账号周期preview与控制 `/_ctl/preview_account_reset`、Router管理preview贯通。单人和批量编辑均逐人预览，市场合同只读。
+
+保存账号周期配置或修改用量时，整体和逐用户的 `expectedAccountCycle` 必须与当前周期同流、同来源和 epoch、同桶、同 cycleId。起止时刻各允许相差至多 60 秒，结束时间必须同时已知或同时未知。仅 `cycleRevision` 变化可以保存。Client 按当前窗口重算用量并写入当前投影。换账号、重置或自然滚动后，须重新预览并确认用量。
+
+换算票据绑定窗口 ID 和计量起点。新账号周期票据还签入实际窗口起点，起止沿用上述容差。未签入起点的旧票据仍要求修订号与终点完全一致。提交按当前窗口重新核对用量证据、价格和调整记录，保留原票据有效期。
 
 | 错误码 | 行为 |
 | --- | --- |
 | ACCOUNT_RESET_UNSUPPORTED / INVALID_TOKEN_PERIOD_ANCHOR | 配置422，不自动改七日 |
 | ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED | 配置409/运行503 |
-| QUOTA_CYCLE_CONFLICT | 409+最新只读周期/previewRequired，Router普通设置也保留409 |
+| QUOTA_CYCLE_CONFLICT | 409 带当前只读周期和 previewRequired。Router 仅在同步保存且所有预期窗口均匹配时重发一次，其他情况交由用户核对 |
 | ACCOUNT_RESET_NOT_READY / QUOTA_HISTORY_INCOMPLETE | 运行503，preview显示原因 |
 | QUOTA_LEDGER_UNAVAILABLE / QUOTA_LEDGER_CAPACITY_LIMIT | 运行503，不放宽额度 |
 

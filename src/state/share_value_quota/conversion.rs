@@ -23,12 +23,35 @@ struct Ticket {
     adjustment_fingerprint: String,
     pricing_basis: Option<String>,
     active_pricing_revision: String,
+    // The metering origin can predate the account window.
+    window_starts_at_ms: Option<i64>,
     window_ends_at_ms: Option<i64>,
     account_cycle_revision: Option<u64>,
     observed_picos: String,
     observed_tokens: u64,
     non_token_basis: Option<String>,
     expires_at_ms: i64,
+}
+
+impl Ticket {
+    fn matches_window(&self, window: &ledger::Window) -> bool {
+        if window.id != self.window_id || window.metered_from_ms != self.metered_from_ms {
+            return false;
+        }
+        match (&window.account, self.window_starts_at_ms) {
+            (Some(cycle), Some(start)) => {
+                self.account_cycle_revision.is_some()
+                    && cycle.matches_bounds(start, self.window_ends_at_ms)
+            }
+            // Legacy credentials lack the signed start. Keep their original
+            // fence, as well as exact matching for non-account periods.
+            _ => {
+                window.ends_at_ms == self.window_ends_at_ms
+                    && window.account.as_ref().map(|c| c.cycle_revision)
+                        == self.account_cycle_revision
+            }
+        }
+    }
 }
 
 pub(super) fn needed(old: Option<&ShareUserGrant>, policy: &ShareUserPolicy) -> bool {
@@ -385,6 +408,7 @@ impl ServerStateInner {
         .observed_tokens_used;
         let ticket = Ticket {
             active_pricing_revision: revision,
+            window_starts_at_ms: w.account.as_ref().map(|c| c.starts_at_ms),
             window_ends_at_ms: w.ends_at_ms,
             account_cycle_revision: w.account.as_ref().map(|c| c.cycle_revision),
             non_token_basis: preview.non_token_basis.clone(),
@@ -550,14 +574,7 @@ impl ServerStateInner {
                 now,
             )?;
             let w = window(&proposed, now)?;
-            anyhow::ensure!(
-                w.id == ticket.window_id
-                    && w.metered_from_ms == ticket.metered_from_ms
-                    && w.ends_at_ms == ticket.window_ends_at_ms
-                    && w.account.as_ref().map(|c| c.cycle_revision)
-                        == ticket.account_cycle_revision,
-                "QUOTA_CONVERSION_WINDOW_CHANGED"
-            );
+            anyhow::ensure!(ticket.matches_window(&w), "QUOTA_CONVERSION_WINDOW_CHANGED");
             let proof = proof(&self.config_dir, &ticket.scope, &w, usage, &proposed, now)?;
             let preview = ledger::conversion::preview(&self.config_dir, &ticket.scope, &w, &proof)?;
             let old_grant = old.cloned().unwrap_or_default();
@@ -901,6 +918,102 @@ mod tests {
             Some("5".into())
         );
     }
+    #[tokio::test]
+    async fn signed_account_conversion_commits_jitter_but_rejects_a_different_window() {
+        use crate::domain::sharing::quota_cycle::AccountQuotaCycle;
+        let state = crate::state::tests::value_usage_initialization_tests::fixture().await;
+        let config = state.config_snapshot().await;
+        let mut before = state.shares.read().await.clone();
+        let email = "owner@example.com";
+        let mut cycle: AccountQuotaCycle = serde_json::from_value(serde_json::json!({
+            "streamIncarnation":"s","sourceRef":"account","sourceEpoch":1,
+            "bucketId":"weekly","cycleId":"window","cycleSequence":1,"cycleRevision":1,
+            "startsAtMs":1000,"endsAtMs":86400000,"basis":"upstreamWindow",
+            "observedAtMs":2000,"eventId":"event"
+        }))
+        .unwrap();
+        let mut usage = UsageStore::default();
+        usage.quota_ledger.begin_collection(&cycle.source_ref, 0);
+        let share = before
+            .shares
+            .iter_mut()
+            .find(|s| s.id == "initial-value-share")
+            .unwrap();
+        let grant = share.user_grants.get_mut(email).unwrap();
+        grant.account_quota_cycle = Some(cycle.clone());
+        grant.policy.token_period = ShareTokenPeriod::AccountReset;
+        let policy = ShareUserPolicy {
+            token_period: ShareTokenPeriod::AccountReset,
+            value_quota: Some(
+                serde_json::from_value(serde_json::json!({
+                    "limitUsdMicros":"1000000","tariffPolicyId":"api-equivalent-v1"
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let row = state
+            .conversion_preview_row(&config, share, email, &policy, &usage, 70_000, true)
+            .unwrap();
+        let request = ValueUsageInitializationRequest {
+            share_id: share.id.clone(),
+            actor: email.into(),
+            operation_id: "account-conversion".into(),
+            edits: BTreeMap::new(),
+            conversions: serde_json::from_value(serde_json::json!({
+                email: {"credential":row["conversionCredential"]}
+            }))
+            .unwrap(),
+        };
+        let prepare = |cycle: &AccountQuotaCycle| {
+            let mut candidate = before.clone();
+            let share = candidate
+                .shares
+                .iter_mut()
+                .find(|s| s.id == request.share_id)
+                .unwrap();
+            let grant = share.user_grants.get_mut(email).unwrap();
+            grant.policy = policy.clone();
+            grant.account_quota_cycle = Some(cycle.clone());
+            state.prepare_unit_conversions(
+                &request,
+                &before,
+                &mut candidate,
+                &config,
+                Some(&usage),
+                70_001,
+            )
+        };
+        cycle.cycle_revision += 1;
+        cycle.ends_at_ms = Some(86_401_000);
+        let conversions = prepare(&cycle).unwrap();
+        assert_eq!(conversions[0].window.account.as_ref(), Some(&cycle));
+        cycle.starts_at_ms = 61_001;
+        assert_eq!(
+            prepare(&cycle).unwrap_err().to_string(),
+            "QUOTA_CONVERSION_WINDOW_CHANGED"
+        );
+        cycle.starts_at_ms = 1_000;
+        cycle.cycle_id = "reset".into();
+        assert_eq!(
+            prepare(&cycle).unwrap_err().to_string(),
+            "QUOTA_CONVERSION_WINDOW_CHANGED"
+        );
+        let mut db =
+            rusqlite::Connection::open(server_sqlite::database_path(&state.config_dir)).unwrap();
+        let tx = db.transaction().unwrap();
+        ledger::conversion::apply_in_tx(&tx, &conversions).unwrap();
+        tx.commit().unwrap();
+        let receipts = ledger::conversion::receipts(
+            &state.config_dir,
+            &request.operation_id,
+            &request.share_id,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(receipts[0]["windowId"], row["windowId"]);
+    }
+
     #[test]
     fn credentials_bind_scope_policy_window_revision_and_expiry_without_signing_live_watermarks() {
         let directory = std::env::temp_dir().join(format!(
@@ -924,6 +1037,7 @@ mod tests {
             adjustment_fingerprint: "adjustments".into(),
             pricing_basis: Some("migration".into()),
             active_pricing_revision: "active".into(),
+            window_starts_at_ms: None,
             window_ends_at_ms: Some(86400000),
             account_cycle_revision: None,
             observed_picos: "42000000000000".into(),

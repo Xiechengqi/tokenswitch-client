@@ -1,10 +1,10 @@
-mod value_usage_initialization_tests {
+pub(in crate::state) mod value_usage_initialization_tests {
     use super::*;
     use crate::domain::sharing::router_contract::{ShareSettingsEditContext, ShareSettingsPatch};
     use crate::domain::usage::value_pricing::PricingSnapshot;
     use crate::repository::server_sqlite::{self, value_quota as ledger};
 
-    async fn fixture() -> ServerState {
+    pub(in crate::state) async fn fixture() -> ServerState {
         let state = test_state();
         let mut config = state.config_snapshot().await;
         config.owner.email = Some("owner@example.com".into());
