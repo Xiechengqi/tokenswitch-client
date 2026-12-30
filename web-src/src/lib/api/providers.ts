@@ -339,6 +339,16 @@ export type CodingPlanQuotaState =
   | "unknown"
   | "unavailable";
 
+export type CodingPlanQuotaReason =
+  | "no_quota_api"
+  | "usage_key_missing"
+  | "plan_key_missing"
+  | "key_rejected"
+  | "permission_denied"
+  | "service_busy"
+  | "model_balances_only"
+  | "unreadable";
+
 export interface CodingPlanQuotaWindow {
   kind: "five_hour" | "daily" | "weekly" | "monthly" | "other";
   scope?: string;
@@ -363,6 +373,7 @@ export interface CodingPlanQuotaSnapshot {
     observedAtMs?: number;
     staleSinceMs?: number;
     reason?: string;
+    reasonCode?: CodingPlanQuotaReason;
   };
 }
 

@@ -1227,6 +1227,18 @@
         "fresh_cache": "新鮮快取",
         "stale_cache": "過期快取",
         "contract": "供應商合約"
+      },
+      "addUsageKey": "去填寫",
+      "changeUsageKey": "去修改",
+      "reason": {
+        "noQuotaApi": "這個方案不支援查詢用量",
+        "usageKeyMissing": "沒填用量查詢金鑰，這裡不顯示用量，不影響使用",
+        "planKeyMissing": "還沒有填寫方案金鑰",
+        "keyRejected": "金鑰被拒絕，讀不到用量",
+        "permissionDenied": "金鑰沒有查詢用量的權限",
+        "serviceBusy": "供應商暫時沒有回傳用量，請稍後重新整理",
+        "unreadable": "供應商沒有回傳可用的用量資料",
+        "modelBalancesOnly": "供應商只回傳了各個模型的餘量，沒有方案總用量"
       }
     },
     "dragHandle": "拖曳排序",
@@ -1600,7 +1612,8 @@
       "upstreamModelRequired": "請填寫實際上游模型",
       "sharedEndpointInvalid": "請填寫有效的 API 位址，以 http:// 或 https:// 開頭",
       "sharedCredentialRequired": "請填寫 API Key",
-      "sharedCredentialReenter": "已儲存的 Key 無法複製給新開的介面，請重新填寫一次"
+      "sharedCredentialReenter": "已儲存的 Key 無法複製給新開的介面，請重新填寫一次",
+      "usageKeyIncomplete": "兩個金鑰要一起填寫，或者都留空"
     },
     "cardClients": "Agent 用戶端",
     "cardClientsSummary": "已驗證用戶端 · 近期用戶端觀測",
@@ -3515,7 +3528,12 @@
     },
     "planKey": "方案金鑰",
     "getKey": "前往取得",
-    "usageKey": "用來查詢方案用量。",
+    "usageKey": {
+      "title": "用量查詢金鑰（選填）",
+      "optional": "不填也能正常使用，只是首頁看不到 5 小時、每週和每月用量。",
+      "safety": "這是火山引擎帳號的存取金鑰，權限可能很大。請用只有唯讀權限的子使用者的金鑰，不要用主帳號的。",
+      "link": "官方說明"
+    },
     "wrongKey": "這看起來是隨用隨付的金鑰。方案金鑰通常以 {{prefix}} 開頭，請核對後再儲存。"
   }
 }

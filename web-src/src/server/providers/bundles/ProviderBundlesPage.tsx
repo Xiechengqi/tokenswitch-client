@@ -117,7 +117,7 @@ interface ProviderBundlesPageProps {
 
 type BundleEditorRequest =
   | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" }
+  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey" }
   | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
@@ -578,6 +578,7 @@ export function ProviderBundlesPage({
                   onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
                   onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
                   onEdit={() => setEditing({ mode: "edit", bundle })}
+                  onEditUsageKey={() => setEditing({ mode: "edit", bundle, initialSection: "usageKey" })}
                   onEditShare={(field) => editService(bundle, field ?? "share")}
                   onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
                   sharePending={sharePendingBundleId === bundle.id}

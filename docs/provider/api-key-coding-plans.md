@@ -53,11 +53,14 @@ AWS Bedrock 两种已保存凭据均可读取绑定区域的 `ListFoundationMode
 | 小米 MiMo | [专属密钥以 `tp-` 或 `ttp-` 开头，与 `sk-` 按量密钥不可混用](https://mimo.mi.com/docs/zh-CN/tokenplan/Token%20Plan/quick-access) | `sk-` 开头时提醒 |
 | 火山方舟 | 公开文档没有写明两种密钥是否互通 | 只写需先订阅套餐 |
 
+火山的 AK/SK 只给用量查询签名，转发请求不使用，因此选填。两个要一起填写或都留空，已保存的可以一起清除。页面提醒用只读子用户的密钥，依据[官方建议](https://docs.volcengine.com/docs/6257/1400244)：主账号密钥拥有账号全部权限，强烈建议不使用。官方文档没有写明 `GetCodingPlanUsage` 需要哪条权限，页面不写具体策略名。
+
 ## 凭据、quota 与错误边界
 
 - inference 和 quota credential slot 都是 `/settingsConfig/...` 下的 Provider-owned secret；Provider API 对外只暴露 presence/generation，不创建推理 Account 行。
 - fixed origin 和 path 在 RuntimePlan 编译及最终出站前各校验一次；URL 不能携带 userinfo、query、fragment 或跨 origin path。
 - supported quota adapter 只能访问合同内固定 HTTPS endpoint，并逐项声明 credential role。quota 缓存包含 Provider credential source 与 generation；只允许相同 scope 的 transient failure 使用有界 stale。
+- 读不到用量时，额度结果带可空的 `reasonCode`，界面按它显示四种语言的原因，`reason` 只作详情。缺少选填的用量密钥、套餐不提供查询接口都不算故障，用灰字说明，不显示刷新。火山返回 `AccessDenied`（含 HTTP 403）表示密钥有效但没有权限，与密钥被拒绝分开。
 - 没有稳定官方/plan quota endpoint 时，adapter 必须是 `unavailable`、endpoint 为空、credential slots 为空。Server 不读取 console Cookie、网页 session、HTML、余额 API 或另一个 plan 的 credential，也不以零值冒充已用尽/无限。
 - Claude stream 必须以 `message_stop` 终止；OpenAI Chat 以 `[DONE]`，Responses 以 `response.completed`。terminal 前错误为 fatal，terminal 后数据失败关闭；typed Coding Plan 当前不在 401 或提交后重放，绝不通过另一个 Key、region、Surface 或 Provider 恢复。
 - pricing/source/capturedAt 是协议与套餐证据时间，不是 live success。所有 20 个 Profile 当前仍为 `experimental`、`fixture_verified` / `live_pending`。

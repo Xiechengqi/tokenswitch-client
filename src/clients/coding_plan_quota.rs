@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::domain::providers::coding_plan::{
     parse_kimi_quota, parse_mimo_quota, parse_minimax_quota, parse_volcengine_coding_quota,
-    parse_zhipu_quota, CodingPlanQuotaAdapter, CodingPlanQuotaSpec, CodingPlanQuotaView,
-    MIMO_QUOTA_ENDPOINT,
+    parse_zhipu_quota, CodingPlanQuotaAdapter, CodingPlanQuotaReason, CodingPlanQuotaSpec,
+    CodingPlanQuotaView, MIMO_QUOTA_ENDPOINT,
 };
 
 const QUOTA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -52,6 +52,7 @@ pub enum CodingPlanQuotaFetchErrorKind {
     Authentication,
     PermissionDenied,
     PlanProbeMiss,
+    ModelBalancesOnly,
     InvalidResponse,
     Contract,
 }
@@ -69,6 +70,22 @@ impl CodingPlanQuotaFetchError {
 
     pub fn public_message(&self) -> &str {
         &self.message
+    }
+
+    pub fn reason_code(&self) -> CodingPlanQuotaReason {
+        match self.kind {
+            CodingPlanQuotaFetchErrorKind::Transient => CodingPlanQuotaReason::ServiceBusy,
+            CodingPlanQuotaFetchErrorKind::Authentication => CodingPlanQuotaReason::KeyRejected,
+            CodingPlanQuotaFetchErrorKind::PermissionDenied => {
+                CodingPlanQuotaReason::PermissionDenied
+            }
+            CodingPlanQuotaFetchErrorKind::ModelBalancesOnly => {
+                CodingPlanQuotaReason::ModelBalancesOnly
+            }
+            CodingPlanQuotaFetchErrorKind::PlanProbeMiss
+            | CodingPlanQuotaFetchErrorKind::InvalidResponse
+            | CodingPlanQuotaFetchErrorKind::Contract => CodingPlanQuotaReason::Unreadable,
+        }
     }
 
     fn transient(message: impl Into<String>) -> Self {
@@ -161,7 +178,10 @@ fn parse_standard_quota(
     };
     parsed.map_err(|error| {
         if error.is::<crate::domain::providers::coding_plan::MinimaxModelBalancesOnly>() {
-            return CodingPlanQuotaFetchError::invalid_response(error.to_string());
+            return CodingPlanQuotaFetchError::new(
+                CodingPlanQuotaFetchErrorKind::ModelBalancesOnly,
+                error.to_string(),
+            );
         }
         CodingPlanQuotaFetchError::invalid_response(
             "the coding-plan quota response did not match its reviewed contract",
@@ -363,6 +383,17 @@ async fn classify_status(
             "coding-plan quota authorization was rejected (HTTP 403)",
         ));
     }
+    if adapter == CodingPlanQuotaAdapter::Volcengine && status == StatusCode::FORBIDDEN {
+        // A valid key of a restricted IAM user is refused here, not a wrong key.
+        let body = read_bounded_body(response).await.unwrap_or_default();
+        let value = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        return Err(match volcengine_error_code(&value) {
+            Some(code) if volcengine_permission_error_code(code) => volcengine_no_permission(code),
+            _ => CodingPlanQuotaFetchError::authentication(
+                "coding-plan quota authorization was rejected (HTTP 403)",
+            ),
+        });
+    }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(CodingPlanQuotaFetchError::authentication(format!(
             "coding-plan quota authorization was rejected (HTTP {})",
@@ -397,6 +428,9 @@ async fn classify_status(
     })?;
     if adapter == CodingPlanQuotaAdapter::Volcengine {
         if let Some(code) = volcengine_error_code(&value) {
+            if volcengine_permission_error_code(code) {
+                return Err(volcengine_no_permission(code));
+            }
             if volcengine_auth_error_code(code) {
                 return Err(CodingPlanQuotaFetchError::authentication(format!(
                     "Volcengine quota authorization was rejected ({})",
@@ -596,10 +630,23 @@ fn volcengine_error_code(body: &Value) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+fn volcengine_permission_error_code(code: &str) -> bool {
+    code.to_ascii_lowercase().contains("accessdenied")
+}
+
+fn volcengine_no_permission(code: &str) -> CodingPlanQuotaFetchError {
+    CodingPlanQuotaFetchError::new(
+        CodingPlanQuotaFetchErrorKind::PermissionDenied,
+        format!(
+            "Volcengine Access Key has no permission to query quota ({})",
+            sanitize_error_code(code)
+        ),
+    )
+}
+
 fn volcengine_auth_error_code(code: &str) -> bool {
     let code = code.to_ascii_lowercase();
     [
-        "accessdenied",
         "signaturedoesnotmatch",
         "invalidauthorization",
         "unauthorized",
@@ -1023,6 +1070,61 @@ mod tests {
             assert_eq!(error.kind, kind);
             assert!(!error.public_message().contains("private"));
             assert!(!error.is_transient());
+        }
+    }
+
+    #[tokio::test]
+    async fn volcengine_separates_missing_permission_from_a_rejected_key() {
+        use CodingPlanQuotaFetchErrorKind::{Authentication, PermissionDenied, PlanProbeMiss};
+        let body = |code: &str| {
+            format!(r#"{{"ResponseMetadata":{{"Error":{{"Code":"{code}","Message":"private"}}}}}}"#)
+        };
+        for (status, body, kind, reason) in [
+            (
+                403,
+                body("AccessDenied"),
+                PermissionDenied,
+                CodingPlanQuotaReason::PermissionDenied,
+            ),
+            (
+                200,
+                body("AccessDenied"),
+                PermissionDenied,
+                CodingPlanQuotaReason::PermissionDenied,
+            ),
+            (
+                403,
+                body("InvalidAccessKey"),
+                Authentication,
+                CodingPlanQuotaReason::KeyRejected,
+            ),
+            (
+                403,
+                "not json".into(),
+                Authentication,
+                CodingPlanQuotaReason::KeyRejected,
+            ),
+            (
+                401,
+                body("SignatureDoesNotMatch"),
+                Authentication,
+                CodingPlanQuotaReason::KeyRejected,
+            ),
+            (
+                400,
+                body("NoSubscription"),
+                PlanProbeMiss,
+                CodingPlanQuotaReason::Unreadable,
+            ),
+        ] {
+            let error =
+                execute_test_response(status, &body, CodingPlanQuotaAdapter::Volcengine).await;
+            assert_eq!(
+                (error.kind, error.reason_code()),
+                (kind, reason),
+                "{status} {body}"
+            );
+            assert!(!error.public_message().contains("private"));
         }
     }
 

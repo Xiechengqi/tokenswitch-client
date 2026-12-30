@@ -546,6 +546,13 @@ function credentialSlotsForFamily(
   return [];
 }
 
+/** Slots that only read plan usage. Requests never need them, so they are optional. */
+export function usageCredentialSlots(family: ProviderFamilySpec): string[] {
+  return (profileById(family.credentialProfileId)?.codingPlan?.quota.credentialSlots ?? [])
+    .filter(({ role }) => role !== "inference_credential")
+    .map(({ slot }) => slot);
+}
+
 function configuredSlot(
   slots: string[],
   canonical: string,
@@ -1384,8 +1391,21 @@ export function* bundleValidationIssues(
       "OAuth account identity is unavailable",
     );
   }
+  const usageSlots = usageCredentialSlots(family);
+  const kept = (slot: string) => {
+    const secret = draft.secrets[slot];
+    return !!secret && (!!secret.value.trim() || (secret.configured && !secret.clear));
+  };
+  const partialUsageKeys = usageSlots.some(kept);
   for (const [slot, secret] of Object.entries(draft.secrets)) {
-    const optional = slot.endsWith("/AWS_SESSION_TOKEN");
+    if (usageSlots.includes(slot) && partialUsageKeys && !kept(slot)) {
+      yield issue(
+        "usageKeyIncomplete",
+        "credential",
+        "Fill in both usage keys or leave both empty", undefined, slot,
+      );
+    }
+    const optional = slot.endsWith("/AWS_SESSION_TOKEN") || usageSlots.includes(slot);
     if (!optional && !secret.configured && !secret.value.trim()) {
       yield issue(
         "credentialRequired",

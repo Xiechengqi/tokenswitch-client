@@ -90,6 +90,9 @@ export interface ProviderRegistryProfile {
   visibility: "visible" | "hidden";
   creationPolicy: "create_allowed" | "existing_only";
   maturity: "stable" | "experimental";
+  codingPlan?: {
+    quota: { credentialSlots: Array<{ role: string; slot: string }> };
+  };
 }
 
 export interface ProviderFamilySurfaceSpec {

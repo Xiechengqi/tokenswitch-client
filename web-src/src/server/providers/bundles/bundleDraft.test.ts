@@ -30,6 +30,7 @@ import {
   updateCustomProtocol,
   useRecommendedCustomAuth,
   validateProviderBundleDraft,
+  usageCredentialSlots,
   validateProviderBundleDraftIssue,
 } from "./bundleDraft";
 import { createDraftForSelectedFamily } from "./bundleDefaults";
@@ -1243,6 +1244,30 @@ describe("Provider Bundle drafts", () => {
       code: "credentialRequired",
       field: "credential",
     });
+  });
+
+  it("keeps usage keys optional but asks for both, while the plan key stays required", () => {
+    const draft = createDraftForSelectedFamily(familyById("family.volcengine_coding_plan")!);
+    const [ak, sk] = usageCredentialSlots(familyById(draft.familyId)!);
+    const plan = Object.keys(draft.secrets).find((slot) => slot !== ak && slot !== sk)!;
+    const secret = (value: string, configured = false, clear = false) => ({ value, configured, clear });
+    const check = (secrets: Record<string, ReturnType<typeof secret>>) =>
+      validateProviderBundleDraftIssue({ ...draft, secrets: { ...draft.secrets, ...secrets } });
+    expect([ak, sk].map((slot) => slot.split("/").pop())).toEqual(["VOLC_ACCESS_KEY_ID", "VOLC_SECRET_ACCESS_KEY"]);
+    expect(check({ [ak]: secret("a"), [sk]: secret("s") })).toMatchObject({ code: "credentialRequired", slot: plan });
+    const key = { [plan]: secret("plan") };
+    expect(check(key)).toBeNull();
+    expect(toProviderBundleWriteDraft({ ...draft, secrets: { ...draft.secrets, ...key } }).credentialPatches)
+      .toEqual({ [plan]: { action: "replace", value: "plan" } });
+    expect(check({ ...key, [ak]: secret("a"), [sk]: secret("s") })).toBeNull();
+    expect(check({ ...key, [ak]: secret("a") })).toMatchObject({ code: "usageKeyIncomplete", slot: sk });
+    expect(check({ ...key, [sk]: secret("s") })).toMatchObject({ code: "usageKeyIncomplete", slot: ak });
+    // Saved keys may be removed together, not one at a time.
+    expect(check({ ...key, [ak]: secret("", true), [sk]: secret("", true, true) }))
+      .toMatchObject({ code: "usageKeyIncomplete", slot: sk });
+    expect(check({ ...key, [ak]: secret("", true, true), [sk]: secret("", true, true) })).toBeNull();
+    for (const id of ["family.kimi_coding_api_key", "family.aws_bedrock_aksk", "family.openrouter"])
+      expect(usageCredentialSlots(familyById(id)!)).toEqual([]);
   });
 
   it("creates Custom with neutral identity and Registry-owned defaults", () => {

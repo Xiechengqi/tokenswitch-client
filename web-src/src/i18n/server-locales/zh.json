@@ -1228,6 +1228,18 @@
         "fresh_cache": "新鲜缓存",
         "stale_cache": "过期缓存",
         "contract": "供应商合同"
+      },
+      "addUsageKey": "去填写",
+      "changeUsageKey": "去修改",
+      "reason": {
+        "noQuotaApi": "这个套餐不支持查询用量",
+        "usageKeyMissing": "没填用量查询密钥，这里不显示用量，不影响使用",
+        "planKeyMissing": "还没有填写套餐密钥",
+        "keyRejected": "密钥被拒绝，读不到用量",
+        "permissionDenied": "密钥没有查询用量的权限",
+        "serviceBusy": "供应商暂时没有返回用量，请稍后刷新",
+        "unreadable": "供应商没有返回可用的用量数据",
+        "modelBalancesOnly": "供应商只返回了各个模型的余量，没有套餐总用量"
       }
     },
     "dragHandle": "拖拽排序",
@@ -1601,7 +1613,8 @@
       "upstreamModelRequired": "请填写实际上游模型",
       "sharedEndpointInvalid": "请填写有效的 API 地址，以 http:// 或 https:// 开头",
       "sharedCredentialRequired": "请填写 API Key",
-      "sharedCredentialReenter": "已保存的 Key 无法复制给新开的接口，请重新填写一次"
+      "sharedCredentialReenter": "已保存的 Key 无法复制给新开的接口，请重新填写一次",
+      "usageKeyIncomplete": "两个密钥要一起填写，或者都留空"
     },
     "cardClients": "Agent 客户端",
     "cardClientsSummary": "已验证客户端 · 近期客户端观测",
@@ -3521,7 +3534,12 @@
     },
     "planKey": "套餐密钥",
     "getKey": "去获取",
-    "usageKey": "用来查询套餐用量。",
+    "usageKey": {
+      "title": "用量查询密钥（选填）",
+      "optional": "不填也能正常使用，只是首页看不到 5 小时、每周和每月用量。",
+      "safety": "这是火山引擎账号的访问密钥，权限可能很大。请用只有只读权限的子用户的密钥，不要用主账号的。",
+      "link": "官方说明"
+    },
     "wrongKey": "这看起来是按量付费的密钥。套餐密钥通常以 {{prefix}} 开头，请核对后再保存。"
   }
 }

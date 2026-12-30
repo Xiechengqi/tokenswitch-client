@@ -987,6 +987,35 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("saves a Volcengine plan without account keys and names the missing half of a pair", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.create();
+      await act(async () => inputValue(container.querySelector<HTMLInputElement>("#bundle-section-family input")!, "火山"));
+      await act(async () => container.querySelector<HTMLButtonElement>('#bundle-section-family [role="group"] button')!.click());
+      const field = (slot: string) => container.querySelector<HTMLInputElement>(`[id="bundle-field-credential--settingsConfig-${slot}"]`)!;
+      const group = Array.from(container.querySelectorAll("legend"))
+        .find((legend) => legend.textContent === i18n.t("providerGuide.usageKey.title"))!.parentElement!;
+      for (const key of ["title", "optional", "safety"]) expect(group.textContent).toContain(i18n.t("providerGuide.usageKey." + key));
+      expect(group.contains(field("env-VOLC_ACCESS_KEY_ID")) && group.contains(field("env-VOLC_SECRET_ACCESS_KEY"))).toBe(true);
+      expect(group.contains(field("apiKey"))).toBe(false);
+      await act(async () => inputValue(field("apiKey"), "plan-key"));
+      await act(async () => inputValue(field("env-VOLC_ACCESS_KEY_ID"), "ak"));
+      await act(async () => control("bundleActions.saveConnect").click());
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      expect(field("env-VOLC_SECRET_ACCESS_KEY").getAttribute("aria-invalid")).toBe("true");
+      expect(container.textContent).toContain(i18n.t("providerBundle.validation.usageKeyIncomplete"));
+      await act(async () => inputValue(field("env-VOLC_ACCESS_KEY_ID"), ""));
+      await act(async () => control("bundleActions.saveConnect").click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      expect(mocks.upsertBundle.mock.calls[0][0].credentialPatches)
+        .toEqual({ "/settingsConfig/apiKey": { action: "replace", value: "plan-key" } });
+    } finally {
+      await view.close();
+    }
+  });
+
   it("reveals one AWS credential on demand, discards late results and undoes optional clearing", async () => {
     const view = editorFixture();
     const { container } = view;

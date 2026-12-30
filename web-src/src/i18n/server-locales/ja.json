@@ -1227,6 +1227,18 @@
         "fresh_cache": "有効なキャッシュ",
         "stale_cache": "期限切れキャッシュ",
         "contract": "Provider 契約"
+      },
+      "addUsageKey": "入力する",
+      "changeUsageKey": "変更する",
+      "reason": {
+        "noQuotaApi": "このプランは使用量を確認できません",
+        "usageKeyMissing": "使用量確認用のキーが未入力のため、使用量は表示されません。利用には影響しません",
+        "planKeyMissing": "プランのキーが未入力です",
+        "keyRejected": "キーが拒否されたため、使用量を取得できません",
+        "permissionDenied": "このキーには使用量を確認する権限がありません",
+        "serviceBusy": "使用量を取得できませんでした。しばらくしてから更新してください",
+        "unreadable": "使用できる使用量データが返されませんでした",
+        "modelBalancesOnly": "モデルごとの残量のみが返され、プラン全体の使用量はありません"
       }
     },
     "dragHandle": "ドラッグで並べ替え",
@@ -1600,7 +1612,8 @@
       "upstreamModelRequired": "上流モデルを入力してください",
       "sharedEndpointInvalid": "http:// または https:// で始まる有効な API アドレスを入力してください",
       "sharedCredentialRequired": "API Key を入力してください",
-      "sharedCredentialReenter": "保存済みの Key は新しい API にコピーできません。もう一度入力してください"
+      "sharedCredentialReenter": "保存済みの Key は新しい API にコピーできません。もう一度入力してください",
+      "usageKeyIncomplete": "2つのキーを両方入力するか、両方空にしてください"
     },
     "cardClients": "Agent クライアント",
     "cardClientsSummary": "検証済みクライアント · 最近のクライアント観測",
@@ -3515,7 +3528,12 @@
     },
     "planKey": "プランのキー",
     "getKey": "キーを取得",
-    "usageKey": "プランの使用量の確認に使います。",
+    "usageKey": {
+      "title": "使用量確認用のキー（任意）",
+      "optional": "入力しなくても利用できます。ホームに5時間、週間、月間の使用量が表示されないだけです。",
+      "safety": "これは Volcengine アカウントのアクセスキーで、強い権限を持つ場合があります。メインアカウントではなく、読み取り専用のサブユーザーのキーを使ってください。",
+      "link": "公式の説明"
+    },
     "wrongKey": "従量課金のキーのようです。プランのキーは通常 {{prefix}} で始まります。保存前に確認してください。"
   }
 }

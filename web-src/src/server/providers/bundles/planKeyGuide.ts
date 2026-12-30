@@ -34,6 +34,9 @@ export const PLAN_KEY_GUIDES: Record<string, PlanKeyGuide> = {
   "family.xiaomi_mimo_token_plan_sgp": { id: "mimoSgp", ...MIMO },
 };
 
+/** Volcengine's own advice against main-account keys. Only its usage API needs account keys. */
+export const USAGE_KEY_SAFETY_URL = "https://www.volcengine.com/docs/6257/1400244";
+
 export function wrongPlanKeyPrefix(guide: PlanKeyGuide | undefined, value: string): string | undefined {
   return guide?.badKey?.test(value.trim()) ? guide.prefix : undefined;
 }

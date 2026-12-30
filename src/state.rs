@@ -19,7 +19,7 @@ use crate::api::web::coverage::ProviderCoverage;
 use crate::cli::Cli;
 use crate::clients::coding_plan_quota::{
     build_coding_plan_quota_client, fetch_coding_plan_quota, CodingPlanQuotaCredentials,
-    CodingPlanQuotaFetchErrorKind,
+    CodingPlanQuotaFetchError, CodingPlanQuotaFetchErrorKind,
 };
 use crate::clients::oauth::amazon_q_device::{AmazonQDeviceFlowStore, PendingAmazonQDeviceFlow};
 use crate::clients::oauth::codebuddy::{
@@ -92,8 +92,8 @@ use crate::domain::providers::bundle::{
 };
 use crate::domain::providers::coding_plan::{
     CodingPlanQuotaAdapter, CodingPlanQuotaCache, CodingPlanQuotaCacheKey,
-    CodingPlanQuotaCredentialRole, CodingPlanQuotaSnapshot, CodingPlanQuotaSource,
-    CodingPlanQuotaSpec, CodingPlanQuotaView,
+    CodingPlanQuotaCredentialRole, CodingPlanQuotaReason, CodingPlanQuotaSnapshot,
+    CodingPlanQuotaSource, CodingPlanQuotaSpec, CodingPlanQuotaView,
 };
 use crate::domain::providers::credentials::{
     merge_provider_credentials, reveal_provider_credential, CredentialPatch,
@@ -3067,7 +3067,7 @@ fn coding_plan_quota_credentials_from_store(
     providers: &ProviderStore,
     key: &ProviderKey,
     target: &CodingPlanQuotaTarget,
-) -> anyhow::Result<Result<CodingPlanQuotaCredentials, String>> {
+) -> anyhow::Result<Result<CodingPlanQuotaCredentials, (CodingPlanQuotaReason, String)>> {
     let stored = providers
         .providers
         .iter()
@@ -3085,12 +3085,19 @@ fn coding_plan_quota_credentials_from_store(
                 .filter(|credential| credential.role == role)
                 .collect::<Vec<_>>();
             let [slot] = slots.as_slice() else {
-                return Err(format!(
-                    "{label} is not declared exactly once by the quota contract"
+                return Err((
+                    CodingPlanQuotaReason::Unreadable,
+                    format!("{label} is not declared exactly once by the quota contract"),
                 ));
             };
-            reveal_provider_credential(&materialized.provider, &slot.slot)
-                .map_err(|_| format!("{label} is not configured"))
+            reveal_provider_credential(&materialized.provider, &slot.slot).map_err(|_| {
+                let code = if role == CodingPlanQuotaCredentialRole::InferenceCredential {
+                    CodingPlanQuotaReason::PlanKeyMissing
+                } else {
+                    CodingPlanQuotaReason::UsageKeyMissing
+                };
+                (code, format!("{label} is not configured"))
+            })
         };
 
         match target.quota.adapter {
@@ -3116,9 +3123,10 @@ fn coding_plan_quota_credentials_from_store(
                     secret_access_key,
                 ))
             }
-            CodingPlanQuotaAdapter::Unavailable => {
-                Err("this coding plan does not declare quota credentials".to_string())
-            }
+            CodingPlanQuotaAdapter::Unavailable => Err((
+                CodingPlanQuotaReason::NoQuotaApi,
+                "this coding plan does not declare quota credentials".to_string(),
+            )),
         }
     })();
     crate::domain::providers::credentials::zeroize_materialized_provider(
@@ -10706,9 +10714,9 @@ impl ServerStateInner {
                 match coding_plan_quota_credentials_from_store(&providers, &provider_key, &current)?
                 {
                     Ok(credentials) => credentials,
-                    Err(reason) => {
+                    Err((code, reason)) => {
                         self.invalidate_coding_plan_quota_cache(&target.cache_key);
-                        let view = CodingPlanQuotaView::unknown(reason);
+                        let view = CodingPlanQuotaView::unknown(code, reason);
                         refresh_flight.complete(CodingPlanQuotaSource::Contract, view.clone());
                         return Ok(Ok(coding_plan_quota_snapshot(
                             &target,
@@ -10757,7 +10765,10 @@ impl ServerStateInner {
                     self.invalidate_coding_plan_quota_cache(&target.cache_key);
                     (
                         CodingPlanQuotaSource::Contract,
-                        CodingPlanQuotaView::unknown("the quota period ended during refresh"),
+                        CodingPlanQuotaView::unknown(
+                            CodingPlanQuotaReason::Unreadable,
+                            "the quota period ended during refresh",
+                        ),
                     )
                 }
                 Ok(view) => {
@@ -10766,14 +10777,16 @@ impl ServerStateInner {
                 }
                 Err(error) if error.is_transient() => {
                     let now_ms = now_ms_i64();
-                    if let Some(view) =
-                        self.stale_coding_plan_quota_cache(&target, now_ms, error.public_message())
+                    if let Some(view) = self.stale_coding_plan_quota_cache(&target, now_ms, &error)
                     {
                         (CodingPlanQuotaSource::StaleCache, view)
                     } else {
                         (
                             CodingPlanQuotaSource::Live,
-                            CodingPlanQuotaView::unknown(error.public_message()),
+                            CodingPlanQuotaView::unknown(
+                                error.reason_code(),
+                                error.public_message(),
+                            ),
                         )
                     }
                 }
@@ -10783,7 +10796,10 @@ impl ServerStateInner {
                         CodingPlanQuotaFetchErrorKind::Contract => CodingPlanQuotaSource::Contract,
                         _ => CodingPlanQuotaSource::Live,
                     };
-                    (source, CodingPlanQuotaView::unknown(error.public_message()))
+                    (
+                        source,
+                        CodingPlanQuotaView::unknown(error.reason_code(), error.public_message()),
+                    )
                 }
             };
             drop(providers);
@@ -10853,7 +10869,7 @@ impl ServerStateInner {
         &self,
         target: &CodingPlanQuotaTarget,
         now_ms: i64,
-        reason: &str,
+        error: &CodingPlanQuotaFetchError,
     ) -> Option<CodingPlanQuotaView> {
         self.coding_plan_quota_cache
             .lock()
@@ -10863,8 +10879,12 @@ impl ServerStateInner {
                 now_ms,
                 target.quota.cache_ttl_ms,
                 target.quota.stale_ttl_ms,
-                reason,
+                error.public_message(),
             )
+            .map(|mut view| {
+                view.reason_code = Some(error.reason_code());
+                view
+            })
     }
 
     fn cache_supported_coding_plan_quota(
@@ -33778,6 +33798,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn volcengine_without_usage_keys_reports_an_optional_gap() {
+        let state = test_state();
+        let provider_id = "volcengine-plan-key-only";
+        state
+            .mutate_providers_immediate(move |providers| {
+                let mut provider = test_provider(provider_id, "Volcengine");
+                provider.settings_config["apiKey"] = json!("synthetic-plan-key");
+                providers.upsert_with_resource(
+                    AppKind::Codex,
+                    provider,
+                    provider_resource("codex.volcengine_coding_plan", 1),
+                );
+            })
+            .await
+            .unwrap();
+        let snapshot = state
+            .coding_plan_quota_snapshot(
+                ProviderKey::new(AppKind::Codex, provider_id).unwrap(),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.source, CodingPlanQuotaSource::Contract);
+        assert_eq!(
+            snapshot.quota.reason_code,
+            Some(CodingPlanQuotaReason::UsageKeyMissing)
+        );
+    }
+
+    #[tokio::test]
     async fn coding_plan_quota_waiter_revalidates_provider_generation_after_flight() {
         let state = test_state();
         let provider_id = "kimi-quota-waiter-generation";
@@ -33830,7 +33881,10 @@ mod tests {
             .unwrap();
         old_flight.complete(
             CodingPlanQuotaSource::Live,
-            CodingPlanQuotaView::unknown("superseded quota result"),
+            CodingPlanQuotaView::unknown(
+                CodingPlanQuotaReason::Unreadable,
+                "superseded quota result",
+            ),
         );
         drop(old_guard);
 

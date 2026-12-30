@@ -1228,6 +1228,18 @@
         "fresh_cache": "Fresh cache",
         "stale_cache": "Stale cache",
         "contract": "Provider contract"
+      },
+      "addUsageKey": "Add keys",
+      "changeUsageKey": "Change keys",
+      "reason": {
+        "noQuotaApi": "This plan has no usage lookup",
+        "usageKeyMissing": "Usage is hidden because no usage keys are set. Requests still work",
+        "planKeyMissing": "The plan key is not set yet",
+        "keyRejected": "The key was rejected, so usage cannot be read",
+        "permissionDenied": "The key has no permission to read usage",
+        "serviceBusy": "The provider did not return usage. Refresh later",
+        "unreadable": "The provider returned no usable usage data",
+        "modelBalancesOnly": "The provider returned balances per model only, not for the whole plan"
       }
     },
     "dragHandle": "Drag to reorder",
@@ -1603,7 +1615,8 @@
       "upstreamModelRequired": "Upstream model is required",
       "sharedEndpointInvalid": "Enter a valid API address starting with http:// or https://",
       "sharedCredentialRequired": "Enter the API Key",
-      "sharedCredentialReenter": "The saved Key cannot be copied to the new API. Enter it once more."
+      "sharedCredentialReenter": "The saved Key cannot be copied to the new API. Enter it once more.",
+      "usageKeyIncomplete": "Fill in both keys, or leave both empty"
     },
     "cardClients": "Agent clients",
     "cardClientsSummary": "Verified clients · recent client observations",
@@ -3528,7 +3541,12 @@
     },
     "planKey": "Plan key",
     "getKey": "Get the key",
-    "usageKey": "Used to read plan usage.",
+    "usageKey": {
+      "title": "Usage keys (optional)",
+      "optional": "Everything works without them. The home page just won't show 5-hour, weekly and monthly usage.",
+      "safety": "These are access keys for your Volcengine account and can carry broad permissions. Use keys of a read-only sub-user, not the main account.",
+      "link": "Official advice"
+    },
     "wrongKey": "This looks like a pay-as-you-go key. Plan keys usually start with {{prefix}}. Check it before saving."
   }
 }

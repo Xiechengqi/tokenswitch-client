@@ -539,6 +539,23 @@ pub enum CodingPlanQuotaState {
     Unavailable,
 }
 
+/// Why no live quota is shown. The Web UI translates this; `reason` stays as detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingPlanQuotaReason {
+    /// The plan has no quota API.
+    NoQuotaApi,
+    /// The separate, optional quota credentials were never filled in.
+    UsageKeyMissing,
+    PlanKeyMissing,
+    KeyRejected,
+    PermissionDenied,
+    ServiceBusy,
+    /// Only per-model balances came back; they cannot be added into a plan total.
+    ModelBalancesOnly,
+    Unreadable,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodingPlanQuotaView {
@@ -554,6 +571,8 @@ pub struct CodingPlanQuotaView {
     pub stale_since_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<CodingPlanQuotaReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,10 +631,11 @@ impl CodingPlanQuotaView {
             observed_at_ms: None,
             stale_since_ms: None,
             reason: Some(reason.into()),
+            reason_code: Some(CodingPlanQuotaReason::NoQuotaApi),
         }
     }
 
-    pub fn unknown(reason: impl Into<String>) -> Self {
+    pub fn unknown(code: CodingPlanQuotaReason, reason: impl Into<String>) -> Self {
         Self {
             state: CodingPlanQuotaState::Unknown,
             account_reset_window: None,
@@ -624,6 +644,7 @@ impl CodingPlanQuotaView {
             observed_at_ms: None,
             stale_since_ms: None,
             reason: Some(reason.into()),
+            reason_code: Some(code),
         }
     }
 }
@@ -1352,6 +1373,7 @@ fn finish_quota_view(
         observed_at_ms: Some(observed_at_ms),
         stale_since_ms: None,
         reason: None,
+        reason_code: None,
     })
 }
 
@@ -2216,10 +2238,12 @@ mod tests {
             CodingPlanQuotaView::unavailable("no authoritative API").state,
             CodingPlanQuotaState::Unavailable
         );
-        assert_eq!(
-            CodingPlanQuotaView::unknown("not fetched").state,
-            CodingPlanQuotaState::Unknown
-        );
+        let unknown =
+            CodingPlanQuotaView::unknown(CodingPlanQuotaReason::UsageKeyMissing, "not fetched");
+        assert_eq!(unknown.state, CodingPlanQuotaState::Unknown);
+        let wire = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(wire["reasonCode"], "usage_key_missing");
+        assert!(serde_json::to_value(supported_quota(NOW)).unwrap()["reasonCode"].is_null());
     }
 
     fn cache_key(
@@ -2252,6 +2276,7 @@ mod tests {
             observed_at_ms: Some(observed_at_ms),
             stale_since_ms: None,
             reason: None,
+            reason_code: None,
         }
     }
 

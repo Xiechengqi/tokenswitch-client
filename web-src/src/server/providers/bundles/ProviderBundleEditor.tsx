@@ -74,6 +74,7 @@ import { bundleShareLimits, createBundleShareDraft, type ShareFocus } from "./bu
 import {
   automaticBundleProbeApp,
   bundleValidationIssues,
+  usageCredentialSlots,
   changeModelPolicyScope,
   updateSurfaceModel,
   effectiveSurfacePolicy,
@@ -128,7 +129,7 @@ interface ProviderBundleEditorProps {
   bundle?: ProviderBundleView;
   duplicate?: boolean;
   repairAccountId?: string;
-  initialSection?: "share" | ShareFocus | "model" | "clients" | "repair";
+  initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
   onOpenShareSettings?: () => void;
@@ -189,6 +190,7 @@ const CREATE_CARDS: Partial<Record<EditorSection, ConfigCardId>> = {
 
 const INITIAL_SECTIONS = {
   repair: "connection",
+  usageKey: "connection",
   model: "models",
   share: "access",
   parallel: "access",
@@ -568,6 +570,9 @@ function ActiveProviderBundleEditor({
   useEffect(() => {
     if (initialSection === "repair") {
       focusWhenRendered(editorRef.current, "bundle-card-repair", "start");
+    } else if (initialSection === "usageKey") {
+      const slot = family && usageCredentialSlots(family)[0];
+      if (slot) focusWhenRendered(editorRef.current, bundleValidationFieldId({ field: "credential", slot }), "center");
     } else if (initialSection === "clients") {
       disclosures.reveal({ clients: true });
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");

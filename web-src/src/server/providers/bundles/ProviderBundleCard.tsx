@@ -143,13 +143,13 @@ function HealthNotice({ resource, health, name, onDiagnose }: {
   );
 }
 
-function BundleQuotaSummary({ resource }: { resource?: ProviderResource }) {
+function BundleQuotaSummary({ resource, onEditUsageKey }: { resource?: ProviderResource; onEditUsageKey?: () => void }) {
   if (!resource) return null;
   if (resource.profileId === "codex.openai_api_key" && resource.runtime && resource.credentialConfigured) {
     return <OpenAiApiSummary resource={resource} />;
   }
   if (resource.runtime?.codingPlan) {
-    return <CodingPlanQuotaFooter resource={resource} inline />;
+    return <CodingPlanQuotaFooter resource={resource} inline onEditUsageKey={onEditUsageKey} />;
   }
   const provider = resource.provider;
   const app = resource.app;
@@ -194,6 +194,7 @@ interface ProviderBundleCardProps {
   onClients: () => void;
   onConnect?: () => void;
   onEdit?: () => void;
+  onEditUsageKey?: () => void;
   onEditShare?: (field?: ShareFocus) => void;
   onDuplicate: () => void;
   sharePending?: boolean;
@@ -220,6 +221,7 @@ export function ProviderBundleCard({
   onRepair,
   onClients,
   onEdit,
+  onEditUsageKey,
   onEditShare,
   onDuplicate,
   sharePending = false,
@@ -461,7 +463,7 @@ export function ProviderBundleCard({
 
         <div className="flex w-full min-w-0 flex-col gap-2 md:ml-auto md:w-auto md:max-w-[48%]">
           <div className="flex empty:hidden min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 gap-y-1">
-            {!expired && <BundleQuotaSummary resource={primaryResource} />}
+            {!expired && <BundleQuotaSummary resource={primaryResource} onEditUsageKey={canEdit ? onEditUsageKey : undefined} />}
           </div>
 
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 [&>button:not(:last-child)]:max-md:flex-1">

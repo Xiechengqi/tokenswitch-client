@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils";
 import {
   familyCredentialSlots,
   providerBundleIdentityEditable,
+  usageCredentialSlots,
   type BundleSurfaceEditorDraft,
 } from "./bundleDraft";
 import { bundleValidationFieldId, matchesBundleValidationIssue } from "./bundleValidation";
@@ -26,16 +27,16 @@ import { StatusDot, useGapLabel, type ReadinessTone } from "./StatusDot";
 import type { DraftCheckControl } from "./useDraftCheck";
 import { type BundleGap } from "./bundleReadiness";
 import { familyIsExperimental } from "./familyCatalog";
-import { PLAN_KEY_GUIDES, wrongPlanKeyPrefix } from "./planKeyGuide";
+import { PLAN_KEY_GUIDES, USAGE_KEY_SAFETY_URL, wrongPlanKeyPrefix } from "./planKeyGuide";
 
 const PRIMARY_KEY_LABEL = "API Key / Token";
 
 function fieldLabel(logical: string): string {
   if (logical.endsWith("/VOLC_ACCESS_KEY_ID")) {
-    return "Volcengine Access Key ID";
+    return "Access Key ID";
   }
   if (logical.endsWith("/VOLC_SECRET_ACCESS_KEY")) {
-    return "Volcengine Secret Access Key";
+    return "Secret Access Key";
   }
   switch (logical) {
     case "access_key_id":
@@ -102,8 +103,10 @@ export function ProviderConnectionSection({
     });
   const managed = credentialProfile?.credentialPolicy.mode === "managed_account";
   const custom = family.endpointScope === "surface";
+  const slots = familyCredentialSlots(family);
+  const usageSlots = usageCredentialSlots(family);
   const singleKey =
-    familyCredentialSlots(family).length === 1 && credentialProfile?.formComposition !== "aws";
+    slots.length - usageSlots.length === 1 && credentialProfile?.formComposition !== "aws";
   const guide = PLAN_KEY_GUIDES[family.familyId];
   const checkButton = (
     <CheckButton
@@ -120,6 +123,55 @@ export function ProviderConnectionSection({
       onOpenModels={onOpenModels}
     />
   );
+
+  const credentialField = ({ logical, pointer }: (typeof slots)[number]) => {
+    const actualPointer =
+      Object.keys(draft.secrets).find(
+        (slot) => slot === pointer || slot.endsWith(pointer.slice(pointer.lastIndexOf("/"))),
+      ) ?? pointer;
+    const secret = draft.secrets[actualPointer] ?? {
+      configured: false,
+      value: "",
+      clear: false,
+    };
+    const label = fieldLabel(logical);
+    const keyGuide = label === PRIMARY_KEY_LABEL ? guide : undefined;
+    const wrongPrefix = wrongPlanKeyPrefix(keyGuide, secret.value);
+    return (
+      <BundleCredentialField
+        key={[draft.id, draft.expectedRevision, actualPointer].join(":")}
+        app={persisted ? credentialSourceApp : undefined}
+        bundleId={draft.id}
+        slot={actualPointer}
+        label={keyGuide ? t("providerGuide.planKey") : label}
+        hint={keyGuide ? (
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <p>
+              {t(`providerGuide.key.${keyGuide.id}`)}{" "}
+              <a href={keyGuide.url} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">
+                {t("providerGuide.getKey")}
+              </a>
+            </p>
+            {wrongPrefix && (
+              <p role="status" className="text-amber-700 dark:text-amber-300">
+                {t("providerGuide.wrongKey", { prefix: wrongPrefix })}
+              </p>
+            )}
+          </div>
+        ) : undefined}
+        optional={logical === "session_token" || usageSlots.includes(pointer)}
+        secret={secret}
+        action={singleKey ? checkButton : undefined}
+        error={validation?.slot === actualPointer ? validationMessage(validation) : undefined}
+        onChange={(value) =>
+          setDraft((current) => ({
+            ...current,
+            secrets: { ...current.secrets, [actualPointer]: value },
+          }))
+        }
+      />
+    );
+  };
 
   return (
     <ConfigCard
@@ -204,58 +256,9 @@ export function ProviderConnectionSection({
           </div>
         ) : null}
 
-        {familyCredentialSlots(family).length ? (
+        {slots.length ? (
           <div className={cn("grid gap-4", !singleKey && "md:grid-cols-2")}>
-            {familyCredentialSlots(family).map(({ logical, pointer }) => {
-              const actualPointer =
-                Object.keys(draft.secrets).find(
-                  (slot) => slot === pointer || slot.endsWith(pointer.slice(pointer.lastIndexOf("/"))),
-                ) ?? pointer;
-              const secret = draft.secrets[actualPointer] ?? {
-                configured: false,
-                value: "",
-                clear: false,
-              };
-              const label = fieldLabel(logical);
-              const keyGuide = label === PRIMARY_KEY_LABEL ? guide : undefined;
-              const wrongPrefix = wrongPlanKeyPrefix(keyGuide, secret.value);
-              return (
-                <BundleCredentialField
-                  key={[draft.id, draft.expectedRevision, actualPointer].join(":")}
-                  app={persisted ? credentialSourceApp : undefined}
-                  bundleId={draft.id}
-                  slot={actualPointer}
-                  label={keyGuide ? t("providerGuide.planKey") : label}
-                  hint={keyGuide ? (
-                    <div className="space-y-1 text-xs text-muted-foreground">
-                      <p>
-                        {t(`providerGuide.key.${keyGuide.id}`)}{" "}
-                        <a href={keyGuide.url} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">
-                          {t("providerGuide.getKey")}
-                        </a>
-                      </p>
-                      {wrongPrefix && (
-                        <p role="status" className="text-amber-700 dark:text-amber-300">
-                          {t("providerGuide.wrongKey", { prefix: wrongPrefix })}
-                        </p>
-                      )}
-                    </div>
-                  ) : guide ? (
-                    <p className="text-xs text-muted-foreground">{t("providerGuide.usageKey")}</p>
-                  ) : undefined}
-                  optional={logical === "session_token"}
-                  secret={secret}
-                  action={singleKey ? checkButton : undefined}
-                  error={validation?.slot === actualPointer ? validationMessage(validation) : undefined}
-                  onChange={(value) =>
-                    setDraft((current) => ({
-                      ...current,
-                      secrets: { ...current.secrets, [actualPointer]: value },
-                    }))
-                  }
-                />
-              );
-            })}
+            {slots.filter(({ pointer }) => !usageSlots.includes(pointer)).map(credentialField)}
             {credentialProfile?.formComposition === "aws" ? (
               <div className="space-y-2">
                 <Label htmlFor="bundle-field-awsRegion">AWS Region</Label>
@@ -293,6 +296,23 @@ export function ProviderConnectionSection({
         )}
         {!custom && !managed && !singleKey && checkButton}
         {!custom && !managed && checkResults}
+        {usageSlots.length > 0 && (
+          <fieldset className="min-w-0 space-y-3 rounded-md border border-border p-3">
+            <legend className="px-1 text-sm font-medium">{t("providerGuide.usageKey.title")}</legend>
+            <div className="space-y-1 text-xs text-muted-foreground">
+              <p>{t("providerGuide.usageKey.optional")}</p>
+              <p>
+                {t("providerGuide.usageKey.safety")}{" "}
+                <a href={USAGE_KEY_SAFETY_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">
+                  {t("providerGuide.usageKey.link")}
+                </a>
+              </p>
+            </div>
+            <div className="grid gap-4 md:grid-cols-2">
+              {slots.filter(({ pointer }) => usageSlots.includes(pointer)).map(credentialField)}
+            </div>
+          </fieldset>
+        )}
         {managed && draft.accountId && accountCheck && (
           <div className="flex flex-wrap items-center gap-3">
             <CheckButton

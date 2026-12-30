@@ -35,6 +35,7 @@ function gapFor(draft: ProviderBundleEditorDraft, issue?: BundleValidationIssue)
     case "accountRequired":
       return "account";
     case "credentialRequired":
+    case "usageKeyIncomplete":
     case "surfaceCredentialRequired":
     case "sharedCredentialRequired":
     case "sharedCredentialReenter":

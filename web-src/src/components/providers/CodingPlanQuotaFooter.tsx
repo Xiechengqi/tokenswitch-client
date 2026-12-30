@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
 import type {
+  CodingPlanQuotaReason,
   CodingPlanQuotaSnapshot,
   CodingPlanQuotaState,
   CodingPlanQuotaWindow,
@@ -21,6 +22,7 @@ import { extractErrorMessage } from "@/utils/errorUtils";
 interface CodingPlanQuotaFooterProps {
   resource: ProviderResource;
   inline?: boolean;
+  onEditUsageKey?: () => void;
 }
 
 const WINDOW_LABEL_KEYS: Record<CodingPlanQuotaWindow["kind"], string> = {
@@ -44,6 +46,22 @@ const STATE_CLASSES: Record<CodingPlanQuotaState, string> = {
   unknown: "text-amber-600 dark:text-amber-400",
   unavailable: "text-muted-foreground",
 };
+
+const REASON_KEYS: Record<CodingPlanQuotaReason, string> = {
+  no_quota_api: "provider.codingPlanQuota.reason.noQuotaApi",
+  usage_key_missing: "provider.codingPlanQuota.reason.usageKeyMissing",
+  plan_key_missing: "provider.codingPlanQuota.reason.planKeyMissing",
+  key_rejected: "provider.codingPlanQuota.reason.keyRejected",
+  permission_denied: "provider.codingPlanQuota.reason.permissionDenied",
+  service_busy: "provider.codingPlanQuota.reason.serviceBusy",
+  model_balances_only: "provider.codingPlanQuota.reason.modelBalancesOnly",
+  unreadable: "provider.codingPlanQuota.reason.unreadable",
+};
+const USAGE_KEY_REASONS = new Set<CodingPlanQuotaReason | undefined>([
+  "usage_key_missing",
+  "key_rejected",
+  "permission_denied",
+]);
 
 function compactNumber(value: number): string {
   return new Intl.NumberFormat("en-US", {
@@ -103,7 +121,8 @@ export function formatCodingPlanQuotaSummary(
 ): string {
   const { quota } = snapshot;
   if (quota.state === "unknown" || quota.state === "unavailable") {
-    return quota.reason?.trim() || t(STATE_LABEL_KEYS[quota.state]);
+    const reasonKey = quota.reasonCode && REASON_KEYS[quota.reasonCode];
+    return reasonKey ? t(reasonKey) : quota.reason?.trim() || t(STATE_LABEL_KEYS[quota.state]);
   }
   const windows = quota.windows.map((window) =>
     formatCodingPlanQuotaWindow(window, t, nowMs),
@@ -120,6 +139,7 @@ export function formatCodingPlanQuotaSummary(
 export function CodingPlanQuotaFooter({
   resource,
   inline = false,
+  onEditUsageKey,
 }: CodingPlanQuotaFooterProps) {
   const { t } = useTranslation();
   const hasContract = Boolean(resource.runtime?.codingPlan);
@@ -171,6 +191,30 @@ export function CodingPlanQuotaFooter({
     });
   };
 
+  const reasonCode = snapshot?.quota.reasonCode;
+  const separateUsageKey = resource.runtime?.codingPlan?.quota.credentialSlots.some(
+    ({ role }) => role !== "inference_credential",
+  );
+  const editUsageKey =
+    separateUsageKey && onEditUsageKey && USAGE_KEY_REASONS.has(reasonCode) ? (
+      <button type="button" className="underline underline-offset-2" onClick={onEditUsageKey}>
+        {t(`provider.codingPlanQuota.${reasonCode === "usage_key_missing" ? "addUsageKey" : "changeUsageKey"}`)}
+      </button>
+    ) : null;
+
+  // Nothing is wrong and refreshing cannot help, so say it once and quietly.
+  if (reasonCode === "no_quota_api" || reasonCode === "usage_key_missing") {
+    return (
+      <p
+        className="min-w-0 max-w-full text-right text-xs text-muted-foreground [overflow-wrap:anywhere]"
+        data-coding-plan-quota-state={state}
+      >
+        {summary}
+        {editUsageKey && <> · {editUsageKey}</>}
+      </p>
+    );
+  }
+
   return (
     <div
       className={cn(
@@ -198,6 +242,7 @@ export function CodingPlanQuotaFooter({
       />
       <div className="min-w-0 max-w-full text-right text-[10px] font-medium text-foreground break-words">
         {summary}
+        {editUsageKey && <> · {editUsageKey}</>}
       </div>
     </div>
   );
