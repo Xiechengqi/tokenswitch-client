@@ -167,17 +167,24 @@ async fn supplier_models_keep_only_enabled_accounts_and_no_custom_sources() {
     ] {
         assert!(!body.to_string().contains(secret) && !disk.contains(secret));
     }
-    state
-        .mutate_providers_immediate(|store| {
-            let p = store
-                .providers
-                .iter_mut()
-                .find(|p| p.provider.id == "native-private-two")
-                .unwrap();
-            crate::domain::providers::bundle::set_surface_enabled(&mut p.provider, false);
-        })
-        .await
+    // The active Share has only this binding, so simulate a disabled surface in a snapshot.
+    let id = "native-private-two";
+    let mut providers = state.providers_snapshot().await;
+    let stored = providers
+        .providers
+        .iter_mut()
+        .find(|p| p.app == AppKind::Codex && p.provider.id == id)
         .unwrap();
+    stored.provider.extra.extend([
+        ("bundleId".to_string(), json!(id)),
+        ("familyId".to_string(), json!("family.openai_oauth")),
+        ("surfaceEnabled".to_string(), json!(false)),
+        ("modelPolicyScope".to_string(), json!("per_app")),
+        ("testApp".to_string(), json!("codex")),
+    ]);
+    providers.bundle_order.push(id.to_string());
+    providers.validate_for_commit().unwrap();
+    state.replace_provider_store_for_test(providers).await;
     let updated = request_json(&state, supplier_get(), StatusCode::OK).await;
     assert_eq!(
         ids(&updated["suppliers"][0]),
