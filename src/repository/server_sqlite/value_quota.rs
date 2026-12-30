@@ -235,7 +235,7 @@ fn trial_available_in_tx(
     let mut spent = 0i128;
     let mut pending = 0i128;
     let pattern = format!("{}*", trial_attempt_prefix(scope, trial)?);
-    let mut query = tx.prepare("SELECT m.value,a.scope,a.usage_picos,a.pending_risk_picos,a.metering_status,a.evidence_due_ms
+    let mut query = tx.prepare("SELECT m.value,a.scope,a.usage_picos,a.pending_risk_picos,a.evidence_due_ms
         FROM meta m LEFT JOIN value_quota_attempts a
           ON a.request_id=json_extract(m.value,'$.requestId') AND a.attempt_id=json_extract(m.value,'$.attemptId')
         WHERE m.key GLOB ?1")?;
@@ -245,12 +245,11 @@ fn trial_available_in_tx(
             r.get::<_, Option<String>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<i64>>(5)?,
+            r.get::<_, Option<i64>>(4)?,
         ))
     })?;
     for row in rows {
-        let (raw, stored_scope, used, risk, state, due) = row?;
+        let (raw, stored_scope, used, risk, due) = row?;
         let marker: MarketTrialAttempt = serde_json::from_str(&raw)?;
         let attempt_scope: Scope =
             serde_json::from_str(&stored_scope.context("VALUE_QUOTA_TRIAL_ATTEMPT_MISSING")?)?;
@@ -262,9 +261,8 @@ fn trial_available_in_tx(
                 && attempt_scope.entitlement_id.as_deref() == Some(&marker.entitlement_id),
             "VALUE_QUOTA_USAGE_SCOPE_CONFLICT"
         );
-        if state == "unavailable" {
-            return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Blocked).into());
-        }
+        // An attempt still waiting for its evidence counts with what is
+        // recorded; it never stops the trial's other requests.
         let used = unsigned_decimal(&used)?.max(unsigned_decimal(
             marker.settled_floor_picos.as_deref().unwrap_or("0"),
         )?);
@@ -966,6 +964,9 @@ struct Contribution<'a> {
     revision: Option<&'a str>,
     watermark: u64,
 }
+/// Callers write the attempt or gap row first: a damaged day total is then
+/// rebuilt from those rows, which already hold this change. Otherwise one bad
+/// total would refuse every later admission and settlement of that day.
 fn update_checkpoint(
     tx: &Transaction<'_>,
     scope: &str,
@@ -974,14 +975,23 @@ fn update_checkpoint(
     new: Option<Contribution<'_>>,
 ) -> anyhow::Result<()> {
     let day = at.div_euclid(DAY_MS) * DAY_MS;
-    let mut checkpoint = read_checkpoint(tx, scope, day)?;
-    if let Some(c) = old {
-        checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, false)?;
+    let updated = read_checkpoint(tx, scope, day).and_then(|mut checkpoint| {
+        if let Some(c) = old {
+            checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, false)?;
+        }
+        if let Some(c) = new {
+            checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, true)?;
+        }
+        Ok(checkpoint)
+    });
+    match updated {
+        Ok(checkpoint) => write_checkpoint(tx, scope, day, &checkpoint),
+        Err(error) if error.to_string() == "VALUE_QUOTA_CHECKPOINT_CORRUPT" => {
+            tracing::warn!(day, "rebuilding damaged USD day totals during an update");
+            rebuild_checkpoints_in_tx(tx, scope).map(|_| ())
+        }
+        Err(error) => Err(error),
     }
-    if let Some(c) = new {
-        checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, true)?;
-    }
-    write_checkpoint(tx, scope, day, &checkpoint)
 }
 /// Recompute every daily checkpoint of one scope from its attempt and gap
 /// rows. Used by the owner reconcile to repair corrupt/missing checkpoints.
@@ -1360,6 +1370,23 @@ fn status_in_tx(
 ) -> anyhow::Result<QuotaStatus> {
     status_with_coverage_in(connection, scope, window, true)
 }
+/// Recorded usage for one admission. A block, a restore fence or a gap in the
+/// history asks for a review, which is shown to the owner; it never refuses
+/// the request. Damaged day totals are rebuilt from the attempts themselves.
+fn admission_status_in_tx(
+    tx: &Transaction<'_>,
+    scope: &Scope,
+    window: &Window,
+) -> anyhow::Result<QuotaStatus> {
+    match status_with_coverage_in(tx, scope, window, false) {
+        Err(error) if error.to_string() == "VALUE_QUOTA_CHECKPOINT_CORRUPT" => {
+            tracing::warn!(window_id = %window.id, "rebuilding damaged USD day totals during admission");
+            rebuild_checkpoints_in_tx(tx, &scope.key()?)?;
+            status_with_coverage_in(tx, scope, window, false)
+        }
+        result => result,
+    }
+}
 fn status_with_coverage_in(
     connection: &Connection,
     scope: &Scope,
@@ -1587,9 +1614,6 @@ pub(crate) fn admit_with_addons(
     mut packs: Vec<crate::domain::sharing::router_contract::ShareAllowance>,
 ) -> anyhow::Result<Admitted> {
     assert_committed(config_dir)?;
-    if input.enforce && restore_fence_blocks(config_dir, input.scope, input.window)? {
-        return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Blocked).into());
-    }
     let mut connection = open_database(&database_path(config_dir), false)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Resolve and freeze the revision in the same transaction as reservation.
@@ -1961,10 +1985,7 @@ fn admit_with_allowance_in_tx(
         }
     }
     let reserved = if a.enforce {
-        let current = status_in_tx(tx, a.scope, a.window)?;
-        if current.metering_status == "blocked" {
-            return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Blocked).into());
-        }
+        let current = admission_status_in_tx(tx, a.scope, a.window)?;
         let spent = unsigned_decimal(&current.used_picos)?;
         let pending = unsigned_decimal(&current.pending_risk_picos)?;
         let mut limit = a.quota.limit_picos()?;
@@ -2156,6 +2177,10 @@ fn admit_with_allowance_in_tx(
         )
         .optional()?;
     if let Some((at, mark)) = gap {
+        tx.execute(
+            "DELETE FROM value_quota_gaps WHERE scope=?1 AND request_id=?2",
+            params![key, a.request_id],
+        )?;
         update_checkpoint(
             tx,
             &key,
@@ -2168,10 +2193,6 @@ fn admit_with_allowance_in_tx(
                 watermark: u64::try_from(mark)?,
             }),
             None,
-        )?;
-        tx.execute(
-            "DELETE FROM value_quota_gaps WHERE scope=?1 AND request_id=?2",
-            params![key, a.request_id],
         )?;
     }
     Ok(Admitted {
@@ -2802,6 +2823,21 @@ pub(crate) fn settle_chat_image_stage(
     Ok(())
 }
 
+/// Settles an attempt whose admission was stored after its request ended: the
+/// usage log had no attempt to settle when it was written. A log that is not
+/// there yet settles the attempt itself.
+pub(crate) fn settle_recorded_usage(dir: &Path, request: &str) -> anyhow::Result<bool> {
+    assert_committed(dir)?;
+    let mut conn = open_database(&database_path(dir), false)?;
+    if archive::request(&conn, request)?.is_none_or(|log| log.completed_at_ms == 0) {
+        return Ok(false);
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let log = archive::request(&tx, request)?.context("usage record missing")?;
+    settle_usage_log_isolated(&tx, &log)?;
+    tx.commit()?;
+    Ok(true)
+}
 /// Only settle the matching attempt (`attempt_id == attempt_count`).
 pub(super) fn settle_usage_log(
     tx: &Transaction<'_>,
@@ -4412,18 +4448,25 @@ pub(crate) fn sweep_stale_attempts(
 pub(crate) fn compact_terminal_history(dir: &Path, now: i64) -> anyhow::Result<usize> {
     assert_committed(dir)?;
     let mut conn = open_database(&database_path(dir), false)?;
+    let recent = |conn: &Connection| -> anyhow::Result<bool> {
+        let last: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key='value_compaction_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(last
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|at| now.saturating_sub(at) < 60_000))
+    };
+    // Not due yet: do not queue for the write lock.
+    if recent(&conn)? {
+        return Ok(0);
+    }
+    let _lock = retention::WriteLockTimer::start("terminal compaction");
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let last: Option<String> = tx
-        .query_row(
-            "SELECT value FROM meta WHERE key='value_compaction_at'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if last
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|at| now.saturating_sub(at) < 60_000)
-    {
+    if recent(&tx)? {
         return Ok(0);
     }
     let count = compact_in_tx(&tx, now.saturating_sub(30 * DAY_MS), now)?;
@@ -5284,11 +5327,13 @@ mod tests {
             status_in_tx(&conn, &scope, &window).unwrap().used_picos,
             "10000000"
         );
-        // A broken USD checkpoint must not discard real usage/Token evidence
-        // or leak partially applied monetary revisions out of its savepoint.
-        conn.execute(
-            "UPDATE value_quota_checkpoints SET payload_sha256='corrupt'",
-            [],
+        // A broken USD checkpoint that cannot be rebuilt must not discard real
+        // usage/Token evidence or leak partially applied monetary revisions
+        // out of its savepoint.
+        conn.execute_batch(
+            "UPDATE value_quota_checkpoints SET payload_sha256='corrupt';
+             CREATE TRIGGER no_totals BEFORE INSERT ON value_quota_checkpoints
+             BEGIN SELECT RAISE(ABORT,'no totals'); END;",
         )
         .unwrap();
         log.usage_revision = 3;
@@ -5321,6 +5366,7 @@ mod tests {
             .unwrap(),
             "settlement_requires_reconcile"
         );
+        conn.execute_batch("DROP TRIGGER no_totals").unwrap();
         // The owner reconcile (`set`) rebuilds the scope's checkpoints and
         // clears only this window's block, in one audited transaction.
         let tx = conn.transaction().unwrap();
@@ -6669,11 +6715,11 @@ mod tests {
                 ("corrupt".to_string(), "1".to_string())
             ]
         );
-        // Corrupt only the second day's checkpoint.
-        conn.execute(
-            "UPDATE value_quota_checkpoints SET payload_sha256='bad' WHERE day_start_ms=?1",
-            [DAY_MS],
-        )
+        // Only the second day's total cannot be written.
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER no_totals BEFORE INSERT ON value_quota_checkpoints
+             WHEN NEW.day_start_ms={DAY_MS} BEGIN SELECT RAISE(ABORT,'no totals'); END;"
+        ))
         .unwrap();
         let candidates = sweep_candidates(&conn, 10 * DAY_MS, 10).unwrap();
         assert_eq!(candidates.len(), 3);

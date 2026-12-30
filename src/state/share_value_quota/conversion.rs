@@ -54,7 +54,16 @@ impl Ticket {
     }
 }
 
+/// No limit in either unit: there is no amount to carry over or to check, so
+/// lifting a limit needs neither a conversion nor a readable quota ledger.
+pub(super) fn unlimited(policy: &ShareUserPolicy) -> bool {
+    policy.value_quota.is_none() && policy.token_limit.is_none()
+}
+
 pub(super) fn needed(old: Option<&ShareUserGrant>, policy: &ShareUserPolicy) -> bool {
+    if unlimited(policy) {
+        return false;
+    }
     let old_policy = old.map(|g| &g.policy);
     old_policy.is_some_and(|old| old.value_quota.is_some()) != policy.value_quota.is_some()
         || (policy.value_quota.is_some()

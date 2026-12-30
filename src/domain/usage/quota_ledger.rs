@@ -270,18 +270,13 @@ impl QuotaUsageLedger {
     /// Whether the cycle's usage can be counted. Collection must have begun
     /// for its account. Usage from before `coverage_from_ms` (a fresh install
     /// or a restore part-way through a cycle) was never recorded and counts
-    /// as zero; the owner corrects it by setting the consumed amount. A
-    /// corrupt ledger or an unrecovered crash inside the cycle still blocks.
+    /// as zero; the owner corrects it by setting the consumed amount. So
+    /// does a request interrupted by a crash, which is reported for review.
+    /// Only a corrupt ledger cannot be counted.
     pub fn complete_for(&self, cycle: &AccountQuotaCycle) -> bool {
         self.schema_version == 1
             && self.integrity_error.is_none()
             && self.coverage_from_ms.contains_key(&cycle.source_ref)
-            && !self.recovery_required.values().any(|attribution| {
-                attribution.source_ref == cycle.source_ref
-                    && attribution.source_epoch == cycle.source_epoch
-                    && attribution.bucket_id == cycle.bucket_id
-                    && cycle.contains(attribution.started_at_ms)
-            })
     }
 
     pub fn validate_log(&self, log: &UsageLog) -> Result<(), &'static str> {
@@ -643,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_missing_middle_revision_and_pending_crash_cannot_be_complete() {
+    fn quota_missing_middle_revision_is_invalid_and_pending_crash_keeps_the_cycle_open() {
         let mut ledger = QuotaUsageLedger::default();
         ledger.begin_collection("opaque", 0);
         for id in ["a", "b", "c"] {
@@ -660,7 +655,7 @@ mod tests {
         pending.usage_state = super::super::store::UsageState::Pending;
         ledger.record(&pending).unwrap();
         assert!(ledger.recover_pending());
-        assert!(!ledger.complete_for(&cycle(4_123)));
+        assert!(ledger.complete_for(&cycle(4_123)));
         pending.usage_state = super::super::store::UsageState::Observed;
         pending.usage_revision += 1;
         pending.total_tokens = Some(30);

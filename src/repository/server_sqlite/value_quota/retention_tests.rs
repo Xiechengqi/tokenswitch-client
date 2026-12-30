@@ -913,3 +913,23 @@ fn value_quota_retention_rolls_back_cursor_and_writes_together() -> anyhow::Resu
     assert_eq!(retention::trim_with_budget(&mut conn, size * 2)?, 1);
     Ok(())
 }
+
+#[test]
+fn value_quota_snapshot_collection_with_nothing_to_delete_never_waits_for_the_write_lock() {
+    let dir = std::env::temp_dir().join(format!("cc-collect-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.sqlite3");
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    super::super::schema::initialize_schema(&writer).unwrap();
+    let mut conn = Connection::open(&path).unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        retention::collect_snapshots(&mut conn, 10 * DAY_MS).unwrap(),
+        0
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop((writer, conn));
+    std::fs::remove_dir_all(dir).unwrap();
+}

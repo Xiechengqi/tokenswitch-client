@@ -183,16 +183,19 @@ pub(super) async fn log_usage(
             "inference route selected"
         );
     }
-    if let Err(error) = state.push_usage_log(log).await {
-        tracing::warn!(request_ref=%opaque_ref("request",&request_id),%error,"failed to persist usage log");
-        return request_id;
-    }
-    state.emit_event(
-        ServerEvent::new("usage.created", "usage")
-            .id(request_id.clone())
-            .app(stored.app),
-    );
-    crate::state::notify_router_share_log_sync(state);
+    // The caller still owes the client its response: a slow database delays it
+    // only briefly while the write goes on.
+    let (owner, id, app) = (state.clone(), request_id.clone(), stored.app);
+    state
+        .accounting_step("usage_record", async move {
+            if let Err(error) = owner.push_usage_log(log).await {
+                tracing::warn!(request_ref=%opaque_ref("request",&id),%error,"failed to persist usage log");
+                return;
+            }
+            owner.emit_event(ServerEvent::new("usage.created", "usage").id(id).app(app));
+            crate::state::notify_router_share_log_sync(&owner);
+        })
+        .await;
     request_id
 }
 
@@ -278,7 +281,7 @@ async fn update_stream_usage_with_parse_status(
     let terminal = stream_status.map(str::to_owned);
     let provider_id = stored.provider.id.clone();
     let zen = stored.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen;
-    let task = state.track_usage_finalizer(async move {
+    let task = async move {
         let state = &owner;
         let request_id = id.as_str();
         let stream_status = terminal.as_deref();
@@ -330,7 +333,8 @@ async fn update_stream_usage_with_parse_status(
             request_id,
             AuditRequestDetails {
                 upstream_status: (!zen).then_some(status_code),
-                first_token_ms: first_token_ms.map(|value| u64::try_from(value).unwrap_or(u64::MAX)),
+                first_token_ms: first_token_ms
+                    .map(|value| u64::try_from(value).unwrap_or(u64::MAX)),
                 streaming,
                 stream_status: stream_status.map(str::to_string),
                 input_tokens: usage.input_tokens,
@@ -347,12 +351,12 @@ async fn update_stream_usage_with_parse_status(
         );
         crate::state::notify_router_share_log_sync(state);
         true
-    });
-    tokio::spawn(task).await.unwrap_or_else(|error| {
-        tracing::error!(%error, "stream evidence owner stopped");
-        state.mark_quota_usage_degraded();
-        false
-    })
+    };
+    // The end of the stream may wait behind this; see `accounting_step`.
+    state
+        .accounting_step("stream_usage", task)
+        .await
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]

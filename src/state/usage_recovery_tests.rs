@@ -74,8 +74,8 @@ async fn usage_recovery_counter_commit_failure_replays_latest_delta_after_restar
         42
     );
     assert!(!state.quota_usage_is_degraded());
-    assert!(state.usage_recovery.blocks("cap-share", None, None, false));
-    assert!(!state.usage_recovery.blocks("other", None, None, false));
+    assert!(state.usage_recovery.affects("cap-share", None, None, false));
+    assert!(!state.usage_recovery.affects("other", None, None, false));
     let pending = sqlite::counters::pending(&dir).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(
@@ -116,10 +116,10 @@ async fn usage_recovery_conflicting_tokens_remain_scoped_and_are_never_auto_acce
     state.recover_usage(Some("cap-share")).await;
     assert!(state
         .usage_recovery
-        .blocks("cap-share", Some("owner@example.com"), None, false));
+        .affects("cap-share", Some("owner@example.com"), None, false));
     assert!(!state
         .usage_recovery
-        .blocks("cap-share", Some("other@example.com"), None, false));
+        .affects("cap-share", Some("other@example.com"), None, false));
     assert!(!state.quota_usage_is_degraded());
     let persisted = state
         .usage_snapshot()
@@ -394,8 +394,8 @@ async fn usage_recovery_failed_stream_opening_preserves_route_and_verifies_final
         .usage_recovery
         .share_diagnostics(&share, &state.usage_snapshot().await);
     assert_eq!(details["checkReason"], "terminalPending");
-    assert_eq!(details["blockedUserCount"], 1);
-    assert_eq!(details["ownerBlocked"], true);
+    assert_eq!(details["blockedUserCount"], 0);
+    assert_eq!(details["ownerBlocked"], false);
     assert_eq!(
         details["requestRef"],
         crate::logging::opaque_ref("request", id)
@@ -403,14 +403,14 @@ async fn usage_recovery_failed_stream_opening_preserves_route_and_verifies_final
     assert!(!details.to_string().contains("owner@example.com"));
     assert!(!state
         .update_usage_log_if(id, |log| {
-            assert_eq!(log.provider_id, "pending-route");
+            assert_eq!(log.provider_id, route.provider_id);
             false
         })
         .await
         .unwrap());
     assert!(!state
         .update_stream_usage_log_if(id, "other", |log| {
-            assert_eq!(log.provider_id, "pending-route");
+            assert_eq!(log.provider_id, route.provider_id);
             false
         })
         .await

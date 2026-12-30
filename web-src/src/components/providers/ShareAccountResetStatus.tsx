@@ -55,8 +55,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
   const checkKnown = check && ["valueEvidence", "usageConflict", "terminalPending", "verification"].includes(check);
   const request = incident?.requestRef;
   const reference = request && /^request_[0-9a-f]{16}$/.test(request) && !isTenantWindow() ? request : null;
-  const blocked = recovery?.blockedUserCount;
-  const canPreview = reference && incident?.offlinePreview && incident.ownerBlocked
+  const canPreview = reference && incident?.offlinePreview
     && incident.cause === "write" && check === "valueEvidence";
   const health = loadFailed ? undefined : preview?.ledgerHealth;
   const ledger = quotaLedgerDisplay(health, diagnostics?.capacityLimited);
@@ -138,12 +137,9 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
           ? t(p + "cycleRange", { start: time(shownCycle.startsAtMs), end: time(shownCycle.endsAtMs) })
           : t(p + "cycleOpen", { start: time(shownCycle.startsAtMs) })}
     </p> : null}
-    {!loadFailed && (diagnostics?.ledgerError || legacyLedger) && <div className="flex flex-wrap items-center gap-x-2 rounded-md bg-amber-50 px-2 py-1 text-amber-900" role="status">
+    {!loadFailed && (diagnostics?.ledgerError || legacyLedger) && <div className="flex flex-wrap items-center gap-x-2 rounded-md border border-input bg-muted/40 px-2 py-1 text-foreground" role="status">
       <span>{manualOnly ? t(p + "cause." + cause) : recovery?.status === "recovering" ? t(p + "recovering") : recovery?.status === "needsReview"
         ? t(p + "needsReview", { issues: recovery.count }) : t(p + "reason.ledgerUnavailable")}</span>
-      {blocked != null && Number.isSafeInteger(blocked) && blocked >= 0 && <span className="font-medium">
-        {t(p + (blocked === 0 ? "noBlockedUsers" : recovery?.ownerBlocked ? "ownerAndUsers" : "blockedUsers"), { users: blocked })}
-      </span>}
       {checkKnown && <span>{t(p + "check." + check)}</span>}
       {recovery && !manualOnly && onRecheck && <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onRecheck}>
         {t(p + (checking ? "checking" : "recheck"))}

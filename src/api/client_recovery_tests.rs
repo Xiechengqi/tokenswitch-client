@@ -149,6 +149,12 @@ async fn identity_recovery_diagnostics_distinguish_registration_and_claim() {
     config.router.last_register_error =
         Some("client_identity_recovery_required: mismatched ID".into());
     state.replace_config(config).await.unwrap();
+    // An accounting fault is shown, but the Client keeps serving.
+    state.mark_quota_usage_degraded();
+    assert_eq!(
+        readiness(State(state.clone())).await.status(),
+        StatusCode::OK
+    );
     let diagnostic = router_status(State(state.clone()), headers)
         .await
         .unwrap()

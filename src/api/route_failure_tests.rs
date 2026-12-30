@@ -505,7 +505,7 @@ mod route_failures {
 
     #[tokio::test]
     async fn signed_share_blocks_preserve_wire_bytes_and_clear_after_policy_changes() {
-        use crate::domain::sharing::router_contract::{ShareTokenPeriod, ShareUserGrant};
+        use crate::domain::sharing::router_contract::{PendingValueQuota, ShareUserGrant};
         use crate::domain::usage::traffic::{BlockReason::*, ShareBlock};
         let (state, _socket) = fixture().await;
         let base = state.shares.read().await.get("codex").unwrap().clone();
@@ -521,7 +521,7 @@ mod route_failures {
             (ShareExhausted, "This share has used up its total token limit. Ask the share owner to raise it. [Exhausted]"),
             (ShareExpired, "This share has expired. Ask the share owner to extend it. [Expired]"),
             (SharePaused, "The owner has paused this share. Ask them to resume it. [Inactive]"),
-            (QuotaUnavailable, "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED [ACCOUNT_RESET_NOT_READY]"),
+            (QuotaUnavailable, "quota_unavailable: the new authorization is scheduled for its first complete quota window [ACCOUNT_RESET_NOT_READY]"),
         ];
         for (reason, message) in cases {
             let mut share = base.clone();
@@ -546,8 +546,11 @@ mod route_failures {
                 ShareExpired => share.expires_at = Some(1),
                 SharePaused => share.status = "paused".into(),
                 QuotaUnavailable => {
-                    grant.policy.token_period = ShareTokenPeriod::AccountReset;
-                    grant.policy.token_limit = Some(1);
+                    grant.pending_value_quota = Some(PendingValueQuota {
+                        policy: grant.policy.clone(),
+                        effective_from_ms: now_ms() as i64 + 86_400_000,
+                        retain_access: false,
+                    });
                 }
                 OwnerOnly => share.owner_only = true,
                 Unauthorized => {}
@@ -586,9 +589,9 @@ mod route_failures {
                 }
                 QuotaUnavailable => (
                     503,
-                    "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED",
-                    "unavailable_error",
-                    json!({"retryable":true}),
+                    "quota_unavailable",
+                    "quota_error",
+                    json!({"retryable":false}),
                 ),
                 _ => (
                     403,

@@ -81,6 +81,8 @@ type PolicyDraft = {
   rejectUnpriced: boolean;
   email: string;
   parallel: UserParallelDraft;
+  /** "Unlimited" is ticked; `tokenLimit` keeps what was typed before. */
+  quotaUnlimited: boolean;
   tokenLimit: string;
   tokenPeriod: ShareTokenPeriod;
   tokenPeriodAnchor: string;
@@ -185,6 +187,7 @@ function policyDraft(email: string, policy: ShareUserPolicy): PolicyDraft {
     rejectUnpriced: policy.valueQuota?.unpricedUsage === "reject",
     quotaUnit: policy.valueQuota ? "usdEquivalent" : "tokens",
     parallel: userParallelDraft(policy.parallelLimit),
+    quotaUnlimited: !policy.valueQuota && policy.tokenLimit == null,
     tokenLimit: policy.valueQuota ? valueLimitInput(policy.valueQuota.limitUsdMicros) : policy.tokenLimit == null ? "" : String(policy.tokenLimit),
     tokenPeriod: policy.tokenPeriod ?? "lifetime",
     tokenPeriodAnchor: toUtcDateTime(policy.tokenPeriodAnchorAtMs),
@@ -273,6 +276,7 @@ function batchPolicyDraft(grant: ShareUserGrant): BatchPolicyDraft {
     resourceMetering: draft.resourceMetering,
     rejectUnpriced: draft.rejectUnpriced,
     parallel: userParallelDraft(undefined, false),
+    quotaUnlimited: draft.quotaUnlimited,
     tokenLimit: draft.tokenLimit,
     tokenPeriod: draft.tokenPeriod,
     tokenPeriodAnchor: draft.tokenPeriodAnchor,
@@ -285,6 +289,22 @@ function batchPolicyDraft(grant: ShareUserGrant): BatchPolicyDraft {
     applyConsumedTokens: false,
     applyExpiresAt: false,
   };
+}
+
+/** A blank Token field has always meant "no limit"; a blank amount never does. */
+function blankMeansUnlimited(unit: PolicyDraft["quotaUnit"], value: string) {
+  return unit === "tokens" && !value.trim();
+}
+
+/** "Unlimited" has no unit: preview and save see a policy without any limit. */
+function settledQuota<T extends Pick<PolicyDraft, "quotaUnit" | "tokenLimit" | "quotaUnlimited">>(draft: T): T {
+  return draft.quotaUnlimited ? { ...draft, quotaUnit: "tokens", tokenLimit: "" } : draft;
+}
+
+function settledDraft(draft: PolicyDraft): PolicyDraft {
+  const settled = settledQuota(draft);
+  // The USD usage fields say nothing about a user without a limit.
+  return settled.quotaUnit === draft.quotaUnit ? settled : { ...settled, usageAction: "unchanged", consumedValue: "" };
 }
 
 function displayLimit(value: number | undefined, unlimited: string) {
@@ -548,7 +568,10 @@ export function ShareUserGrantsEditor({
     selectableEmails.every((email) => selectedEditableEmails.has(email));
   const someSelected = selectedEditableEmails.size > 0;
 
+  const settledSingle = draft ? settledDraft(draft) : undefined;
+  const settledBatch = batchDraft ? settledQuota(batchDraft) : undefined;
   const singleUsdPolicies = (() => {
+    const draft = settledSingle;
     if (!draft) return undefined;
     const email = draft.email.trim().toLowerCase();
     if (!isValidShareEmail(email)) return undefined;
@@ -565,6 +588,7 @@ export function ShareUserGrantsEditor({
     return policy && !(savedGrants[email] && preservesCapabilitySchedule(savedGrants[email], policy)) && (policy.valueQuota || quotaConversionNeeded(savedGrants[email], policy)) ? {[email]: grantCapabilities ? grantQuotaTerms(policy) : policy} : undefined;
   })();
   const batchUsdPolicies = (() => {
+    const batchDraft = settledBatch;
     if (!batchDraft?.applyTokenLimit || !selectedEditableEmails.size) return undefined;
     const patch = batchPatchFor(batchDraft);
     const parallel = patch.parallelLimit?.value;
@@ -604,9 +628,10 @@ export function ShareUserGrantsEditor({
     if (!preview || valuePreviewBlocker(preview)) return undefined;
     return alreadyShown || !valuePreviewNeedsConfirmation(preview) ? preview : undefined;
   };
-  const limitError = (unit: PolicyDraft["quotaUnit"], raw: string) => {
-    if (unit !== "usdEquivalent") return undefined;
-    const parsed = parseValueLimitInput(raw);
+  const limitError = ({ quotaUnit, quotaUnlimited, tokenLimit }: Pick<PolicyDraft, "quotaUnit" | "quotaUnlimited" | "tokenLimit">) => {
+    if (quotaUnlimited) return undefined;
+    if (quotaUnit !== "usdEquivalent") return amountAttempted && !tokenLimit.trim() ? t(valueLimitErrorKey("empty")) : undefined;
+    const parsed = parseValueLimitInput(tokenLimit);
     if (parsed.ok || (parsed.error === "empty" && !amountAttempted)) return undefined;
     return t(valueLimitErrorKey(parsed.error));
   };
@@ -729,8 +754,8 @@ export function ShareUserGrantsEditor({
     setBatchDraft(batchPolicyDraft(firstSelected));
   };
 
-  const saveDraft = async () => {
-    if (!draft) return;
+  /** Applies `draft`; `shown` is the edited state it was settled from. */
+  const applyDraft = async (draft: PolicyDraft, shown: PolicyDraft) => {
     const parallelLimit = parseUserParallelLimit(draft.parallel);
     if (Number.isNaN(parallelLimit)) {
       setDraftError(t("share.userLimit.parallelInvalid"));
@@ -745,12 +770,16 @@ export function ShareUserGrantsEditor({
     if (draft.quotaUnit === "usdEquivalent" && !shareSaved) {
       setDraftError(t("share.userLimit.valueQuota.saveFirst")); return;
     }
+    if (!draft.quotaUnlimited && blankMeansUnlimited(draft.quotaUnit, draft.tokenLimit)) {
+      setAmountAttempted(true); setDraftError(""); return;
+    }
     // Editing other fields of a user already on this period needs no new
-    // projection; only a new period, a new limit or a usage edit does.
+    // projection; only a new period, a new limit or a usage edit does. Lifting
+    // the limit does not either: there is nothing left to compare usage with.
     const previousGrant = editingEmail ? value[editingEmail] : undefined;
     const accountQuotaUnchanged = !!previousGrant && previousGrant.policy.tokenPeriod === "accountReset"
-      && !previousGrant.policy.valueQuota && draft.usageAction === "unchanged"
-      && (previousGrant.policy.tokenLimit ?? null) === (draft.tokenLimit.trim() ? Number(draft.tokenLimit) : null);
+      && draft.usageAction === "unchanged" && (draft.quotaUnlimited || (!previousGrant.policy.valueQuota
+        && (previousGrant.policy.tokenLimit ?? null) === (draft.tokenLimit.trim() ? Number(draft.tokenLimit) : null)));
     if (draft.tokenPeriod === "accountReset" && draft.quotaUnit === "tokens" && !accountQuotaUnchanged) {
       try {
         if (!await confirmAccountPreview({ [draft.email]: { tokenPeriod: "accountReset",
@@ -858,7 +887,7 @@ export function ShareUserGrantsEditor({
     if (!(savedGrants[email] && preservesCapabilitySchedule(savedGrants[email], requested)) && (requested.valueQuota || quotaConversionNeeded(savedGrants[email], requested))) {
       const preview = await resolveValuePreview(singlePreview);
       if (!preview) return;
-      if (currentDraft.current !== draft) return;
+      if (currentDraft.current !== shown) return;
       const row = preview.rows.find(row => row.email === email);
       try {
         next.quotaUnitConversion = row && quotaConversionInput(row, {amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason});
@@ -938,8 +967,8 @@ export function ShareUserGrantsEditor({
     setDraft(null);
   };
 
-  const saveBatchDraft = async () => {
-    if (!batchDraft || selectedEditableEmails.size === 0) return;
+  const applyBatchDraft = async (batchDraft: BatchPolicyDraft) => {
+    if (selectedEditableEmails.size === 0) return;
     const parallelLimit = parseUserParallelLimit(batchDraft.parallel);
     if (batchDraft.applyParallelLimit && Number.isNaN(parallelLimit)) {
       setBatchError(t("share.userLimit.parallelInvalid"));
@@ -948,12 +977,17 @@ export function ShareUserGrantsEditor({
     if (batchDraft.applyTokenLimit && batchDraft.quotaUnit === "usdEquivalent" && !shareSaved) {
       setBatchError(t("share.userLimit.valueQuota.saveFirst")); return;
     }
+    if (batchDraft.applyTokenLimit && !batchDraft.quotaUnlimited && blankMeansUnlimited(batchDraft.quotaUnit, batchDraft.tokenLimit)) {
+      setAmountAttempted(true); setBatchError(""); return;
+    }
     const previewGrants = grants.filter((grant) => selectedEditableEmails.has(grant.email));
-    if (batchDraft.quotaUnit==="tokens" && (batchDraft.applyTokenLimit || batchDraft.applyConsumedTokens) && previewGrants.some((grant) =>
-      (batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod) === "accountReset")) {
+    const lifting = batchDraft.applyTokenLimit && batchDraft.quotaUnlimited && !batchDraft.applyConsumedTokens;
+    const needsProjection = (grant: ShareUserGrant) =>
+      (batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod) === "accountReset"
+      && !(lifting && grant.policy.tokenPeriod === "accountReset");
+    if (batchDraft.quotaUnit==="tokens" && (batchDraft.applyTokenLimit || batchDraft.applyConsumedTokens) && previewGrants.some(needsProjection)) {
       try {
-        const policies = Object.fromEntries(previewGrants.filter((grant) =>
-          (batchDraft.applyTokenLimit ? batchDraft.tokenPeriod : grant.policy.tokenPeriod) === "accountReset")
+        const policies = Object.fromEntries(previewGrants.filter(needsProjection)
           .map((grant) => [grant.email, { ...grant.policy, tokenPeriod: "accountReset" as const,
             tokenLimit: batchDraft.applyTokenLimit ? batchDraft.tokenLimit.trim() ? Number(batchDraft.tokenLimit) : undefined : grant.policy.tokenLimit }]));
         if (!await confirmAccountPreview(policies, JSON.stringify([batchDraft, [...selectedEditableEmails].sort()]))) return;
@@ -1142,10 +1176,10 @@ export function ShareUserGrantsEditor({
     : periodLabels[period];
   const accountResetShown = accountResetInUse(value) || accountPreview?.accountResetCapability.support === "supported"
     || Object.values(value).some(grant => grant.accountResetCapability?.support === "supported");
-  const draftIntent = draft ? JSON.stringify(draft) : "";
-  const batchIntent = batchDraft ? JSON.stringify([batchDraft, [...selectedEditableEmails].sort()]) : "";
+  const draftIntent = settledSingle ? JSON.stringify(settledSingle) : "";
+  const batchIntent = settledBatch ? JSON.stringify([settledBatch, [...selectedEditableEmails].sort()]) : "";
   // The Account reset projection is on screen and the next press applies it.
-  const accountConfirmPending = !!draft && draft.tokenPeriod === "accountReset" && draft.quotaUnit === "tokens"
+  const accountConfirmPending = !!settledSingle && settledSingle.tokenPeriod === "accountReset" && settledSingle.quotaUnit === "tokens"
     && accountReady && previewIntent === draftIntent;
   const batchAccountConfirmPending = !!batchDraft && accountReady && previewIntent === batchIntent;
   const draftAnchorAtMs = draft
@@ -1440,6 +1474,7 @@ export function ShareUserGrantsEditor({
                       tokenLimit: draft.tokenLimit, consumedTokens: draft.consumedTokens, usageAction: draft.usageAction,
                     }};
                     setAmountAttempted(false); setDraft({...draft, quotaUnit: unit, unitDrafts,
+                      quotaUnlimited: blankMeansUnlimited(unit, unitDrafts[unit]?.tokenLimit ?? ""),
                       ...(unit==="usdEquivalent"?{rejectUnpriced:true}:{}),
                       ...(unitDrafts[unit] ?? {tokenLimit: "", usageAction: "unchanged", consumedTokens: ""})});
                   }} />
@@ -1448,13 +1483,16 @@ export function ShareUserGrantsEditor({
               <div className="space-y-2 sm:col-span-2">
                 <ShareValueLimitField id="share-user-token" unit={draft.quotaUnit} value={draft.tokenLimit}
                   label={draft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
-                  error={limitError(draft.quotaUnit, draft.tokenLimit)} onChange={(tokenLimit) => setDraft({ ...draft, tokenLimit })} />
-                {singleUsdPolicies ? <ShareValuePreviewLine state={singlePreview} calibrations={{[editedEmail]:{amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason}}} /> : null}
+                  error={limitError(draft)}
+                  onChange={(tokenLimit) => setDraft({ ...draft, tokenLimit, quotaUnlimited: blankMeansUnlimited(draft.quotaUnit, tokenLimit) })}
+                  unlimited={draft.quotaUnlimited}
+                  onUnlimitedChange={(quotaUnlimited) => { setAmountAttempted(false); setDraft({ ...draft, quotaUnlimited }); }} />
+                {singleUsdPolicies ? <ShareValuePreviewLine state={singlePreview} problemsOnly={draft.quotaUnlimited} calibrations={{[editedEmail]:{amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason}}} /> : null}
               </div>
               {grantCapabilities && !marketGrant && <GrantCapabilityFields shareId={shareId} revision={configRevision}
                 activePricingRevision={readiness.preview?.activePricingRevision}
                 email={draft.email.trim().toLowerCase()} operations={draft.allowedOperations ?? []} reconfirm={draft.reconfirmOperations ?? []}
-                quota={draft.quotaUnit === "usdEquivalent" ? "usd" : draft.tokenLimit.trim() || shareTokenLimit >= 0 ? "tokens" : "unlimited"}
+                quota={settledSingle?.quotaUnit === "usdEquivalent" ? "usd" : settledSingle?.tokenLimit.trim() || shareTokenLimit >= 0 ? "tokens" : "unlimited"}
                 disabled={disabled || applying}
                 onChange={allowedOperations => setDraft({ ...draft, allowedOperations, reconfirmOperations: draft.reconfirmOperations?.filter(op => allowedOperations.includes(op)) })}
                 onReconfirm={operation => setDraft({ ...draft, reconfirmOperations: [...(draft.reconfirmOperations ?? []), operation] })} />}
@@ -1533,7 +1571,7 @@ export function ShareUserGrantsEditor({
                 <Input maxLength={1000} aria-label={t("share.userLimit.valueQuota.reason")} placeholder={t("share.userLimit.valueQuota.reason")}
                   value={draft.valueReason} onChange={event => setDraft({...draft, valueReason: event.target.value})} />
               </div> : null}
-              {draft.quotaUnit === "usdEquivalent" && !initialPreviewRow?.calibrationRequired ? <div className="space-y-2 sm:col-span-2">
+              {settledSingle?.quotaUnit === "usdEquivalent" && !initialPreviewRow?.calibrationRequired ? <div className="space-y-2 sm:col-span-2">
                 <span id="share-user-value-label" className="text-sm font-medium">{t("share.userLimit.valueQuota.consumed")}</span>
                 {!savedGrant ? <>
                   <Input id="share-user-initial-value" inputMode="decimal" autoComplete="off" placeholder="0"
@@ -1616,8 +1654,8 @@ export function ShareUserGrantsEditor({
           </div> : null}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setDraft(null)}>{t("common.cancel")}</Button>
-            <Button type="button" disabled={previewBusy || applying} aria-busy={applying || undefined} onClick={() => void saveDraft()}>
-              {(draft?.quotaUnit === "usdEquivalent" && needsConfirmation(singlePreview)) || accountConfirmPending ? t("share.userLimit.valueQuota.confirmApply") : t("common.apply")}
+            <Button type="button" disabled={previewBusy || applying} aria-busy={applying || undefined} onClick={() => { if (draft && settledSingle) void applyDraft(settledSingle, draft); }}>
+              {(settledSingle?.quotaUnit === "usdEquivalent" && needsConfirmation(singlePreview)) || accountConfirmPending ? t("share.userLimit.valueQuota.confirmApply") : t("common.apply")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1688,6 +1726,7 @@ export function ShareUserGrantsEditor({
                 <ShareValueUnitToggle disabled={!batchDraft.applyTokenLimit} readinessId="share-batch-usd-readiness" value={batchDraft.quotaUnit} usdDisabled={readiness.unavailable}
                   usdBlockedReason={shareSaved ? undefined : t("share.userLimit.valueQuota.saveFirst")}
                   onChange={(unit) => { if (unit === batchDraft.quotaUnit) return; setAmountAttempted(false); setBatchDraft({...batchDraft, quotaUnit:unit, applyConsumedTokens:false,
+                    quotaUnlimited:blankMeansUnlimited(unit, batchDraft.unitDrafts?.[unit]?.tokenLimit ?? ""),
                     ...(unit==="usdEquivalent"?{rejectUnpriced:true}:{}),
                     unitDrafts:{...batchDraft.unitDrafts,[batchDraft.quotaUnit]:{tokenLimit:batchDraft.tokenLimit,consumedTokens:batchDraft.consumedTokens,usageAction:batchDraft.usageAction}},
                     ...(batchDraft.unitDrafts?.[unit] ?? {tokenLimit:"",consumedTokens:"",usageAction:"unchanged"}),
@@ -1695,9 +1734,11 @@ export function ShareUserGrantsEditor({
                 {batchDraft.applyTokenLimit ? <ShareValueReadiness state={readiness} id="share-batch-usd-readiness" /> : null}
                 <ShareValueLimitField id="share-user-batch-token" labelHidden unit={batchDraft.quotaUnit} value={batchDraft.tokenLimit} disabled={!batchDraft.applyTokenLimit}
                   label={batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
-                  error={batchDraft.applyTokenLimit ? limitError(batchDraft.quotaUnit, batchDraft.tokenLimit) : undefined}
-                  onChange={(tokenLimit) => setBatchDraft({ ...batchDraft, tokenLimit })} />
-                {batchUsdPolicies ? <ShareValuePreviewLine state={batchPreview} calibrations={batchDraft.calibrations} /> : null}
+                  error={batchDraft.applyTokenLimit ? limitError(batchDraft) : undefined}
+                  onChange={(tokenLimit) => setBatchDraft({ ...batchDraft, tokenLimit, quotaUnlimited: blankMeansUnlimited(batchDraft.quotaUnit, tokenLimit) })}
+                  unlimited={batchDraft.quotaUnlimited}
+                  onUnlimitedChange={(quotaUnlimited) => { setAmountAttempted(false); setBatchDraft({ ...batchDraft, quotaUnlimited }); }} />
+                {batchUsdPolicies ? <ShareValuePreviewLine state={batchPreview} problemsOnly={batchDraft.quotaUnlimited} calibrations={batchDraft.calibrations} /> : null}
                 {batchPreview.preview?.rows.filter(row => row.calibrationRequired).map(row => <div key={row.email} className="grid gap-2">
                   <Label>{row.email} · {t("share.userLimit.valueQuota.conversionCalibrationRequired")}</Label>
                   <Input inputMode="decimal" value={batchDraft.calibrations?.[row.email]?.amount ?? ""}
@@ -1861,9 +1902,9 @@ export function ShareUserGrantsEditor({
                 !batchDraft.applyTokenLimit &&
                 !batchDraft.applyConsumedTokens &&
                 !batchDraft.applyExpiresAt)}
-              onClick={saveBatchDraft}
+              onClick={() => { if (settledBatch) void applyBatchDraft(settledBatch); }}
             >
-              {(batchDraft?.applyTokenLimit && batchDraft.quotaUnit === "usdEquivalent" && needsConfirmation(batchPreview)) || batchAccountConfirmPending
+              {(settledBatch?.applyTokenLimit && settledBatch.quotaUnit === "usdEquivalent" && needsConfirmation(batchPreview)) || batchAccountConfirmPending
                 ? t("share.userLimit.valueQuota.confirmApply")
                 : t("share.userLimit.batchApply", {
                   count: selectedEditableEmails.size,

@@ -33255,11 +33255,12 @@ async fn begin_share_quota_usage(
     state
         .begin_share_quota_usage(app, context)
         .await
+        // Accounting faults never arrive here; the request itself was refused.
         .map_err(|error| {
-            tracing::error!(%error, "durable quota admission failed");
+            tracing::warn!(%error, "share admission refused the request");
             ProxyError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "QUOTA_LEDGER_UNAVAILABLE: quota accounting needs recovery".into(),
+                status: StatusCode::FORBIDDEN,
+                message: error.to_string(),
             }
         })
 }

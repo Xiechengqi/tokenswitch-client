@@ -499,9 +499,7 @@ async fn router_connectivity(state: &ServerState) -> RouterConnectivityView {
     RouterConnectivityView {
         initialized,
         router_configuration_ready,
-        local_ready: !state.is_shutting_down()
-            && !state.credential_persistence_degraded()
-            && !state.quota_usage_is_degraded(),
+        local_ready: !state.is_shutting_down() && !state.credential_persistence_degraded(),
         registered,
         heartbeat_online,
         client_tunnel_online: tunnel_online,

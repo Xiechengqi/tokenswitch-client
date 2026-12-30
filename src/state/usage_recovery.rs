@@ -1,5 +1,7 @@
-//! Keep the affected accounting surface closed until we can prove the durable
-//! result. Successful writes to unrelated requests never clear an incident.
+//! Track accounting incidents until we can prove the durable result. An open
+//! incident protects quota settings and is shown in diagnostics, but it never
+//! refuses an API call: admission keeps using the recorded usage. Successful
+//! writes to unrelated requests never clear an incident.
 use super::*;
 use crate::domain::sharing::router_contract::{ShareTokenPeriod, ShareUserGrant};
 use crate::domain::sharing::shares::Share;
@@ -17,6 +19,12 @@ pub(super) enum Fault {
     Market,
     Conversion,
 }
+
+/// Checks before an incident is reported for review. It is still checked
+/// every hour afterwards.
+const RETRY_LIMIT: u32 = 6;
+/// A request this old cannot still be writing its first record.
+const ABANDONED_AFTER_MS: i64 = 24 * 3_600_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +46,9 @@ struct Problem {
     opening_policy_digest: Option<String>,
     #[serde(skip)]
     check_reason: Option<&'static str>,
+    /// The journal could not take it yet; it is written once it can.
+    #[serde(skip)]
+    unsaved: bool,
     first: i64,
     last: i64,
     attempts: u32,
@@ -61,6 +72,7 @@ impl Problem {
             opening: None,
             opening_policy_digest: None,
             check_reason: None,
+            unsaved: false,
             first: now,
             last: now,
             attempts: 0,
@@ -68,6 +80,20 @@ impl Problem {
             next: (!matches!(kind, Fault::Provenance | Fault::Store))
                 .then_some(now.saturating_add(5000)),
         }
+    }
+    fn usage(kind: Fault, log: &UsageLog) -> Self {
+        let mut issue = Self::new(
+            kind,
+            log.share_id.as_deref(),
+            log.user_email.as_deref(),
+            Some(&log.request_id),
+        );
+        issue.revision = Some(log.usage_revision);
+        issue.started = i64::try_from(log.started_at_ms).ok();
+        issue.tokens = Some(log.quota_tokens());
+        issue.metering_digest = log.metering_digest().ok();
+        issue.attribution = log.quota_attribution.clone();
+        issue
     }
     fn key(&self) -> String {
         let tuple = serde_json::to_vec(&(
@@ -133,12 +159,43 @@ impl Problem {
             && self.metering_digest.is_some()
     }
 
+    /// The failed write carried no usage and the finished record carries none
+    /// either, so there is nothing left to account for.
+    fn nothing_to_settle(&self, log: &UsageLog) -> bool {
+        self.kind == Fault::Write
+            && self.tokens == Some(0)
+            && self.same_request(log)
+            && self.revision.is_some_and(|v| v <= log.usage_revision)
+            && log.completed_at_ms > 0
+            && log.usage_state != UsageState::Pending
+            && log.quota_tokens() == 0
+    }
+
+    /// Neither the failed write nor the database holds any usage, and the
+    /// request ended long ago.
+    fn abandoned(&self, now: i64) -> bool {
+        self.kind == Fault::Write
+            && self.tokens == Some(0)
+            && self
+                .started
+                .is_some_and(|at| now.saturating_sub(at) > ABANDONED_AFTER_MS)
+    }
+
     fn terminal_matches(&self, log: &UsageLog) -> anyhow::Result<bool> {
         if !self.same_request(log) || self.revision.is_none_or(|v| v > log.usage_revision) {
             return Ok(false);
         }
         if self.tokens == Some(log.quota_tokens())
             && self.metering_digest.as_deref() == Some(log.metering_digest()?.as_str())
+        {
+            return Ok(true);
+        }
+        // The first record of a request only opens it. The verified later
+        // record of the same request holds everything it stood for.
+        if self.kind == Fault::Write
+            && self.revision == Some(1)
+            && self.tokens == Some(0)
+            && log.usage_revision > 1
         {
             return Ok(true);
         }
@@ -159,7 +216,8 @@ impl Problem {
             && !log.reported_service_tier_conflict.unwrap_or(false)
             && self.metering_digest.as_deref() == Some(log.stream_opening_digest()?.as_str()))
     }
-    fn blocks(&self, grant: Option<&ShareUserGrant>, market: bool) -> bool {
+    /// Whether recorded usage of this grant may be incomplete. Diagnostics only.
+    fn affects(&self, grant: Option<&ShareUserGrant>, market: bool) -> bool {
         match self.kind {
             Fault::Market => market,
             Fault::Conversion => false,
@@ -346,6 +404,24 @@ impl UsageRecovery {
         }
     }
 
+    fn unsaved(&self) -> Vec<Problem> {
+        self.registry()
+            .active
+            .values()
+            .filter(|p| p.unsaved)
+            .cloned()
+            .collect()
+    }
+
+    /// The journal holds this incident; `false` when it is already settled.
+    fn saved(&self, key: &str) -> bool {
+        self.registry()
+            .active
+            .get_mut(key)
+            .map(|p| p.unsaved = false)
+            .is_some()
+    }
+
     fn finish(&self, key: &str, generation: u64, failure: Option<&'static str>) {
         let mut registry = self.registry();
         let Some(issue) = registry
@@ -365,8 +441,8 @@ impl UsageRecovery {
             issue.next = match issue.attempts {
                 1 => Some(issue.last + 30_000),
                 2 => Some(issue.last + 120_000),
-                3..=6 => Some(issue.last + 600_000),
-                _ => None,
+                3..=RETRY_LIMIT => Some(issue.last + 600_000),
+                _ => Some(issue.last + 3_600_000),
             };
         }
     }
@@ -399,7 +475,8 @@ impl UsageRecovery {
                     && matches!(p.kind, Fault::Write | Fault::Conflict | Fault::Provenance)
         })
     }
-    pub(super) fn blocks(
+    #[cfg(test)]
+    pub(super) fn affects(
         &self,
         share: &str,
         user: Option<&str>,
@@ -409,7 +486,7 @@ impl UsageRecovery {
         self.registry()
             .active
             .values()
-            .any(|p| p.matches(share, user) && p.blocks(grant, market))
+            .any(|p| p.matches(share, user) && p.affects(grant, market))
     }
     pub(super) fn settings_blocked(&self, share: &str, user: Option<&str>) -> bool {
         self.registry().active.values().any(|p| {
@@ -480,7 +557,10 @@ impl UsageRecovery {
     fn summary(issues: &[Problem]) -> Value {
         let status = if issues.is_empty() {
             "healthy"
-        } else if issues.iter().any(|p| p.next.is_none()) {
+        } else if issues
+            .iter()
+            .any(|p| p.next.is_none() || p.attempts > RETRY_LIMIT)
+        {
             "needsReview"
         } else {
             "recovering"
@@ -504,7 +584,6 @@ impl UsageRecovery {
         if issues.is_empty() {
             return report;
         }
-        let mut affected = 0;
         let mut owner = false;
         for (email, grant) in &share.user_grants {
             let limited = share.token_limit.is_some()
@@ -514,17 +593,18 @@ impl UsageRecovery {
                 && limited
                 && issues
                     .iter()
-                    .any(|p| p.matches(&share.id, Some(email)) && p.blocks(Some(grant), false))
+                    .any(|p| p.matches(&share.id, Some(email)) && p.affects(Some(grant), false))
             {
-                affected += 1;
                 owner |= share
                     .owner_email
                     .as_deref()
                     .map_or(grant.role == "owner", |id| id.eq_ignore_ascii_case(email));
             }
         }
-        report["blockedUserCount"] = Value::from(affected);
-        report["ownerBlocked"] = Value::from(owner);
+        // Accounting incidents no longer stop any user. Older consoles still
+        // read these fields.
+        report["blockedUserCount"] = Value::from(0);
+        report["ownerBlocked"] = Value::from(false);
         if let [issue] = issues.as_slice() {
             // A hint to preview only. The offline transaction still verifies
             // the route, cycle, tariff, scope and receipts before any change.
@@ -608,17 +688,12 @@ impl ServerStateInner {
             "quota_attribution_changed" | "quota_attribution_invalid" => Fault::Provenance,
             _ => Fault::Write,
         };
-        let mut issue = Problem::new(
-            kind,
-            log.share_id.as_deref(),
-            log.user_email.as_deref(),
-            Some(&log.request_id),
-        );
-        issue.revision = Some(log.usage_revision);
-        issue.started = i64::try_from(log.started_at_ms).ok();
-        issue.tokens = Some(log.quota_tokens());
-        issue.metering_digest = log.metering_digest().ok();
-        issue.attribution = log.quota_attribution.clone();
+        if kind == Fault::Write && accounting::is_storage_error(error) {
+            if let Some(older) = self.accounting.defer(log) {
+                self.forget_superseded_usage(&older, log).await;
+            }
+        }
+        let mut issue = Problem::usage(kind, log);
         let id = log.request_id.clone();
         let previous = self
             .query_usage(move |usage| usage.find_request(&id))
@@ -646,24 +721,63 @@ impl ServerStateInner {
         self.record_usage_problem(issue).await;
     }
 
-    async fn record_usage_problem(&self, issue: Problem) {
-        let conversion = issue.kind == Fault::Conversion;
-        self.usage_recovery.report(issue.clone());
+    /// Every failed write of a request reports its own incident. When a newer
+    /// record built on the kept one replaces it, nothing of it can be missing.
+    pub(super) async fn forget_superseded_usage(&self, kept: &UsageLog, newer: &UsageLog) {
+        if kept.usage_revision >= newer.usage_revision
+            || kept.quota_tokens() > newer.quota_tokens()
+            // An opening has no usage and may not know its route yet.
+            || (kept.quota_tokens() > 0 && !kept.same_metering_owner(newer))
+        {
+            return;
+        }
+        let key = Problem::usage(Fault::Write, kept).key();
+        if self.usage_recovery.registry().active.remove(&key).is_none() {
+            return;
+        }
         let dir = self.config_dir.clone();
         if !matches!(
-            tokio::task::spawn_blocking(move || sqlite::counters::remember_issue(
-                &dir,
-                &issue.key(),
-                &serde_json::to_string(&issue)?
-            ))
-            .await,
+            tokio::task::spawn_blocking(move || sqlite::counters::forget_issue(&dir, &key)).await,
             Ok(Ok(()))
         ) {
-            // Optional conversion evidence does not affect Token enforcement.
-            if !conversion {
-                self.mark_quota_usage_degraded();
+            tracing::warn!("a settled usage incident stays in the journal");
+        }
+    }
+
+    async fn record_usage_problem(&self, mut issue: Problem) {
+        issue.unsaved = true;
+        self.usage_recovery.report(issue.clone());
+        self.save_usage_problem(&issue).await;
+    }
+
+    async fn save_usage_problem(&self, issue: &Problem) -> bool {
+        let dir = self.config_dir.clone();
+        let key = issue.key();
+        let row = (key.clone(), serde_json::to_string(issue));
+        let saved = tokio::task::spawn_blocking(move || {
+            sqlite::counters::remember_issue(&dir, &row.0, &row.1?)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            tracing::warn!("a usage incident waits in memory for the journal");
+            return false;
+        }
+        if self.usage_recovery.saved(&key) {
+            return true;
+        }
+        // It was settled while its row was being written.
+        let dir = self.config_dir.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || sqlite::counters::forget_issue(&dir, &key)).await;
+        true
+    }
+
+    /// Writes the incidents the journal could not take when they happened.
+    async fn save_waiting_problems(&self) {
+        for issue in self.usage_recovery.unsaved() {
+            if !self.save_usage_problem(&issue).await {
+                return;
             }
-            tracing::error!("quota recovery journal unavailable");
         }
     }
 
@@ -735,8 +849,19 @@ impl ServerStateInner {
                         .await
                         .get(share)
                         .and_then(|s| s.user_grants.get(issue.user.as_deref()?))
-                        .is_some_and(|g| g.policy.value_quota.is_some());
+                        // A cost that never got its evidence matters only to
+                        // the allowance it was spent from.
+                        .is_some_and(|g| g.policy.value_quota.is_some() && p.same_window(Some(g)));
                 tokio::task::spawn_blocking(move || {
+                    if issue.kind == Fault::Write {
+                        let settled = match sqlite::counters::saved_request(&dir, &id)? {
+                            Some(log) => issue.nothing_to_settle(&log),
+                            None => issue.abandoned(now_ms_i64()),
+                        };
+                        if settled {
+                            return sqlite::counters::forget_issue(&dir, &issue.key());
+                        }
+                    }
                     let log = sqlite::counters::verify_terminal(&dir, &id, require_value)?;
                     anyhow::ensure!(
                         log.share_id == issue.share
@@ -761,6 +886,8 @@ impl ServerStateInner {
 
     pub(crate) async fn recover_usage(self: &Arc<Self>, share: Option<&str>) {
         let _run = self.usage_recovery.running.lock().await;
+        self.save_waiting_problems().await;
+        self.flush_deferred_usage().await;
         let now = now_ms_i64();
         let due: Vec<_> = self
             .usage_recovery
@@ -818,13 +945,14 @@ mod tests {
             recovery.finish(&key, generation, Some("verification"));
         }
         assert_eq!(recovery.diagnostics("one")["status"], "needsReview");
-        assert!(recovery.diagnostics("one")["nextRetryAtMs"].is_null());
+        // It is still checked again without an operator.
+        assert!(recovery.diagnostics("one")["nextRetryAtMs"].is_i64());
         recovery.finish(&key, generation, None);
         assert!(!recovery.has_issues("one"));
     }
 
     #[test]
-    fn conflict_blocks_only_its_account_user_source_and_half_open_window() {
+    fn conflict_affects_only_its_account_user_source_and_half_open_window() {
         let mut grant = ShareUserGrant::default();
         grant.policy.token_period = ShareTokenPeriod::AccountReset;
         grant.account_quota_cycle = Some(AccountQuotaCycle {
@@ -859,11 +987,11 @@ mod tests {
             });
             recovery.report(p);
             assert_eq!(
-                recovery.blocks("one", Some("me"), Some(&grant), false),
+                recovery.affects("one", Some("me"), Some(&grant), false),
                 blocked
             );
-            assert!(!recovery.blocks("one", Some("other"), Some(&grant), false));
-            assert!(!recovery.blocks("two", Some("me"), Some(&grant), false));
+            assert!(!recovery.affects("one", Some("other"), Some(&grant), false));
+            assert!(!recovery.affects("two", Some("me"), Some(&grant), false));
         }
     }
 }

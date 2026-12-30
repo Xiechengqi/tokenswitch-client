@@ -155,6 +155,7 @@ pub(super) fn archive_with_budget(
     cutoff: i64,
     budget: usize,
 ) -> anyhow::Result<usize> {
+    let _lock = WriteLockTimer::start("metadata archive");
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut lookup = tx.prepare("SELECT value FROM meta WHERE rowid=?1")?;
     let mut archived = 0;
@@ -226,29 +227,22 @@ pub(super) fn archive_with_budget(
     Ok(archived)
 }
 
-/// Deletes unreferenced tariff snapshots installed before `cutoff`.
-pub(super) fn collect_snapshots(conn: &mut Connection, cutoff: i64) -> anyhow::Result<usize> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let referenced: BTreeSet<String> = {
-        // Attempts settle and reprice against their own revision; a history
-        // preparation (unit conversion) materializes facts at its revision.
-        let mut q = tx.prepare(
-            "SELECT pricing_revision FROM value_quota_attempts
-             UNION SELECT pricing_revision FROM quota_history_preparations",
-        )?;
-        let rows = q.query_map([], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
+type SnapshotRow = (String, String, String, i64);
+
+/// Unpinned snapshots older than `cutoff`, beyond the newest of each Router.
+fn stale_snapshots(conn: &Connection, cutoff: i64) -> anyhow::Result<Vec<SnapshotRow>> {
     // Active/pending tariffs and re-pricing jobs name their revision in meta.
     let pinned: Vec<String> = {
-        let mut q = tx.prepare(
-            "SELECT value FROM meta WHERE key LIKE 'value_tariff:%' OR key LIKE 'value_tariff_pending:%' OR key LIKE 'value_reprice_due:%'",
+        let mut q = conn.prepare(
+            "SELECT value FROM meta WHERE (key>='value_tariff:' AND key<'value_tariff;')
+                OR (key>='value_tariff_pending:' AND key<'value_tariff_pending;')
+                OR (key>='value_reprice_due:' AND key<'value_reprice_due;')",
         )?;
         let rows = q.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    let candidates: Vec<(String, String, String, i64)> = {
-        let mut q = tx.prepare(
+    let snapshots: Vec<SnapshotRow> = {
+        let mut q = conn.prepare(
             "SELECT router_url,installation_id,revision,installed_at_ms FROM value_pricing_snapshots
              ORDER BY router_url,installation_id,installed_at_ms DESC",
         )?;
@@ -256,26 +250,93 @@ pub(super) fn collect_snapshots(conn: &mut Connection, cutoff: i64) -> anyhow::R
         rows.collect::<rusqlite::Result<_>>()?
     };
     let mut newest: BTreeMap<(String, String), usize> = BTreeMap::new();
+    Ok(snapshots
+        .into_iter()
+        .filter(|(router, installation, revision, installed_at)| {
+            let rank = newest
+                .entry((router.clone(), installation.clone()))
+                .or_default();
+            *rank += 1;
+            *rank > KEEP_NEWEST_SNAPSHOTS
+                && *installed_at < cutoff
+                && !pinned.iter().any(|value| value.contains(revision.as_str()))
+        })
+        .collect())
+}
+
+/// Attempts settle and reprice against their own revision; a history
+/// preparation (unit conversion) materializes facts at its revision.
+fn referenced_revisions(conn: &Connection, after: i64) -> anyhow::Result<BTreeSet<String>> {
+    let mut q = conn.prepare(
+        "SELECT pricing_revision FROM value_quota_attempts WHERE rowid>?1
+         UNION SELECT pricing_revision FROM quota_history_preparations",
+    )?;
+    let rows = q.query_map([after], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Deletes unreferenced tariff snapshots installed before `cutoff`. The scan
+/// of all attempts grows with the history, so it runs without the write lock,
+/// and not at all when nothing is old enough. The lock is taken only to check
+/// what was added meanwhile and to delete.
+pub(super) fn collect_snapshots(conn: &mut Connection, cutoff: i64) -> anyhow::Result<usize> {
+    let mut candidates = stale_snapshots(conn, cutoff)?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let (referenced, scanned) = {
+        let tx = conn.transaction()?;
+        let last: i64 = tx.query_row(
+            "SELECT COALESCE(max(rowid),0) FROM value_quota_attempts",
+            [],
+            |r| r.get(0),
+        )?;
+        (referenced_revisions(&tx, -1)?, last)
+    };
+    candidates.retain(|(_, _, revision, _)| !referenced.contains(revision));
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let lock = WriteLockTimer::start("snapshot collection");
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A re-pricing moves an old attempt only to an active (pinned) revision,
+    // which `stale_snapshots` checks again here.
+    let recent = referenced_revisions(&tx, scanned)?;
+    let still: BTreeSet<SnapshotRow> = stale_snapshots(&tx, cutoff)?.into_iter().collect();
     let mut deleted = 0;
-    for (router, installation, revision, installed_at) in candidates {
-        let rank = newest
-            .entry((router.clone(), installation.clone()))
-            .or_default();
-        *rank += 1;
-        if *rank <= KEEP_NEWEST_SNAPSHOTS
-            || installed_at >= cutoff
-            || referenced.contains(&revision)
-            || pinned.iter().any(|value| value.contains(revision.as_str()))
-        {
+    for row in candidates {
+        if !still.contains(&row) || recent.contains(&row.2) {
             continue;
         }
         deleted += tx.execute(
             "DELETE FROM value_pricing_snapshots WHERE router_url=?1 AND installation_id=?2 AND revision=?3",
-            params![router, installation, revision],
+            params![row.0, row.1, row.2],
         )?;
     }
     tx.commit()?;
+    drop(lock);
     Ok(deleted)
+}
+
+/// Requests wait while a job holds the write lock. Name a job that holds it
+/// long enough to be noticed.
+pub(super) struct WriteLockTimer(&'static str, std::time::Instant);
+impl WriteLockTimer {
+    pub(super) fn start(job: &'static str) -> Self {
+        Self(job, std::time::Instant::now())
+    }
+}
+impl Drop for WriteLockTimer {
+    fn drop(&mut self) {
+        let elapsed = self.1.elapsed();
+        if elapsed >= std::time::Duration::from_secs(1) {
+            tracing::warn!(
+                job = self.0,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "background job held or waited for the database write lock too long"
+            );
+        }
+    }
 }
 
 /// Rewrites one page of attempt meta rows that still carry the whole alias
@@ -285,6 +346,18 @@ pub(super) fn trim_alias_page(conn: &mut Connection) -> anyhow::Result<usize> {
 }
 
 pub(super) fn trim_with_budget(conn: &mut Connection, budget: usize) -> anyhow::Result<usize> {
+    // Finished on most installations: do not queue for the write lock.
+    let done: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [ALIAS_TRIM_CURSOR_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done.as_deref() == Some(ALIAS_TRIM_DONE) {
+        return Ok(0);
+    }
+    let _lock = WriteLockTimer::start("alias trimming");
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let cursor: Option<String> = tx
         .query_row(

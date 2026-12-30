@@ -151,6 +151,12 @@ pub(crate) fn forget_issue(dir: &Path, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The saved record as it stands, without judging it.
+pub(crate) fn saved_request(dir: &Path, id: &str) -> anyhow::Result<Option<UsageLog>> {
+    ensure!(is_committed(dir)?, "accounting authority unavailable");
+    archive::request(&open_database(&database_path(dir), true)?, id)
+}
+
 pub(crate) fn verify_terminal(
     dir: &Path,
     id: &str,

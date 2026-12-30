@@ -787,7 +787,7 @@ impl UsageLog {
         opening.metering_digest()
     }
 
-    fn same_metering_owner(&self, other: &Self) -> bool {
+    pub(crate) fn same_metering_owner(&self, other: &Self) -> bool {
         self.share_id == other.share_id
             && self.user_email == other.user_email
             && self.app == other.app

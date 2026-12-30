@@ -48,7 +48,7 @@ it("keeps a normal ledger in the hover details and shows only current alerts inl
     expect(container.textContent).not.toContain("Client ledger");
     await act(async () => root.render(<ShareAccountResetStatus preview={{ ...preview,
       ledgerHealth: { ...health, level: "limited", capacityLimited: true } }} />));
-    expect(container.textContent).toContain("USD-equivalent quotas are unaffected");
+    expect(container.textContent).toContain("API calls are not affected");
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -57,7 +57,7 @@ it("keeps a normal ledger in the hover details and shows only current alerts inl
   }
 });
 
-it("identifies the affected grant and keeps offline review instructions inside the details popover", async () => {
+it("says that calls go on and keeps offline review instructions inside the details popover", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
@@ -75,7 +75,7 @@ it("identifies the affected grant and keeps offline review instructions inside t
     diagnostics: {
       capacityLimited: false, readAtMs: 10, ledgerError: true, boundaryNeedsReconcile: false,
       cycleSyncStatus: "ready", recovery: { status: "needsReview", count: 1, cause: "write", checkReason: "valueEvidence",
-        firstAtMs: 1, lastAtMs: 5, attempts: 7, ownerBlocked: true, blockedUserCount: 1, requestRef: ref, offlinePreview: true },
+        firstAtMs: 1, lastAtMs: 5, attempts: 7, requestRef: ref, offlinePreview: true },
     },
   };
   const onRecheck = vi.fn();
@@ -83,7 +83,7 @@ it("identifies the affected grant and keeps offline review instructions inside t
     await i18n.changeLanguage("zh");
     await act(async () => root.render(<ShareAccountResetStatus preview={preview} onRecheck={onRecheck} />));
     expect(container.textContent).toContain("周期已确认");
-    expect(container.textContent).toContain("已暂停 1 名用户的 API 调用，含所有者");
+    expect(container.textContent).toContain("有 1 条用量记录待核对，API 调用不受影响");
     expect(container.textContent).toContain("美元等值用量待核实");
     expect(document.body.textContent).not.toContain(ref);
     await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label]")!.click());

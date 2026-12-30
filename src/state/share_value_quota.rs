@@ -74,6 +74,62 @@ pub(super) fn grant_scope(
     }
     Ok(identity)
 }
+/// The window one request is admitted into. Around a cycle boundary, or while
+/// the account's cycle is unknown, `window` has nothing exact to report. The
+/// request still belongs somewhere: to the cycle that has just begun, or to a
+/// fixed week until the first observation arrives.
+fn admission_window(grant: &ShareUserGrant, now: i64) -> anyhow::Result<ledger::Window> {
+    const WEEK_MS: i64 = 7 * 86_400_000;
+    if grant.policy.token_period != ShareTokenPeriod::AccountReset {
+        return window(grant, now);
+    }
+    let binding = grant
+        .value_metering
+        .as_ref()
+        .context("VALUE_QUOTA_BINDING_UNAVAILABLE")?;
+    let Some(cycle) = grant
+        .account_quota_cycle
+        .as_ref()
+        .filter(|cycle| cycle.starts_at_ms <= now)
+    else {
+        let start = now.div_euclid(WEEK_MS) * WEEK_MS;
+        return Ok(ledger::Window {
+            account: None,
+            id: format!("AccountPending:{start}"),
+            starts_at_ms: start,
+            ends_at_ms: start.checked_add(WEEK_MS),
+            metered_from_ms: binding.value_metered_from_ms,
+        });
+    };
+    let mut cycle = cycle.clone();
+    if let Some(end) = cycle.ends_at_ms.filter(|end| *end <= now) {
+        cycle.starts_at_ms = end;
+        cycle.ends_at_ms = None;
+        cycle.cycle_id = format!("{}:next", cycle.cycle_id);
+    }
+    Ok(ledger::Window {
+        id: cycle.value_window_id(),
+        starts_at_ms: cycle.starts_at_ms,
+        ends_at_ms: cycle.ends_at_ms,
+        metered_from_ms: binding.value_metered_from_ms,
+        account: Some(cycle),
+    })
+}
+/// Token usage recorded for the current window. History that cannot be counted
+/// is reported to the owner elsewhere; admission then uses the grant's counters.
+fn recorded_quota_view(
+    usage: &crate::domain::usage::store::UsageStore,
+    share_id: &str,
+    email: &str,
+    grant: &ShareUserGrant,
+    now: i64,
+) -> Option<crate::domain::sharing::router_contract::ShareUserQuotaView> {
+    crate::domain::sharing::shares::quota_view_from_history(usage, share_id, email, grant, now)
+        .inspect_err(
+            |error| tracing::warn!(%error, share_id, "quota history cannot be counted at admission"),
+        )
+        .ok()
+}
 /// Persisted window ids embed this label; it must stay byte-identical to the
 /// historical `{:?}` rendering of the period.
 fn period_label(period: ShareTokenPeriod) -> &'static str {
@@ -505,9 +561,7 @@ impl ValueAttemptGuard {
         .context("async evidence task panicked")
         .and_then(|r| r);
         if let Err(error) = result {
-            if self.enforced {
-                return Err(error);
-            }
+            // The usage log settles this attempt later.
             self.state
                 .mark_conversion_recovery(&self.share_id, &self.user, Some(&self.request_id))
                 .await;
@@ -560,19 +614,38 @@ impl ValueAttemptGuard {
             self.state.value_watermark_dirty.notify_one();
         }
         if let Err(error) = result {
-            if self.enforced {
-                return Err(error);
-            }
+            // The usage log settles this attempt later.
             self.state
                 .mark_conversion_recovery(&self.share_id, &self.user, Some(&self.request_id))
                 .await;
             tracing::error!(%error,"Token generation continues; quota conversion needs evidence recovery");
             return Ok(());
         }
-        self.state
+        if let Err(error) = self
+            .state
             .sync_market_trial_value(Some(&self.request_id), false)
-            .await?;
+            .await
+        {
+            tracing::warn!(%error, "USD trial usage will be mirrored with the usage log");
+        }
         Ok(())
+    }
+    /// The request went on before its admission was stored. Its usage log
+    /// settles the attempt, also when the log was written first.
+    pub(super) async fn leave_pending(mut self) {
+        let request = std::mem::take(&mut self.request_id);
+        let dir = self.state.config_dir.clone();
+        let settled =
+            tokio::task::spawn_blocking(move || ledger::settle_recorded_usage(&dir, &request))
+                .await
+                .context("late USD settlement stopped")
+                .and_then(|result| result);
+        match settled {
+            Ok(true) => self.state.value_watermark_dirty.notify_one(),
+            Ok(false) => {}
+            // The sweeper reads the same log later.
+            Err(error) => tracing::warn!(%error, "late USD admission is not settled yet"),
+        }
     }
     pub(crate) fn proves_no_usage(&self) -> bool {
         matches!(
@@ -1077,7 +1150,10 @@ impl ServerStateInner {
                     )
                 })
                 .all(|c| c["ready"] == true);
-        if !capability_ready && !token_conversion_only {
+        // Lifting a limit opens no ledger, so no failed check may refuse it.
+        let only_unlimited =
+            !policies.is_empty() && policies.values().all(conversion::unlimited);
+        if !capability_ready && !token_conversion_only && !only_unlimited {
             // Validate the proposed policies without opening the ledger.
             let rows = policies
                 .iter()
@@ -1266,7 +1342,7 @@ impl ServerStateInner {
         });
         Ok(
             serde_json::json!({"shareId":share_id,"configRevision":share.config_revision,"ready":ready,
-            "capabilityReady":capability_ready || token_conversion_only,"checks":checks,
+            "capabilityReady":capability_ready || token_conversion_only || only_unlimited,"checks":checks,
             "reason":if ready {None} else {Some("Some policies are invalid or a user's window needs reconcile")},
             "reasonCode":top_code,
             "activePricingRevision":tariff.as_ref().ok(),"meteredFromConfirmationRequired":true,
@@ -2559,7 +2635,7 @@ impl ServerStateInner {
 
     /// Re-read current authorization and persist unit-independent admission
     /// under the short Share commit gate, before upstream generation I/O.
-    pub(crate) async fn admit_share_value_request(
+    pub(super) async fn admit_share_value_request_now(
         self: &Arc<Self>,
         context: &UsageLogContext,
         effective_model: &str,
@@ -2588,6 +2664,7 @@ impl ServerStateInner {
         let usage = self.usage.read().await;
         let codex_tools_negotiated = self.codex_tools_negotiated(&config).await;
         let grant_capabilities;
+        let mut capability_admission = None;
         {
             let shares = self.shares.read().await;
             let share = shares.get(share_id).context("VALUE_QUOTA_SHARE_REVOKED")?;
@@ -2782,21 +2859,36 @@ impl ServerStateInner {
                 .as_ref()
                 .filter(|_| has_operation_policy && !context.is_health_check)
             {
-                crate::repository::server_sqlite::capability_context::admit(
-                    &self.config_dir,
-                    &crate::repository::server_sqlite::capability_context::scope(&config, context)?,
+                capability_admission = Some((
+                    crate::repository::server_sqlite::capability_context::scope(&config, context)?,
                     context
                         .request_id
-                        .as_deref()
+                        .clone()
                         .context("CAPABILITY_STATE_CHANGED")?,
                     context.attempt_count.unwrap_or(1),
-                    plan,
-                    now_ms_i64(),
-                )?;
+                    plan.clone(),
+                ));
             }
         }
         drop(accounts);
         drop(providers);
+        // Writing can wait for the database: never under the store guards, and
+        // never on the async runtime.
+        if let Some((scope, request, attempt, plan)) = capability_admission {
+            let dir = self.config_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::repository::server_sqlite::capability_context::admit(
+                    &dir,
+                    &scope,
+                    &request,
+                    attempt,
+                    &plan,
+                    now_ms_i64(),
+                )
+            })
+            .await
+            .context("capability admission task panicked")??;
+        }
         if context.is_health_check {
             return Ok(None);
         }
@@ -2856,7 +2948,9 @@ impl ServerStateInner {
                         .request_id
                         .as_ref()
                         .and_then(|id| share.market_requests.get(id))
-                        .is_none_or(|receipt| {
+                        .is_some_and(|receipt| {
+                            // A missing receipt is only late: the terminal
+                            // record adds it (`late_market_receipt`).
                             receipt.entitlement_id != id
                                 || receipt.phase != share.market_entitlements[id].phase
                                 || !receipt.email.eq_ignore_ascii_case(email)
@@ -2920,8 +3014,7 @@ impl ServerStateInner {
             if let Some(g) = grant.as_ref().filter(|_| versioned) {
                 let at = now_ms_i64();
                 if g.policy.token_limit.is_some_and(|limit| {
-                    crate::domain::sharing::shares::effective_grant_tokens_for_policy(g, at)
-                        >= limit
+                    crate::domain::sharing::shares::admission_tokens_for_policy(g, at) >= limit
                         && !crate::domain::sharing::allowances::has_tokens(share, g, at)
                 }) {
                     return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Exhausted).into());
@@ -2954,17 +3047,14 @@ impl ServerStateInner {
             );
         }
         if let Some(limit) = grant.policy.token_limit.filter(|_| !versioned) {
-            let view = crate::domain::sharing::shares::quota_view_from_history(
-                &usage, share_id, email, &grant, now,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let used = view.effective_tokens_used.max(
-                crate::domain::sharing::shares::effective_grant_tokens_for_policy(&grant, now),
+            let view = recorded_quota_view(&usage, share_id, email, &grant, now);
+            let used = view.map_or(0, |v| v.effective_tokens_used).max(
+                crate::domain::sharing::shares::admission_tokens_for_policy(&grant, now),
             );
             if used >= limit {
                 return Err(ValueQuotaRejection {
                     kind: ValueQuotaRejectionKind::Exhausted,
-                    resets_at_ms: view.window_ends_at_ms,
+                    resets_at_ms: view.and_then(|v| v.window_ends_at_ms),
                     busy: None,
                 }
                 .into());
@@ -2984,10 +3074,12 @@ impl ServerStateInner {
                     pricing_revision: String::new(),
                 });
             }
-            let w = window(&bound, now)?;
+            let w = admission_window(&bound, now)?;
             let identity = grant_scope(&config, share_id, email, &grant)?;
             // SQLite read on the blocking pool, never on the async runtime.
-            let (pending, complete) = {
+            // Old rows without Token evidence make `complete` false. That
+            // delays a unit conversion, not a request.
+            let (pending, _complete) = {
                 let (dir, scope, window, request) = (
                     self.config_dir.clone(),
                     identity.clone(),
@@ -3000,17 +3092,13 @@ impl ServerStateInner {
                 .await
                 .context("Token evidence task panicked")??
             };
-            let view = crate::domain::sharing::shares::quota_view_from_history(
-                &usage, share_id, email, &grant, now,
-            )
-            .map_err(anyhow::Error::msg)?;
-            if !complete {
-                return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Blocked).into());
-            }
-            if view.effective_tokens_used.saturating_add(pending) >= limit {
+            let used = recorded_quota_view(&usage, share_id, email, &grant, now)
+                .map_or(0, |v| v.effective_tokens_used);
+            if used.saturating_add(pending) >= limit {
                 return Err(ValueQuotaRejection::new(ValueQuotaRejectionKind::Busy).into());
             }
         }
+        drop(usage);
         let enforce = grant.policy.value_quota.is_some();
         if !enforce
             && (!server_sqlite::is_committed(&self.config_dir).unwrap_or(false)
@@ -3093,7 +3181,7 @@ impl ServerStateInner {
             let identity = grant_scope(&config, share_id, email, &grant)?;
             let mut bound_grant = grant.clone();
             bound_grant.value_metering = Some(binding.clone());
-            let w = window(&bound_grant, now).or_else(|error| {
+            let w = admission_window(&bound_grant, now).or_else(|error| {
                 if enforce {
                     Err(error)
                 } else {
@@ -3725,6 +3813,55 @@ mod tests {
         }
     }
 
+    /// A request around a cycle boundary, or before the first observation,
+    /// still has a window to be counted in.
+    #[test]
+    fn admission_always_has_a_window_when_the_account_cycle_is_not_exact() {
+        use crate::domain::sharing::quota_cycle::{AccountQuotaCycle, QuotaTimeBasis};
+        let now = 100 * DAY;
+        let mut grant = ShareUserGrant {
+            policy: usd_policy(ShareTokenPeriod::AccountReset),
+            value_metering: Some(binding(0)),
+            ..Default::default()
+        };
+        assert!(window(&grant, now).is_err());
+        let unknown = admission_window(&grant, now).unwrap();
+        assert_eq!(unknown.id, format!("AccountPending:{}", 98 * DAY));
+        assert_eq!(unknown.ends_at_ms, Some(105 * DAY));
+        unknown.validate().unwrap();
+
+        let mut cycle = AccountQuotaCycle {
+            stream_incarnation: "client".into(),
+            source_ref: "account".into(),
+            source_epoch: 1,
+            cycle_id: "c1".into(),
+            bucket_id: "shared_weekly".into(),
+            cycle_sequence: 1,
+            cycle_revision: 1,
+            starts_at_ms: now - DAY,
+            ends_at_ms: Some(now + DAY),
+            observed_at_ms: now,
+            event_id: "event".into(),
+            basis: QuotaTimeBasis::UpstreamWindow,
+        };
+        grant.account_quota_cycle = Some(cycle.clone());
+        assert_eq!(
+            admission_window(&grant, now).unwrap().id,
+            window(&grant, now).unwrap().id
+        );
+        cycle.ends_at_ms = None;
+        grant.account_quota_cycle = Some(cycle.clone());
+        assert!(window(&grant, now).is_err());
+        admission_window(&grant, now).unwrap().validate().unwrap();
+
+        cycle.ends_at_ms = Some(now - 1);
+        grant.account_quota_cycle = Some(cycle);
+        assert!(window(&grant, now).is_err());
+        let next = admission_window(&grant, now).unwrap();
+        next.validate().unwrap();
+        assert_eq!((next.starts_at_ms, next.ends_at_ms), (now - 1, None));
+        assert!(next.id.ends_with(":next"));
+    }
     #[test]
     fn paid_value_scope_starts_at_activation_but_keeps_the_original_metering_origin() {
         let mut g = ShareUserGrant {

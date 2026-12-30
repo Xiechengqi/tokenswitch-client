@@ -504,6 +504,15 @@ pub(crate) fn quota_view_from_history(
     ))
 }
 
+/// Tokens that count at admission. An account cycle whose usage cannot be
+/// computed yet counts as empty: missing accounting never refuses a request.
+pub(crate) fn admission_tokens_for_policy(grant: &ShareUserGrant, now_ms: i64) -> u64 {
+    if grant.policy.token_period == ShareTokenPeriod::AccountReset && grant.usage_quota.is_none() {
+        return 0;
+    }
+    effective_grant_tokens_for_policy(grant, now_ms)
+}
+
 pub(crate) fn effective_grant_tokens_for_policy(grant: &ShareUserGrant, now_ms: i64) -> u64 {
     if grant.policy.token_period == ShareTokenPeriod::AccountReset {
         return grant
@@ -2269,27 +2278,8 @@ impl ShareStore {
                     concurrency: None,
                 });
             }
-            if grant.policy.token_period == ShareTokenPeriod::AccountReset
-                && grant.policy.token_limit.is_some()
-                && (grant.usage_quota.is_none()
-                    || grant.account_quota_cycle.is_none()
-                    || grant
-                        .account_reset_capability
-                        .as_ref()
-                        .is_none_or(|capability| {
-                            capability.sync_status != "ready" && capability.sync_status != "stale"
-                        }))
-            {
-                return Err(ShareInvocationRejection {
-                    reason: ShareRejectReason::QuotaUnavailable,
-                    message: "ACCOUNT_RESET_NOT_READY: verified quota history is unavailable"
-                        .into(),
-                    status_changed: false,
-                    concurrency: None,
-                });
-            }
             if grant.policy.token_limit.is_some_and(|limit| {
-                effective_grant_tokens_for_policy(grant, now_ms) >= limit
+                admission_tokens_for_policy(grant, now_ms) >= limit
                     && !super::allowances::has_tokens(share, grant, now_ms)
             }) {
                 let reset = quota_window_for_policy(&grant.policy, now_ms)

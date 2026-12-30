@@ -223,6 +223,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
             );
         }
         state.drain_usage_finalizers().await;
+        state.flush_deferred_usage().await;
         flush_kiro_prompt_cache().await;
         return result.context("serve http");
     }
@@ -235,6 +236,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
         tracing::error!("managed OAuth refresh owners did not drain before the shutdown deadline");
     }
     state.drain_usage_finalizers().await;
+    state.flush_deferred_usage().await;
     flush_kiro_prompt_cache().await;
     match server_result {
         Ok(result) => result.context("serve http"),
@@ -1769,10 +1771,12 @@ async fn readiness(State(state): State<ServerState>) -> Response {
     if state.credential_persistence_degraded() {
         reasons.push("oauth_credential_persistence_degraded");
     }
+    let ready = reasons.is_empty();
+    // Shown for diagnosis only. Accounting faults do not stop API calls, so
+    // they must not take the Client out of service either.
     if state.quota_usage_is_degraded() {
         reasons.push("quota_usage_persistence_degraded");
     }
-    let ready = reasons.is_empty();
     (
         if ready {
             StatusCode::OK

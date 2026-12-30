@@ -136,14 +136,16 @@ export function ShareValueReadiness({ state, id }: { state: ReturnType<typeof us
 }
 
 /** Amount for either unit. USD gets a `$` prefix, a `10.00` placeholder and a specific inline error. */
-export function ShareValueLimitField({ id, unit, value, onChange, error, disabled, label, labelHidden }: {
+export function ShareValueLimitField({ id, unit, value, onChange, error, disabled, label, labelHidden, unlimited, onUnlimitedChange }: {
   id: string; unit: ShareQuotaUnit; value: string; onChange: (value: string) => void; error?: string; disabled?: boolean;
   label: string; labelHidden?: boolean;
+  /** Ticked: the field shows blank whatever was typed; typing unticks it. */
+  unlimited: boolean; onUnlimitedChange: (unlimited: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
   const usd = unit === "usdEquivalent";
   // Token amounts are typed as whole Tokens; echo them in the unit the tables use.
-  const tokenCount = !usd && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
+  const tokenCount = !usd && !unlimited && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
   const echo = tokenCount != null && Number.isSafeInteger(tokenCount) && tokenCount >= 10_000
     ? t("share.userLimit.tokenEcho", { value: formatShareTokens(tokenCount, i18n.language) }) : undefined;
   return <div className="space-y-1.5">
@@ -156,9 +158,13 @@ export function ShareValueLimitField({ id, unit, value, onChange, error, disable
     <div className="relative">
       {usd ? <span aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">US$</span> : null}
       <Input id={id} type="text" inputMode="decimal" disabled={disabled} className={cn(usd && "pl-11")}
-        placeholder={usd ? t("share.userLimit.valueQuota.amountPlaceholder") : t("share.unlimited", { defaultValue: "无限" })}
+        placeholder={usd && !unlimited ? t("share.userLimit.valueQuota.amountPlaceholder") : t("share.unlimited", { defaultValue: "无限" })}
         aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined}
-        value={value} onChange={(event) => onChange(event.target.value)} />
+        value={unlimited ? "" : value} onChange={(event) => onChange(event.target.value)} />
+    </div>
+    <div className="flex items-center gap-2">
+      <Checkbox id={`${id}-unlimited`} aria-label={`${label}: ${t("share.unlimited", { defaultValue: "无限" })}`} checked={unlimited && !disabled} disabled={disabled} onCheckedChange={(checked) => onUnlimitedChange(checked === true)} />
+      <label htmlFor={`${id}-unlimited`} className="text-sm font-medium leading-none">{t("share.unlimited", { defaultValue: "无限" })}</label>
     </div>
     {error ? <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>
       : echo ? <p className="text-xs text-muted-foreground">{echo}</p> : null}
@@ -184,7 +190,7 @@ function RowLine({ row, withEmail }: { row: ValuePreviewRow; withEmail?: boolean
   </span>;
 }
 /** One line under the amount; batches add a short per-user list. */
-export function ShareValuePreviewLine({ state, calibrations }: { state: ValuePreviewState; calibrations?: Record<string,{amount:string;reason:string}> }) {
+export function ShareValuePreviewLine({ state, calibrations, problemsOnly }: { state: ValuePreviewState; /** Lifting a limit has no usage or start time to report. */ problemsOnly?: boolean; calibrations?: Record<string,{amount:string;reason:string}> }) {
   const { t } = useTranslation(); const render = useValueMessage(); const p = "share.userLimit.valueQuota.preview.";
   if (!state.intent) return null;
   if (state.loading) return <p className="text-xs text-muted-foreground" role="status">{state.preparedRecords == null ? t(p + "loading") : t("share.userLimit.valueQuota.preparationProgress",{count:state.preparedRecords})}</p>;
@@ -208,6 +214,7 @@ export function ShareValuePreviewLine({ state, calibrations }: { state: ValuePre
       {preview.rows.filter(row=>row.coverage && (!blocker.email || row.email===blocker.email)).map(row=><span key={row.email} className="mt-1 block">{t("share.userLimit.valueQuota.evidence",{tokens:row.coverage!.evidenceTokens,requests:row.coverage!.evidenceRequests,missing:row.coverage!.missingFacts})}</span>)}
     </p>;
   }
+  if (problemsOnly) return null;
   if (preview.rows.length <= 1) return preview.rows[0] ? <p className="text-xs text-muted-foreground" role="status"><RowLine row={preview.rows[0]} /></p> : null;
   const scheduled = preview.rows.filter((row) => valueRowKind(row) === "scheduled").length;
   const fromNow = preview.rows.filter((row) => valueRowKind(row) === "fromNow").length;

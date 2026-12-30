@@ -26,8 +26,14 @@ pub struct CompactedUsage {
     pub paid_requests: u64,
 }
 
+/// Whether a free trial must stop because its usage is unknown. A paid lease
+/// never stops for that: its usage is settled later.
 pub fn uncertain(share: &Share, id: &str) -> bool {
-    share.market_entitlements.get(id).is_some_and(|state| {
+    let trial = share
+        .market_entitlements
+        .get(id)
+        .filter(|state| state.phase == ShareMarketPhase::Trial);
+    trial.is_some_and(|state| {
         share
             .market_entitlements
             .values()
@@ -229,10 +235,14 @@ pub fn admit(
         started_at_ms >= share.market_receipts_before_ms,
         "market request precedes retained revision window"
     );
-    anyhow::ensure!(
-        share.market_requests.len() < MAX_MARKET_REQUESTS,
-        "MARKET_USAGE_CAPACITY: unresolved or recent receipts must be retained"
-    );
+    if share.market_requests.len() >= MAX_MARKET_REQUESTS {
+        anyhow::ensure!(
+            phase != ShareMarketPhase::Trial,
+            "MARKET_USAGE_CAPACITY: unresolved or recent receipts must be retained"
+        );
+        tracing::warn!(share_id = %share.id, "too many retained market receipts; a paid request goes on without one");
+        return Ok(false);
+    }
     anyhow::ensure!(
         !exhausted(share, &id),
         "MARKET_TRIAL_EXHAUSTED: trial conversion is pending"
@@ -435,7 +445,11 @@ pub fn recover(
         }
     }
     if restored {
-        for state in share.market_entitlements.values_mut().filter(|s| s.active) {
+        for state in share
+            .market_entitlements
+            .values_mut()
+            .filter(|s| s.active && s.phase == ShareMarketPhase::Trial)
+        {
             changed |= !state.usage_uncertain;
             state.usage_uncertain = true;
         }

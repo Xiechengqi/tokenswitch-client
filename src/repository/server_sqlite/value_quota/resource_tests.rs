@@ -295,19 +295,20 @@ fn unexpected_unpriced_market_resources_retain_risk_and_fence_only_their_window(
         .unwrap();
     assert_eq!(attempt.7, "1000000000");
     assert_eq!(attempt.8, "pending");
-    assert!(admit_in_tx(
+    // The open review is for the owner; the next request still goes on.
+    admit_in_tx(
         &tx,
         &resource_admission(
             &scope,
             &window,
             &quota,
             &revision,
-            "blocked",
+            "after-block",
             ("image.output", 1),
             false,
         ),
     )
-    .is_err());
+    .unwrap();
     let other = Scope {
         email: "other@example.com".into(),
         ..scope.clone()

@@ -57,8 +57,6 @@ export type AccountResetPreview = {
     recovery?: {
       status: "healthy" | "recovering" | "needsReview"; count: number; cause?: string | null;
       firstAtMs?: number | null; lastAtMs?: number | null; nextRetryAtMs?: number | null; attempts?: number;
-      ownerBlocked?: boolean;
-      blockedUserCount?: number;
       requestRef?: string | null;
       checkReason?: string | null;
       offlinePreview?: boolean;

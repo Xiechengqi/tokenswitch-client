@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { ShareUserGrantMap } from "@/lib/api/share";
+import { shareApi, type ShareUserGrantMap } from "@/lib/api/share";
 import { ShareUserGrantsEditor } from "@/components/providers/ShareUserGrantsEditor";
 import { grantCapabilityEdits } from "@/lib/grant-capability-preview";
 import {
@@ -154,7 +154,7 @@ describe("Provider Bundle share user grants", () => {
       }
       await act(async () => { findButton(i18n.t("share.userLimit.batchEditSelected", { count: 2 })).click(); });
       const checkboxes = document.querySelectorAll('[role="dialog"] button[role="checkbox"]');
-      expect(checkboxes.length).toBe(5);
+      expect(checkboxes.length).toBe(6);
       for (const checkbox of checkboxes) expect(checkbox.getAttribute("aria-checked")).toBe("false");
       await act(async () => { document.querySelector<HTMLButtonElement>("#share-user-batch-parallel-enabled")!.click(); });
       const parallel = document.querySelector<HTMLInputElement>("#share-user-batch-parallel")!;
@@ -399,5 +399,88 @@ describe("scheduled quota permission editing", () => {
       expect(changedBundleUserGrants(waiting, latest, true)).toBeUndefined();
       expect(grantCapabilityEdits(waiting, latest)).toEqual({ "waiting@example.com": { expectedRevision: 1, operations: [] } });
     } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+});
+
+describe("lifting a USD-equivalent limit", () => {
+  const email = "friend@example.com";
+  const limited: ShareUserGrantMap = {
+    "owner@example.com": { email: "owner@example.com", active: true, role: "owner", policy: { tokenPeriod: "day" } },
+    [email]: { email, active: true, role: "shareto", revision: 4,
+      policy: { tokenPeriod: "accountReset", valueQuota: { limitUsdMicros: "700000000", tariffPolicyId: "api-equivalent-v1" } } },
+  };
+  const unlimitedName = () => i18n.t("share.userLimit.valueQuota.limit") + ": " + i18n.t("share.unlimited");
+  const checkbox = () => document.querySelector<HTMLButtonElement>(`[role="dialog"] [role="checkbox"][aria-label="${unlimitedName()}"]`)!;
+  const amount = () => document.querySelector<HTMLInputElement>("#share-user-token, #share-user-batch-token")!;
+
+  async function open(run: (latest: () => ShareUserGrantMap, container: HTMLElement) => Promise<void>) {
+    const preview = vi.spyOn(shareApi, "previewValueQuota").mockImplementation(async (_share, configRevision, policies) => ({
+      shareId: "saved-share", configRevision, ready: true, capabilityReady: true, checks: [], invalidRows: [],
+      rows: Object.keys(policies ?? {}).map((email) => ({ email, ready: true, reasonCode: "ready", effectiveFromMs: 1 })),
+    }) as never);
+    const account = vi.spyOn(shareApi, "previewAccountReset").mockRejectedValue(new Error("the ledger is being checked"));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    let latest = limited;
+    function Harness() {
+      const [value, setValue] = useState(limited); latest = value;
+      return <ShareUserGrantsEditor value={value} savedGrants={limited} shareId="saved-share" configRevision={7}
+        ownerEmail="owner@example.com" defaultPolicy={{ tokenPeriod: "day" }} onChange={setValue} onUsageEditsChange={() => undefined} />;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await run(() => latest, container);
+    } finally {
+      await act(async () => root.unmount()); container.remove(); preview.mockRestore(); account.mockRestore();
+    }
+  }
+  const expectLifted = (grant: ShareUserGrantMap[string]) => {
+    expect(grant.policy.valueQuota).toBeUndefined();
+    expect(grant.policy.tokenLimit).toBeUndefined();
+    expect(grant.policy.tokenPeriod).toBe("accountReset");
+    expect(grant.quotaUnitConversion).toBeUndefined();
+  };
+
+  it("saves one user without a limit, a conversion or an account projection", async () => {
+    await open(async (latest, container) => {
+      const row = Array.from(container.querySelectorAll("tbody tr")).find((row) => row.textContent?.includes(email))!;
+      await act(async () => row.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.edit")}"]`)!.click());
+      expect(checkbox().getAttribute("aria-checked")).toBe("false");
+      expect(amount().value).toBe("700");
+      await act(async () => checkbox().click());
+      expect(checkbox().getAttribute("aria-checked")).toBe("true");
+      expect(amount().value).toBe("");
+      // Typing an amount, or unticking, brings a limit back.
+      await act(async () => checkbox().click());
+      expect(amount().value).toBe("700");
+      await act(async () => checkbox().click());
+      await act(async () => typeInto(amount(), "5"));
+      expect(checkbox().getAttribute("aria-checked")).toBe("false");
+      // A cleared amount is an unfinished edit, not "unlimited".
+      await act(async () => typeInto(amount(), ""));
+      await act(async () => findButton(i18n.t("common.apply")).click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(i18n.t("share.userLimit.valueQuota.amountError.empty"));
+      await act(async () => checkbox().click());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 500)));
+      await act(async () => findButton(i18n.t("common.apply")).click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expectLifted(latest()[email]);
+    });
+  });
+
+  it("offers the same choice in a batch edit", async () => {
+    await open(async (latest, container) => {
+      await act(async () => findButton(i18n.t("share.userLimit.batchEdit")).click());
+      const row = Array.from(container.querySelectorAll("tbody tr")).find((row) => row.textContent?.includes(email))!;
+      await act(async () => row.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click());
+      await act(async () => findButton(i18n.t("share.userLimit.batchEditSelected", { count: 1 })).click());
+      await act(async () => document.querySelector<HTMLButtonElement>("#share-user-batch-token-enabled")!.click());
+      expect(checkbox().getAttribute("aria-checked")).toBe("false");
+      await act(async () => checkbox().click());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 500)));
+      await act(async () => findButton(i18n.t("share.userLimit.batchApply", { count: 1 })).click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expectLifted(latest()[email]);
+    });
   });
 });

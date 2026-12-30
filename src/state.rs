@@ -158,6 +158,7 @@ mod workbuddy_rewards;
 pub use workbuddy_rewards::spawn_workbuddy_activities;
 pub(crate) use workbuddy_rewards::ActivityCommand;
 mod account_reset;
+mod accounting;
 mod buddy_activity;
 pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
@@ -1191,6 +1192,7 @@ pub struct ServerStateInner {
     codex_active_account_operations: RwLock<()>,
     usage_persistence: StorePersistenceCoordinator,
     usage_finalizers: usage_finalizers::UsageFinalizers,
+    accounting: accounting::Accounting,
     pub(crate) usage: RwLock<UsageStore>,
     pub(crate) usage_dashboard: crate::api::usage::DashboardQueue,
     shares_persistence: StorePersistenceCoordinator,
@@ -8204,6 +8206,7 @@ impl ServerStateInner {
             codex_active_account_operations: RwLock::new(()),
             usage_persistence: StorePersistenceCoordinator::default(),
             usage_finalizers: usage_finalizers::UsageFinalizers::default(),
+            accounting: accounting::Accounting::default(),
             usage: RwLock::new(usage),
             usage_dashboard: Default::default(),
             shares_persistence: StorePersistenceCoordinator::default(),
@@ -15058,10 +15061,11 @@ impl ServerStateInner {
             // No trustworthy owner can be obtained from an unreadable record.
             tracing::error!(request_ref=%crate::logging::opaque_ref("request",request_id),%error,"cannot read Usage for settlement");
             self.mark_quota_usage_degraded();
-        })
+        }).map(|saved| self.accounting.newest(request_id, saved))
     }
 
-    async fn prepare_usage_change(&self, log: UsageLog) -> anyhow::Result<PreparedUsageAppend> {
+    async fn prepare_usage_change(&self, mut log: UsageLog) -> anyhow::Result<PreparedUsageAppend> {
+        self.accounting.recount(&mut log);
         let candidate = log.clone();
         match self
             .query_usage(move |usage| usage.prepare_append(candidate))
@@ -15092,6 +15096,12 @@ impl ServerStateInner {
                     return Err(error);
                 }
             };
+            if let Some(kept) = state
+                .accounting
+                .settled(&log.request_id, log.usage_revision)
+            {
+                state.forget_superseded_usage(&kept, &log).await;
+            }
             if first_terminal {
                 if log.is_streaming && log.share_id.is_some() && log.served_by_upstream() {
                     state.usage_recovery.stream_completed(&log);
@@ -15127,10 +15137,17 @@ impl ServerStateInner {
                         .as_ref()
                         .is_some_and(|id| share.market_requests.contains_key(id)))
         });
+        let late_receipt = self.needs_late_market_receipt(&expected_log).await;
+        let has_market_receipt = has_market_receipt || late_receipt;
         if has_market_receipt {
             let result = self
                 .try_mutate_shares_in_workspace_transaction(|store| {
                     for share in &mut store.shares {
+                        if late_receipt && expected_log.share_id.as_ref() == Some(&share.id) {
+                            if let Err(error) = Self::late_market_receipt(share, &expected_log) {
+                                tracing::warn!(%error, "market usage could not be added to its lease");
+                            }
+                        }
                         crate::domain::sharing::market_trials::record(share, &expected_log)
                             .map_err(anyhow::Error::msg)?;
                     }
@@ -22575,121 +22592,86 @@ impl ServerStateInner {
         })
     }
 
-    /// Persist the immutable metering identity before any upstream work. A
-    /// crash leaves a pending record which recovery marks as unresolved.
-    pub(crate) async fn begin_share_quota_usage(
+    /// The durable half of `begin_share_quota_usage`. A crash leaves a pending
+    /// record which recovery marks as unresolved.
+    async fn open_share_quota_usage(
         &self,
         app: AppKind,
-        context: &mut UsageLogContext,
-    ) -> anyhow::Result<()> {
-        context.quota_app = Some(app);
-        let (Some(share_id), Some(_)) =
-            (context.share_id.as_deref(), context.user_email.as_deref())
-        else {
-            return Ok(());
-        };
-        if context.is_health_check {
-            return Ok(());
-        }
+        mut context: UsageLogContext,
+    ) -> Result<UsageLogContext, accounting::AdmissionFailure> {
+        use accounting::AdmissionFailure::Refused;
+        let share_id = context.share_id.clone().unwrap_or_default();
+        let email = context.user_email.clone().unwrap_or_default();
+        let request_id = context.request_id.clone().unwrap_or_default();
+        let started = context.started_at_ms.unwrap_or_default();
         let workspace = self
             .codex_workspace_rebind_transactions
             .clone()
             .lock_owned()
             .await;
         self.recover_pending_codex_workspace_rebind_transaction("Market Usage admission")?;
-        let request_id = context
-            .request_id
-            .get_or_insert_with(|| {
-                format!(
-                    "market_{}",
-                    crate::domain::sharing::quota_cycle::opaque_id()
-                )
-            })
-            .clone();
-        let market_started = *context
-            .started_at_ms
-            .get_or_insert_with(crate::infra::time::now_ms);
-        let market_share_id = share_id.to_string();
-        let market_email = context.user_email.clone().unwrap_or_default();
         let has_market = self
             .shares
             .read()
             .await
-            .get(&market_share_id)
+            .get(&share_id)
             .and_then(|share| {
                 share
                     .user_grants
-                    .get(&market_email.to_ascii_lowercase())
+                    .get(&email.to_ascii_lowercase())
                     .and_then(|grant| grant.entitlement_id.as_ref())
                     .map(|id| share.market_entitlements.contains_key(id))
             })
             .unwrap_or(false);
         if has_market {
-            anyhow::ensure!(
-                self.router_supports_market_trials().await,
-                "MARKET_TRIAL_ROUTER_UPGRADE_REQUIRED"
-            );
-            anyhow::ensure!(
-                !self
-                    .usage_recovery
-                    .blocks(share_id, context.user_email.as_deref(), None, true),
-                "MARKET_USAGE_UNAVAILABLE"
-            );
+            // Only a Router that supports leases can have created this one, so
+            // a capability answer that is missing or old proves nothing.
             self.try_mutate_shares_in_workspace_transaction(|store| {
                 store
                     .validate_for_invocation(
-                        &market_share_id,
+                        &share_id,
                         app,
-                        Some(&market_email),
+                        Some(&email),
                         crate::infra::time::now_ms() as i64,
                     )
                     .map_err(|e| anyhow::anyhow!(e.message))?;
                 let share = store
                     .shares
                     .iter_mut()
-                    .find(|s| s.id == market_share_id)
+                    .find(|s| s.id == share_id)
                     .ok_or_else(|| anyhow::anyhow!("Share disappeared before admission"))?;
                 crate::domain::sharing::market_trials::admit(
                     share,
-                    &market_email,
+                    &email,
                     &request_id,
-                    i64::try_from(market_started).unwrap_or(i64::MAX),
+                    i64::try_from(started).unwrap_or(i64::MAX),
                 )
             })
-            .await??;
+            .await?
+            .map_err(Refused)?;
         }
-        let started = *context
-            .started_at_ms
-            .get_or_insert_with(crate::infra::time::now_ms);
-        let Some(attribution) = self.share_quota_attribution(share_id, started).await else {
-            return Ok(());
-        };
-        context.quota_attribution = Some(attribution);
-        let request_id = context
-            .request_id
-            .get_or_insert_with(|| {
-                format!("quota_{}", crate::domain::sharing::quota_cycle::opaque_id())
-            })
-            .clone();
+        if context.quota_attribution.is_none() {
+            return Ok(context);
+        }
         let commit = self.usage_persistence.gate.clone().lock_owned().await;
         let lookup_id = request_id.clone();
         if let Some(existing) = self
             .query_usage(move |usage| usage.find_request(&lookup_id))
             .await?
         {
-            anyhow::ensure!(
-                existing.share_id == context.share_id
-                    && existing.user_email.as_deref().is_some_and(|email| context
-                        .user_email
-                        .as_deref()
-                        .is_some_and(|candidate| email.eq_ignore_ascii_case(candidate))),
-                "quota_request_identity_changed"
-            );
+            if existing.share_id != context.share_id
+                || !existing
+                    .user_email
+                    .as_deref()
+                    .is_some_and(|saved| saved.eq_ignore_ascii_case(&email))
+            {
+                return Err(Refused(anyhow::anyhow!("quota_request_identity_changed")));
+            }
             context
                 .quota_attribution
                 .clone_from(&existing.quota_attribution);
             context.started_at_ms = Some(existing.started_at_ms);
-            return Ok(());
+            return Ok(context);
         }
         let provider_type = match app {
             AppKind::Claude => ProviderType::Claude,
@@ -22714,7 +22696,7 @@ impl ServerStateInner {
         let append = self.prepare_usage_change(pending).await?;
         self.commit_usage_append(append, (workspace, commit))
             .await?;
-        Ok(())
+        Ok(context)
     }
 
     pub async fn apply_share_settings_patch_immediate(
@@ -23191,28 +23173,16 @@ impl ServerStateInner {
         now_ms: i64,
         allow_value_text: bool,
     ) -> Result<(ShareInvocation, ShareInFlightGuard), ShareInvocationRejection> {
-        if let Err(error) = self.activate_due_value_policies(share_id, now_ms).await {
+        // Accounting never decides availability: when a step below cannot
+        // finish, the request goes on with the last known policy and usage.
+        if let Some(Err(error)) = self
+            .accounting_step("policy_activation", {
+                let (state, id) = (self.clone(), share_id.to_owned());
+                async move { state.activate_due_value_policies(&id, now_ms).await }
+            })
+            .await
+        {
             tracing::warn!(%error, "scheduled value policy activation failed");
-            let affected = self
-                .shares
-                .read()
-                .await
-                .get(share_id)
-                .and_then(|share| {
-                    user_email.and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
-                })
-                .is_some_and(|grant| {
-                    grant.policy.value_quota.is_some() || grant.pending_value_quota.is_some()
-                });
-            if affected {
-                return Err(ShareInvocationRejection {
-                    reason: ShareRejectReason::QuotaUnavailable,
-                    message: "quota_unavailable: scheduled quota activation requires recovery"
-                        .into(),
-                    status_changed: false,
-                    concurrency: None,
-                });
-            }
         }
         if !allow_value_text && self.share_uses_value_quota(share_id, user_email).await {
             return Err(ShareInvocationRejection {reason:ShareRejectReason::QuotaUnavailable,
@@ -23220,79 +23190,36 @@ impl ServerStateInner {
                 status_changed:false,concurrency:None});
         }
         let _lifecycle = self.share_lifecycle.lock().await;
-        let uses_account_reset = self
-            .shares
-            .read()
-            .await
-            .get(share_id)
-            .and_then(|share| {
-                user_email.and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
-            })
-            .is_some_and(|grant| {
-                grant.active
-                    && grant.policy.token_period
-                        == crate::domain::sharing::router_contract::ShareTokenPeriod::AccountReset
-            });
-        if uses_account_reset && !self.router_supports_account_reset().await {
-            return Err(ShareInvocationRejection {
-                reason: ShareRejectReason::QuotaUnavailable,
-                message: "ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED".into(),
-                status_changed: false,
-                concurrency: None,
-            });
-        }
-        if let Err(error) = self.refresh_share_account_quota(share_id).await {
-            tracing::warn!(%error, "account quota projection refresh failed");
-            self.mark_projection_recovery(share_id);
-        }
-        {
-            let shares = self.shares.read().await;
-            let share = shares.get(share_id);
-            let grant = share.and_then(|s| {
-                user_email.and_then(|email| s.user_grants.get(&email.to_ascii_lowercase()))
-            });
-            let limited = share.is_some_and(|s| s.token_limit.is_some())
-                || grant.is_some_and(|g| {
-                    g.policy.token_limit.is_some() || g.policy.value_quota.is_some()
-                });
-            if limited
-                && self
-                    .usage_recovery
-                    .blocks(share_id, user_email, grant, false)
-            {
-                return Err(ShareInvocationRejection {
-                    reason: ShareRejectReason::QuotaUnavailable,
-                    message: "QUOTA_LEDGER_UNAVAILABLE: quota accounting needs recovery".into(),
-                    status_changed: false,
-                    concurrency: None,
-                });
+        self.accounting_step("account_quota", {
+            let (state, id) = (self.clone(), share_id.to_owned());
+            async move {
+                if let Err(error) = state.refresh_share_account_quota(&id).await {
+                    tracing::warn!(%error, "account quota projection refresh failed");
+                    state.mark_projection_recovery(&id);
+                }
             }
-        }
-        if uses_account_reset && self.usage.read().await.quota_ledger.capacity_limited() {
-            let shares = self.shares.read().await;
-            if shares
-                .get(share_id)
-                .and_then(|share| {
-                    user_email.and_then(|email| share.user_grants.get(&email.to_ascii_lowercase()))
-                })
-                .is_some_and(|grant| grant.policy.requires_account_token_capacity())
-            {
-                tracing::warn!(
-                    "exact quota ledger capacity limit reached; preserve history and restrict new finite admissions"
-                );
-                return Err(ShareInvocationRejection {
-                    reason: ShareRejectReason::QuotaUnavailable,
-                    message: "QUOTA_LEDGER_CAPACITY_LIMIT: exact history must be retained".into(),
-                    status_changed: false,
-                    concurrency: None,
-                });
+        })
+        .await;
+        let limit = self.accounting.limit();
+        let result = match tokio::time::timeout(limit, self.shares_persistence.gate.lock()).await {
+            Ok(_commit) => self
+                .shares
+                .write()
+                .await
+                .validate_for_invocation(share_id, app, user_email, now_ms),
+            // A Share commit is still being written. Decide from the published
+            // state; a status change is saved by the next request.
+            Err(_) => {
+                self.accounting.timed_out("share_commit", limit);
+                let mut published = self.shares.read().await.clone();
+                published
+                    .validate_for_invocation(share_id, app, user_email, now_ms)
+                    .map_err(|mut rejection| {
+                        rejection.status_changed = false;
+                        rejection
+                    })
             }
-        }
-        let result = self
-            .mutate_shares(|shares| {
-                shares.validate_for_invocation(share_id, app, user_email, now_ms)
-            })
-            .await;
+        };
         if result
             .as_ref()
             .err()
@@ -38862,7 +38789,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_capacity_reports_only_affected_edits_and_limits_finite_token_admission() {
+    async fn quota_capacity_reports_only_affected_edits_and_never_refuses_requests() {
         use crate::domain::sharing::{
             quota_cycle::{QuotaSourceFence, QuotaTimeBasis, QuotaWindowObservation},
             router_contract::{ShareTokenPeriod, ShareUserGrant, ShareUserPolicy},
@@ -38979,16 +38906,11 @@ mod tests {
                 assert!(row["reason"].is_null(), "{row}");
             }
         }
-        let error = state
+        // The limit restricts new settings. It never stops an existing user.
+        assert!(state
             .validate_and_acquire_share_invocation(id, AppKind::Codex, Some(user), now)
             .await
-            .err()
-            .unwrap();
-        assert!(
-            error.message.contains("QUOTA_LEDGER_CAPACITY_LIMIT"),
-            "{}",
-            error.message
-        );
+            .is_ok());
     }
 
     #[tokio::test]
@@ -39253,6 +39175,7 @@ mod tests {
     include!("state/share_value_quota/resource_policy_tests.rs");
     include!("state/share_capability_tests.rs");
     include!("state/usage_recovery_tests.rs");
+    include!("state/accounting_tests.rs");
 
     #[tokio::test]
     async fn value_quota_readiness_ignores_bound_but_disabled_apps() {
@@ -39379,7 +39302,10 @@ mod tests {
             .config_revision;
         let policies = BTreeMap::from([(
             "user@example.com".into(),
-            crate::domain::sharing::router_contract::ShareUserPolicy::default(),
+            crate::domain::sharing::router_contract::ShareUserPolicy {
+                token_limit: Some(1000),
+                ..Default::default()
+            },
         )]);
         let preview = state
             .preview_share_value_quota("readiness-share", revision, policies.clone())
@@ -40819,12 +40745,11 @@ mod tests {
             .unwrap();
         state.mark_quota_usage_degraded();
         context.request_id = Some("market-after-persist-error".into());
-        assert!(state
+        // A persistence fault is not the renter's problem: the API stays up.
+        state
             .begin_share_quota_usage(AppKind::Codex, &mut context)
             .await
-            .unwrap_err()
-            .to_string()
-            .contains("MARKET_USAGE_UNAVAILABLE"));
+            .unwrap();
         let config_dir = state.config_dir.clone();
         drop(state);
         let restarted = test_state_at(config_dir);
