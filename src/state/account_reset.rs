@@ -682,7 +682,7 @@ impl ServerStateInner {
         let ledger_error = recovery["status"] != "healthy";
         // Retain the legacy safety gate for older readers. New readers render
         // the cycle facts separately from the availability of accounting.
-        let blocked = integrity_error || state.usage_recovery.settings_blocked(&share_id,None);
+        let blocked = integrity_error || state.usage_recovery.global();
         if blocked && negotiated && source.is_some() {
             reason = Some("QUOTA_LEDGER_UNAVAILABLE");
             sync_status = "error";
@@ -731,7 +731,8 @@ impl ServerStateInner {
         let rows: Vec<_> = policies.into_iter().map(|(email, policy)| {
             let email = email.trim().to_ascii_lowercase();
             let current = share.user_grants.get(&email);
-            let row_blocked = state.usage_recovery.settings_blocked(&share_id,Some(&email));
+            let row_blocked = state.usage_recovery.usage_unverified(&share_id,Some(&email))
+                && super::share_value_quota::carries_usage_over(current, &policy);
             let observed = cycle.filter(|_| complete).map(|cycle| usage.quota_ledger.query(cycle, &share_id, &email, usage.quota_ledger.watermark))
                 .transpose().map_err(|_|anyhow::anyhow!("QUOTA_LEDGER_UNAVAILABLE"))?.map(|value|value.0);
             let baseline = current.and_then(|grant| grant.account_usage_baseline.as_ref()).filter(|baseline|

@@ -530,10 +530,10 @@ impl ServerStateInner {
         anyhow::ensure!(
             !self
                 .usage_recovery
-                .settings_blocked(&request.share_id, None)
+                .usage_unverified(&request.share_id, None)
                 && request.conversions.keys().all(|email| !self
                     .usage_recovery
-                    .settings_blocked(&request.share_id, Some(email))),
+                    .usage_unverified(&request.share_id, Some(email))),
             "QUOTA_CONVERSION_HISTORY_DEGRADED"
         );
         let before = previous.get(&request.share_id).context("Share not found")?;

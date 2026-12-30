@@ -1,7 +1,8 @@
 //! Track accounting incidents until we can prove the durable result. An open
-//! incident protects quota settings and is shown in diagnostics, but it never
-//! refuses an API call: admission keeps using the recorded usage. Successful
-//! writes to unrelated requests never clear an incident.
+//! incident is shown in diagnostics, but it never refuses an API call or a new
+//! limit: both keep using the recorded usage. It only holds back edits that
+//! carry the exact usage over (another unit or period, a corrected amount).
+//! Successful writes to unrelated requests never clear an incident.
 use super::*;
 use crate::domain::sharing::router_contract::{ShareTokenPeriod, ShareUserGrant};
 use crate::domain::sharing::shares::Share;
@@ -49,6 +50,9 @@ struct Problem {
     /// The journal could not take it yet; it is written once it can.
     #[serde(skip)]
     unsaved: bool,
+    /// Read from the journal of an earlier process.
+    #[serde(skip)]
+    loaded: bool,
     first: i64,
     last: i64,
     attempts: u32,
@@ -73,6 +77,7 @@ impl Problem {
             opening_policy_digest: None,
             check_reason: None,
             unsaved: false,
+            loaded: false,
             first: now,
             last: now,
             attempts: 0,
@@ -171,14 +176,15 @@ impl Problem {
             && log.quota_tokens() == 0
     }
 
-    /// Neither the failed write nor the database holds any usage, and the
-    /// request ended long ago.
+    /// Neither the failed write nor the database holds any usage, and nothing
+    /// can add it: the request ended with an earlier process or long ago.
     fn abandoned(&self, now: i64) -> bool {
         self.kind == Fault::Write
             && self.tokens == Some(0)
-            && self
-                .started
-                .is_some_and(|at| now.saturating_sub(at) > ABANDONED_AFTER_MS)
+            && (self.loaded
+                || self
+                    .started
+                    .is_some_and(|at| now.saturating_sub(at) > ABANDONED_AFTER_MS))
     }
 
     fn terminal_matches(&self, log: &UsageLog) -> anyhow::Result<bool> {
@@ -339,8 +345,9 @@ impl UsageRecovery {
             recovery.report(issue);
         }
         for (key, payload) in sqlite::counters::stored_issues(dir)? {
-            let issue: Problem = serde_json::from_str(&payload)?;
+            let mut issue: Problem = serde_json::from_str(&payload)?;
             anyhow::ensure!(issue.key() == key, "usage recovery identity mismatch");
+            issue.loaded = true;
             recovery.report(issue);
         }
         Ok(recovery)
@@ -488,7 +495,9 @@ impl UsageRecovery {
             .values()
             .any(|p| p.matches(share, user) && p.affects(grant, market))
     }
-    pub(super) fn settings_blocked(&self, share: &str, user: Option<&str>) -> bool {
+    /// The exact usage of this user may be incomplete, so it cannot be carried
+    /// over to another unit or period, or corrected by hand.
+    pub(super) fn usage_unverified(&self, share: &str, user: Option<&str>) -> bool {
         self.registry().active.values().any(|p| {
             p.matches(share, user)
                 && p.kind != Fault::Market
@@ -507,34 +516,22 @@ impl UsageRecovery {
             let Some(before) = previous.get(&share.id) else {
                 continue;
             };
-            if before.token_limit != share.token_limit && share.token_limit.is_some()
-                || previous.manual_total_baselines.get(&share.id)
-                    != next.manual_total_baselines.get(&share.id)
+            if previous.manual_total_baselines.get(&share.id)
+                != next.manual_total_baselines.get(&share.id)
             {
                 anyhow::ensure!(!self.has_issues(&share.id), "QUOTA_LEDGER_UNAVAILABLE");
             }
             for (email, grant) in &share.user_grants {
-                if !grant.active || !self.settings_blocked(&share.id, Some(email)) {
+                if !grant.active || !self.usage_unverified(&share.id, Some(email)) {
                     continue;
                 }
                 let old = before.user_grants.get(email);
-                let policy = &grant.policy;
-                let old_policy = old.filter(|g| g.active).map(|g| &g.policy);
-                let changed = old_policy.is_none_or(|p| {
-                    p.token_period != policy.token_period
-                        || p.token_period_anchor_at_ms != policy.token_period_anchor_at_ms
-                        || p.token_limit != policy.token_limit
-                        || p.value_quota != policy.value_quota
-                });
+                let carried = share_value_quota::carries_usage_over(old, &grant.policy);
                 let baseline = old.is_some_and(|g| {
                     g.usage_rebase != grant.usage_rebase
                         || g.account_usage_baseline != grant.account_usage_baseline
                 });
-                let finite = policy.token_limit.is_some() || policy.value_quota.is_some();
-                anyhow::ensure!(
-                    !(baseline || (changed && finite)),
-                    "QUOTA_LEDGER_UNAVAILABLE"
-                );
+                anyhow::ensure!(!(baseline || carried), "QUOTA_LEDGER_UNAVAILABLE");
             }
         }
         Ok(())

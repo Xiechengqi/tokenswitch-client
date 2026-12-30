@@ -285,7 +285,22 @@ async fn usage_recovery_equal_token_sum_different_cache_cost_is_not_a_replay() {
         .user_grants
         .get_mut("owner@example.com")
         .unwrap();
+    // Another amount keeps the recorded usage; another unit converts it.
     owner.policy.token_limit = Some(400);
+    state
+        .usage_recovery
+        .validate_changes(&original, &next)
+        .unwrap();
+    let owner = next.shares[0]
+        .user_grants
+        .get_mut("owner@example.com")
+        .unwrap();
+    owner.policy.token_limit = None;
+    owner.policy.value_quota = Some(crate::domain::usage::value_pricing::ValueQuota {
+        unpriced_usage: Default::default(),
+        limit_usd_micros: "1000000".into(),
+        tariff_policy_id: "api-equivalent-v1".into(),
+    });
     assert!(state
         .usage_recovery
         .validate_changes(&original, &next)

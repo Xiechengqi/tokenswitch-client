@@ -292,6 +292,10 @@ fn activation_rule(
         None => Activation::NextWindow,
     }
 }
+/// Whether saving this policy converts the usage recorded so far.
+pub(super) fn carries_usage_over(old: Option<&ShareUserGrant>, policy: &ShareUserPolicy) -> bool {
+    conversion::needed(old, policy)
+}
 fn status_reason_code(error: &anyhow::Error) -> &'static str {
     let message = error.to_string();
     if message.contains("SNAPSHOT") || message == "price_unavailable" {
@@ -1090,7 +1094,9 @@ impl ServerStateInner {
         let mut checks = vec![
             serde_json::json!({"code":"router_protocol", "ready":router_negotiated}),
             serde_json::json!({"code":"sqlite_authority", "ready":storage == "committed", "state":storage}),
-            serde_json::json!({"code":"metering_storage", "ready":!prepared_state.usage_recovery.settings_blocked(share_id,None) && policies.keys().all(|email|!prepared_state.usage_recovery.settings_blocked(share_id,Some(email)))}),
+            // Only a broken ledger. An open incident of one user refuses just
+            // the rows below that carry its exact usage over.
+            serde_json::json!({"code":"metering_storage", "ready":!prepared_state.usage_recovery.global()}),
             tariff_check,
         ];
         if surfaces.is_empty() {
@@ -1235,7 +1241,7 @@ impl ServerStateInner {
                 continue;
             }
             if conversion::needed(previous, policy) {
-                let row = prepared_state.conversion_preview_row(
+                let mut row = prepared_state.conversion_preview_row(
                     &config,
                     &share,
                     &email,
@@ -1244,6 +1250,16 @@ impl ServerStateInner {
                     now,
                     conversion_negotiated,
                 )?;
+                if row["ready"] == true
+                    && (prepared_state.usage_recovery.usage_unverified(share_id, None)
+                        || prepared_state
+                            .usage_recovery
+                            .usage_unverified(share_id, Some(&email)))
+                {
+                    row["ready"] = false.into();
+                    row["reason"] = "A request of this user is still being verified".into();
+                    row["reasonCode"] = "history_incomplete".into();
+                }
                 if row["ready"] != true {
                     first_blocker.get_or_insert("history_incomplete");
                 }

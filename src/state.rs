@@ -21897,7 +21897,7 @@ impl ServerStateInner {
             anyhow::ensure!(
                 request.edits.keys().all(|email| !self
                     .usage_recovery
-                    .settings_blocked(&request.share_id, Some(email))),
+                    .usage_unverified(&request.share_id, Some(email))),
                 "QUOTA_LEDGER_UNAVAILABLE"
             );
         }

@@ -359,6 +359,16 @@ async fn accounting_a_failed_write_without_any_usage_clears_by_itself() {
     state
         .failed_usage(&lost, &anyhow::anyhow!("database is locked"), "commit")
         .await;
+    // A third one was lost just now. Its record may still arrive, but only
+    // from this process.
+    state.recover_usage(Some("cap-share")).await;
+    assert!(!state.usage_recovery.has_issues("cap-share"));
+    let mut recent = first.clone();
+    recent.request_id = "lost-just-now".into();
+    state
+        .failed_usage(&recent, &anyhow::anyhow!("injected fault"), "commit")
+        .await;
+    state.recover_usage(Some("cap-share")).await;
     assert!(state.usage_recovery.has_issues("cap-share"));
     let dir = state.config_dir.clone();
     drop(state);
@@ -473,7 +483,7 @@ async fn accounting_a_limit_can_be_lifted_while_the_ledger_has_an_incident() {
         .await;
     assert!(state
         .usage_recovery
-        .settings_blocked(LIMITED_SHARE, Some(LIMITED_USER)));
+        .usage_unverified(LIMITED_SHARE, Some(LIMITED_USER)));
     let share = state.shares.read().await.get(LIMITED_SHARE).cloned();
     let share = share.unwrap();
     let limited = share.user_grants[LIMITED_USER].policy.clone();
@@ -492,7 +502,16 @@ async fn accounting_a_limit_can_be_lifted_while_the_ledger_has_an_incident() {
     assert!(offered["rows"][0]["conversionRequired"].is_null());
     let mut tokens = unlimited.clone();
     tokens.token_limit = Some(1_000);
-    assert_eq!(preview(&tokens).await.unwrap()["ready"], false);
+    // Changing the unit needs the exact usage; the storage itself is fine.
+    let converted = preview(&tokens).await.unwrap();
+    assert_eq!(converted["ready"], false, "{converted}");
+    assert_eq!(converted["capabilityReady"], true, "{converted}");
+    // Another amount in the same unit and period carries nothing over.
+    let mut raised = limited.clone();
+    raised.value_quota.as_mut().unwrap().limit_usd_micros = "2000000".into();
+    let offered = preview(&raised).await.unwrap();
+    assert_eq!(offered["ready"], true, "{offered}");
+    assert_eq!(offered["capabilityReady"], true, "{offered}");
 
     let set = |policy: crate::domain::sharing::router_contract::ShareUserPolicy| {
         state.mutate_shares_immediate(move |store| {
@@ -502,6 +521,7 @@ async fn accounting_a_limit_can_be_lifted_while_the_ledger_has_an_incident() {
         })
     };
     set(tokens).await.unwrap_err();
+    set(raised).await.unwrap();
     set(unlimited.clone()).await.unwrap();
     let saved = accounting_sqlite::load_authoritative(&state.config_dir).unwrap();
     let grant = &saved.shares.get(LIMITED_SHARE).unwrap().user_grants[LIMITED_USER];
