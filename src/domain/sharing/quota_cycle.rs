@@ -835,8 +835,14 @@ impl QuotaCycleLedger {
             return Err("quota_source_fence_changed");
         }
         let key = format!("{source_ref}:{event_id}");
+        // observe records the raw boundary before applying a reset. Only an
+        // observation in the new window can seed its end for later debouncing.
+        let observed_end = source.next_boundary_ms.filter(|end| {
+            source.last_observed_at_ms >= effective_at_ms && *end > source.last_observed_at_ms
+        });
         if source.cycle.is_none() {
             let cycle_id = opaque_id();
+            source.next_boundary_ms = observed_end;
             source.cycle = Some(AccountQuotaCycle {
                 stream_incarnation: self.stream_incarnation.clone(),
                 source_ref: source_ref.into(),
@@ -846,7 +852,7 @@ impl QuotaCycleLedger {
                 cycle_sequence: 1,
                 cycle_revision: 1,
                 starts_at_ms: effective_at_ms,
-                ends_at_ms: source.next_boundary_ms.filter(|end| *end > effective_at_ms),
+                ends_at_ms: observed_end,
                 basis,
                 observed_at_ms: discovered_at_ms,
                 event_id: event_id.into(),
@@ -868,6 +874,9 @@ impl QuotaCycleLedger {
             return Ok(true);
         }
         let cycle = source.cycle.as_mut().expect("initialized above");
+        // A Claude credit clears usage within the same natural week.
+        let keep_week_end =
+            source.provider_type == "claude_oauth" && basis == QuotaTimeBasis::RedeemConfirmation;
         let earlier_boundary = self
             .events
             .values()
@@ -911,6 +920,10 @@ impl QuotaCycleLedger {
             previous.effective_at_ms = effective_at_ms;
             previous.discovered_at_ms = discovered_at_ms;
             cycle.starts_at_ms = effective_at_ms;
+            if !keep_week_end && source.last_observed_at_ms < effective_at_ms {
+                cycle.ends_at_ms = None;
+                source.next_boundary_ms = None;
+            }
             cycle.basis = basis;
             cycle.observed_at_ms = cycle.observed_at_ms.max(discovered_at_ms);
             cycle.cycle_revision = cycle.cycle_revision.saturating_add(1);
@@ -928,7 +941,12 @@ impl QuotaCycleLedger {
                 .ok_or("quota_sequence_overflow")?;
             cycle.cycle_revision = 1;
             cycle.starts_at_ms = effective_at_ms;
-            cycle.ends_at_ms = cycle.ends_at_ms.filter(|end| *end > effective_at_ms);
+            if keep_week_end {
+                cycle.ends_at_ms = cycle.ends_at_ms.filter(|end| *end > effective_at_ms);
+            } else {
+                cycle.ends_at_ms = observed_end;
+                source.next_boundary_ms = observed_end;
+            }
             cycle.basis = basis;
             cycle.observed_at_ms = discovered_at_ms;
             cycle.event_id = event_id.to_string();
@@ -1547,6 +1565,25 @@ mod tests {
         assert_eq!(advanced.ends_at_ms, Some(20_000));
         assert_eq!(advanced.event_id, "upstream:1001");
         ledger.validate().unwrap();
+    }
+
+    #[test]
+    fn explicit_roll_uses_the_new_end_even_one_millisecond_apart() {
+        let (mut ledger, source, fence) = initialized();
+        let observation = QuotaWindowObservation {
+            bucket_id: "shared_weekly".into(),
+            starts_at_ms: Some(1_001),
+            ends_at_ms: 10_001,
+            duration_ms: None,
+            observed_at_ms: 3_000,
+            basis: QuotaTimeBasis::UpstreamWindow,
+        };
+        assert!(ledger.observe(&source, &fence, &observation).unwrap());
+        let rolled = ledger.source(&source).unwrap().cycle.as_ref().unwrap();
+        assert_eq!(rolled.cycle_sequence, 2);
+        assert_eq!(rolled.starts_at_ms, 1_001);
+        assert_eq!(rolled.ends_at_ms, Some(10_001));
+        assert_eq!(rolled.cycle_revision, 1);
     }
 
     #[test]
