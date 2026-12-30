@@ -1,3 +1,4 @@
+import { failedProbe } from "@/server/providers/bundles/serviceTrouble";
 import { healthDetails, healthReason } from "./healthExplanation";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
@@ -47,7 +48,7 @@ export function ProviderHealthBadge({
         textColor: "text-amber-700 dark:text-amber-400",
       };
     }
-    if (health.status === "unhealthy") {
+    if (failedProbe(health)) {
       return {
         labelKey: "health.unavailable",
         color: "bg-red-500",

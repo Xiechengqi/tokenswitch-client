@@ -1114,6 +1114,7 @@
     "shareMediaPolicy": "Share 媒体权限"
   },
   "health": {
+    "filter": "异常 {{count}}",
     "checkedAt": "检测时间：{{value}}",
     "confirmationPending": "待复查",
     "degraded": "响应较慢",
@@ -2033,44 +2034,63 @@
         "description": "新建 share 时默认使用此路由节点。已创建的 share 仍绑定创建时的节点。"
       },
       "health": {
-        "chainTitle": "链路节点",
+        "chainTitle": "连接详情",
         "clientTunnel": {
           "claimFailed": "Router 注册失败",
           "conflict": "子域名冲突，未在 Router 注册",
           "connecting": "已注册，隧道连接中",
           "running": "隧道已连接",
           "stopped": "已配置但未连接",
-          "title": "Client Tunnel",
+          "title": "客户端隧道",
           "unclaimed": "已配置，未在 Router 注册"
         },
         "justNow": "刚刚",
-        "loadFailed": "无法加载健康状态，请稍后重试。",
-        "loading": "正在检查链路状态…",
+        "loadFailed": "无法加载连接状态，请稍后重试。",
+        "loading": "正在检查连接…",
         "minutesAgo": "{{count}} 分钟前",
-        "noShares": "暂无 Share",
+        "noShares": "暂无分享",
         "notConfigured": "未配置",
         "overall": {
-          "healthy": "全部正常",
-          "unhealthy": "{{count}} 项异常",
-          "warning": "{{count}} 项需关注"
+          "healthy": "都已连上",
+          "warning": "{{count}} 项需要处理"
         },
-        "overallTitle": "链路总览",
+        "overallTitle": "连接总览",
         "router": {
           "notRegistered": "未注册",
           "registered": "已注册",
           "title": "Router"
         },
-        "shareDisabled": "已停用",
         "shares": {
-          "summary": "{{healthy}}/{{total}} 正常",
-          "title": "Share"
+          "title": "分享",
+          "summary": "{{healthy}} 个已连上",
+          "paused": "{{paused}} 个已暂停"
         },
         "status": {
           "healthy": "正常",
           "unhealthy": "异常",
           "warning": "需关注"
         },
-        "tunnel": "隧道"
+        "scope": "这里只检查和 Router 的连接，不检查服务本身能不能用。",
+        "serviceCount": "{{count}} 个服务异常",
+        "serviceAlert": "有 {{count}} 个服务异常",
+        "view": "查看",
+        "notConnected": "未连接",
+        "connected": "已连上",
+        "states": {
+          "starting": "启动中",
+          "leasing": "申请连接中",
+          "connecting": "连接中",
+          "waiting_client": "等待客户端连接",
+          "blocked": "连接受阻",
+          "retrying": "重试中",
+          "renewing": "续期中",
+          "renewal_retrying": "正在重试续期",
+          "replacement_required": "需要重新连接",
+          "configuration_error": "配置有误",
+          "delisted": "已下架",
+          "deleted": "已删除",
+          "disconnected": "已断开"
+        }
       },
       "sections": {
         "client": {
@@ -2078,8 +2098,8 @@
           "title": "Client"
         },
         "health": {
-          "descriptionLoading": "查看 Router、Client Tunnel 与 Share 链路健康状态",
-          "title": "健康状态"
+          "descriptionLoading": "正在检查连接…",
+          "title": "连接状态"
         },
         "router": {
           "description": "配置新建 share 时使用的默认路由节点。当前：{{value}}",
@@ -2100,7 +2120,7 @@
     "unsavedChanges": {
       "discard": "放弃更改",
       "keepEditing": "继续编辑",
-      "message": "高级设置中存在未保存的更改，离开后这些更改将丢失。",
+      "message": "离开后，未保存的更改会丢失。",
       "title": "放弃未保存的设置？"
     },
     "upgradePolicy": {

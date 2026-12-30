@@ -1,3 +1,4 @@
+import { healthTarget, serviceTrouble } from "./serviceTrouble";
 import { OpenAiApiSummary } from "./OpenAiApiAccount";
 import { TenantPublishError } from "./TenantPublishError";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
@@ -51,26 +52,16 @@ import {
   isRetiredCursorBundle,
   providerBundleDisplayTarget,
   providerBundlePrimaryResource,
-  providerBundleTestResource,
   savedManagedAccount,
 } from "./bundleCard";
 import { BuddyCheckinControl } from "@/components/providers/forms/BuddyCheckinControl";
 
-function failingSurfaces(bundle: ProviderBundleView, usage?: ProviderBundleUsage, expired?: boolean) {
-  return expired ? [] : (usage?.surfaces ?? []).filter(
-    row => row.failing && bundle.enabledApps.includes(row.app),
-  );
-}
-
-function useBundleHealth(bundle: ProviderBundleView) {
-  const resource = providerBundleTestResource(bundle) ?? providerBundlePrimaryResource(bundle);
+function useBundleHealth(bundle: ProviderBundleView, supplied?: ProviderHealth | null) {
+  const { resource, app, id } = healthTarget(bundle);
   const { commands } = useWorkspaceScope();
   const allowed = !isRetiredBundle(bundle) && (!commands || commands.has("get_provider_health"));
-  const { data: health } = useProviderHealth(
-    allowed ? resource?.provider.id ?? bundle.id : "",
-    resource?.app ?? bundle.testApp,
-  );
-  return { resource, health };
+  const { data } = useProviderHealth(allowed && supplied === undefined ? id : "", app);
+  return { resource, health: supplied === undefined ? data : supplied ?? undefined };
 }
 
 function HealthBadge({ failing, health, onDiagnose }: {
@@ -96,7 +87,7 @@ export function BundleHealth({ bundle, usage, expired }: {
   expired?: boolean;
 }) {
   const { health } = useBundleHealth(bundle);
-  return expired ? null : <HealthBadge failing={!!failingSurfaces(bundle, usage).length} health={health} />;
+  return expired ? null : <HealthBadge failing={!!serviceTrouble(bundle, expired, usage, health).failing.length} health={health} />;
 }
 
 function HealthNotice({ resource, health, name, onDiagnose }: {
@@ -183,6 +174,7 @@ function BundleQuotaSummary({ resource, onEditUsageKey }: { resource?: ProviderR
 }
 
 interface ProviderBundleCardProps {
+  health?: ProviderHealth | null;
   bundle: ProviderBundleView;
   usage?: ProviderBundleUsage;
   blockedCallers?: BlockedCaller[];
@@ -210,6 +202,7 @@ interface ProviderBundleCardProps {
 }
 
 export function ProviderBundleCard({
+  health: suppliedHealth,
   bundle,
   usage,
   blockedCallers,
@@ -238,11 +231,10 @@ export function ProviderBundleCard({
   const canRepair = canEdit && onRepair && (!commands || commands.has("auth_start_login"));
   const retired = isRetiredBundle(bundle);
   const primaryResource = providerBundlePrimaryResource(bundle);
-  const { resource, health } = useBundleHealth(bundle);
+  const { resource, health } = useBundleHealth(bundle, suppliedHealth);
   const bound = savedManagedAccount(bundle, accounts);
-  const expired = bound?.requiresReauthorization;
+  const { expired, failing } = serviceTrouble(bundle, bound?.requiresReauthorization, usage, health);
   const metrics = usage?.metrics;
-  const failing = failingSurfaces(bundle, usage, expired);
   const count = (n: number) => fmtInt(n, getLocaleFromLanguage(i18n.language));
   const openUsage = () => onOpenUsage?.({ bundleId: bundle.id, outcome: metrics?.failureCount ? "failed" : undefined });
   const buddy = bound?.buddy ? bound : undefined;

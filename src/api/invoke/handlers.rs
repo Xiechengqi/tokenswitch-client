@@ -3138,19 +3138,109 @@ fn tunnel_runtime_is_healthy(status: &str) -> bool {
 fn share_health_level(
     enabled: bool,
     share_status: &str,
+    tunnel_status: &str,
     router_sync_error: Option<&str>,
     tunnel_error: Option<&str>,
+    integrity_failed: bool,
 ) -> ShareHealthLevel {
-    if router_sync_error.is_some() || (enabled && tunnel_error.is_some()) {
+    if integrity_failed || router_sync_error.is_some() {
         return ShareHealthLevel::Unhealthy;
     }
-    if !enabled {
-        return ShareHealthLevel::Warning;
+    match (enabled, share_status) {
+        (false, "paused") => ShareHealthLevel::Healthy,
+        // A retryable renewal error leaves the current forward active.
+        (true, "active") if tunnel_status == "renewal_retrying" => ShareHealthLevel::Warning,
+        (true, _) if tunnel_error.is_some() => ShareHealthLevel::Unhealthy,
+        (true, "active") if tunnel_runtime_is_healthy(tunnel_status) => ShareHealthLevel::Healthy,
+        _ => ShareHealthLevel::Warning,
     }
-    if share_status != "active" {
-        return ShareHealthLevel::Warning;
+}
+
+fn share_health_summary(
+    router: ShareHealthLevel,
+    client: ShareHealthLevel,
+    shares: &[ShareHealthLevel],
+) -> (ShareHealthLevel, usize, usize) {
+    let mut overall = router.max(client);
+    let mut share_issues = 0;
+    for &level in shares {
+        overall = overall.max(level);
+        share_issues += usize::from(level != ShareHealthLevel::Healthy);
     }
-    ShareHealthLevel::Healthy
+    let issues = share_issues
+        + usize::from(router != ShareHealthLevel::Healthy)
+        + usize::from(client != ShareHealthLevel::Healthy);
+    (overall, issues, share_issues)
+}
+
+#[cfg(test)]
+mod share_health_tests {
+    use super::{share_health_level, share_health_summary, ShareHealthLevel::*};
+
+    #[test]
+    fn active_share_requires_a_connected_tunnel() {
+        let summary = |tunnel, error| {
+            let level = share_health_level(true, "active", tunnel, None, error, false);
+            let (overall, issues, share_issues) = share_health_summary(Healthy, Healthy, &[level]);
+            (overall.as_str(), issues, share_issues)
+        };
+        let disconnected = [
+            "starting",
+            "leasing",
+            "connecting",
+            "waiting_client",
+            "blocked",
+            "retrying",
+            "stopped",
+            "reconnecting",
+            "unknown",
+            "",
+        ];
+        assert_eq!(
+            disconnected.map(|status| summary(status, None)),
+            [("warning", 1, 1); 10]
+        );
+        for status in ["connected", "running", "active", "renewing"] {
+            assert_eq!(summary(status, None), ("healthy", 0, 0));
+        }
+        assert_eq!(summary("retrying", Some("failed")), ("unhealthy", 1, 1));
+        assert_eq!(
+            summary("renewal_retrying", Some("retry")),
+            ("warning", 1, 1)
+        );
+    }
+
+    #[test]
+    fn paused_shares_only_count_when_faulted() {
+        let paused = |sync, integrity| {
+            share_health_level(
+                false,
+                "paused",
+                "stopped",
+                sync,
+                Some("old error"),
+                integrity,
+            )
+        };
+        let overall = |level| share_health_summary(Healthy, Healthy, &[level]).0.as_str();
+        assert_eq!(
+            [
+                overall(paused(None, false)),
+                overall(paused(Some("sync failed"), false)),
+                overall(paused(None, true)),
+            ],
+            ["healthy", "unhealthy", "unhealthy"]
+        );
+    }
+
+    #[test]
+    fn counts_each_limit_or_connection_issue() {
+        let limit = |status| share_health_level(false, status, "", None, None, false);
+        let shares = [limit("expired"), limit("exhausted"), limit("expired")];
+        let (overall, issues, share_issues) = share_health_summary(Healthy, Healthy, &shares);
+        assert_eq!((overall.as_str(), issues, share_issues), ("warning", 3, 3));
+        assert_eq!(share_health_summary(Warning, Unhealthy, &shares).1, 5);
+    }
 }
 
 pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Value {
@@ -3225,29 +3315,26 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
     };
 
     let mut share_items = Vec::new();
-    let mut share_aggregate_level = ShareHealthLevel::Healthy;
+    let mut share_levels = Vec::with_capacity(shares_store.shares.len());
     for share in &shares_store.shares {
         let runtime =
             tunnel_by_key.get(&crate::clients::router::tunnel::share_tunnel_key(&share.id));
         let tunnel_status = runtime.map(|status| status.status.as_str()).unwrap_or("");
-        let tunnel_error = runtime
-            .and_then(|status| status.last_error.clone())
+        let tunnel_error = share
+            .integrity_error
+            .as_ref()
+            .map(|error| error.message.clone())
+            .or_else(|| runtime.and_then(|status| status.last_error.clone()))
             .or_else(|| share.last_error.clone());
-        let level = if runtime.is_some_and(|status| status.status == "renewal_retrying")
-            && share.enabled
-            && share.status == "active"
-            && share.router_last_sync_error.is_none()
-        {
-            ShareHealthLevel::Warning
-        } else {
-            share_health_level(
-                share.enabled,
-                share.status.as_str(),
-                share.router_last_sync_error.as_deref(),
-                tunnel_error.as_deref(),
-            )
-        };
-        share_aggregate_level = share_aggregate_level.max(level);
+        let level = share_health_level(
+            share.enabled,
+            &share.status,
+            tunnel_status,
+            share.router_last_sync_error.as_deref(),
+            tunnel_error.as_deref(),
+            share.integrity_error.is_some(),
+        );
+        share_levels.push(level);
         share_items.push(json!({
             "id": share.id,
             "name": share
@@ -3265,26 +3352,13 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
         }));
     }
 
-    let overall = [router_level, client_tunnel_level, share_aggregate_level]
-        .into_iter()
-        .max()
-        .unwrap_or(ShareHealthLevel::Healthy);
-    let issue_count = [router_level, client_tunnel_level, share_aggregate_level]
-        .into_iter()
-        .filter(|level| *level != ShareHealthLevel::Healthy)
-        .count();
+    let (overall, issue_count, share_issue_count) =
+        share_health_summary(router_level, client_tunnel_level, &share_levels);
 
     json!({
         "overall": overall.as_str(),
         "issueCount": issue_count,
-        "shareIssueCount": share_items
-            .iter()
-            .filter(|item| {
-                item.get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(|status| status != "healthy")
-            })
-            .count(),
+        "shareIssueCount": share_issue_count,
         "router": {
             "status": router_level.as_str(),
             "domain": router_domain,

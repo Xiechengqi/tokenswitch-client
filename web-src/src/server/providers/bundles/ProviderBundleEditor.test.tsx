@@ -27,7 +27,7 @@ const mocks = vi.hoisted(() => ({
   getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
-vi.mock("@/lib/query/providerHealth",()=>({ useProviderHealth:()=>({data:undefined}) }));
+vi.mock("@/lib/query/providerHealth", () => ({ useProviderHealth: () => ({}), useProviderHealthMap: () => ({}) }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
   getCredential:mocks.getCredential, upsertBundle: mocks.upsertBundle,

@@ -16,7 +16,7 @@ import type {
   ShareHealthLevel,
   ShareHealthStatus,
 } from "@/lib/api/share";
-import { useShareHealthQuery } from "@/lib/query";
+import type { useShareHealthQuery } from "@/lib/query";
 
 function healthLabel(level: ShareHealthLevel, t: TFunction): string {
   switch (level) {
@@ -87,26 +87,50 @@ export function formatShareHealthOverview(
   health: ShareHealthStatus | undefined,
   t: TFunction,
 ): string {
-  if (!health) {
-    return t("settings.share.sections.health.descriptionLoading", {
-      defaultValue: "查看 Router、Client Tunnel 与 Share 链路健康状态",
-    });
-  }
-  if (health.overall === "healthy") {
-    return t("settings.share.health.overall.healthy", {
-      defaultValue: "全部正常",
-    });
-  }
-  if (health.overall === "warning") {
-    return t("settings.share.health.overall.warning", {
-      defaultValue: "{{count}} 项需关注",
-      count: health.issueCount,
-    });
-  }
-  return t("settings.share.health.overall.unhealthy", {
-    defaultValue: "{{count}} 项异常",
-    count: health.issueCount,
-  });
+  if (!health) return t("settings.share.sections.health.descriptionLoading");
+  return health.overall === "healthy"
+    ? t("settings.share.health.overall.healthy")
+    : t("settings.share.health.overall.warning", { count: health.issueCount });
+}
+
+function paused(share: ShareHealthItem) {
+  return !share.enabled && share.shareStatus === "paused" && share.status === "healthy";
+}
+
+function stateLabel(value: string, t: TFunction) {
+  const label = ["active", "paused", "expired", "exhausted", "running", "reconnecting", "stopped", "offline"].includes(value)
+    ? t(`share.statuses.${value}`)
+    : t(`settings.share.health.states.${value}`, { defaultValue: "" });
+  return label || <span title={value}>{t("share.statuses.unknown")}</span>;
+}
+
+function ShareConnection({ share, t }: { share: ShareHealthItem; t: TFunction }) {
+  const stopped = paused(share);
+  const tunnel = share.tunnelStatus;
+  const active = share.enabled && share.shareStatus === "active";
+  const label = stopped ? t("share.statuses.paused")
+    : share.status === "healthy" ? t("settings.share.health.connected")
+    : healthLabel(share.status, t);
+  return (
+    <div className="rounded-md border border-border/50 bg-background/60 px-3 py-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="truncate text-sm font-medium">{share.name}</span>
+        <span className={cn("shrink-0 text-xs font-medium", stopped ? "text-muted-foreground" : healthTone(share.status).text)}>
+          {label}
+        </span>
+      </div>
+      {share.status !== "healthy" && (
+        <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+          {share.shareStatus !== "active" && <span>{stateLabel(share.shareStatus, t)}</span>}
+          {active && !tunnel && <span>{t("settings.share.health.notConnected")}</span>}
+          {tunnel && !["connected", "running", "active"].includes(tunnel) && <span>{stateLabel(tunnel, t)}</span>}
+        </div>
+      )}
+      {[...new Set([share.routerLastSyncError, share.tunnelError])].map(error => error && (
+        <p key={error} className="mt-1 text-xs text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">{error}</p>
+      ))}
+    </div>
+  );
 }
 
 function HealthBadge({
@@ -182,10 +206,9 @@ function HealthLinkCard({
   );
 }
 
-export function ShareHealthStatusPanel() {
+export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof useShareHealthQuery> }) {
   const { t } = useTranslation();
-  const { data, isLoading, isError, refetch, isFetching } =
-    useShareHealthQuery();
+  const { data, isLoading, isError, refetch, isFetching } = query;
 
   const overallTone = useMemo(
     () => healthTone(data?.overall ?? "warning"),
@@ -197,7 +220,7 @@ export function ShareHealthStatusPanel() {
     return (
       <div className="flex items-center justify-center py-8 text-sm text-muted-foreground">
         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-        {t("settings.share.health.loading", { defaultValue: "正在检查链路状态…" })}
+        {t("settings.share.health.loading", { defaultValue: "正在检查连接…" })}
       </div>
     );
   }
@@ -207,7 +230,7 @@ export function ShareHealthStatusPanel() {
       <div className="space-y-3 rounded-lg border border-border/60 bg-muted/20 px-4 py-4">
         <p className="text-sm text-muted-foreground">
           {t("settings.share.health.loadFailed", {
-            defaultValue: "无法加载健康状态，请稍后重试。",
+            defaultValue: "无法加载连接状态，请稍后重试。",
           })}
         </p>
         <Button
@@ -273,9 +296,11 @@ export function ShareHealthStatusPanel() {
     });
   })();
 
-  const healthyShareCount = data.shares.filter(
-    (share: ShareHealthItem) => share.status === "healthy",
-  ).length;
+  const pausedCount = data.shares.filter(paused).length;
+  const healthy = data.shares.filter(share => share.status === "healthy").length - pausedCount;
+  const shareLevel = data.shares.some(share => share.status === "unhealthy")
+    ? "unhealthy" : data.shareIssueCount ? "warning" : "healthy";
+  const shareTone = healthTone(shareLevel);
 
   return (
     <div className="space-y-4">
@@ -298,7 +323,7 @@ export function ShareHealthStatusPanel() {
           <div>
             <p className="text-sm font-medium">
               {t("settings.share.health.overallTitle", {
-                defaultValue: "链路总览",
+                defaultValue: "连接总览",
               })}
             </p>
             <p className={cn("text-sm", overallTone.text)}>
@@ -325,7 +350,7 @@ export function ShareHealthStatusPanel() {
         <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
           <Activity className="h-3.5 w-3.5" />
           {t("settings.share.health.chainTitle", {
-            defaultValue: "链路节点",
+            defaultValue: "连接详情",
           })}
         </div>
 
@@ -365,109 +390,28 @@ export function ShareHealthStatusPanel() {
           <ChevronRight className="h-4 w-4 rotate-90 text-muted-foreground/60" />
         </div>
 
-        <div
-          className={cn(
-            "rounded-lg border px-4 py-3",
-            data.shareIssueCount > 0
-              ? healthTone(
-                  data.shares.some((share: ShareHealthItem) => share.status === "unhealthy")
-                    ? "unhealthy"
-                    : "warning",
-                ).border
-              : "border-emerald-500/40",
-            data.shareIssueCount > 0
-              ? healthTone(
-                  data.shares.some((share: ShareHealthItem) => share.status === "unhealthy")
-                    ? "unhealthy"
-                    : "warning",
-                ).bg
-              : "bg-emerald-500/5",
-          )}
-        >
+        <div className={cn("rounded-lg border px-4 py-3", shareTone.border, shareTone.bg)}>
           <div className="mb-3 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <span
-                className={cn(
-                  "h-2 w-2 rounded-full",
-                  data.shareIssueCount > 0
-                    ? healthTone(
-                        data.shares.some((share: ShareHealthItem) => share.status === "unhealthy")
-                          ? "unhealthy"
-                          : "warning",
-                      ).dot
-                    : "bg-emerald-500",
-                )}
-              />
-              <span className="text-sm font-medium">
-                {t("settings.share.health.shares.title", {
-                  defaultValue: "Share",
-                })}
-              </span>
+              <span className={cn("h-2 w-2 rounded-full", shareTone.dot)} />
+              <span className="text-sm font-medium">{t("settings.share.health.shares.title")}</span>
             </div>
-            <HealthBadge
-              level={
-                data.shares.length === 0
-                  ? "healthy"
-                  : data.shares.some((share: ShareHealthItem) => share.status === "unhealthy")
-                    ? "unhealthy"
-                    : data.shareIssueCount > 0
-                      ? "warning"
-                      : "healthy"
-              }
-              t={t}
-            />
+            <HealthBadge level={shareLevel} t={t} />
           </div>
 
           {data.shares.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               {t("settings.share.health.noShares", {
-                defaultValue: "暂无 Share",
+                defaultValue: "暂无分享",
               })}
             </p>
           ) : (
             <div className="space-y-2">
               <p className="text-xs text-muted-foreground">
-                {t("settings.share.health.shares.summary", {
-                  defaultValue: "{{healthy}}/{{total}} 正常",
-                  healthy: healthyShareCount,
-                  total: data.shares.length,
-                })}
+                {t("settings.share.health.shares.summary", { healthy })}
+                {pausedCount > 0 && ` · ${t("settings.share.health.shares.paused", { paused: pausedCount })}`}
               </p>
-              {data.shares.map((share: ShareHealthItem) => {
-                const tone = healthTone(share.status);
-                return (
-                  <div
-                    key={share.id}
-                    className="rounded-md border border-border/50 bg-background/60 px-3 py-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium">
-                        {share.name}
-                      </span>
-                      <span className={cn("text-xs font-medium", tone.text)}>
-                        {healthLabel(share.status, t)}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {share.enabled
-                        ? share.shareStatus
-                        : t("settings.share.health.shareDisabled", {
-                            defaultValue: "已停用",
-                          })}
-                      {share.tunnelStatus
-                        ? ` · ${t("settings.share.health.tunnel", {
-                            defaultValue: "隧道",
-                          })} ${share.tunnelStatus}`
-                        : ""}
-                    </p>
-                    {share.routerLastSyncError || share.tunnelError ? (
-                      <p className="mt-1 text-xs text-red-600 dark:text-red-400">
-                        {share.routerLastSyncError || share.tunnelError}
-                      </p>
-                    ) : null}
-                  </div>
-                );
-              })}
+              {data.shares.map(share => <ShareConnection key={share.id} share={share} t={t} />)}
             </div>
           )}
         </div>

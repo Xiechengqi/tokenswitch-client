@@ -1114,6 +1114,7 @@
     "shareMediaPolicy": "Share media permissions"
   },
   "health": {
+    "filter": "Issues {{count}}",
     "checkedAt": "Checked: {{value}}",
     "confirmationPending": "Recheck pending",
     "degraded": "Slow response",
@@ -2036,44 +2037,65 @@
         "description": "New shares use this router by default. Existing shares stay bound to the router used at creation."
       },
       "health": {
-        "chainTitle": "Link nodes",
+        "chainTitle": "Connection details",
         "clientTunnel": {
           "claimFailed": "Router registration failed",
-          "conflict": "Subdomain conflict; not registered with Router",
-          "connecting": "Registered; tunnel is connecting",
+          "conflict": "Subdomain already in use",
+          "connecting": "Registered and connecting",
           "running": "Tunnel connected",
           "stopped": "Configured but not connected",
           "title": "Client Tunnel",
           "unclaimed": "Configured but not registered with Router"
         },
         "justNow": "Just now",
-        "loadFailed": "Failed to load health status. Please try again.",
-        "loading": "Checking link health…",
+        "loadFailed": "Couldn’t load connections. Try again later.",
+        "loading": "Checking connections…",
         "minutesAgo": "{{count}} min ago",
         "noShares": "No shares yet",
         "notConfigured": "Not configured",
         "overall": {
-          "healthy": "All healthy",
-          "unhealthy": "{{count}} issue(s)",
-          "warning": "{{count}} item(s) need attention"
+          "healthy": "All connected",
+          "warning": "{{count}} items need attention",
+          "warning_one": "{{count}} item needs attention"
         },
-        "overallTitle": "Link overview",
+        "overallTitle": "Connection overview",
         "router": {
           "notRegistered": "Not registered",
           "registered": "Registered",
           "title": "Router"
         },
-        "shareDisabled": "Disabled",
         "shares": {
-          "summary": "{{healthy}}/{{total}} healthy",
-          "title": "Share"
+          "title": "Shares",
+          "summary": "{{healthy}} connected",
+          "paused": "{{paused}} paused"
         },
         "status": {
           "healthy": "Healthy",
           "unhealthy": "Unhealthy",
           "warning": "Attention"
         },
-        "tunnel": "Tunnel"
+        "scope": "This only checks connections to the Router. It doesn’t test the services themselves.",
+        "serviceCount": "Services with issues: {{count}}",
+        "serviceAlert": "{{count}} services have issues",
+        "view": "View",
+        "notConnected": "Not connected",
+        "connected": "Connected",
+        "states": {
+          "starting": "Starting",
+          "leasing": "Requesting connection",
+          "connecting": "Connecting",
+          "waiting_client": "Waiting for client",
+          "blocked": "Blocked",
+          "retrying": "Retrying",
+          "renewing": "Renewing",
+          "renewal_retrying": "Retrying renewal",
+          "replacement_required": "Needs reconnection",
+          "configuration_error": "Configuration error",
+          "delisted": "Delisted",
+          "deleted": "Deleted",
+          "disconnected": "Disconnected"
+        },
+        "serviceAlert_one": "{{count}} service has an issue"
       },
       "sections": {
         "client": {
@@ -2081,8 +2103,8 @@
           "title": "Client"
         },
         "health": {
-          "descriptionLoading": "Router, Client Tunnel, and Share link health",
-          "title": "Health"
+          "descriptionLoading": "Checking connections…",
+          "title": "Connection status"
         },
         "router": {
           "description": "Default router node for new shares. Current: {{value}}",
@@ -2103,7 +2125,7 @@
     "unsavedChanges": {
       "discard": "Discard changes",
       "keepEditing": "Keep editing",
-      "message": "The Advanced settings contain unsaved changes. Leaving this page will discard them.",
+      "message": "Leaving will discard your unsaved changes.",
       "title": "Discard unsaved settings?"
     },
     "upgradePolicy": {

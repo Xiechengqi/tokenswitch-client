@@ -1113,6 +1113,7 @@
     "shareMediaPolicy": "Share メディア権限"
   },
   "health": {
+    "filter": "異常 {{count}}",
     "checkedAt": "検査日時：{{value}}",
     "confirmationPending": "再確認待ち",
     "degraded": "応答低下",
@@ -2027,44 +2028,63 @@
         "description": "新規 share はこのルーターをデフォルトで使用します。既存の share は作成時のルーターに紐づいたままです。"
       },
       "health": {
-        "chainTitle": "Link nodes",
+        "chainTitle": "接続の詳細",
         "clientTunnel": {
           "claimFailed": "Router への登録に失敗しました",
           "conflict": "サブドメインが競合しているため Router に未登録です",
-          "connecting": "登録済み。Tunnel に接続中です",
-          "running": "Tunnel connected",
-          "stopped": "Configured but not connected",
-          "title": "Client Tunnel",
+          "connecting": "登録済み、接続中",
+          "running": "トンネル接続済み",
+          "stopped": "設定済み、未接続",
+          "title": "クライアントトンネル",
           "unclaimed": "設定済みですが Router に未登録です"
         },
-        "justNow": "Just now",
-        "loadFailed": "Failed to load health status. Please try again.",
-        "loading": "Checking link health…",
-        "minutesAgo": "{{count}} min ago",
-        "noShares": "No shares yet",
-        "notConfigured": "Not configured",
+        "justNow": "たった今",
+        "loadFailed": "接続状況を取得できませんでした。後でもう一度お試しください。",
+        "loading": "接続を確認中…",
+        "minutesAgo": "{{count}} 分前",
+        "noShares": "共有はありません",
+        "notConfigured": "未設定",
         "overall": {
-          "healthy": "All healthy",
-          "unhealthy": "{{count}} issue(s)",
-          "warning": "{{count}} item(s) need attention"
+          "healthy": "すべて接続済み",
+          "warning": "対応が必要な項目 {{count}} 件"
         },
-        "overallTitle": "Link overview",
+        "overallTitle": "接続の概要",
         "router": {
-          "notRegistered": "Not registered",
-          "registered": "Registered",
-          "title": "Router"
+          "title": "Router",
+          "registered": "登録済み",
+          "notRegistered": "未登録"
         },
-        "shareDisabled": "Disabled",
         "shares": {
-          "summary": "{{healthy}}/{{total}} healthy",
-          "title": "Share"
+          "title": "共有",
+          "summary": "接続済み {{healthy}} 件",
+          "paused": "一時停止中 {{paused}} 件"
         },
         "status": {
-          "healthy": "Healthy",
-          "unhealthy": "Unhealthy",
-          "warning": "Attention"
+          "healthy": "正常",
+          "unhealthy": "異常",
+          "warning": "要確認"
         },
-        "tunnel": "Tunnel"
+        "scope": "ここでは Router への接続だけを確認します。サービス自体が使えるかどうかは確認しません。",
+        "serviceCount": "異常のあるサービス {{count}} 件",
+        "serviceAlert": "{{count}} 件のサービスに異常があります",
+        "view": "表示",
+        "notConnected": "未接続",
+        "connected": "接続済み",
+        "states": {
+          "starting": "起動中",
+          "leasing": "接続を申請中",
+          "connecting": "接続中",
+          "waiting_client": "クライアントの接続待ち",
+          "blocked": "接続がブロックされました",
+          "retrying": "再試行中",
+          "renewing": "更新中",
+          "renewal_retrying": "更新を再試行中",
+          "replacement_required": "再接続が必要です",
+          "configuration_error": "設定に誤りがあります",
+          "delisted": "掲載終了",
+          "deleted": "削除済み",
+          "disconnected": "切断済み"
+        }
       },
       "sections": {
         "client": {
@@ -2072,8 +2092,8 @@
           "title": "Client"
         },
         "health": {
-          "descriptionLoading": "Router, Client Tunnel, and Share link health",
-          "title": "Health"
+          "descriptionLoading": "接続を確認中…",
+          "title": "接続状況"
         },
         "router": {
           "description": "Default router node for new shares. Current: {{value}}",
@@ -2094,7 +2114,7 @@
     "unsavedChanges": {
       "discard": "変更を破棄",
       "keepEditing": "編集を続ける",
-      "message": "詳細設定に未保存の変更があります。このページを離れると変更は失われます。",
+      "message": "未保存の変更は失われます。",
       "title": "未保存の設定を破棄しますか？"
     },
     "upgradePolicy": {

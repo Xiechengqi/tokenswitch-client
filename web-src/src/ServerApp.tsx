@@ -120,7 +120,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       </Suspense>
     );
 
-  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService) => panel && (
+  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService, troubleCount: number, showTrouble: () => void) => panel && (
     <OpenAccountService.Provider value={(bundle, repair) => {
       closePanel();
       editService(bundle, repair);
@@ -172,6 +172,11 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
               open
               embedded={embedded}
               onOpenChange={closePanel}
+              troubleCount={troubleCount}
+              onViewTrouble={() => {
+                showTrouble();
+                if (scrollArea.current) scrollArea.current.scrollTop = 0;
+              }}
               defaultTab={settingsDefaultTab}
               usageEntry={usageEntry}
               focusSection={settingsSection}

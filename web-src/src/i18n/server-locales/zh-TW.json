@@ -1113,6 +1113,7 @@
     "shareMediaPolicy": "Share 媒體權限"
   },
   "health": {
+    "filter": "異常 {{count}}",
     "checkedAt": "檢測時間：{{value}}",
     "confirmationPending": "待複查",
     "degraded": "回應較慢",
@@ -2027,44 +2028,63 @@
         "description": "新建 share 時預設使用此路由節點。已建立的 share 仍綁定建立時的節點。"
       },
       "health": {
-        "chainTitle": "Link nodes",
+        "chainTitle": "連線詳情",
         "clientTunnel": {
           "claimFailed": "Router 註冊失敗",
           "conflict": "子網域衝突，未向 Router 註冊",
-          "connecting": "已註冊，Tunnel 連線中",
-          "running": "Tunnel connected",
-          "stopped": "Configured but not connected",
-          "title": "Client Tunnel",
+          "connecting": "已註冊，通道連線中",
+          "running": "通道已連線",
+          "stopped": "已設定但未連線",
+          "title": "用戶端通道",
           "unclaimed": "已設定，但未向 Router 註冊"
         },
-        "justNow": "Just now",
-        "loadFailed": "Failed to load health status. Please try again.",
-        "loading": "Checking link health…",
-        "minutesAgo": "{{count}} min ago",
-        "noShares": "No shares yet",
-        "notConfigured": "Not configured",
+        "justNow": "剛剛",
+        "loadFailed": "無法載入連線狀態，請稍後再試。",
+        "loading": "正在檢查連線…",
+        "minutesAgo": "{{count}} 分鐘前",
+        "noShares": "目前沒有分享",
+        "notConfigured": "未設定",
         "overall": {
-          "healthy": "All healthy",
-          "unhealthy": "{{count}} issue(s)",
-          "warning": "{{count}} item(s) need attention"
+          "healthy": "都已連上",
+          "warning": "{{count}} 項需要處理"
         },
-        "overallTitle": "Link overview",
+        "overallTitle": "連線總覽",
         "router": {
-          "notRegistered": "Not registered",
-          "registered": "Registered",
-          "title": "Router"
+          "title": "Router",
+          "registered": "已註冊",
+          "notRegistered": "未註冊"
         },
-        "shareDisabled": "Disabled",
         "shares": {
-          "summary": "{{healthy}}/{{total}} healthy",
-          "title": "Share"
+          "title": "分享",
+          "summary": "{{healthy}} 個已連上",
+          "paused": "{{paused}} 個已暫停"
         },
         "status": {
-          "healthy": "Healthy",
-          "unhealthy": "Unhealthy",
-          "warning": "Attention"
+          "healthy": "正常",
+          "unhealthy": "異常",
+          "warning": "需留意"
         },
-        "tunnel": "Tunnel"
+        "scope": "這裡只檢查與 Router 的連線，不檢查服務本身能不能用。",
+        "serviceCount": "{{count}} 個服務異常",
+        "serviceAlert": "有 {{count}} 個服務異常",
+        "view": "查看",
+        "notConnected": "未連線",
+        "connected": "已連上",
+        "states": {
+          "starting": "啟動中",
+          "leasing": "申請連線中",
+          "connecting": "連線中",
+          "waiting_client": "等待用戶端連線",
+          "blocked": "連線受阻",
+          "retrying": "重試中",
+          "renewing": "續期中",
+          "renewal_retrying": "正在重試續期",
+          "replacement_required": "需要重新連線",
+          "configuration_error": "設定有誤",
+          "delisted": "已下架",
+          "deleted": "已刪除",
+          "disconnected": "已中斷"
+        }
       },
       "sections": {
         "client": {
@@ -2072,8 +2092,8 @@
           "title": "Client"
         },
         "health": {
-          "descriptionLoading": "Router, Client Tunnel, and Share link health",
-          "title": "Health"
+          "descriptionLoading": "正在檢查連線…",
+          "title": "連線狀態"
         },
         "router": {
           "description": "Default router node for new shares. Current: {{value}}",
@@ -2094,7 +2114,7 @@
     "unsavedChanges": {
       "discard": "放棄變更",
       "keepEditing": "繼續編輯",
-      "message": "進階設定中有未儲存的變更，離開後這些變更將會遺失。",
+      "message": "離開後，未儲存的變更會遺失。",
       "title": "放棄未儲存的設定？"
     },
     "upgradePolicy": {

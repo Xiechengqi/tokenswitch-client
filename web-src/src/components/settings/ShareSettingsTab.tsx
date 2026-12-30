@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import {
   useCallback,
   useEffect,
@@ -39,12 +40,15 @@ import { HOST_LOCKED_KEY, HostLockedNotice } from "@/components/settings/HostLoc
 import { useIsTenant } from "@/lib/workspaceScope";
 
 export interface ShareSettingsSaveState {
+  dirty: boolean;
   canSave: boolean;
   isSaving: boolean;
   save: () => Promise<void>;
 }
 
 interface ShareSettingsTabProps {
+  troubleCount?: number;
+  onViewTrouble?: () => void;
   onSaveStateChange?: (state: ShareSettingsSaveState | null) => void;
 }
 
@@ -88,15 +92,15 @@ function ShareSettingsAccordionItem({
   );
 }
 
-export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
+export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTrouble }: ShareSettingsTabProps) {
   const { t } = useTranslation();
   // The Client tunnel and the default Router belong to the host. A tenant sees
   // both sections locked in place; their queries and mutations never run.
   const tenant = useIsTenant();
   const { data: settings } = useSettingsQuery();
   const { data: clientTunnel } = useClientTunnelQuery(!tenant);
-  const { data: health } = useShareHealthQuery();
-  const configureTunnelMutation = useConfigureTunnelMutation();
+  const health = useShareHealthQuery();
+  const { mutateAsync: configureTunnel, isPending } = useConfigureTunnelMutation();
 
   const tunnelConfig = useMemo(
     () => getTunnelConfigFromSettings(settings),
@@ -117,10 +121,10 @@ export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
   const routerDisplay = formatShareRouterDisplay(tunnelConfig.domain);
   const routerDirty =
     !tenant && routerDomain.trim() !== tunnelConfig.domain.trim();
-  const healthOverview = useMemo(
-    () => formatShareHealthOverview(health, t),
-    [health, t],
-  );
+  const healthOverview = [
+    formatShareHealthOverview(health.data, t),
+    troubleCount > 0 && t("settings.share.health.serviceCount", { count: troubleCount }),
+  ].filter(Boolean).join(" · ");
 
   const clientStatusLabel = clientTunnel?.status?.info
     ? t("settings.share.clientTunnel.running", { defaultValue: "运行中" })
@@ -134,9 +138,9 @@ export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
   const handleSaveRouter = useCallback(async () => {
     const normalized = normalizeShareRouterDomain(routerDomain);
     setRouterDomainError(null);
-    await configureTunnelMutation.mutateAsync({ domain: normalized });
+    await configureTunnel({ domain: normalized });
     setRouterDomain(normalized);
-  }, [configureTunnelMutation, routerDomain]);
+  }, [configureTunnel, routerDomain]);
 
   const saveAll = useCallback(async () => {
     const tasks: Promise<void>[] = [];
@@ -158,22 +162,23 @@ export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
     await Promise.all(tasks);
   }, [clientFormState, handleSaveRouter, routerDirty, t, tenant]);
 
-  const canSave =
-    routerDirty ||
-    (!tenant && clientFormState?.dirty === true && clientFormState.canSave);
+  const clientDirty = !tenant && clientFormState?.dirty === true;
+  const dirty = routerDirty || clientDirty;
+  const canSave = routerDirty || (clientDirty && clientFormState.canSave);
 
   const isSaving =
-    configureTunnelMutation.isPending || clientFormState?.isSaving === true;
+    isPending || clientFormState?.isSaving === true;
 
   useEffect(() => {
     if (!onSaveStateChange) return;
     onSaveStateChange({
+      dirty,
       canSave,
       isSaving,
       save: saveAll,
     });
     return () => onSaveStateChange(null);
-  }, [canSave, isSaving, onSaveStateChange, saveAll]);
+  }, [dirty, canSave, isSaving, onSaveStateChange, saveAll]);
 
   return (
     <motion.div
@@ -245,7 +250,7 @@ export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
                   }}
                   selectId="settings-share-router"
                   customInputId="settings-share-router-custom"
-                  disabled={configureTunnelMutation.isPending}
+                  disabled={isPending}
                   error={routerDomainError}
                 />
               </div>
@@ -257,11 +262,20 @@ export function ShareSettingsTab({ onSaveStateChange }: ShareSettingsTabProps) {
           value="health"
           icon={<Activity className="h-5 w-5 text-violet-500" />}
           title={t("settings.share.sections.health.title", {
-            defaultValue: "健康状态",
+            defaultValue: "连接状态",
           })}
           description={healthOverview}
         >
-          <ShareHealthStatusPanel />
+          <p className="mb-2 text-sm text-muted-foreground">{t("settings.share.health.scope")}</p>
+          {troubleCount > 0 && (
+            <div className="mb-3 flex items-center gap-2 text-sm text-destructive">
+              {t("settings.share.health.serviceAlert", { count: troubleCount })}
+              <Button type="button" size="sm" variant="outline" onClick={onViewTrouble}>
+                {t("settings.share.health.view")}
+              </Button>
+            </div>
+          )}
+          <ShareHealthStatusPanel query={health} />
         </ShareSettingsAccordionItem>
       </Accordion>
     </motion.div>

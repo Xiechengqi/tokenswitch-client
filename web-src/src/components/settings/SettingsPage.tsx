@@ -74,6 +74,8 @@ export type SettingsTab =
   "general" | "proxy" | "share" | "advanced" | "usage";
 
 interface SettingsDialogProps {
+  troubleCount?: number;
+  onViewTrouble?: () => void;
   open: boolean;
   embedded?: boolean;
   onOpenChange: (open: boolean) => void;
@@ -89,14 +91,14 @@ export interface SettingsPageHandle {
 }
 
 type PendingNavigation =
-  | { kind: "close" }
+  | { kind: "close"; afterClose?: () => void }
   | { kind: "tab"; tab: string };
 
 export const SettingsPage = forwardRef<
   SettingsPageHandle,
   SettingsDialogProps
 >(function SettingsPage(
-  { open, embedded, onOpenChange, defaultTab = "general", usageEntry, focusSection, onSignOut },
+  { open, embedded, onOpenChange, troubleCount, onViewTrouble, defaultTab = "general", usageEntry, focusSection, onSignOut },
   ref,
 ) {
   const { t } = useTranslation();
@@ -131,6 +133,7 @@ export const SettingsPage = forwardRef<
     useState<PendingNavigation | null>(null);
   const tabScrollContainerRef = useRef<HTMLDivElement>(null);
   const advancedDirty = activeTab === "advanced" && isDirty;
+  const dirty = advancedDirty || (activeTab === "share" && shareSaveState?.dirty);
 
   useEffect(() => {
     if (open) {
@@ -147,14 +150,14 @@ export const SettingsPage = forwardRef<
   }, [open, defaultTab, focusSection]);
 
   useEffect(() => {
-    if (!open || !advancedDirty) return;
+    if (!open || !dirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [advancedDirty, open]);
+  }, [dirty, open]);
 
   useLayoutEffect(() => {
     if (tabScrollContainerRef.current) {
@@ -192,23 +195,24 @@ export const SettingsPage = forwardRef<
         return;
       }
       onOpenChange(false);
+      navigation.afterClose?.();
     },
     [onOpenChange],
   );
 
   const requestNavigation = useCallback(
     (navigation: PendingNavigation) => {
-      if (advancedDirty) {
+      if (dirty) {
         setPendingNavigation(navigation);
         return;
       }
       navigateWithoutGuard(navigation);
     },
-    [advancedDirty, navigateWithoutGuard],
+    [dirty, navigateWithoutGuard],
   );
 
   const requestClose = useCallback(
-    () => requestNavigation({ kind: "close" }),
+    (afterClose?: () => void) => requestNavigation({ kind: "close", afterClose }),
     [requestNavigation],
   );
 
@@ -374,7 +378,11 @@ export const SettingsPage = forwardRef<
 
               <TabsContent value="share" className="space-y-6 mt-0 pb-4">
                 <motion.div {...tabMotion}>
-                  <ShareSettingsTab onSaveStateChange={setShareSaveState} />
+                  <ShareSettingsTab
+                    onSaveStateChange={setShareSaveState}
+                    troubleCount={troubleCount}
+                    onViewTrouble={() => requestClose(onViewTrouble)}
+                  />
                 </motion.div>
               </TabsContent>
 

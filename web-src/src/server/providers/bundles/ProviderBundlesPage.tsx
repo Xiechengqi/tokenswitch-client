@@ -39,6 +39,8 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { familyById, isArchivedFamily } from "@/server/providerRegistry";
 import { familyLabel } from "./familyCatalog";
 import { resolveBundleIcon } from "./bundleIcon";
+import { useProviderHealthMap } from "@/lib/query/providerHealth";
+import { healthTarget, serviceTrouble } from "./serviceTrouble";
 import { moveVisibleBundle } from "./bundleFilters";
 import { marketInterruption } from "@/components/share/MarketSale";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -108,7 +110,7 @@ export interface ShareService {
 export type ResolveShareService = (share: ShareRecord) => ShareService | undefined;
 
 interface ProviderBundlesPageProps {
-  renderOverview?: (resolve: ResolveShareService, edit: EditAccountService) => ReactNode;
+  renderOverview?: (resolve: ResolveShareService, edit: EditAccountService, troubleCount: number, showTrouble: () => void) => ReactNode;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
   toolbarActions?: ReactNode;
@@ -227,9 +229,38 @@ export function ProviderBundlesPage({
     }).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
   }, [bundles, t]);
   const selected = selectedFamilies.filter(id => filters.some(filter => filter.id === id));
-  const visible = selected.length
-    ? bundles.filter(bundle => selected.includes(bundle.familyId))
-    : bundles;
+  const [troubleOnly, setTroubleOnly] = useState(false);
+  const allowed = !commands || commands.has("get_provider_health");
+  const apps = new Set(allowed ? bundles.filter(b => !isRetiredBundle(b)).map(b => healthTarget(b).app) : []);
+  const probes = {
+    claude: useProviderHealthMap("claude", apps.has("claude")),
+    codex: useProviderHealthMap("codex", apps.has("codex")),
+    gemini: useProviderHealthMap("gemini", apps.has("gemini")),
+  };
+  const loading = bundlesQuery.isLoading || accountsQuery.isLoading || usage.isLoading ||
+    [...apps].some(app => probes[app].isLoading);
+  const troubled = new Set<string>();
+  const healthFor = (bundle: ProviderBundleView) => {
+    const { app, id } = healthTarget(bundle);
+    return allowed && !isRetiredBundle(bundle) ? probes[app].data?.[id] : undefined;
+  };
+  if (!loading) {
+    for (const bundle of bundles) {
+      const account = savedManagedAccount(bundle, accountsQuery.data ?? []);
+      if (serviceTrouble(bundle, account?.requiresReauthorization,
+        denied ? undefined : byBundle.get(bundle.id), healthFor(bundle)).troubled) troubled.add(bundle.id);
+    }
+  }
+  useEffect(() => {
+    if (troubleOnly && !loading && !troubled.size) {
+      setTroubleOnly(false);
+      setSelectedFamilies([]);
+    }
+  }, [troubleOnly, loading, troubled.size]);
+  const visible = bundles.filter(bundle =>
+    (!selected.length || selected.includes(bundle.familyId)) &&
+    (!troubleOnly || loading || troubled.has(bundle.id)),
+  );
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -374,7 +405,15 @@ export function ProviderBundlesPage({
       account: target.kind === "api_url" ? undefined : target.value,
       onEdit: !commands || commands.has("save_provider_bundle_share") ? () => editService(bundle, "share") : undefined,
     };
-  }, editAccountService);
+  }, editAccountService, troubled.size, () => {
+    const show = () => {
+      setEditing(null);
+      setSelectedFamilies([]);
+      setTroubleOnly(true);
+    };
+    if (leaveRef.current) leaveRef.current(show);
+    else show();
+  });
 
   if (editing) {
     return (
@@ -431,7 +470,8 @@ export function ProviderBundlesPage({
     }
   };
 
-  const changeFilter = (button: HTMLButtonElement, ids: string[]) => {
+  const changeFilter = (button: HTMLButtonElement, ids: string[], trouble = troubleOnly) => {
+    setTroubleOnly(trouble);
     setSelectedFamilies(ids);
     const list = button.closest("main");
     if (list) list.scrollTop = 0;
@@ -491,12 +531,24 @@ export function ProviderBundlesPage({
           >
             <button
               type="button"
-              className={filterClass(!selected.length)}
-              aria-pressed={!selected.length}
-              onClick={event => changeFilter(event.currentTarget, [])}
+              className={filterClass(!selected.length && !troubleOnly)}
+              aria-pressed={!selected.length && !troubleOnly}
+              onClick={event => changeFilter(event.currentTarget, [], false)}
             >
               {t("common.all")}
             </button>
+            {troubled.size > 0 && (
+              <button
+                type="button"
+                aria-pressed={troubleOnly}
+                className={cn(filterClass(troubleOnly), troubleOnly
+                  ? "bg-red-600 text-white dark:bg-red-700 dark:text-white"
+                  : "bg-red-500/10 text-red-700 hover:bg-red-500/20 hover:text-red-800 dark:text-red-400")}
+                onClick={event => changeFilter(event.currentTarget, selected, !troubleOnly)}
+              >
+                {t("health.filter", { count: troubled.size })}
+              </button>
+            )}
             <div className="scrollbar-hidden flex min-w-0 items-center gap-1 overflow-x-auto">
               {filters.map(({ id, label, count }) => {
                 const pressed = selected.includes(id);
@@ -566,6 +618,7 @@ export function ProviderBundlesPage({
                 <SortableProviderBundleCard
                   key={bundle.id}
                   bundle={bundle}
+                  health={healthFor(bundle) ?? null}
                   usage={denied ? undefined : byBundle.get(bundle.id)}
                   blockedCallers={homeOverview.isError || denied ? undefined : homeOverview.data?.data?.blockedCallers}
                   onOpenUsage={onOpenUsage}
