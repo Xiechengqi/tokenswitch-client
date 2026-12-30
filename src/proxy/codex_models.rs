@@ -830,6 +830,13 @@ pub(super) fn manifest_contains_model_for_version(
     cache.contains_model(&scope, model)
 }
 
+pub(crate) fn builtin_subscription_ids() -> impl Iterator<Item = &'static str> {
+    BUILTIN_CODEX_MODELS
+        .iter()
+        .chain([&ASTRA_63])
+        .map(|model| model.id)
+}
+
 fn builtin_capability(
     provider: &StoredProvider,
     model: &str,

@@ -112,6 +112,12 @@ Client 身份恢复与市场离线下架遵循 [专项契约](client-identity-re
 - 子目录：`control/`（Router 控制面与 `/_share-router/*` 探针）、`providers/`（Provider 模型目录）、`invoke/`（`/web-api/invoke/*` 兼容派发）、`web/`（内嵌资产、运行时上下文、覆盖率视图）、`terminal/`（运维终端会话）、`types/`（对外类型）。
 - 路由定义集中在 `app_router()`，是接口的唯一权威来源。
 
+#### 安装级供应商模型目录
+
+Router 通过签名的 [`GET /_share-router/supplier-models`](router-contract.md#4-_share-router-探针) 读取本地目录。网页与模型目录已有的完整结果按来源保存，查询只做本地合并，也可使用内置参考列表。缓存文件 `supplier-models.json` 限 3 MiB，原子替换，损坏时忽略。内容相同的被动观察不重复落盘。
+
+进程启动 10 分钟后开始低速补齐，每次选一个账号，间隔至少一分钟。每个供应商和站点在发起请求前持久化刷新时间，24 小时内最多主动取一次。失败保留旧目录并标记过期，连续失败按 1、2、4、7 天退避。Claude 和 OpenAI 订阅仅使用既有观察及静态列表。禁用、待重新登录、冷却或租约锁定时不主动访问。
+
 #### 初始化和本机凭据
 
 `ServerConfig::is_initialized` 独立于本机密码。新安装持久化 `initializedAtMs`，旧节点可通过安装回执、已有凭据或注册身份恢复已初始化状态。隧道恢复还检查 Owner、Router 地址和子域名。CLI 和 Web 引导均不设置密码或发放登录凭据。Client 没有本机密码，也不在自身页面接收邮箱验证码：Owner 在 Router 登录页用邮箱验证码或 Router 密码登录，Router 签发一次性票据换取 Client 窗口会话（内存保存，重启失效）。首次登录同时确认归属，要求 10 分钟内的新登录。旧版留下的密码哈希在加载时丢弃，已初始化配置固定写入 `!`，防止回滚后出现首次设密。旧的密码与邮箱登录接口返回 410 `client_sign_in_moved`。

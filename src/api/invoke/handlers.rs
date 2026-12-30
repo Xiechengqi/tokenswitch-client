@@ -445,6 +445,14 @@ pub(in crate::api) async fn web_fetch_devin_account_models(
         return Err(ApiError::conflict("Devin Account binding changed"));
     }
     let catalog = &runtime.catalog;
+    state
+        .remember_account_catalog(
+            ProviderType::DevinOAuth,
+            &input.account_id,
+            input.auth_identity_generation,
+            SupplierDirectory::devin(catalog),
+        )
+        .await;
     let models: Vec<_> = catalog
         .models()
         .flat_map(|model| {
@@ -519,6 +527,14 @@ pub(in crate::api) async fn web_fetch_buddy_account_models(
             }
         }
     };
+    state
+        .remember_account_catalog(
+            input.provider_type,
+            &input.account_id,
+            input.auth_identity_generation,
+            SupplierDirectory::buddy(&catalog),
+        )
+        .await;
     Ok(json!({
         "providerType": input.provider_type,
         "accountId": input.account_id,
@@ -552,6 +568,33 @@ pub(in crate::api) async fn web_fetch_opencode_zen_models(
     )
     .await
     .map_err(ApiError::bad_gateway)?;
+    let stored = state
+        .providers
+        .read()
+        .await
+        .providers
+        .iter()
+        .find(|p| {
+            p.provider_type == ProviderType::OpenCodeZen
+                && crate::domain::providers::bundle::surface_enabled(&p.provider)
+        })
+        .cloned();
+    if let Some(stored) = stored {
+        state
+            .remember_supplier_catalog(
+                &stored,
+                SupplierDirectory::collect(
+                    Some(catalog.fetched_at_ms),
+                    catalog.stale,
+                    catalog
+                        .models
+                        .iter()
+                        .filter(|m| m.selectable)
+                        .map(|m| (m.id.as_str(), Some(m.display_name.as_str()), None)),
+                ),
+            )
+            .await;
+    }
     serde_json::to_value(catalog.with_observations()).map_err(ApiError::internal)
 }
 

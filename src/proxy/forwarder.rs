@@ -1896,12 +1896,15 @@ async fn fetch_codex_manifest(
             ensure_codex_catalog_account(execution, &accounts)?;
             let body =
                 body.ok_or_else(|| ProxyError::bad_gateway("Incomplete Codex model catalog"))?;
-            super::codex_models::update_manifest_models_for_version(
+            let (manifest, _memory) = super::codex_models::update_manifest_models_for_version(
                 stored,
                 &version,
                 &body,
                 request_started,
             )?;
+            state
+                .remember_codex_manifest(&execution.stored, &manifest)
+                .await;
             break;
         }
         Ok(())
@@ -2261,6 +2264,9 @@ pub(crate) async fn forward_codex_models_manifest(
                 &decoded.body,
                 request_started,
             )?;
+            state
+                .remember_codex_manifest(&execution.stored, &manifest)
+                .await;
             let changed =
                 super::codex_models::project_modes(&mut manifest, &version, downstream_version);
             if project || changed {

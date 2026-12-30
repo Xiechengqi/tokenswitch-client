@@ -12,6 +12,10 @@ Provider Registry 是运行时权威：40 families、93 Profiles、30 Drivers，
 
 单用户、批量、市场席位和美元试用共用规则。`$` 可选择并保留草稿，保存与准入检查存储、Router 协商、已激活价目、模型映射及操作资源价格。已支持、配置是否就绪、本次用量精度分别诊断。模型、资源或档位缺价只影响相关操作，不将整类 Provider 标为不支持：Market 席位拒绝，普通授权按显式 unpricedUsage=zero/reject 处理；zero 仅对缺价维度记带原因的 $0（[§3.1](value-quotas.md#31-未定价用量普通授权-0)）。
 
+## 供应商模型目录
+
+Router 可用安装级签名读取 [`GET /_share-router/supplier-models`](../architecture/router-contract.md#4-_share-router-探针)，用于给尚无官方价格的模型定价。目录独立于 Share 绑定和 Single 策略。Qoder 按站点返回内部模型代号并附可读名，Devin 返回各推理档位实际计费的 UID。展示倍率仅供参考，目录不授予调用权限，不修改执行价目、金额准入或未定价模型上报格式。出租及交还期间返回空目录。
+
 ## 生成与结算
 
 每次实际生成先确定最终执行模型、档位和资源计划，再在 committed SQLite IMMEDIATE 事务中持久准入。HTTP/SSE、原生与跨协议入口、各专用 Driver、WebSocket 的 response.create、HTTP fallback 和内部摘要都使用同一金额账本。免费模型目录、countTokens 等辅助操作不产生金额 attempt，继续执行身份与授权检查。

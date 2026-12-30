@@ -16,6 +16,7 @@
 6. share descriptor 会在创建、修改、删除时自动同步，并在 client 启动或重新注册 router 后自动校准，无需人工全量同步。
 7. Router 内建 Share Market entitlement 会通过 pending share edit 下发；Server 后台监听 edit event，也可手动调用 `POST /api/router/share-edits/pull` 拉取并回写 ack。
 8. router 优先经 client tunnel、再经在线 share tunnel 调 `/_share-router/health`、`/_share-router/request-logs`、`/_share-router/share-runtime` 和 `/_share-router/model-health/batch-v2`；`batch`/单目标 `model-health` 仅保留兼容用途。
+   Router 还可独立签名读取 `GET /_share-router/supplier-models` 获取安装级定价目录，支持 ETag，无需选择 Share。
 9. `/_ctl/apply_share_settings` 和 `/_ctl/refresh_share_usage` 使用 router `control_secret` HMAC、timestamp、nonce 防重放。
 10. Router Share URL 请求由已验签 ingress context 中的 Share 身份选择 binding。Server 只同步 Router Share/Gateway observation 所需的脱敏 request log；Router migration 21 已将可安全关联的旧 usage 最小化迁入 canonical Share log，并物理删除旧 Market 明细与 archive。
 

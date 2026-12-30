@@ -43,6 +43,32 @@ pub(crate) async fn share_router_health(
     ))
 }
 
+pub(crate) async fn share_router_supplier_models(
+    State(state): State<ServerState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    require_share_router_request(&state, "GET", &uri, &headers, &[]).await?;
+    let payload = crate::api::supplier_models::payload(&state).await;
+    let matches = headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == payload.etag);
+    let cache = [
+        (ETAG, payload.etag.as_str()),
+        (CACHE_CONTROL, "private, no-cache"),
+    ];
+    Ok(if matches {
+        (StatusCode::NOT_MODIFIED, cache).into_response()
+    } else {
+        (cache, [(CONTENT_TYPE, "application/json")], payload.body).into_response()
+    })
+}
+
 pub(crate) async fn share_router_request_logs(
     State(state): State<ServerState>,
     OriginalUri(uri): OriginalUri,

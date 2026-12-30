@@ -62,13 +62,20 @@ Router 主动调用 Server 的 `/_ctl/*` 端点：
 | 路径 | 方法 | 用途 |
 | --- | --- | --- |
 | `/_share-router/health` | GET | 健康探测 |
+| `/_share-router/supplier-models` | GET | 安装级供应商模型目录，供 Router 定价 |
 | `/_share-router/request-logs` | GET | 请求日志查询 |
 | `/_share-router/share-runtime` | GET | Share 运行时快照 |
 | `/_share-router/model-health` | POST | 兼容的单 Share 模型探针 |
 | `/_share-router/model-health/batch` | POST | 模型健康批协议 v1（滚动回退） |
 | `/_share-router/model-health/batch-v2` | POST | 当前模型健康批协议 v2 |
 
-单目标请求使用 `x-tokenswitch-share-id` 定位 Share；batch 从 HMAC 签名 body 的 `targets[]` 定位，不依赖单 Share 头。v2 要求 `contractVersion=2`，按 Provider runtime 去重执行并返回稳定的 SHA-256 `observationId`、outcome、failure domain、reason 和 evidence version。失效 Share 目标或单个 Provider 组异常只省略对应结果，不中断其他组。
+`GET /_share-router/supplier-models` 复用 health 的安装级控制签名、时间窗与 nonce 防重放，不要求 Share 头。签名无效返回 404。市场工作区处于授权、切换或交还锁定期间，验签后始终使用空目录及其独立 ETag。旧 Router 无需调用此接口。
+
+响应为 `{schemaVersion: 1, revision, suppliers}`。按 `(familyId, site)` 排序，每项含 `familyId`、`providerType`（跨类型时为 null）、`site`、`fetchedAtMs`（无时间时为 0）、`stale`、`truncated` 和按实际计费 `id` 排序去重的 `models`。每个模型仅有 `id`、可空的 `displayName` 和可空的十进制字符串 `rateMultiplier`。同一供应商的启用账号取并集，不按 Single 或 Share 可见范围过滤。只从 Registry 识别供应商，缺少 family 时采用完整 `profileId`。CodeBuddy、WorkBuddy、Qoder 和 Trae 区分 `cn` 与 `intl`（Qoder 的 global 映射为 intl），其余 site 为 null。自定义 HTTP、无法确认供应商的旧配置和账号资料均不输出。
+
+`revision` 是移除 `fetchedAtMs` 后的 suppliers 数组按对象键字典序紧凑编码为 UTF-8 JSON 的 SHA-256 小写十六进制。ETag 为带双引号的 revision，`If-None-Match` 命中返回 304。最多 64 个供应商，每家 1000 个模型，响应体最多 1 MiB。超过 250 字节的 ID 整条省略，展示名按 UTF-8 边界截至 200 字节。受影响的供应商标记 `truncated`，超过供应商上限时标记最后一项。
+
+针对 Share 的单目标请求使用 `x-tokenswitch-share-id` 定位 Share；batch 从 HMAC 签名 body 的 `targets[]` 定位，不依赖单 Share 头。v2 要求 `contractVersion=2`，按 Provider runtime 去重执行并返回稳定的 SHA-256 `observationId`、outcome、failure domain、reason 和 evidence version。失效 Share 目标或单个 Provider 组异常只省略对应结果，不中断其他组。
 
 Router 半小时探针与“连接”弹窗共用 Share Contract v4 的 `modelProbe` 测试模型和 Provider 策略，但执行范围不同：前者是 Server 内部 Provider 测试，后者经公开 Share URL 做端到端连接测试。Server 本地半小时 scheduler 在 45 分钟内已有 Router cycle 时跳过相同 Provider。
 

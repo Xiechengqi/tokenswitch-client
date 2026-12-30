@@ -7,6 +7,7 @@ pub(in crate::api) mod zen_tool_probe;
 use super::*;
 use crate::domain::providers::registry::ProviderKey;
 use crate::domain::providers::runtime::{build_provider_model_probe, PROVIDER_MODEL_PROBE_PROMPT};
+use crate::state::provider_model_menu::supplier_models::Catalog as SupplierCatalog;
 use base64::Engine;
 use serde::Serialize;
 
@@ -3846,6 +3847,53 @@ pub(in crate::api) async fn fetch_provider_catalog(
     timeout_ms: Option<u64>,
     audience: CatalogAudience,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
+    let result = fetch_provider_catalog_inner(state, execution, timeout_ms, audience).await?;
+    // These drivers publish directly from the full vendor directory, before
+    // Share selection, aliasing or effort projection. Muse is a local reference.
+    let stored = &execution.stored;
+    if !execution.unsaved_draft
+        && !matches!(
+            stored.provider_type,
+            ProviderType::DevinOAuth
+                | ProviderType::QoderCosy
+                | ProviderType::MuseOAuth
+                | ProviderType::MuseWeb
+                | ProviderType::TraeIntl
+                | ProviderType::TraeRaw
+                | ProviderType::TraeSolo
+                | ProviderType::OpenCodeZen
+        )
+        && result.fetched_at_ms.is_some()
+        && execution.is_current(state).await
+    {
+        let catalog = SupplierCatalog::collect(
+            result.fetched_at_ms,
+            result.stale.unwrap_or(false),
+            result.models.iter().map(|m| {
+                let id = if stored.provider_type == ProviderType::Gemini {
+                    &m.id
+                } else {
+                    &m.upstream_model
+                };
+                let rate = m
+                    .raw
+                    .pointer("/capabilities/rateMultiplier")
+                    .or_else(|| m.raw.get("rateMultiplier"))
+                    .and_then(Value::as_number);
+                (id.as_str(), m.display_name.as_deref(), rate)
+            }),
+        );
+        state.remember_supplier_catalog(stored, catalog).await;
+    }
+    Ok(result)
+}
+
+async fn fetch_provider_catalog_inner(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+    timeout_ms: Option<u64>,
+    audience: CatalogAudience,
+) -> Result<ProviderModelsFetchResult, ApiError> {
     let share = audience == CatalogAudience::CodexShare;
     let fixed = match &execution.plan.model_policy {
         crate::domain::providers::runtime::RuntimeModelPolicy::Single { upstream_model }
@@ -4091,6 +4139,22 @@ pub(in crate::api) async fn fetch_provider_catalog(
             crate::proxy::opencode_zen::refresh_model_catalog(&client, &state.config_dir, false)
                 .await
                 .map_err(ApiError::bad_gateway)?;
+        if !execution.unsaved_draft {
+            state
+                .remember_supplier_catalog(
+                    stored,
+                    SupplierCatalog::collect(
+                        Some(catalog.fetched_at_ms),
+                        catalog.stale,
+                        catalog
+                            .models
+                            .iter()
+                            .filter(|m| m.selectable)
+                            .map(|m| (m.id.as_str(), Some(m.display_name.as_str()), None)),
+                    ),
+                )
+                .await;
+        }
         let models = catalog.models.into_iter().filter(|model| model.selectable).filter_map(|mut model| {
             if share {
                 let efforts = model.share_efforts(stored.app, &execution.plan.model_policy, catalog.stale)?;
@@ -4630,6 +4694,9 @@ pub(in crate::api) async fn bound_devin_catalog(
             "Devin binding changed during model discovery",
         ));
     }
+    state
+        .remember_supplier_catalog(&execution.stored, SupplierCatalog::devin(&runtime.catalog))
+        .await;
     Ok(runtime.catalog)
 }
 
@@ -4675,7 +4742,12 @@ pub(super) async fn bound_buddy_runtime(
     execution: &proxy::provider_ops::ProviderExecution,
     timeout_ms: Option<u64>,
 ) -> Result<crate::proxy::codebuddy_runtime::PreparedCodeBuddyRuntime, ApiError> {
-    buddy_runtime_for_catalog(state, execution, timeout_ms, CatalogAudience::Provider).await
+    let runtime =
+        buddy_runtime_for_catalog(state, execution, timeout_ms, CatalogAudience::Provider).await?;
+    state
+        .remember_supplier_catalog(&execution.stored, SupplierCatalog::buddy(&runtime.catalog))
+        .await;
+    Ok(runtime)
 }
 
 async fn buddy_runtime_for_catalog(
@@ -4944,6 +5016,26 @@ async fn fetch_trae_provider_models(
             Err(error) => return Err(trae_runtime_api_error(error)),
         }
     };
+    let catalog = &runtime.catalog;
+    state
+        .remember_supplier_catalog(
+            &execution.stored,
+            SupplierCatalog::collect(
+                Some(catalog.fetched_at_ms),
+                catalog.stale,
+                catalog.enabled_models.iter().map(|id| {
+                    (
+                        id.as_str(),
+                        catalog
+                            .capabilities
+                            .get(id)
+                            .map(|m| m.display_name.as_str()),
+                        None,
+                    )
+                }),
+            ),
+        )
+        .await;
     let selected = fixed.map(|selector| runtime.catalog.resolve_model(selector).ok());
     let models = runtime
         .catalog

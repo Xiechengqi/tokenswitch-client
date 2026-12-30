@@ -171,6 +171,7 @@ fn park_owner_stores(root: &Path, leased: bool) -> anyhow::Result<()> {
         "shares.json",
         "usage",
         "provider-health.json",
+        "supplier-models.json",
         "server-store.sqlite3",
         "server-store.sqlite3-wal",
         "server-store.sqlite3-shm",

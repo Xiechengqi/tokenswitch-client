@@ -207,6 +207,7 @@ pub(in crate::api) async fn web_fetch_oauth_model_menu(
     let account = identity.current(state).await?;
     if let Ok(snapshot) = &result {
         ensure_menu_snapshot_current(&account, identity.incarnation, snapshot)?;
+        remember_menu(state, &identity, &snapshot.catalog).await;
     }
     let (suggestions, suggestion_catalog) = (provider_type == ProviderType::ClaudeOAuth
         && result.as_ref().is_err_and(|error| {
@@ -1298,6 +1299,55 @@ fn parse_codex_menu(body: &[u8]) -> Result<(Vec<ModelMenuItem>, bool), ApiError>
     Ok((models, source_empty))
 }
 
+async fn remember_menu(state: &ServerState, identity: &AccountIdentity, menu: &ModelMenuCatalog) {
+    let catalog = SupplierCatalog::collect(
+        menu.fetched_at_ms,
+        menu.stale,
+        menu.items.iter().map(|item| {
+            let name = item.display_name.as_deref().or_else(|| {
+                (identity.provider_type == ProviderType::QoderCosy).then_some(item.id.as_str())
+            });
+            (
+                item.upstream_model.as_str(),
+                name,
+                item.kiro.as_ref().and_then(|k| k.rate_multiplier.as_ref()),
+            )
+        }),
+    );
+    state
+        .remember_account_catalog(
+            identity.provider_type,
+            &identity.id,
+            identity.generation,
+            catalog,
+        )
+        .await;
+}
+
+// Trae Intl exposes only the account directory. Never substitute CN rows or
+// turn an advisory model into proof of a callable Share.
+pub(in crate::api) async fn refresh_intl_directory(
+    state: &ServerState,
+    execution: &proxy::provider_ops::ProviderExecution,
+) -> Result<(), ApiError> {
+    let Some((ProviderType::TraeIntl, id, generation)) =
+        execution.managed_account_identity_target()
+    else {
+        return Err(ApiError::conflict(
+            "Trae model catalog account binding changed",
+        ));
+    };
+    let identity = AccountIdentity::load(state, ProviderType::TraeIntl, id, generation).await?;
+    let snapshot = read_model_menu(state, &identity, false).await?;
+    ensure_menu_snapshot_current(
+        &identity.current(state).await?,
+        identity.incarnation,
+        &snapshot,
+    )?;
+    remember_menu(state, &identity, &snapshot.catalog).await;
+    Ok(())
+}
+
 pub(super) async fn verified_trae_share_models(
     state: &ServerState,
     execution: &proxy::provider_ops::ProviderExecution,
@@ -1325,6 +1375,7 @@ pub(super) async fn verified_trae_share_models(
         identity.incarnation,
         &snapshot,
     )?;
+    remember_menu(state, &identity, &snapshot.catalog).await;
     Ok(ProviderModelsFetchResult {
         url: String::new(),
         models: items

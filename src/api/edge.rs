@@ -26,6 +26,7 @@ pub(super) fn control_read(request: &Request) -> bool {
         && matches!(
             request.uri().path(),
             "/_share-router/health"
+                | "/_share-router/supplier-models"
                 | "/_share-router/share-runtime"
                 | "/_share-router/request-logs"
         )

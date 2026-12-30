@@ -626,6 +626,7 @@ pub(super) async fn authorize(
             | "/_ctl/market/restart-status"
             | "/health"
             | "/_share-router/health"
+            | "/_share-router/supplier-models"
             | "/ready"
             | "/version"
     ) {

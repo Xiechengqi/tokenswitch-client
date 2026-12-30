@@ -1,4 +1,6 @@
-use std::sync::Arc;
+pub(crate) mod supplier_models;
+
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -86,6 +88,7 @@ pub(crate) struct CachedModelMenu {
 
 #[derive(Debug)]
 pub(crate) struct ModelMenuCache {
+    suppliers: OnceLock<Arc<supplier_models::Cache>>,
     entries: Mutex<hashlink::LruCache<[u8; 32], Arc<CachedModelMenu>>>,
     flights: ResidentFlights<[u8; 32]>,
     trae_test_proofs: Mutex<hashlink::LruCache<[u8; 32], Instant>>,
@@ -94,6 +97,7 @@ pub(crate) struct ModelMenuCache {
 impl Default for ModelMenuCache {
     fn default() -> Self {
         Self {
+            suppliers: OnceLock::new(),
             entries: Mutex::new(hashlink::LruCache::new(MAX_CATALOGS)),
             flights: ResidentFlights::new(process_resident_memory(), MAX_CATALOGS),
             trae_test_proofs: Mutex::new(hashlink::LruCache::new(128)),

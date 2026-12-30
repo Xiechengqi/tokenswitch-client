@@ -27,6 +27,8 @@ pub(crate) mod session;
 pub(in crate::api) mod settings;
 pub(in crate::api) mod shares;
 pub(in crate::api) mod subscription_quota;
+mod supplier_models;
+use crate::state::provider_model_menu::supplier_models::Catalog as SupplierDirectory;
 pub(crate) mod terminal;
 mod tunnel_body;
 pub(in crate::api) mod types;
@@ -189,6 +191,7 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
         crate::state::restore_tunnels(restoring).await;
     });
     provider_health_scheduler::spawn_share_model_health_scheduler(state.clone());
+    supplier_models::spawn(state.clone());
     tracing::info!("tokenswitch-client listening on {}", state.bind_addr);
     let mut shutdown = state.subscribe_shutdown();
     let server = axum::serve(
@@ -285,6 +288,7 @@ async fn shutdown_signal(state: ServerState) {
 }
 
 pub fn app_router(state: ServerState) -> Router {
+    state.supplier_cache();
     let mut app = Router::new()
         .route("/_ctl/market/status", post(market_workspace::control))
         .route("/_ctl/market/check", post(market_workspace::control))
@@ -308,6 +312,7 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/version", get(version))
         .route("/_share-router/health", get(share_router_health))
+        .route("/_share-router/supplier-models", get(control::share_router_supplier_models))
         .route(crate::clients::router::ingress::WS_INTERRUPT, post(|| async { StatusCode::FORBIDDEN }))
         .route(
             "/_share-router/request-logs",
@@ -2160,6 +2165,22 @@ async fn unfiltered_models_in_store(
         None
     };
     if let (Some(provider), Some(catalog)) = (kiro_provider.as_ref(), kiro_catalog.as_ref()) {
+        state
+            .remember_supplier_catalog(
+                provider,
+                SupplierDirectory::collect(
+                    catalog.fetched_at_ms,
+                    catalog.stale,
+                    catalog.descriptors.iter().map(|m| {
+                        (
+                            m.model_id.as_str(),
+                            m.display_name.as_deref(),
+                            m.capabilities.rate_multiplier.as_ref(),
+                        )
+                    }),
+                ),
+            )
+            .await;
         // A live bound-account catalog replaces the static fallback for this exact Provider.
         data.clear();
         let owned_by = model_owner(provider);
@@ -2232,6 +2253,19 @@ async fn unfiltered_models_in_store(
     };
     if let (Some(provider), Some(catalog)) = (amazon_q_provider.as_ref(), amazon_q_catalog.as_ref())
     {
+        state
+            .remember_supplier_catalog(
+                provider,
+                SupplierDirectory::collect(
+                    catalog.fetched_at_ms,
+                    catalog.stale,
+                    catalog
+                        .descriptors
+                        .iter()
+                        .map(|m| (m.model_id.as_str(), m.display_name.as_deref(), None)),
+                ),
+            )
+            .await;
         data.clear();
         let owned_by = model_owner(provider);
         for descriptor in &catalog.descriptors {
@@ -2260,7 +2294,18 @@ async fn unfiltered_models_in_store(
         )
         .map_err(ApiError::proxy)?;
         let timeout = execution.request_timeout();
-        Some(fetch_bound_grok_model_catalog(state, &execution, timeout).await?)
+        let catalog = fetch_bound_grok_model_catalog(state, &execution, timeout).await?;
+        state
+            .remember_supplier_catalog(
+                provider,
+                SupplierDirectory::collect(
+                    catalog.fetched_at_ms,
+                    catalog.stale,
+                    catalog.models.iter().map(|id| (id.as_str(), None, None)),
+                ),
+            )
+            .await;
+        Some(catalog)
     } else {
         None
     };
@@ -2280,6 +2325,20 @@ async fn unfiltered_models_in_store(
         opencode_zen_provider.as_ref(),
         opencode_zen_catalog.as_ref(),
     ) {
+        state
+            .remember_supplier_catalog(
+                provider,
+                SupplierDirectory::collect(
+                    Some(catalog.fetched_at_ms),
+                    catalog.stale,
+                    catalog
+                        .models
+                        .iter()
+                        .filter(|m| m.selectable)
+                        .map(|m| (m.id.as_str(), Some(m.display_name.as_str()), None)),
+                ),
+            )
+            .await;
         data.clear();
         let owned_by = model_owner(provider);
         let plan = providers
@@ -2610,7 +2669,22 @@ async fn bound_qoder_catalog(
             )
             .await
         {
-            Ok(runtime) if runtime.account_incarnation == incarnation => return Ok(runtime),
+            Ok(runtime) if runtime.account_incarnation == incarnation => {
+                let rows = runtime.catalog.public_models(runtime.session.session.site);
+                let catalog = SupplierDirectory::collect(
+                    Some(runtime.catalog.fetched_at_ms),
+                    false,
+                    rows.iter().map(|m| {
+                        (
+                            m.route.model_key.as_str(),
+                            Some(m.route.display_name.as_deref().unwrap_or(&m.id)),
+                            None,
+                        )
+                    }),
+                );
+                state.remember_supplier_catalog(provider, catalog).await;
+                return Ok(runtime);
+            }
             Ok(_) => return Err(invalid()),
             Err(error) if error.is_authentication_failure() && !recovery_attempted => {
                 recovery_attempted = true;
@@ -2731,6 +2805,27 @@ async fn append_kimi_models(
             endpoint_override,
         )
         .await;
+    if catalog.fetched_at_ms > 0 {
+        state
+            .remember_supplier_catalog(
+                provider,
+                SupplierDirectory::collect(
+                    Some(catalog.fetched_at_ms),
+                    catalog.stale,
+                    catalog.models.iter().map(|m| {
+                        (
+                            m.id.as_str(),
+                            m.raw
+                                .get("displayName")
+                                .or_else(|| m.raw.get("display_name"))
+                                .and_then(Value::as_str),
+                            None,
+                        )
+                    }),
+                ),
+            )
+            .await;
+    }
     data.extend(kimi_share_rows(
         provider,
         &plan.model_policy,
@@ -7404,6 +7499,7 @@ mod grok_catalog_provider_tests {
     include!("route_failure_tests.rs");
     include!("muse_share_tests.rs");
     include!("codex_share_catalog_tests.rs");
+    include!("supplier_models_tests.rs");
 
     #[tokio::test]
     async fn request_model_filter_older_editor_cannot_clear_a_saved_bundle_rule() {
