@@ -14,16 +14,17 @@ import {
 } from "@/server/providerRegistry";
 import { createDraftForProfile } from "@/server/providers/editor/providerDraft";
 import {
+  CUSTOM_FAMILY_IDS,
   familyAuthKind,
   familyIsExperimental,
   familyLabel,
   familySupportedApps,
   filterFamilies,
   groupFamilies,
-  type FamilyAuthKind,
   type FamilyCategoryId,
 } from "./familyCatalog";
 import { APP_LABELS, AppLogo } from "./bundleApps";
+import { PLAN_KEY_GUIDES } from "./planKeyGuide";
 
 function FamilyLogo({ family, label }: { family: ProviderFamilySpec; label: string }) {
   const profile = profileById(family.credentialProfileId);
@@ -40,26 +41,6 @@ function FamilyLogo({ family, label }: { family: ProviderFamilySpec; label: stri
   );
 }
 
-function authKindLabel(
-  kind: FamilyAuthKind,
-  t: (key: string, options?: { defaultValue: string }) => string,
-): string {
-  switch (kind) {
-    case "oauth":
-      return t("providerBundle.authKindOauth", { defaultValue: "OAuth" });
-    case "aws":
-      return t("providerBundle.authKindAws", { defaultValue: "AWS" });
-    case "custom":
-      return t("providerBundle.authKindCustom", {
-        defaultValue: "Custom",
-      });
-    case "public":
-      return t("providerBundle.authKindPublic", { defaultValue: "No API key" });
-    default:
-      return t("providerBundle.authKindApiKey", { defaultValue: "API Key" });
-  }
-}
-
 function categoryLabel(
   categoryId: FamilyCategoryId,
   t: (key: string, options?: { defaultValue: string }) => string,
@@ -71,6 +52,8 @@ function categoryLabel(
       return t("providerBundle.categorySubscription", {
         defaultValue: "Subscription accounts",
       });
+    case "plan_key":
+      return t("providerBundle.categoryPlanKey", { defaultValue: "Plan keys" });
     case "api_key":
       return t("providerBundle.categoryApiKey", {
         defaultValue: "API Key",
@@ -141,7 +124,14 @@ export function FamilyPicker({
 
       {groups.length === 0 ? (
         <div className="flex flex-wrap items-center gap-3 text-sm text-muted-foreground" role="status">
-          {t("providerBundle.familySearchEmpty")}
+          <span className="basis-full">{t("providerBundle.familySearchEmpty")}</span>
+          <button
+            className="h-9 rounded-md border border-primary px-3 text-foreground focus-visible:ring-2 focus-visible:ring-inset"
+            type="button"
+            onClick={() => onSelect(CUSTOM_FAMILY_IDS[0])}
+          >
+            {t("providerGuide.useCustom")}
+          </button>
           <button
             className="h-9 rounded-md border border-input px-3 focus-visible:ring-2 focus-visible:ring-inset"
             type="button"
@@ -155,6 +145,9 @@ export function FamilyPicker({
         </div>
       ) : (
         <div className="space-y-5">
+          {visibleFamilies.some(familyIsExperimental) && (
+            <p className="text-xs text-muted-foreground">{t("providerGuide.experimentalNote")}</p>
+          )}
           {groups.map((group) => {
             const categoryName = categoryLabel(group.groupId, t);
             // A single-card category whose one card already carries the category name
@@ -166,18 +159,28 @@ export function FamilyPicker({
             return (
               <div key={group.groupId} className="space-y-2">
                 {headingRepeatsCard ? null : (
-                  <h3 className="text-sm font-semibold text-foreground">{categoryName}</h3>
+                  <div>
+                    <h3 className="text-sm font-semibold text-foreground">{categoryName}</h3>
+                    {group.groupId !== "custom" && (
+                      <p className="text-xs text-muted-foreground">{t(`providerGuide.group.${group.groupId}`)}</p>
+                    )}
+                  </div>
                 )}
                 <div role="group" aria-label={categoryName} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {group.families.map((family) => {
                     const selected = family.familyId === selectedFamilyId;
                     const supported = familySupportedApps(family);
                     const label = familyLabel(family, t);
-                    // Same rule one level down: the auth badge is there to say how you
-                    // sign in, which is worth nothing when it only echoes the name.
-                    const authLabel = authKindLabel(familyAuthKind(family), t);
                     const experimental = familyIsExperimental(family);
-                    const showAuthBadge = authLabel !== label;
+                    // The group already says what to bring; a line is added only where that is not enough.
+                    const guide = PLAN_KEY_GUIDES[family.familyId];
+                    const note = guide
+                      ? t(`providerGuide.plan.${guide.id}`)
+                      : familyAuthKind(family) === "public"
+                        ? t("providerBundle.authKindPublic")
+                        : headingRepeatsCard
+                          ? t("providerSetup.customHint")
+                          : undefined;
                     return (
                       <button
                         key={family.familyId}
@@ -186,16 +189,23 @@ export function FamilyPicker({
                         onClick={() => onSelect(family.familyId)}
                         className={cn(
                           headingRepeatsCard && "sm:col-span-2",
-                          "flex min-h-[4.5rem] w-full flex-col gap-2 rounded-lg border px-3 py-2.5 text-left transition-colors",
+                          "flex min-h-14 w-full flex-col justify-center gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors",
                           selected
                             ? "border-primary bg-primary/5"
                             : "border-border bg-card hover:border-border-active",
                         )}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-2">
-                            <FamilyLogo family={family} label={label} />
-                            <span className="truncate text-sm font-medium">{label}</span>
+                          <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="flex min-w-0 items-center gap-2">
+                              <FamilyLogo family={family} label={label} />
+                              <span className="truncate text-sm font-medium">{label}</span>
+                            </span>
+                            {experimental ? (
+                              <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                                {t("serverProviderForm.identity.experimental")}
+                              </Badge>
+                            ) : null}
                           </span>
                           <span className="flex shrink-0 items-center gap-1">
                             {(["claude", "codex", "gemini"] as const).map((app) => (
@@ -205,25 +215,7 @@ export function FamilyPicker({
                             ))}
                           </span>
                         </div>
-                        {headingRepeatsCard ? (
-                          <span className="text-xs text-muted-foreground">
-                            {t("providerSetup.customHint")}
-                          </span>
-                        ) : null}
-                        {showAuthBadge || experimental ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {showAuthBadge ? (
-                              <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
-                                {authLabel}
-                              </Badge>
-                            ) : null}
-                            {experimental ? (
-                              <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
-                                {t("serverProviderForm.identity.experimental")}
-                              </Badge>
-                            ) : null}
-                          </div>
-                        ) : null}
+                        {note ? <span className="text-xs text-muted-foreground">{note}</span> : null}
                       </button>
                     );
                   })}

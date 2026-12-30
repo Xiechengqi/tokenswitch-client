@@ -25,6 +25,10 @@ import { CustomConnectionSection } from "./CustomConnectionSection";
 import { StatusDot, useGapLabel, type ReadinessTone } from "./StatusDot";
 import type { DraftCheckControl } from "./useDraftCheck";
 import { type BundleGap } from "./bundleReadiness";
+import { familyIsExperimental } from "./familyCatalog";
+import { PLAN_KEY_GUIDES, wrongPlanKeyPrefix } from "./planKeyGuide";
+
+const PRIMARY_KEY_LABEL = "API Key / Token";
 
 function fieldLabel(logical: string): string {
   if (logical.endsWith("/VOLC_ACCESS_KEY_ID")) {
@@ -41,7 +45,7 @@ function fieldLabel(logical: string): string {
     case "session_token":
       return "AWS Session Token";
     default:
-      return "API Key / Token";
+      return PRIMARY_KEY_LABEL;
   }
 }
 
@@ -100,6 +104,7 @@ export function ProviderConnectionSection({
   const custom = family.endpointScope === "surface";
   const singleKey =
     familyCredentialSlots(family).length === 1 && credentialProfile?.formComposition !== "aws";
+  const guide = PLAN_KEY_GUIDES[family.familyId];
   const checkButton = (
     <CheckButton
       running={check.state?.running === true}
@@ -128,6 +133,9 @@ export function ProviderConnectionSection({
       onOpenChange={() => {}}
     >
       <div className="space-y-5">
+        {!persisted && familyIsExperimental(family) && (
+          <p className="text-xs text-muted-foreground">{t("providerGuide.experimentalForm")}</p>
+        )}
         {providerBundleIdentityEditable(family) && (
           <div className="space-y-1.5">
             <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
@@ -208,13 +216,33 @@ export function ProviderConnectionSection({
                 value: "",
                 clear: false,
               };
+              const label = fieldLabel(logical);
+              const keyGuide = label === PRIMARY_KEY_LABEL ? guide : undefined;
+              const wrongPrefix = wrongPlanKeyPrefix(keyGuide, secret.value);
               return (
                 <BundleCredentialField
                   key={[draft.id, draft.expectedRevision, actualPointer].join(":")}
                   app={persisted ? credentialSourceApp : undefined}
                   bundleId={draft.id}
                   slot={actualPointer}
-                  label={fieldLabel(logical)}
+                  label={keyGuide ? t("providerGuide.planKey") : label}
+                  hint={keyGuide ? (
+                    <div className="space-y-1 text-xs text-muted-foreground">
+                      <p>
+                        {t(`providerGuide.key.${keyGuide.id}`)}{" "}
+                        <a href={keyGuide.url} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">
+                          {t("providerGuide.getKey")}
+                        </a>
+                      </p>
+                      {wrongPrefix && (
+                        <p role="status" className="text-amber-700 dark:text-amber-300">
+                          {t("providerGuide.wrongKey", { prefix: wrongPrefix })}
+                        </p>
+                      )}
+                    </div>
+                  ) : guide ? (
+                    <p className="text-xs text-muted-foreground">{t("providerGuide.usageKey")}</p>
+                  ) : undefined}
                   optional={logical === "session_token"}
                   secret={secret}
                   action={singleKey ? checkButton : undefined}

@@ -53,6 +53,7 @@ const providerBundleKeys = [
   "categoryApiKey",
   "categoryCustom",
   "categorySubscription",
+  "categoryPlanKey",
   "familySearchPlaceholder",
   "stepNavigation",
   "stepFamily",
@@ -150,8 +151,9 @@ describe("i18n resources", () => {
     expect(serverZh.providerBundle.stepFamily).toBe("选择类型");
     expect(serverZh.providerBundle.stepSupply).toBe("配置");
     expect(serverZh.providerBundle.stepShare).toBe("接入与授权");
-    expect(serverZh.providerBundle.categorySubscription).toBe("订阅账号");
-    expect(serverZh.providerBundle.categoryApiKey).toBe("API Key");
+    expect(serverZh.providerBundle.categorySubscription).toBe("登录账号");
+    expect(serverZh.providerBundle.categoryPlanKey).toBe("套餐密钥");
+    expect(serverZh.providerBundle.categoryApiKey).toBe("按量付费密钥");
     expect(serverZh.providerBundle.categoryCustom).toBe("自定义");
   });
 

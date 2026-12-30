@@ -40,6 +40,19 @@ Kimi 目录缓存按应用、绑定、凭据和运行指纹隔离，复用 60 �
 
 AWS Bedrock 两种已保存凭据均可读取绑定区域的 `ListFoundationModels`。只列出活跃且支持文本输入和输出的基础模型。来源 `bedrock_region` 表示区域可见。账号授权、Converse 兼容性以及是否需要 inference profile 仍须单独确认，区域清单不写入公开调用策略。
 
+## 套餐密钥指引
+
+添加供应商时，页面说明每个套餐收哪种密钥并链接到签发位置。文案和前缀提醒只依据下列官方说明（2026-12-30 核对），提醒不拦截保存，也不参与后端校验。
+
+| 套餐 | 官方说明 | 页面提醒 |
+| --- | --- | --- |
+| Kimi Code | [与开放平台的密钥不通用](https://platform.kimi.com/docs/guide/faq)，在 [Kimi Code 控制台](https://www.kimi.com/code/docs/)创建 | 只写说明 |
+| 智谱、Z.ai | [标准密钥不消耗套餐额度，仍可能按量计费](https://docs.bigmodel.cn/cn/coding-plan/notice/api-key-management)。[国际站规则相同](https://docs.z.ai/devpack/notice/api-key-management)。2026-10-16 前创建的旧密钥可继续使用 | 只写说明 |
+| 百炼 | [套餐密钥以 `sk-sp-` 开头，与通用密钥不互通](https://help.aliyun.com/zh/model-studio/coding-plan)。[国际站文档](https://www.alibabacloud.com/help/en/model-studio/coding-plan) | `sk-` 开头但不是 `sk-sp-` 时提醒 |
+| MiniMax | [订阅密钥与按量密钥相互独立](https://platform.minimax.cn/docs/token-plan/faq)，前缀分别为 `sk-cp-` 和 `sk-api-`（[国际站文档](https://platform.minimax.io/docs/m-plan/faq)） | `sk-api-` 开头时提醒 |
+| 小米 MiMo | [专属密钥以 `tp-` 或 `ttp-` 开头，与 `sk-` 按量密钥不可混用](https://mimo.mi.com/docs/zh-CN/tokenplan/Token%20Plan/quick-access) | `sk-` 开头时提醒 |
+| 火山方舟 | 公开文档没有写明两种密钥是否互通 | 只写需先订阅套餐 |
+
 ## 凭据、quota 与错误边界
 
 - inference 和 quota credential slot 都是 `/settingsConfig/...` 下的 Provider-owned secret；Provider API 对外只暴露 presence/generation，不创建推理 Account 行。

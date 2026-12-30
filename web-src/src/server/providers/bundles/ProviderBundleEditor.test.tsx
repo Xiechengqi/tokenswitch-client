@@ -954,6 +954,39 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("says which key a plan takes, warns about a pay-as-you-go key and sends unknown services to Custom", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.create();
+      expect(container.textContent).toContain(i18n.t("providerGuide.experimentalNote"));
+      const search = container.querySelector<HTMLInputElement>("#bundle-section-family input")!;
+      await act(async () => inputValue(search, "百炼 国内站"));
+      const cards = container.querySelectorAll<HTMLButtonElement>('#bundle-section-family [role="group"] button');
+      expect(cards).toHaveLength(1);
+      expect(cards[0].textContent).toContain(i18n.t("providerGuide.plan.bailianCn"));
+      await act(async () => cards[0].click());
+      expect(container.textContent).toContain(i18n.t("providerGuide.key.bailianCn"));
+      expect(container.textContent).toContain(i18n.t("providerGuide.experimentalForm"));
+      expect(Array.from(container.querySelectorAll("a")).find((a) => a.textContent === i18n.t("providerGuide.getKey"))?.href)
+        .toBe("https://bailian.console.aliyun.com/cn-beijing/subscription/coding-plan");
+      const key = container.querySelector<HTMLInputElement>('[id^="bundle-field-credential"]')!;
+      const warning = i18n.t("providerGuide.wrongKey", { prefix: "sk-sp-" });
+      await act(async () => inputValue(key, "sk-paygo"));
+      expect(container.textContent).toContain(warning);
+      expect(control("bundleActions.saveConnect")?.hasAttribute("disabled")).toBe(false);
+      await act(async () => inputValue(key, "sk-sp-plan"));
+      expect(container.textContent).not.toContain(warning);
+      await act(async () => inputValue(key, ""));
+      await act(async () => control("providerSetup.changeType").click());
+      await act(async () => inputValue(container.querySelector<HTMLInputElement>("#bundle-section-family input")!, "硅基流动"));
+      await act(async () => control("providerGuide.useCustom").click());
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom Provider");
+    } finally {
+      await view.close();
+    }
+  });
+
   it("reveals one AWS credential on demand, discards late results and undoes optional clearing", async () => {
     const view = editorFixture();
     const { container } = view;

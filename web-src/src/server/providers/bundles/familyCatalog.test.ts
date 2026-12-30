@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { familyById, providerRegistry } from "@/server/providerRegistry";
+import { familyById, profileById, providerRegistry } from "@/server/providerRegistry";
 import {
   CUSTOM_FAMILY_IDS,
   FAMILY_GROUP_ORDER,
+  PLAN_KEY_FAMILY_IDS,
   SUBSCRIPTION_FAMILY_IDS,
   familyAuthKind,
   familyCategoryId,
@@ -52,7 +53,7 @@ describe("familyCatalog", () => {
     const groupedIds = groups.flatMap((group) =>
       group.families.map((family) => family.familyId),
     );
-    expect(FAMILY_GROUP_ORDER).toEqual(["custom", "subscription", "api_key"]);
+    expect(FAMILY_GROUP_ORDER).toEqual(["custom", "subscription", "plan_key", "api_key"]);
     expect(groups[0]?.groupId).toBe("custom");
     expect(groups[0]?.families.map((family) => family.familyId)).toEqual([
       ...CUSTOM_FAMILY_IDS,
@@ -72,14 +73,24 @@ describe("familyCatalog", () => {
         ?.families.map((family) => family.familyId),
     ).toEqual([
       "family.anthropic_api_key",
-      "family.aws_bedrock_aksk",
-      "family.aws_bedrock_api_key",
-      "family.openrouter",
-      "family.nvidia",
-      "family.deepseek_api",
       "family.openai_api_key",
       "family.gemini_api_key",
+      "family.deepseek_api",
+      "family.openrouter",
+      "family.nvidia",
+      "family.aws_bedrock_aksk",
+      "family.aws_bedrock_api_key",
     ]);
+    expect(groups.find((group) => group.groupId === "plan_key")?.families.map((family) => family.familyId))
+      .toEqual(PLAN_KEY_FAMILY_IDS);
+    // Every typed coding plan needs key guidance, and verified types come first in each group.
+    for (const family of visible) {
+      if (profileById(family.credentialProfileId)?.codingPlan) expect(familyCategoryId(family.familyId)).toBe("plan_key");
+    }
+    for (const group of groups) {
+      const flags = group.families.map(familyIsExperimental);
+      expect(flags).toEqual([...flags].sort((a, b) => Number(a) - Number(b)));
+    }
     expect(familyCategoryId("family.custom_http")).toBe("custom");
     expect(familyGroupId("family.custom_http")).toBe("custom");
     expect(familyCategoryId("family.future_provider")).toBe("api_key");
@@ -104,11 +115,10 @@ describe("familyCatalog", () => {
     expect(familyAuthKind(familyById("family.opencode_zen")!)).toBe("public");
     expect(familyCategoryId("family.opencode_zen")).toBe("subscription");
     expect(familyCategoryId("family.grok_oauth")).toBe("subscription");
-    expect(familyCategoryId("family.ollama_cloud")).toBe("subscription");
-    expect(familyCategoryId("family.kimi_coding_api_key")).toBe("subscription");
-    expect(familyCategoryId("family.bailian_coding_plan_cn")).toBe(
-      "subscription",
-    );
+    expect(familyCategoryId("family.ollama_device")).toBe("subscription");
+    expect(familyCategoryId("family.ollama_cloud")).toBe("plan_key");
+    expect(familyCategoryId("family.kimi_coding_api_key")).toBe("plan_key");
+    expect(familyCategoryId("family.bailian_coding_plan_cn")).toBe("plan_key");
     expect(familyIsExperimental(familyById("family.kiro_oauth")!)).toBe(true);
     for (const query of ["cursor", "antigravity", "agy"]) {
       expect(filterFamilies(providerRegistry.families, query)).toEqual([]);
@@ -127,6 +137,24 @@ describe("familyCatalog", () => {
       expect(filterFamilies(providerRegistry.families, "deepseek", app)).toEqual([api]);
       expect(filterFamilies(providerRegistry.families, "", app)).not.toContain(archived);
     }
+  });
+
+  it("finds types by the words owners use and leaves App support to the App filter", () => {
+    const find = (query: string) => groupFamilies(filterFamilies(providerRegistry.families, query))
+      .flatMap((group) => group.families.map((family) => family.familyId.replace("family.", "")));
+    const bailian = ["bailian_coding_plan_cn", "bailian_coding_plan_global"];
+    for (const query of ["通义", "千问", "qwen", "阿里云"]) expect(find(query)).toEqual(bailian);
+    for (const query of ["豆包", "方舟", "doubao", "火山"]) expect(find(query)).toEqual(["volcengine_coding_plan"]);
+    for (const query of ["moonshot", "月之暗面", "Kimi"]) expect(find(query)).toEqual(["kimi_code", "kimi_coding_api_key"]);
+    expect(find("claude")).toEqual(["claude_oauth", "anthropic_api_key", "aws_bedrock_aksk", "aws_bedrock_api_key"]);
+    expect(find("codex")).toEqual(["openai_oauth", "openai_api_key"]);
+    expect(find("gemini")).toEqual(["gemini_api_key"]);
+    expect(find("亚马逊")).toContain("aws_bedrock_api_key");
+    expect(find("智谱 国内站")).toEqual(["zhipu_glm_cn"]);
+    expect(find("套餐")).toEqual(find("coding plan"));
+    expect(find("套餐")).toHaveLength(PLAN_KEY_FAMILY_IDS.length);
+    expect(find("订阅")).toEqual(expect.arrayContaining(["claude_oauth", "zhipu_glm_cn"]));
+    expect(find("硅基流动")).toEqual([]);
   });
 
   it("filters Families by search text and App", () => {
