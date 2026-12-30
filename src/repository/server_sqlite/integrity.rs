@@ -335,7 +335,14 @@ mod tests {
 
     fn fixture(records: usize) -> anyhow::Result<PathBuf> {
         let dir = super::super::tests::temp_dir("integrity-check");
-        let logs = (0..records).map(super::super::tests::usage_log).collect();
+        let logs = (0..records)
+            .map(|sequence| {
+                let mut log = super::super::tests::usage_log(sequence);
+                // The shared helper's sequence timestamps fall outside detail retention.
+                log.created_at_ms = log.started_at_ms;
+                log
+            })
+            .collect();
         let usage = UsageStore::from_authoritative_logs(logs).0;
         refresh_shadow(
             &dir,
@@ -347,6 +354,7 @@ mod tests {
             },
         )?;
         activate_authority(&dir)?;
+        assert_eq!(usage_record_count(&dir)?, records);
         Ok(dir)
     }
 
