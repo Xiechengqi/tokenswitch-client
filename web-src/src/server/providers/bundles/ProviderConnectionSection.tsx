@@ -161,7 +161,7 @@ export function ProviderConnectionSection({
         ) : undefined}
         optional={logical === "session_token" || usageSlots.includes(pointer)}
         secret={secret}
-        action={singleKey ? checkButton : undefined}
+        action={singleKey && !usageSlots.includes(pointer) ? checkButton : undefined}
         error={validation?.slot === actualPointer ? validationMessage(validation) : undefined}
         onChange={(value) =>
           setDraft((current) => ({
@@ -297,19 +297,21 @@ export function ProviderConnectionSection({
         {!custom && !managed && !singleKey && checkButton}
         {!custom && !managed && checkResults}
         {usageSlots.length > 0 && (
-          <fieldset className="min-w-0 space-y-3 rounded-md border border-border p-3">
+          <fieldset className="min-w-0 rounded-md border border-border p-3">
             <legend className="px-1 text-sm font-medium">{t("providerGuide.usageKey.title")}</legend>
-            <div className="space-y-1 text-xs text-muted-foreground">
-              <p>{t("providerGuide.usageKey.optional")}</p>
-              <p>
-                {t("providerGuide.usageKey.safety")}{" "}
-                <a href={USAGE_KEY_SAFETY_URL} target="_blank" rel="noopener noreferrer" className="text-primary underline underline-offset-2">
-                  {t("providerGuide.usageKey.link")}
-                </a>
-              </p>
-            </div>
-            <div className="grid gap-4 md:grid-cols-2">
-              {slots.filter(({ pointer }) => usageSlots.includes(pointer)).map(credentialField)}
+            <div className="space-y-3">
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <p>{t("providerGuide.usageKey.optional")}</p>
+                <p>
+                  {t("providerGuide.usageKey.safety")}{" "}
+                  <a href={USAGE_KEY_SAFETY_URL} target="_blank" rel="noopener noreferrer" className="whitespace-nowrap text-primary underline underline-offset-2">
+                    {t("providerGuide.usageKey.link")}
+                  </a>
+                </p>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                {slots.filter(({ pointer }) => usageSlots.includes(pointer)).map(credentialField)}
+              </div>
             </div>
           </fieldset>
         )}

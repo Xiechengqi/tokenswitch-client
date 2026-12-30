@@ -1000,6 +1000,10 @@ describe("Provider editor disclosures", () => {
       for (const key of ["title", "optional", "safety"]) expect(group.textContent).toContain(i18n.t("providerGuide.usageKey." + key));
       expect(group.contains(field("env-VOLC_ACCESS_KEY_ID")) && group.contains(field("env-VOLC_SECRET_ACCESS_KEY"))).toBe(true);
       expect(group.contains(field("apiKey"))).toBe(false);
+      const checkButtons = Array.from(container.querySelectorAll("button"))
+        .filter((button) => button.textContent === i18n.t("providerSetup.check"));
+      expect(checkButtons).toHaveLength(1);
+      expect(group.contains(checkButtons[0]!)).toBe(false);
       await act(async () => inputValue(field("apiKey"), "plan-key"));
       await act(async () => inputValue(field("env-VOLC_ACCESS_KEY_ID"), "ak"));
       await act(async () => control("bundleActions.saveConnect").click());
