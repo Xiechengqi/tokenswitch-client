@@ -88,9 +88,9 @@ export const TIER_I18N_KEYS: Record<string, string> = {
 
 /** 根据使用百分比返回颜色 class */
 export function utilizationColor(utilization: number): string {
-  if (utilization >= 90) return "text-red-500 dark:text-red-400";
-  if (utilization >= 70) return "text-orange-500 dark:text-orange-400";
-  return "text-green-600 dark:text-green-400";
+  if (utilization >= 90) return "text-destructive";
+  if (utilization >= 70) return "text-orange-700 dark:text-orange-400";
+  return "text-green-700 dark:text-green-400";
 }
 
 /** 计算倒计时的纯时间字符串，如 "2h30m"、"3d12h" */
@@ -655,7 +655,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     if (inline) {
       return (
         <div className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-2 text-xs rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 px-3 py-2 shadow-sm">
-          <div className="flex min-w-0 items-center gap-1.5 text-amber-600 dark:text-amber-400">
+          <div className="flex min-w-0 items-center gap-1.5 text-amber-800 dark:text-amber-400">
             <AlertCircle size={12} />
             <span className="break-words">{expiredStatusText}</span>
           </div>
@@ -676,15 +676,15 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     return (
       <div className="mt-3 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 px-4 py-3 shadow-sm">
         <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-amber-600 dark:text-amber-400">
+          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-400">
             <AlertCircle size={14} />
             <div>
               <span className="font-medium">{t("subscription.expired")}</span>
-              <span className="ml-2 text-amber-500/70 dark:text-amber-400/70">
+              <span className="ml-2">
                 {t("subscription.expiredHint", { tool: appIdForExpiredHint })}
               </span>
               {retryText && (
-                <span className="ml-2 text-amber-500/70 dark:text-amber-400/70">
+                <span className="ml-2">
                   {retryText}
                 </span>
               )}
@@ -748,7 +748,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
             className={cn(
               "flex min-w-0 items-center gap-1.5",
               hasQueryError
-                ? "text-red-500 dark:text-red-400"
+                ? "text-destructive"
                 : "text-muted-foreground",
             )}
           >
@@ -776,7 +776,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
             className={cn(
               "flex items-center gap-2",
               hasQueryError
-                ? "text-red-500 dark:text-red-400"
+                ? "text-destructive"
                 : "text-muted-foreground",
             )}
           >
@@ -931,11 +931,11 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
               >
                 <div
                   className={
-                    stale ? "h-full bg-muted-foreground/60" : value >= 90
-                      ? "h-full bg-red-500"
+                    stale ? "h-full bg-muted-foreground" : value >= 90
+                      ? "h-full bg-red-700 dark:bg-red-400"
                       : value >= 70
-                        ? "h-full bg-amber-500"
-                        : "h-full bg-emerald-500"
+                        ? "h-full bg-amber-700 dark:bg-amber-400"
+                        : "h-full bg-emerald-700 dark:bg-emerald-400"
                   }
                   style={{ width: Math.max(0, Math.min(100, value)) + "%" }}
                 />
@@ -958,12 +958,12 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   return (
     <div className="mt-3 rounded-xl border border-border-default bg-card px-4 py-3 shadow-sm">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-xs text-gray-500 dark:text-gray-400 font-medium">
+        <span className="text-xs text-muted-foreground font-medium">
           {t("subscription.title", { defaultValue: "Subscription Quota" })}
         </span>
         <div className="flex items-center gap-2">
           {(displayQueriedAt || failure) && (
-            <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
+            <span className="text-[10px] text-muted-foreground flex items-center gap-1">
               <Clock size={10} />
               {timeLabel}
             </span>
@@ -1011,7 +1011,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
       {/* 超额使用 */}
       {quota.extraUsage?.isEnabled && (
-        <div className="mt-2 pt-2 border-t border-border-default text-xs text-gray-500 dark:text-gray-400">
+        <div className="mt-2 pt-2 border-t border-border-default text-xs text-muted-foreground">
           <span className="font-medium">{t("subscription.extraUsage")}: </span>
           <span className="tabular-nums">
             {quota.extraUsage.currency === "USD" ? "$" : ""}
@@ -1071,19 +1071,19 @@ export const TierBadge: React.FC<{
 
   return (
     <div className="inline-flex max-w-full flex-wrap items-center gap-x-0.5 gap-y-0 break-words">
-      <span className="text-gray-500 dark:text-gray-400">{label}:</span>
+      <span className="text-muted-foreground">{label}:</span>
       <span
         className={`font-semibold tabular-nums ${utilizationColor(tier.utilization)}`}
       >
         {t("subscription.utilization", { value: Math.round(tier.utilization) })}
       </span>
       {hasUsd && (
-        <span className="text-muted-foreground/60">
+        <span className="text-muted-foreground">
           (${tier.usedValueUsd!.toFixed(2)}/${tier.maxValueUsd!.toFixed(2)})
         </span>
       )}
       {countdown && (
-        <span className="text-muted-foreground/60 ml-0.5 flex items-center gap-px">
+        <span className="text-muted-foreground ml-0.5 flex items-center gap-px">
           <Clock size={10} />
           {countdown}
         </span>
@@ -1113,7 +1113,7 @@ const TierBar: React.FC<{
   return (
     <div className="flex items-center gap-3 text-xs" title={help}>
       <span
-        className="text-gray-500 dark:text-gray-400 min-w-0 font-medium"
+        className="text-muted-foreground min-w-0 font-medium"
         style={{ width: "25%" }}
       >
         {label}
@@ -1124,10 +1124,10 @@ const TierBar: React.FC<{
         <div
           className={`h-full rounded-full transition-all ${
             tier.utilization >= 90
-              ? "bg-red-500"
+              ? "bg-red-700 dark:bg-red-400"
               : tier.utilization >= 70
-                ? "bg-orange-500"
-                : "bg-green-500"
+                ? "bg-orange-700 dark:bg-orange-400"
+                : "bg-green-700 dark:bg-green-400"
           }`}
           style={{ width: `${Math.min(tier.utilization, 100)}%` }}
         />
@@ -1144,7 +1144,7 @@ const TierBar: React.FC<{
         </span>
         {resetText && (
           <span
-            className="text-[10px] text-muted-foreground/70 truncate"
+            className="text-[10px] text-muted-foreground truncate"
             title={resetText}
           >
             {resetText}

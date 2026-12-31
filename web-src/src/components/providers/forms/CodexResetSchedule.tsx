@@ -151,7 +151,7 @@ function ScheduleEditor({ policy, busy, onSave }: {
         <p id={inputId + "-range"} role="alert" className="text-xs text-destructive">{t(prefix + "range")}</p>
       )}
       <div className="space-y-1 rounded-md bg-muted/60 px-2.5 py-2 text-xs leading-5 text-muted-foreground empty:hidden" aria-live="polite">
-        {policy.needsReconcile && <p className="text-amber-600">{t("codexBankedReset.needsReconcile")}</p>}
+        {policy.needsReconcile && <p className="text-amber-700 dark:text-amber-400">{t("codexBankedReset.needsReconcile")}</p>}
         {scheduled && !policy.needsReconcile && (
           !policy.providerEnabled ? <p>{t(prefix + "paused")}</p> :
           policy.nextExecutionAtMs ? <p>{t(prefix + "next", { time: format(policy.nextExecutionAtMs) })}</p> :

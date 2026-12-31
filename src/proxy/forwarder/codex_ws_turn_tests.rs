@@ -605,15 +605,19 @@ async fn codex_ws_turn_lifecycle_releases_headers() {
                 0,
                 json!({"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}),
             ),
-            (6500, codex_r6_completed(id)),
+            (0, codex_r6_completed(id)),
         ]
     }
     let run = |handshake: u16| async move {
-        let mut f = CodexR6Fixture::bridged(
+        // Gate each transport separately, including the HTTP fallback after a 503.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut f = CodexR6Fixture::with_completion_gate(
             &format!("post-release-{handshake}"),
             script(handshake, events),
+            Some(release.clone()),
         )
         .await;
+        f.save_switches(None, Some(true)).await;
         f.tune(30_000).await;
         let response = tokio::time::timeout(
             Duration::from_secs(4),
@@ -623,9 +627,21 @@ async fn codex_ws_turn_lifecycle_releases_headers() {
         .expect("headers must not wait for content")
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap();
+        let stream = response
+            .into_body()
+            .into_data_stream()
+            .inspect_ok(move |chunk| {
+                if chunk.as_ref() == b": keepalive\n\n" {
+                    release.notify_one();
+                }
+            });
+        let body = tokio::time::timeout(
+            Duration::from_secs(15),
+            axum::body::to_bytes(Body::from_stream(stream), 65536),
+        )
+        .await
+        .expect("expected a keepalive followed by the completed turn")
+        .unwrap();
         let text = std::str::from_utf8(&body).unwrap();
         let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
         assert!(at("event: response.created\n") < at("event: response.output_item.added\n"));

@@ -7,7 +7,7 @@ export function ProviderInUseTag() {
   const { t } = useTranslation();
 
   return (
-    <span className="inline-flex items-center rounded-md bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-600 dark:bg-blue-900/50 dark:text-blue-400">
+    <span className="inline-flex items-center rounded-md bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-900/50 dark:text-blue-300">
       {t("provider.inUse", { defaultValue: "使用中" })}
     </span>
   );
@@ -37,7 +37,7 @@ export function ProviderQuotaMetaRow({
       {leading}
       <span className={cn(
         "flex min-w-0 items-center gap-1 text-right text-[10px] whitespace-normal [overflow-wrap:anywhere]",
-        failed ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground/70",
+        failed ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
       )}>
         <Clock size={10} className="shrink-0" />
         {timeLabel}

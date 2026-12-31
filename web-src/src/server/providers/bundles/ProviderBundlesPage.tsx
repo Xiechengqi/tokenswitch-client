@@ -598,7 +598,7 @@ export function ProviderBundlesPage({
               aria-pressed={troubleOnly}
               className={cn(filterClass(troubleOnly), troubleOnly
                 ? "bg-red-600 text-white dark:bg-red-700 dark:text-white"
-                : "bg-red-500/10 text-red-700 hover:bg-red-500/20 hover:text-red-800 dark:text-red-400")}
+                : "bg-red-500/10 text-red-700 hover:bg-red-500/20 hover:text-red-800 dark:text-red-400 dark:hover:text-red-300")}
               onClick={event => changeFilter(event.currentTarget, selected, !troubleOnly)}
             >
               {t("health.filter", { count: troubled.size })}

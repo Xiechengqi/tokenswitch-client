@@ -60453,9 +60453,9 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_images_non_stream_heartbeat_preserves_one_valid_json_document() {
         let name = "codex-images-json-heartbeat";
-        // The upstream answers only after one heartbeat has been received, so the
-        // order does not depend on how fast the machine is.
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        // The keepalive clock starts only after the prelude is polled.
+        // Hold the upstream body until the client observes a heartbeat.
+        let release = Arc::new(tokio::sync::Notify::new());
         let upstream = spawn_test_codex_images_protocol_upstream(
             Some("text/event-stream"),
             vec![(
@@ -60479,29 +60479,31 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             &execution,
             upstream.address,
             prepared,
-            Some(Duration::from_secs(10)),
-            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(1)),
             Duration::from_millis(20),
             None,
         )
         .await;
         let mut body = Body::from_stream(codex_images_response_stream(args)).into_data_stream();
-        let bytes = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut bytes = Vec::new();
+        let bytes = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut bytes = body.next().await.unwrap().unwrap().to_vec();
+            assert!(bytes.starts_with(b"\n"));
+            tokio::time::pause();
+            let heartbeat = body.next().await.unwrap().unwrap();
+            tokio::time::resume();
+            bytes.extend_from_slice(&heartbeat);
+            assert!(bytes.windows(2).any(|window| window == b" \n"));
+            release.notify_one();
+
             while let Some(chunk) = body.next().await {
-                let chunk = chunk.unwrap();
-                if chunk == b" \n"[..] {
-                    release.notify_one();
-                }
-                bytes.extend_from_slice(&chunk);
+                bytes.extend_from_slice(&chunk.unwrap());
             }
             bytes
         })
         .await
         .unwrap();
 
-        assert!(bytes.starts_with(b"\n"));
-        assert!(bytes.windows(2).any(|window| window == b" \n"));
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             value.pointer("/data/0/b64_json"),

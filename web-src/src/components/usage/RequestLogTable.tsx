@@ -90,7 +90,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
                   <TableCell className="text-right tabular-nums">{row.usageState === "observed" ? fmtInt(requestProcessedTokens(row), locale) : row.outcome !== "success" ? "-" : t(`usage.usageState.${row.usageState}`, row.usageState)}</TableCell>
                   <TableCell className="text-right tabular-nums">{row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-"}</TableCell>
                   <TableCell className="text-right tabular-nums">{row.attemptCount}</TableCell>
-                  <TableCell className="whitespace-nowrap"><span className={row.outcome === "success" ? "text-emerald-600 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-600 dark:text-amber-400" : "text-red-600 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
+                  <TableCell className="whitespace-nowrap"><span className={row.outcome === "success" ? "text-emerald-700 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-700 dark:text-amber-400" : "text-red-700 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
                 </TableRow>
               );
             })}

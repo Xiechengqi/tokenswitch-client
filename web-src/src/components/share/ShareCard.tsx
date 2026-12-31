@@ -158,7 +158,7 @@ export function ShareCard({
                 aria-valuetext={usage}
               >
                 <div
-                  className={cn("h-2 rounded-full", ratio >= 1 ? "bg-danger" : ratio >= 0.8 ? "bg-warning" : "bg-primary")}
+                  className={cn("h-2 rounded-full", ratio >= 1 ? "bg-danger" : ratio >= 0.8 ? "bg-warning" : "bg-blue-600 dark:bg-blue-400")}
                   style={{ width: `${ratio * 100}%` }}
                 />
               </div>

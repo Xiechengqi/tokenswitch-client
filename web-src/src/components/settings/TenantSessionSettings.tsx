@@ -19,7 +19,7 @@ export function TenantSessionSettings() {
       <div className="flex flex-col gap-3 rounded-xl border border-border bg-card/50 p-4 transition-colors hover:bg-muted/50 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-            <ShieldCheck className="h-4 w-4 text-amber-500" />
+            <ShieldCheck className="h-4 w-4 text-amber-700 dark:text-amber-400" />
           </div>
           <div className="min-w-0 space-y-1">
             <p className="truncate text-sm font-medium leading-none">

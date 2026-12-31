@@ -190,7 +190,7 @@ export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTr
       <Accordion type="multiple" defaultValue={[]} className="w-full space-y-4">
         <ShareSettingsAccordionItem
           value="client"
-          icon={<Laptop className="h-5 w-5 text-sky-500" />}
+          icon={<Laptop className="h-5 w-5 text-sky-600 dark:text-sky-400" />}
           title={t("settings.share.sections.client.title", {
             defaultValue: "Client",
           })}
@@ -217,7 +217,7 @@ export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTr
 
         <ShareSettingsAccordionItem
           value="router"
-          icon={<Network className="h-5 w-5 text-emerald-500" />}
+          icon={<Network className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />}
           title={t("settings.share.sections.router.title", {
             defaultValue: "Router",
           })}

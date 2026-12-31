@@ -139,7 +139,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
     if (inline) {
       return (
         <div className="inline-flex items-center gap-2 text-xs rounded-lg border border-border-default bg-card px-3 py-2 shadow-sm">
-          <div className="flex items-center gap-1.5 text-red-500 dark:text-red-400">
+          <div className="flex items-center gap-1.5 text-destructive">
             <AlertCircle size={12} />
             <span>{statusText}</span>
           </div>
@@ -160,7 +160,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
     return (
       <div className="mt-3 rounded-xl border border-border-default bg-card px-4 py-3 shadow-sm">
         <div className="flex items-center justify-between gap-2 text-xs">
-          <div className="flex items-center gap-2 text-red-500 dark:text-red-400">
+          <div className="flex items-center gap-2 text-destructive">
             <AlertCircle size={14} />
             <span>{statusText}</span>
           </div>
@@ -213,7 +213,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
           refreshTitle={refreshTitle}
           leading={
             quota.plan ? (
-              <span className="text-[10px] text-muted-foreground/70">
+              <span className="text-[10px] text-muted-foreground">
                 {quota.plan}
               </span>
             ) : undefined
@@ -236,12 +236,12 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
   return (
     <div className="mt-3 rounded-xl border border-border-default bg-card px-4 py-3 shadow-sm">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-xs text-gray-500 dark:text-gray-400 font-medium">
+        <span className="text-xs text-muted-foreground font-medium">
           {quota.plan || t("subscription.title")}
         </span>
         <div className="flex items-center gap-2">
           {(displayQueriedAt || failure) && (
-            <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
+            <span className="text-[10px] text-muted-foreground flex items-center gap-1">
               <Clock size={10} />
               {timeLabel}
             </span>
@@ -266,7 +266,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
           return (
             <div key={tier.name} className="flex items-center gap-3 text-xs">
               <span
-                className="text-gray-500 dark:text-gray-400 min-w-0 font-medium"
+                className="text-muted-foreground min-w-0 font-medium"
                 style={{ width: "25%" }}
               >
                 {label}
@@ -275,10 +275,10 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
                 <div
                   className={`h-full rounded-full transition-all ${
                     tier.utilization >= 90
-                      ? "bg-red-500"
+                      ? "bg-red-700 dark:bg-red-400"
                       : tier.utilization >= 70
-                        ? "bg-orange-500"
-                        : "bg-green-500"
+                        ? "bg-orange-700 dark:bg-orange-400"
+                        : "bg-green-700 dark:bg-green-400"
                   }`}
                   style={{
                     width: `${Math.min(tier.utilization, 100)}%`,

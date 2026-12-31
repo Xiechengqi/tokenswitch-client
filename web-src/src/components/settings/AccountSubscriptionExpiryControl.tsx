@@ -316,7 +316,7 @@ export function AccountSubscriptionExpiryControl({
       )}
 
       {expiry.legacyManualExpiresAt && !expiry.rule && (
-        <div className="text-xs text-amber-600 dark:text-amber-400">
+        <div className="text-xs text-amber-700 dark:text-amber-400">
           {t("settings.authCenter.subscriptionExpiry.legacyNeedsCadence")}
         </div>
       )}

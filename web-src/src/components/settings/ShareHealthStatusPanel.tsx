@@ -41,24 +41,24 @@ function healthTone(level: ShareHealthLevel) {
         icon: CheckCircle2,
         border: "border-emerald-500/40",
         bg: "bg-emerald-500/5",
-        text: "text-emerald-600 dark:text-emerald-400",
-        dot: "bg-emerald-500",
+        text: "text-emerald-700 dark:text-emerald-400",
+        dot: "bg-success",
       };
     case "warning":
       return {
         icon: AlertTriangle,
         border: "border-amber-500/40",
         bg: "bg-amber-500/5",
-        text: "text-amber-600 dark:text-amber-400",
-        dot: "bg-amber-500",
+        text: "text-amber-800 dark:text-amber-400",
+        dot: "bg-warning",
       };
     case "unhealthy":
       return {
         icon: XCircle,
         border: "border-red-500/40",
         bg: "bg-red-500/5",
-        text: "text-red-600 dark:text-red-400",
-        dot: "bg-red-500",
+        text: "text-red-700 dark:text-red-400",
+        dot: "bg-danger",
       };
   }
 }
@@ -128,7 +128,7 @@ function ShareConnection({ share, t }: { share: ShareHealthItem; t: TFunction })
         </div>
       )}
       {[...new Set([share.routerLastSyncError, share.tunnelError])].map(error => error && (
-        <p key={error} className="mt-1 text-xs text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">{shareRecoveryError(error) ? t("shareRecovery.unsynced") : error}</p>
+        <p key={error} className="mt-1 text-xs text-red-700 dark:text-red-400 [overflow-wrap:anywhere]">{shareRecoveryError(error) ? t("shareRecovery.unsynced") : error}</p>
       ))}
     </div>
   );
@@ -196,7 +196,7 @@ function HealthLinkCard({
             <p className="pl-4 text-xs text-muted-foreground">{meta}</p>
           ) : null}
           {error ? (
-            <p className="pl-4 text-xs text-red-600 dark:text-red-400">
+            <p className="pl-4 text-xs text-red-700 dark:text-red-400">
               {error}
             </p>
           ) : null}
@@ -367,7 +367,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
         />
 
         <div className="flex justify-center">
-          <ChevronRight className="h-4 w-4 rotate-90 text-muted-foreground/60" />
+          <ChevronRight className="h-4 w-4 rotate-90 text-muted-foreground" />
         </div>
 
         <HealthLinkCard
@@ -388,7 +388,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
         />
 
         <div className="flex justify-center">
-          <ChevronRight className="h-4 w-4 rotate-90 text-muted-foreground/60" />
+          <ChevronRight className="h-4 w-4 rotate-90 text-muted-foreground" />
         </div>
 
         <div className={cn("rounded-lg border px-4 py-3", shareTone.border, shareTone.bg)}>

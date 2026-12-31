@@ -181,13 +181,13 @@ function upgradeLogsIndicateHardFailure(logs: UpgradeLogEntry[]): boolean {
 function upgradeLogLevelClass(level?: UpgradeLogLevel): string {
   switch (normalizeUpgradeLogLevel(level)) {
     case "success":
-      return "text-emerald-600 dark:text-emerald-300";
+      return "text-emerald-700 dark:text-emerald-300";
     case "warn":
-      return "text-amber-600 dark:text-amber-300";
+      return "text-amber-700 dark:text-amber-300";
     case "error":
-      return "text-red-600 dark:text-red-300";
+      return "text-red-700 dark:text-red-300";
     case "progress":
-      return "text-sky-600 dark:text-sky-300";
+      return "text-sky-700 dark:text-sky-300";
     default:
       return "text-foreground/80";
   }
@@ -198,7 +198,7 @@ function upgradeLogBadgeClass(level?: UpgradeLogLevel): string {
     case "success":
       return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
     case "warn":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      return "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300";
     case "error":
       return "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300";
     case "progress":
@@ -881,39 +881,39 @@ export function ServerVersionSettings() {
       return {
         Icon: Loader2,
         spin: true,
-        ring: "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-        bar: "bg-amber-500",
+        ring: "bg-amber-500/10 text-amber-800 dark:text-amber-400",
+        bar: "bg-warning",
       };
     }
     if (upgradeRunning) {
       return {
         Icon: Loader2,
         spin: true,
-        ring: "bg-sky-500/10 text-sky-600 dark:text-sky-400",
-        bar: "bg-sky-500",
+        ring: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
+        bar: "bg-sky-600 dark:bg-sky-400",
       };
     }
     if (upgradeOutcome === "success") {
       return {
         Icon: CheckCircle2,
         spin: false,
-        ring: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-        bar: "bg-emerald-500",
+        ring: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+        bar: "bg-success",
       };
     }
     if (upgradeOutcome === "failed") {
       return {
         Icon: XCircle,
         spin: false,
-        ring: "bg-red-500/10 text-red-600 dark:text-red-400",
-        bar: "bg-red-500",
+        ring: "bg-red-500/10 text-red-700 dark:text-red-400",
+        bar: "bg-danger",
       };
     }
     return {
       Icon: Package,
       spin: false,
       ring: "bg-muted text-muted-foreground",
-      bar: "bg-muted-foreground/40",
+      bar: "bg-muted-foreground",
     };
   }, [upgradeOutcome, upgradeRunning]);
 
@@ -1013,7 +1013,7 @@ export function ServerVersionSettings() {
                 className="flex min-w-0 flex-1 items-center gap-3 text-left"
               >
                 <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-                  <Package className="h-4 w-4 text-sky-500" />
+                  <Package className="h-4 w-4 text-sky-700 dark:text-sky-400" />
                 </div>
                 <div className="min-w-0 space-y-1">
                   <p className="text-sm font-medium leading-none">
@@ -1157,7 +1157,7 @@ export function ServerVersionSettings() {
                 {versionDetails || t("settings.serverVersion.empty")}
               </pre>
               {info && !info.upgradeCapable ? (
-                <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+                <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
                   {usingBuildInfoFallback
                     ? t("settings.serverVersion.adminFallbackHint")
                     : t("settings.serverVersion.upgradeUnavailable")}

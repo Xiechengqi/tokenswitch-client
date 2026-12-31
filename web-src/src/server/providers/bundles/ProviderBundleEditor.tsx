@@ -898,7 +898,7 @@ function ActiveProviderBundleEditor({
         const filter = normalizeRequestFilter(policy?.requestFilter);
         const allowed = filter?.mode === "allowlist" ? filter.models[0] : undefined;
         return (
-          <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700">
+          <div key={app} className="flex flex-wrap items-center gap-2 text-sm text-amber-700 dark:text-amber-400">
             {t("providerBundle.probeExcluded", { app: APP_LABELS[app], model: blocked })}
             {allowed ? (
               <Button

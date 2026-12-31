@@ -299,7 +299,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
           >
             <Label className="flex items-center gap-2 text-sm font-medium">
               {selectionRequired && (
-                <TriangleAlert className="h-4 w-4 text-amber-600" />
+                <TriangleAlert className="h-4 w-4 text-amber-700 dark:text-amber-400" />
               )}
               {t("codexOauth.activeProxyAccount", "Default account")}
             </Label>
@@ -328,7 +328,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
               </SelectContent>
             </Select>
             {selectionRequired && (
-              <p className="text-xs text-amber-700 dark:text-amber-400">
+              <p className="text-xs text-amber-800 dark:text-amber-300">
                 {t(
                   "codexOauth.selectionRequired",
                   "Choose the default ChatGPT account.",
@@ -483,7 +483,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
@@ -653,7 +653,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                   title={t("codexOauth.copyCode", "复制代码")}
                 >
                   {copied ? (
-                    <Check className="h-4 w-4 text-green-500" />
+                    <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                   ) : (
                     <Copy className="h-4 w-4" />
                   )}
@@ -674,7 +674,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                 href={deviceCode.verification_uri}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={deviceCode.verification_uri}
               >
                 {deviceCode.verification_uri}
@@ -687,7 +687,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
                 title={t("codexOauth.copyLink", "复制链接")}
               >
                 {linkCopied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -722,7 +722,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
       {/* 错误状态 */}
       {error && (
         <div className="space-y-2">
-          <p className="text-sm text-red-500">{error}</p>
+          <p className="text-sm text-destructive">{error}</p>
           {pollingState === "error" && (
             <div className="flex gap-2">
               <Button
@@ -757,7 +757,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
           variant="outline"
           onClick={event => removal.confirm(event)}
           disabled={isAddingAccount || isSubmittingOauthCallback}
-          className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
+          className="w-full text-destructive hover:text-destructive hover:bg-red-50 dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("codexOauth.logoutAll", "Remove all authorizations")}

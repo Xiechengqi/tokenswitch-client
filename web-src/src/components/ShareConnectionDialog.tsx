@@ -437,11 +437,11 @@ function ConnectionPanel({
     }
   }
 
-  const copyButton = (id: string, label: string, action: () => void, className?: string) => (
+  const copyButton = (id: string, label: string, action: () => void) => (
     <Button
       size="icon"
       variant="ghost"
-      className={cn("size-8 shrink-0 text-muted-foreground hover:text-foreground", className)}
+      className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
       title={label}
       aria-label={label}
       disabled={busy}
@@ -788,14 +788,13 @@ function ConnectionPanel({
                 {models.map(({ id }) => (
                   <li
                     key={id}
-                    className="group flex items-center justify-between gap-2 py-1 pl-3 pr-1 hover:bg-muted/40"
+                    className="flex items-center justify-between gap-2 py-1 pl-3 pr-1 hover:bg-muted/40"
                   >
                     <code className="min-w-0 break-all font-mono text-[13px]">{id}</code>
                     {copyButton(
                       "model:" + id,
                       t("common.copy") + " " + id,
                       () => void copy(id, "model:" + id),
-                      "opacity-60 group-hover:opacity-100 focus-visible:opacity-100",
                     )}
                   </li>
                 ))}

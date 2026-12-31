@@ -895,12 +895,12 @@ describe("Provider editor disclosures", () => {
         mocks.accounts = [{ ...account, requiresReauthorization: expired }];
         await view.render(bundle, OWNER_SCOPE, {}, false);
         const dot = view.container.querySelector("#bundle-nav-connection .rounded-full");
-        expect(dot?.classList.contains(expired ? "bg-amber-500" : "bg-emerald-500")).toBe(true);
+        expect(dot?.classList.contains(expired ? "bg-warning" : "bg-success")).toBe(true);
         const connection = view.container.querySelector("section[aria-labelledby=bundle-card-connection]")!;
         const active = i18n.t("codexOauth.activeAccountBadge", { login: account.login });
         expect(connection.textContent).toContain(expired ? i18n.t("accountRepair.invalid") : active);
         expect(connection.textContent).not.toContain(expired ? active : i18n.t("accountRepair.invalid"));
-        expect(connection.querySelector(".bg-green-500") !== null).toBe(!expired);
+        expect(connection.querySelector(".bg-green-700") !== null).toBe(!expired);
         const add = Array.from(connection.querySelectorAll("button"))
           .find(button => button.textContent === i18n.t("codexOauth.addDeviceAccount"));
         expect(add?.classList.contains("border-input")).toBe(true);

@@ -356,7 +356,7 @@ export const SettingsPage = forwardRef<
                       <HostLockedCard
                         id={SERVER_STORAGE_SETTINGS_SECTION}
                         icon={Database}
-                        iconClassName="text-sky-500"
+                        iconClassName="text-sky-600 dark:text-sky-400"
                         title={t("settings.serverStorage.title")}
                       />
                     ) : (
@@ -366,7 +366,7 @@ export const SettingsPage = forwardRef<
                       <HostLockedCard
                         id={SERVICE_ALERTS_SETTINGS_SECTION}
                         icon={BellRing}
-                        iconClassName="text-amber-500"
+                        iconClassName="text-amber-700 dark:text-amber-400"
                         title={t("settings.serviceAlerts.title")}
                       />
                     ) : (
@@ -410,7 +410,7 @@ export const SettingsPage = forwardRef<
                       >
                           <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                             <div className="flex min-w-0 flex-1 items-center gap-3">
-                              <Gauge className="h-5 w-5 shrink-0 text-sky-500" />
+                              <Gauge className="h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" />
                               <div className="min-w-0 space-y-1 text-left">
                                 <h3 className="text-sm font-medium leading-none">
                                   {t("settings.advanced.providerDefaults.title", {
@@ -471,7 +471,7 @@ export const SettingsPage = forwardRef<
                       >
                         <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <HardDriveDownload className="h-5 w-5 shrink-0 text-amber-500" />
+                            <HardDriveDownload className="h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
                                 {t("settings.advanced.backup.title", {
@@ -508,7 +508,7 @@ export const SettingsPage = forwardRef<
                       >
                         <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <FlaskConical className="h-5 w-5 shrink-0 text-emerald-500" />
+                            <FlaskConical className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
                                 {t("settings.advanced.modelTest.title")}
@@ -530,7 +530,7 @@ export const SettingsPage = forwardRef<
                       >
                         <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <ScrollText className="h-5 w-5 shrink-0 text-cyan-500" />
+                            <ScrollText className="h-5 w-5 shrink-0 text-cyan-600 dark:text-cyan-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
                                 {t("settings.advanced.logConfig.title")}
@@ -552,7 +552,7 @@ export const SettingsPage = forwardRef<
                       >
                         <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <ShieldCheck className="h-5 w-5 shrink-0 text-amber-500" />
+                            <ShieldCheck className="h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
                                 {t("settings.advanced.apiManagement.title")}

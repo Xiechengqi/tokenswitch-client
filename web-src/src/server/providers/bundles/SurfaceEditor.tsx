@@ -287,7 +287,7 @@ export function SurfaceEditor({
                 ) : null}
               </div>
               {surface.customBinding?.authScheme === "query" ? (
-                <p className="text-xs text-amber-600">{t("providerBundle.authQueryWarning")}</p>
+                <p className="text-xs text-amber-700 dark:text-amber-400">{t("providerBundle.authQueryWarning")}</p>
               ) : null}
               {/* A table, not a stack of loose input pairs: header rows are two columns of
               the same shape repeated, and a header row makes that readable at a glance. */}
@@ -429,7 +429,7 @@ export function SurfaceRuntimeDetails({ surface }: { surface: BundleSurfaceEdito
   return (
     <>
       {runtime.configurationState !== "ready" && (
-        <span role="status" className="text-xs text-amber-700">
+        <span role="status" className="text-xs text-amber-700 dark:text-amber-400">
           {t("providerBundle.runtimeState")} · {runtime.configurationState}
         </span>
       )}

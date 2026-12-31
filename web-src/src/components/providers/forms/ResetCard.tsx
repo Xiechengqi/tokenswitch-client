@@ -18,7 +18,7 @@ export function ResetCard({ title, description, onRefresh, refreshing, refreshDi
     <section aria-label={title} className="min-w-0 space-y-3 rounded-md border border-border-default bg-muted/20 p-3">
       <div className="flex items-start justify-between gap-3">
         <div className="flex min-w-0 items-start gap-2">
-          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-emerald-500 text-white">
+          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-emerald-600 text-white">
             <RotateCcw className="h-4 w-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">

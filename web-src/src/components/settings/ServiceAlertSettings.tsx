@@ -157,12 +157,12 @@ export function ServiceAlertSettings({ defaultOpen = false }: { defaultOpen?: bo
       >
         <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <BellRing className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
+            <BellRing className="h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
             <div className="min-w-0 space-y-1 text-left">
               <h3 className="text-sm font-medium leading-none">{t(p + "title")}</h3>
               <p className={cn(
                 "whitespace-normal [overflow-wrap:anywhere] text-xs font-normal",
-                failure ? "text-red-600 dark:text-red-400" : "text-muted-foreground",
+                failure ? "text-red-700 dark:text-red-400" : "text-muted-foreground",
               )}>
                 {summary}
               </p>
@@ -176,7 +176,7 @@ export function ServiceAlertSettings({ defaultOpen = false }: { defaultOpen?: bo
               {t("common.loading")}
             </div>
           ) : !saved ? (
-            <p role="alert" className="text-sm text-red-600 dark:text-red-400">{t(p + "loadFailed")}</p>
+            <p role="alert" className="text-sm text-red-700 dark:text-red-400">{t(p + "loadFailed")}</p>
           ) : (
             <form className="space-y-5" onSubmit={submit}>
               {editing ? (
@@ -280,7 +280,7 @@ export function ServiceAlertSettings({ defaultOpen = false }: { defaultOpen?: bo
                   role="status"
                   className={cn(
                     "min-w-0 text-xs [overflow-wrap:anywhere]",
-                    result?.ok ? "text-emerald-700 dark:text-emerald-400" : "text-red-600 dark:text-red-400",
+                    result?.ok ? "text-emerald-700 dark:text-emerald-400" : "text-red-700 dark:text-red-400",
                   )}
                 >
                   {result?.text}

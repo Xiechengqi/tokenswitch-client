@@ -258,7 +258,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
                   title={t("common.copy")}
                 >
                   {copiedCode ? (
-                    <Check className="h-4 w-4 text-green-500" />
+                    <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                   ) : (
                     <Copy className="h-4 w-4" />
                   )}
@@ -278,7 +278,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
                 }
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={
                   deviceCode.verification_uri_complete ||
                   deviceCode.verification_uri
@@ -295,7 +295,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
                 title={t("accountAuth.copyLink")}
               >
                 {copiedLink ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -426,7 +426,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount || loginBusy}

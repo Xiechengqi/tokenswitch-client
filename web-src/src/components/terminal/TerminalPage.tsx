@@ -25,27 +25,28 @@ const TARGET_COLS = 100;
 const INPUT_BATCH_MS = 12;
 const RESIZE_INTERVAL = 60;
 
+// Keep ANSI text legible at the default 85% window opacity, even over the opposite theme.
 const LIGHT_TERMINAL_THEME: ITheme = {
   background: "#00000000",
   foreground: "#1f2328",
   cursor: "#1f2328",
   selectionBackground: "#0969da55",
   black: "#24292f",
-  red: "#cf222e",
+  red: "#ac1c26",
   green: "#116329",
   yellow: "#4d2d00",
-  blue: "#0969da",
-  magenta: "#8250df",
-  cyan: "#1b7c83",
-  white: "#6e7781",
-  brightBlack: "#57606a",
+  blue: "#094c99",
+  magenta: "#5726ad",
+  cyan: "#145054",
+  white: "#414951",
+  brightBlack: "#414c59",
   brightRed: "#a40e26",
-  brightGreen: "#1a7f37",
+  brightGreen: "#15662c",
   brightYellow: "#633c01",
-  brightBlue: "#218bff",
-  brightMagenta: "#a475f9",
-  brightCyan: "#3192aa",
-  brightWhite: "#8c959f",
+  brightBlue: "#0056b5",
+  brightMagenta: "#692ed9",
+  brightCyan: "#205f6f",
+  brightWhite: "#525960",
 };
 
 const DARK_TERMINAL_THEME: ITheme = {
@@ -53,7 +54,7 @@ const DARK_TERMINAL_THEME: ITheme = {
   foreground: "#e6edf3",
   cursor: "#e6edf3",
   selectionBackground: "#58a6ff55",
-  black: "#484f58",
+  black: "#98a0ab",
   red: "#ff7b72",
   green: "#3fb950",
   yellow: "#d29922",
@@ -61,7 +62,7 @@ const DARK_TERMINAL_THEME: ITheme = {
   magenta: "#bc8cff",
   cyan: "#39c5cf",
   white: "#b1bac4",
-  brightBlack: "#6e7681",
+  brightBlack: "#a1aab5",
   brightRed: "#ffa198",
   brightGreen: "#56d364",
   brightYellow: "#e3b341",

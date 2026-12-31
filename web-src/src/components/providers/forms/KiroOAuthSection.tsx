@@ -278,7 +278,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
@@ -558,7 +558,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
                   })}
                 >
                   {copiedCode ? (
-                    <Check className="h-4 w-4 text-green-500" />
+                    <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                   ) : (
                     <Copy className="h-4 w-4" />
                   )}
@@ -578,7 +578,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
                 href={deviceCode.verification_uri}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={deviceCode.verification_uri}
               >
                 {deviceCode.verification_uri}
@@ -593,7 +593,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
                 })}
               >
                 {copied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -630,7 +630,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
 
       {error && (
         <div className="space-y-2">
-          <p className="text-sm text-red-500">{error}</p>
+          <p className="text-sm text-destructive">{error}</p>
           {pollingState === "error" && (
             <div className="flex gap-2">
               <Button
@@ -664,7 +664,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
           variant="outline"
           onClick={event => removal.confirm(event)}
           disabled={isAddingAccount || isImporting}
-          className="w-full text-red-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950"
+          className="w-full text-destructive hover:bg-red-50 hover:text-destructive dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("kiroOauth.logoutAll", {

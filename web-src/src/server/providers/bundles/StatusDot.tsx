@@ -16,10 +16,10 @@ export function StatusDot({ tone, className }: { tone: ReadinessTone; className?
       aria-hidden
       className={cn(
         "h-1.5 w-1.5 shrink-0 rounded-full",
-        tone === "ready" && "bg-emerald-500",
-        tone === "warn" && "bg-amber-500",
-        tone === "gap" && "bg-destructive",
-        tone === "off" && "bg-muted-foreground/40",
+        tone === "ready" && "bg-success",
+        tone === "warn" && "bg-warning",
+        tone === "gap" && "bg-danger",
+        tone === "off" && "bg-muted-foreground",
         className,
       )}
     />

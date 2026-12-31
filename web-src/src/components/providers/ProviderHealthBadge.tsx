@@ -19,7 +19,7 @@ export function ProviderHealthBadge({
     if (health.probe_support === "unsupported") {
       return {
         labelKey: "health.unsupported",
-        color: "bg-muted-foreground/60",
+        color: "bg-muted-foreground",
         bgColor: "bg-muted",
         textColor: "text-muted-foreground",
       };
@@ -27,7 +27,7 @@ export function ProviderHealthBadge({
     if (health.status === "healthy") {
       return {
         labelKey: "health.operational",
-        color: "bg-emerald-500",
+        color: "bg-success",
         bgColor: "bg-emerald-500/10",
         textColor: "text-emerald-700 dark:text-emerald-400",
       };
@@ -35,30 +35,30 @@ export function ProviderHealthBadge({
     if (health.status === "degraded") {
       return {
         labelKey: "health.degraded",
-        color: "bg-amber-500",
+        color: "bg-warning",
         bgColor: "bg-amber-500/10",
-        textColor: "text-amber-700 dark:text-amber-400",
+        textColor: "text-amber-800 dark:text-amber-400",
       };
     }
     if (health.confirmation_pending) {
       return {
         labelKey: "health.confirmationPending",
-        color: "bg-amber-500",
+        color: "bg-warning",
         bgColor: "bg-amber-500/10",
-        textColor: "text-amber-700 dark:text-amber-400",
+        textColor: "text-amber-800 dark:text-amber-400",
       };
     }
     if (failedProbe(health)) {
       return {
         labelKey: "health.unavailable",
-        color: "bg-red-500",
+        color: "bg-danger",
         bgColor: "bg-red-500/10",
         textColor: "text-red-700 dark:text-red-400",
       };
     }
     return {
       labelKey: "health.unknown",
-      color: "bg-muted-foreground/60",
+      color: "bg-muted-foreground",
       bgColor: "bg-muted",
       textColor: "text-muted-foreground",
     };

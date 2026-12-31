@@ -212,7 +212,7 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
@@ -349,7 +349,7 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
               href={verificationUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+              className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
               title={verificationUrl}
             >
               {verificationUrl}
@@ -362,7 +362,7 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
               title={t("accountAuth.copyLink")}
             >
               {copiedLink ? (
-                <Check className="h-4 w-4 text-green-500" />
+                <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
               ) : (
                 <Copy className="h-4 w-4" />
               )}

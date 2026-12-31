@@ -276,7 +276,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     onClick={(e) => void handleRemoveAccount(account.id, e)}
                     disabled={
                       isRemovingAccount || busy || updating === account.id
@@ -342,7 +342,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
       )}
 
       {error && (
-        <p className="break-words text-sm text-red-500" role="alert">
+        <p className="break-words text-sm text-destructive" role="alert">
           {error}
         </p>
       )}
