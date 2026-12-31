@@ -60381,14 +60381,19 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_images_stream_commits_before_upstream_completion_and_records_image_usage() {
         let name = "codex-images-incremental-success";
-        let upstream = spawn_test_streaming_codex_images_upstream(
+        // The image is held back until the prelude has been checked, so a slow
+        // machine cannot let the two swap places.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("text/event-stream"),
             vec![(
-                Duration::from_millis(120),
+                Duration::ZERO,
                 Bytes::from_static(
                     b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"iVBORw0KGgo=\",\"output_format\":\"png\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"created_at\":1800000000,\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5},\"tool_usage\":{\"image_gen\":{\"images\":1,\"input_tokens\":34,\"output_tokens\":1756,\"total_tokens\":1790}}}}\n\n",
                 ),
             )],
             false,
+            Some(release.clone()),
         )
         .await;
         let (state, execution) =
@@ -60412,7 +60417,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         .await
         .unwrap();
         let mut body = response.into_body().into_data_stream();
-        let initial = tokio::time::timeout(Duration::from_millis(40), body.next())
+        let initial = tokio::time::timeout(Duration::from_secs(10), body.next())
             .await
             .expect("the downstream prelude must not wait for image generation")
             .unwrap()
@@ -60421,7 +60426,8 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert!(tokio::time::timeout(Duration::from_millis(40), body.next())
             .await
             .is_err());
-        let completed = tokio::time::timeout(Duration::from_secs(1), body.next())
+        release.notify_one();
+        let completed = tokio::time::timeout(Duration::from_secs(10), body.next())
             .await
             .unwrap()
             .unwrap()
@@ -60447,14 +60453,19 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_images_non_stream_heartbeat_preserves_one_valid_json_document() {
         let name = "codex-images-json-heartbeat";
-        let upstream = spawn_test_streaming_codex_images_upstream(
+        // The upstream answers only after one heartbeat has been received, so the
+        // order does not depend on how fast the machine is.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let upstream = spawn_test_codex_images_protocol_upstream(
+            Some("text/event-stream"),
             vec![(
-                Duration::from_millis(80),
+                Duration::ZERO,
                 Bytes::from_static(
                     b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"iVBORw0KGgo=\",\"output_format\":\"png\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"created_at\":1800000000,\"output\":[]}}\n\n",
                 ),
             )],
             false,
+            Some(release.clone()),
         )
         .await;
         let (state, execution) =
@@ -60468,17 +60479,21 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             &execution,
             upstream.address,
             prepared,
-            Some(Duration::from_secs(1)),
-            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_secs(10)),
             Duration::from_millis(20),
             None,
         )
         .await;
         let mut body = Body::from_stream(codex_images_response_stream(args)).into_data_stream();
-        let bytes = tokio::time::timeout(Duration::from_secs(1), async {
+        let bytes = tokio::time::timeout(Duration::from_secs(10), async {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk.unwrap());
+                let chunk = chunk.unwrap();
+                if chunk == b" \n"[..] {
+                    release.notify_one();
+                }
+                bytes.extend_from_slice(&chunk);
             }
             bytes
         })
@@ -60520,7 +60535,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         .await;
         let mut body = Body::from_stream(codex_images_response_stream(args)).into_data_stream();
         assert_eq!(body.next().await.unwrap().unwrap(), b": connected\n\n"[..]);
-        let keepalive = tokio::time::timeout(Duration::from_millis(100), body.next())
+        let keepalive = tokio::time::timeout(Duration::from_secs(10), body.next())
             .await
             .unwrap()
             .unwrap()
@@ -60640,14 +60655,22 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
                 br#"{"model":"gpt-image-2","prompt":"timeout","stream":true}"#,
             )
             .unwrap();
+            // Only the timeout under test is short: a late first event must not
+            // turn the idle case into a first-event one.
+            let (short, long) = (Duration::from_millis(35), Duration::from_secs(10));
+            let (first_event_timeout, idle_timeout) = if expected_phase == "idle" {
+                (long, short)
+            } else {
+                (short, long)
+            };
             let args = codex_images_stream_test_args(
                 &state,
                 &execution,
                 upstream.address,
                 prepared,
-                Some(Duration::from_millis(35)),
-                Some(Duration::from_millis(35)),
-                Duration::from_secs(1),
+                Some(first_event_timeout),
+                Some(idle_timeout),
+                Duration::from_secs(30),
                 None,
             )
             .await;
@@ -60655,7 +60678,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             let mut body =
                 Body::from_stream(codex_images_response_stream(args)).into_data_stream();
             assert_eq!(body.next().await.unwrap().unwrap(), b": connected\n\n"[..]);
-            let failure = tokio::time::timeout(Duration::from_millis(250), body.next())
+            let failure = tokio::time::timeout(Duration::from_secs(10), body.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -60679,7 +60702,8 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
     #[tokio::test]
     async fn codex_images_liveness_does_not_extend_business_idle_timeout() {
         // The fixture logs usage after receiving headers. Start the upstream
-        // timers only once the client is ready to read the first image event.
+        // timers only once the client is ready to read the first image event. The
+        // terminal comes 150 ms after the idle deadline, enough for a busy machine.
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
         let upstream = spawn_test_codex_images_protocol_upstream(
             Some("text/event-stream"),
@@ -60691,13 +60715,13 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
                     ),
                 ),
                 (
-                    Duration::from_millis(60),
+                    Duration::from_millis(300),
                     Bytes::from_static(
                         b"event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n",
                     ),
                 ),
                 (
-                    Duration::from_millis(70),
+                    Duration::from_millis(350),
                     Bytes::from_static(
                         b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
                     ),
@@ -60721,9 +60745,9 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             &execution,
             upstream.address,
             prepared,
-            Some(Duration::from_secs(1)),
-            Some(Duration::from_millis(100)),
-            Duration::from_secs(1),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(500)),
+            Duration::from_secs(10),
             None,
         )
         .await;
@@ -60731,7 +60755,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
         assert_eq!(body.next().await.unwrap().unwrap(), b": connected\n\n"[..]);
         release.notify_one();
 
-        let failure = tokio::time::timeout(Duration::from_millis(500), body.next())
+        let failure = tokio::time::timeout(Duration::from_secs(10), body.next())
             .await
             .expect("business idle must expire before the late terminal")
             .unwrap()
