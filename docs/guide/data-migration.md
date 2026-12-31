@@ -1,8 +1,64 @@
 # Server Data Directory Migration
 
-tokenswitch-client does not provide generic configuration import/export. Move a
-server to a new host by copying its complete data directory while both the old
-and new processes are stopped.
+Move a Client to a new machine with a downloaded backup. The new machine becomes
+the old one: same URL, owner, Shares, accounts, keys, quotas and usage history.
+Copying the complete data directory remains the fallback, for example when the
+old Client no longer starts.
+
+## Move with a Backup
+
+A backup belongs to one installation. Restoring it elsewhere does not merge two
+Clients, it replaces the target.
+
+1. On the old machine, sign in through the Router as the owner. Open
+   **Settings → Advanced → Backup & Restore**, choose **Backup Now**, then
+   **Download** on that entry and set a password of at least 10 characters. The
+   `.tsbackup` file holds accounts and keys, encrypted with this password.
+   Nobody can open it without the password.
+2. Stop the old Client and keep it stopped. Both use the same identity, and two
+   running copies keep disconnecting each other. Changes made after the backup
+   are not in the file.
+3. Install the same or a newer Client on the new machine.
+4. Restore in one of two ways:
+   - **Web page:** set the new Client up as usual and sign in. Choose **Restore
+     from file**, select the file and enter its password. After the check,
+     confirm the restore and tick **The original has stopped**. The Client
+     restarts by itself. The new Client must not be listed on the market, rented
+     out or waiting for a settlement.
+   - **Command line,** also for files over 2 GiB: stop the new Client and run the
+     command as the user that runs the service. No earlier setup is needed.
+
+     ```bash
+     tokenswitch-client --config-dir "$CONFIG_DIR" backup import /path/to/file.tsbackup
+     ```
+
+     It asks for the password and for confirmation. In scripts, use
+     `--password-file <file>`, whose first line is the password. This also counts
+     as confirmation that the original has stopped. Start the service afterwards.
+5. Open the original URL and sign in with the original owner's email. The
+   temporary URL of the new machine and all earlier sign-ins no longer work.
+6. Check the [acceptance list](#acceptance) before you delete anything on the old
+   machine. USD-equivalent quotas wait for an owner review after any restore, see
+   [value quotas](../share/value-quotas.md).
+
+Until the final replacement starts, a wrong password, a damaged file, a full disk
+or any other refusal leaves the target unchanged. If the replacement fails, the
+Client starts with its previous data and the Backup page shows the reason. The
+data that was on the target, including its temporary identity, stays there as a
+pre-restore backup.
+
+If the old Client used `TOKENSWITCH_CLIENT_ACCOUNTS_ENCRYPTION_KEY`, the file
+contains that key. The target works without the variable and then keeps the key in
+`accounts.key`. A target that sets a different value is refused.
+
+The file does not contain service definitions, startup flags, environment
+variables, logs, other backups or a tenant's workspace. The format is described in
+[local storage](../architecture/storage.md#51-备份文件与跨机器恢复).
+
+## Copy the Data Directory
+
+The rest of this guide copies the complete data directory while both the old and
+new processes are stopped.
 
 The default directory is `$HOME/.tokenswitch-client`. A deployment using
 `--config-dir` or `TOKENSWITCH_CLIENT_CONFIG_DIR` must migrate that resolved path
@@ -64,7 +120,7 @@ After startup, verify all of the following before deleting the source copy:
 
 - Startup logs show no account decryption, store decode, or Router signature
   error.
-- Existing password/email login works and the owner identity is unchanged.
+- The owner can sign in at the original URL and the owner identity is unchanged.
 - OAuth accounts load without `needs relogin`; an explicit subscription refresh
   and a Provider model test succeed.
 - The existing Client URL reconnects in Router without creating a second Client.
@@ -76,9 +132,6 @@ After startup, verify all of the following before deleting the source copy:
 
 For rollback, stop the target before restarting the untouched source instance.
 Do not allow both instances to reconnect to Router at the same time.
-
-The Web UI backup/restore feature remains an operational snapshot mechanism for
-one installation. It is not a replacement for complete data-directory migration.
 
 ## Provider Store Format
 

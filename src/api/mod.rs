@@ -6,6 +6,7 @@ pub mod web;
 
 pub(in crate::api) mod accounts;
 pub(in crate::api) mod backup;
+mod backup_transfer;
 pub(crate) mod control;
 pub(in crate::api) mod debug;
 mod devin;
@@ -752,6 +753,23 @@ pub fn app_router(state: ServerState) -> Router {
         )
         .route("/web-api/context", get(web_runtime_context))
         .route("/web-api/owner/backup",post(market_workspace::owner_export))
+        .route(
+            "/web-api/backups/:id/download",
+            post(backup_transfer::download),
+        )
+        .route(
+            "/web-api/backup-imports",
+            post(backup_transfer::start_import),
+        )
+        .route(
+            "/web-api/backup-imports/:id",
+            get(backup_transfer::import_status)
+                .post(backup_transfer::append_import)
+                .delete(backup_transfer::cancel_import)
+                .layer(DefaultBodyLimit::max(
+                    crate::state::backup_transfer::UPLOAD_CHUNK_BYTES,
+                )),
+        )
         .route("/web-api/debug/*path", axum::routing::any(debug_api))
         .route("/web-api/usage/overview", get(usage_overview))
         .route("/web-api/usage/trends", get(usage_trends))
@@ -3775,6 +3793,335 @@ mod grok_catalog_provider_tests {
         )
         .await
     }
+    /// Every route that moves a backup file in or out.
+    fn backup_file_requests(id: &str) -> [(&'static str, String, Value); 5] {
+        let import = "/web-api/backup-imports/00000000-0000-4000-8000-000000000001";
+        [
+            (
+                "POST",
+                format!("/web-api/backups/{id}/download"),
+                json!({"password": "a synthetic password"}),
+            ),
+            (
+                "POST",
+                "/web-api/backup-imports".into(),
+                json!({"password": "a synthetic password", "size": 100, "header": ""}),
+            ),
+            ("POST", format!("{import}?offset=57"), Value::Null),
+            ("GET", import.into(), Value::Null),
+            ("DELETE", import.into(), Value::Null),
+        ]
+    }
+
+    async fn signed_backup_request(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: impl Into<Body>,
+        who: &str,
+        label: &str,
+    ) -> (StatusCode, axum::body::Bytes) {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.into())
+            .unwrap();
+        let request = signed_catalog_request(
+            request,
+            &unique_test_ingress_request_id("backup-files"),
+            None,
+            crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+            chrono::Utc::now().timestamp_millis(),
+            &format!("{label}.router.test"),
+            who,
+        )
+        .await;
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn backup_files_move_only_for_the_installation_owner() {
+        let state = catalog_test_state("backup-files");
+        configure_test_router(&state).await;
+        let owner = "owner@example.com";
+        let mut config = state.config_snapshot().await;
+        config.owner.email = Some(owner.into());
+        config.client.tunnel_subdomain = Some("seller-client".into());
+        state.replace_config(config).await.unwrap();
+        let id = state.create_consistent_backup(None).await.unwrap().id;
+        let app = app_router(state.clone());
+        for (method, path, body) in backup_file_requests(&id) {
+            let (status, _) = signed_backup_request(
+                &app,
+                method,
+                &path,
+                body.to_string(),
+                "someone@example.com",
+                "seller-client",
+            )
+            .await;
+            assert!(
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "{method} {path}: {status}"
+            );
+            let request = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            assert!(
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "unsigned {method} {path}: {status}"
+            );
+        }
+
+        let send = |method, path: String, body: Vec<u8>| {
+            let app = app.clone();
+            async move { signed_backup_request(&app, method, &path, body, owner, "seller-client").await }
+        };
+        let download = format!("/web-api/backups/{id}/download");
+        let (status, body) = send(
+            "POST",
+            download.clone(),
+            json!({"password": "too short"}).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&body).contains("too short"));
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "BACKUP_PASSWORD_LENGTH");
+
+        let password = "a synthetic password";
+        let (status, file) = send(
+            "POST",
+            download,
+            json!({ "password": password }).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(file.starts_with(b"TSBACKUP"));
+
+        let begin = |password: &str| {
+            json!({
+                "password": password,
+                "size": file.len(),
+                "header": base64::engine::general_purpose::STANDARD.encode(&file[..57]),
+            })
+            .to_string()
+            .into_bytes()
+        };
+        for (password, last) in [("a wrong password", "failed"), (password, "ready")] {
+            let (status, body) =
+                send("POST", "/web-api/backup-imports".into(), begin(password)).await;
+            assert_eq!(status, StatusCode::OK);
+            let mut import: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(import["phase"], "receiving");
+            assert_eq!(import["offset"], 57);
+            let path = format!(
+                "/web-api/backup-imports/{}",
+                import["importId"].as_str().unwrap()
+            );
+            let step = import["chunkBytes"].as_u64().unwrap() as usize;
+            while import["phase"] == "receiving" {
+                let from = import["offset"].as_u64().unwrap() as usize;
+                let piece = file[from..file.len().min(from + step)].to_vec();
+                let (status, body) = send("POST", format!("{path}?offset={from}"), piece).await;
+                import = serde_json::from_slice(&body).unwrap();
+                if last == "failed" {
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                    assert_eq!(import["code"], "BACKUP_PASSWORD_OR_DAMAGED");
+                    break;
+                }
+                assert_eq!(status, StatusCode::OK, "{import}");
+            }
+            for _ in 0..500 {
+                if import["phase"] != "checking" {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let (_, body) = send("GET", path.clone(), Vec::new()).await;
+                import = serde_json::from_slice(&body).unwrap();
+            }
+            if last == "ready" {
+                assert_eq!(import["phase"], "ready", "{import}");
+                let imported = import["backupId"].as_str().unwrap();
+                let backups = state.list_backups_command().await.unwrap();
+                assert!(backups.iter().any(|backup| backup.id == imported));
+            }
+        }
+        let oversized = vec![0; crate::state::backup_transfer::UPLOAD_CHUNK_BYTES + 1];
+        let (status, _) = send(
+            "POST",
+            "/web-api/backup-imports/any?offset=57".into(),
+            oversized,
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_client_in_the_market_does_not_become_another_installation() {
+        let state = catalog_test_state("backup-market");
+        configure_test_router(&state).await;
+        let owner = "owner@example.com";
+        let mut config = state.config_snapshot().await;
+        config.owner.email = Some(owner.into());
+        config.client.tunnel_subdomain = Some("seller-client".into());
+        state.replace_config(config).await.unwrap();
+        configure_test_share(&state, "rented-share", AppKind::Codex).await;
+        let id = state.create_consistent_backup(None).await.unwrap().id;
+        let backups = state.config_dir.join("backups");
+        let path = backups.join(&id).join("server.json");
+        let mut other: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        other["router"]["identity"]["installationId"] = json!("the-original");
+        std::fs::write(&path, other.to_string()).unwrap();
+        let app = app_router(state.clone());
+        let restore = || async {
+            let (status, body) = signed_backup_request(
+                &app,
+                "POST",
+                "/web-api/invoke/restore_db_backup",
+                json!({"filename": id, "originalStopped": true}).to_string(),
+                owner,
+                "seller-client",
+            )
+            .await;
+            assert!(!state.restart_in_place_required());
+            assert!(!backups.join("startup-restore.json").exists());
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            let code = error["code"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no code: {status} {error}"));
+            (status, code.to_owned())
+        };
+
+        // A Share whose rental still has to be settled.
+        let settle = |pending: bool| {
+            state.mutate_shares_immediate(move |store| {
+                for share in &mut store.shares {
+                    share.pending_market_termination_acks = pending
+                        .then(|| ("operation".to_owned(), "entitlement".to_owned()))
+                        .into_iter()
+                        .collect();
+                }
+            })
+        };
+        settle(true).await.unwrap();
+        assert_eq!(
+            restore().await,
+            (StatusCode::CONFLICT, "BACKUP_SHARES_RENTED".into())
+        );
+        settle(false).await.unwrap();
+
+        // The whole Client is for sale. The page is told so before the restore
+        // looks at it, and the restore itself refuses as well.
+        let list = crate::market_lease::Command {
+            sequence: 1,
+            action: crate::market_lease::Operation::List {
+                owner_email: owner.into(),
+            },
+        };
+        let now = chrono::Utc::now().timestamp();
+        state
+            .market_workspace
+            .apply(list, owner, now, true)
+            .unwrap();
+        assert_eq!(
+            restore().await,
+            (StatusCode::FORBIDDEN, "unlist_first".into())
+        );
+        let error = state.restart_into_backup(id.clone()).await.unwrap_err();
+        let error = backup_transfer::api_error(error);
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, Some("BACKUP_CLIENT_LISTED"));
+        assert!(!state.restart_in_place_required());
+        assert!(!backups.join("startup-restore.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_backup_of_another_installation_needs_the_owner_and_a_stopped_original() {
+        let state = catalog_test_state("backup-other-install");
+        configure_test_router(&state).await;
+        let owner = "owner@example.com";
+        let mut config = state.config_snapshot().await;
+        config.owner.email = Some(owner.into());
+        config.client.tunnel_subdomain = Some("seller-client".into());
+        state.replace_config(config.clone()).await.unwrap();
+        let id = state.create_consistent_backup(None).await.unwrap().id;
+        // The same files, as another installation would have written them.
+        let path = state
+            .config_dir
+            .join("backups")
+            .join(&id)
+            .join("server.json");
+        let mut other: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        other["router"]["identity"]["installationId"] = json!("the-original");
+        std::fs::write(&path, other.to_string()).unwrap();
+
+        let app = app_router(state.clone());
+        let (status, body) = signed_backup_request(
+            &app,
+            "POST",
+            "/web-api/invoke/list_db_backups",
+            "{}",
+            owner,
+            "seller-client",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let original = &list[0]["otherInstallation"];
+        assert_eq!(original["ownerEmail"], owner);
+        assert!(original["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://seller-client."));
+        for args in [
+            json!({"filename": id}),
+            json!({"filename": id, "originalStopped": false}),
+        ] {
+            let (status, body) = signed_backup_request(
+                &app,
+                "POST",
+                "/web-api/invoke/restore_db_backup",
+                args.to_string(),
+                owner,
+                "seller-client",
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], "BACKUP_ORIGINAL_NOT_STOPPED");
+        }
+        assert!(!state.restart_in_place_required());
+        let (status, body) = signed_backup_request(
+            &app,
+            "POST",
+            "/web-api/invoke/restore_db_backup",
+            json!({"filename": id, "originalStopped": true}).to_string(),
+            owner,
+            "seller-client",
+        )
+        .await;
+        let result: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["restarting"]["ownerEmail"], owner);
+        assert!(state.restart_in_place_required());
+        // Until that restart, this is still the installation it was.
+        assert_eq!(
+            state.config_snapshot().await.router.identity,
+            config.router.identity
+        );
+    }
+
     async fn signed_catalog_request(
         request: Request,
         request_id: &str,
@@ -4224,6 +4571,16 @@ mod grok_catalog_provider_tests {
                 assert_eq!(settings["language"], lang);
                 assert!(settings.get("backupRetainCount").is_none());
                 assert!(settings.get("upgradePolicy").is_none());
+            }
+        }
+        // Backup files belong to the installation. While it is rented out,
+        // neither side may take one away or bring one in.
+        let id = state.create_consistent_backup(None).await.unwrap().id;
+        for (who, label) in [(tenant, alias), (owner, "seller-client")] {
+            for (method, path, body) in backup_file_requests(&id) {
+                let (status, _) =
+                    signed_backup_request(&app, method, &path, body.to_string(), who, label).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{who} {method} {path}");
             }
         }
         let policy = crate::domain::settings::config::UpgradePolicyConfig {

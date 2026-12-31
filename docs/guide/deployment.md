@@ -264,7 +264,7 @@ sudo -u tokenswitch-client tokenswitch-client --config-dir /var/lib/tokenswitch-
 
 S2 只降低 `providers.json` 或不含根密钥的单个快照泄露风险。Provider 列表和详情接口保持脱敏，但已登录的 Server 管理员可在供应商编辑页查看或复制单个已分类凭据。攻击者若取得管理员会话、完整数据目录、`accounts.key`、环境根密钥或 Server OS 用户权限，仍可获得 Provider 和 Account 凭据。
 
-备份恢复：
+备份恢复：日常备份、下载和换机器用 Web 的「设置 → 高级 → 备份与恢复」，见 [`data-migration.md`](data-migration.md)。需要整目录归档时：
 
 1. `sudo systemctl stop tokenswitch-client`
 2. `sudo tar czf tokenswitch-client-config.tgz -C /var/lib tokenswitch-client`

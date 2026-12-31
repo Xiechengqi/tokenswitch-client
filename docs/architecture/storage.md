@@ -38,6 +38,9 @@
 | `migration-backups/server-store-*/` | 权威切换时生成的一次性只读 legacy 回滚集 | 是 |
 | `image-capabilities/` | 图像能力探测结果 | 否 |
 | `backups/` | 备份归档（见 §5） | 是 |
+| `backups/last-download.json` | 上次下载备份的时间，只有时间 | 否 |
+| `backups/startup-restore.json` | 下次启动要执行的跨安装恢复，或上次未成功的原因 | 否 |
+| `backups/.backup-*.importing/` | 正在接收的导入文件。正常结束、失败和取消时删除，中断后由下次启动清理 | 是 |
 | `.tokenswitch-client.lock` | 数据目录独占锁 | 否 |
 
 `store.json` 与 `.codex-workspace-rebind-transaction.json` 为迁移/事务过程文件，不是稳定契约。
@@ -121,9 +124,53 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
 
 对应 API：`GET/POST /api/backup`（别名 `/api/backups`）、`POST /api/backup/:id/restore`。
 
-列表沿用 `backups` 数组和各份清单的原有字段，增加 `kind`（`automatic`、`manual`、`preRestore`、`other`）、`displayName` 和 `sizeBytes`。顶层 `status` 包含上次成功时间 `lastAutomaticAtMs`、下次时间 `nextAutomaticAtMs` 和最近失败 `lastFailure`（`atMs` 和 `reason`）。时间均为毫秒，缺失值为 `null`，关闭时下次时间为 `null`。
+列表沿用 `backups` 数组和各份清单的原有字段，增加 `kind`（`automatic`、`manual`、`preRestore`、`import`、`other`）、`displayName` 和 `sizeBytes`。来自另一台安装的备份另带 `otherInstallation`（原网址 `url` 和 Owner 邮箱 `ownerEmail`）。顶层 `status` 包含上次成功时间 `lastAutomaticAtMs`、下次时间 `nextAutomaticAtMs` 和最近失败 `lastFailure`（`atMs` 和 `reason`）。时间均为毫秒，缺失值为 `null`，关闭时下次时间为 `null`。`lastDownloadAtMs` 是上次下载时间，从未下载或超过 30 天时页面提示下载。`lastRestoreFailure` 是上次启动时恢复未成功的时间和脱敏原因，已知原因另带错误码 `code`，页面据此显示本地化说明。
 
 Web 命令 `list_db_backups` 默认仍返回数组，保留 `filename` 和毫秒数字串 `createdAt`。传入 `includeStatus: true` 时返回 `{ backups, status }`，没有备份时也能查看计划。
+
+### 5.1 备份文件与跨机器恢复
+
+下载得到一个用密码加密的 `.tsbackup` 文件，操作步骤见[换机器](../guide/data-migration.md)。实现见 `src/infra/backup/archive.rs`、`src/state/backup_transfer.rs` 和 `src/api/backup_transfer.rs`。
+
+**文件格式（版本 1，整数均为大端）**
+
+| 位置 | 内容 |
+| --- | --- |
+| 0–7 | `TSBACKUP` |
+| 8–9 | 格式版本，目前为 1 |
+| 10–21 | Argon2id 参数 m（KiB）、t、p，各 4 字节 |
+| 22–37 | 盐，16 字节 |
+| 38–56 | nonce 前缀，19 字节 |
+| 57 起 | 密文块。每块明文 64 KiB，末块可短，各带 16 字节校验 |
+
+- 密钥由密码经 Argon2id（v0x13）派生 32 字节。读取时拒绝高于本机默认值的内存成本，以免文件要求过多内存。
+- 每块使用 XChaCha20-Poly1305，57 字节文件头是关联数据，nonce 为前缀、4 字节块序号和 1 字节末块标记。改动文件头、截断、换序、拼接都会校验失败。
+- 明文依次为 4 字节索引长度、JSON 索引（含备份清单）和清单中的各文件。Client 逐块读写，内存占用不随备份大小增长。
+- 设置了 `TOKENSWITCH_CLIENT_ACCOUNTS_ENCRYPTION_KEY` 时，包内的 `accounts.key` 写入实际生效的密钥。导入时环境变量相同则不落盘该文件，不同则拒绝。目标没有该变量时使用包内的 `accounts.key`。
+
+**导入**
+
+1. 只接受备份清单允许的文件名，拒绝绝对路径、`..`、重复项和未知文件。解密到 `backups/` 下权限 `0700` 的私有暂存目录，边写边落盘。
+2. 收完后用与恢复相同的规则检查整组数据，通过后改名为普通备份，类型为 `import`，不参与自动清理。任何失败都删除暂存目录。
+3. 恢复仍需另行确认。本机的备份按 §5 的方式在线恢复，不重启。
+
+**恢复另一台安装的备份**
+
+备份中的 installation 身份与当前不同时按跨安装处理。运行中的进程不替换自己的身份：
+
+1. 确认原来那台已停止后，写入 `startup-restore.json` 并重启进程。
+2. 下次启动取得数据目录锁后、打开任何存储前，先建恢复前备份，再按 §5 的替换清单换入整组文件。目标原有而备份没有的文件一并移走，避免两套数据混用。
+3. 写入额度恢复栅栏，再用原来的身份启动。旧登录全部失效。
+4. 失败时回到原来的数据启动，页面显示一次原因，不自动重试。
+
+恢复前备份保留目标原来的身份。挂售、出租或有待结算事项时拒绝。`tokenswitch-client backup import` 走同一流程，要求进程已停止并取得数据目录锁。
+
+**接口**
+
+- `POST /web-api/backups/:id/download`，密码在请求体。同一时间只允许一个下载。被下载的备份在完成前不会被清理或删除。
+- `POST /web-api/backup-imports` 提交密码、文件大小和文件头，再按返回的 `chunkBytes` 依次向 `POST /web-api/backup-imports/:id?offset=N` 发送原始字节。重复的分片会被忽略。`GET` 查看进度，`DELETE` 取消。同一时间只允许一个导入，3 分钟没有新数据即放弃。网页上限 2 GiB，更大的文件用命令行。
+
+这些接口只对经 Router 登录的安装所有者开放，出租期间全部拒绝。密码和密钥不写入日志、清单、状态文件或响应。
 
 ## 6. 写入规则
 

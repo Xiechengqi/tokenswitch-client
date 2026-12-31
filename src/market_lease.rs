@@ -8,6 +8,15 @@ use std::sync::RwLock;
 pub(crate) mod moves;
 pub(crate) const ACCESS_EVENT_BATCH: usize = 1024;
 
+/// Why the Client Market still needs this installation as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum InUse {
+    #[error("this Client is rented out or being returned")]
+    Rented,
+    #[error("this Client is listed on the Client Market")]
+    Listed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Grant {
@@ -286,6 +295,23 @@ impl Workspace {
             journal: RwLock::new(journal),
             commands: Default::default(),
         })
+    }
+    /// Read the journal without opening the workspace, which may move stores.
+    /// `transfer` replaces the whole installation, so it must not be listed.
+    pub(crate) fn ensure_idle(root: &Path, transfer: bool) -> anyhow::Result<()> {
+        let journal: Journal = match std::fs::read(root.join("market-lease.json")) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).context("read installation lease journal")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            journal.grant.is_none() && journal.awaiting_return.is_none() && !journal.purging,
+            InUse::Rented
+        );
+        ensure!(!transfer || journal.owner.is_none(), InUse::Listed);
+        Ok(())
     }
     pub fn data_dir(&self) -> anyhow::Result<PathBuf> {
         match &self.boot_lease {
@@ -712,6 +738,41 @@ mod tests {
         workspace.journal.write().unwrap().awaiting_return = Some("lease".into());
         assert!(workspace.retire_listing().is_err());
         assert_eq!(workspace.view().owner.as_deref(), Some(owner));
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+    #[test]
+    fn a_backup_may_replace_only_an_idle_installation() {
+        let tmp = std::env::temp_dir().join(format!("cc-market-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let workspace = Workspace::open(tmp.clone()).unwrap();
+        for transfer in [false, true] {
+            Workspace::ensure_idle(&tmp, transfer).unwrap();
+        }
+        let seller = "owner@example.com";
+        let command = |sequence, action| Command { sequence, action };
+        let list = Operation::List {
+            owner_email: seller.into(),
+        };
+        workspace.apply(command(1, list), seller, 5, true).unwrap();
+        Workspace::ensure_idle(&tmp, false).unwrap();
+        let error = Workspace::ensure_idle(&tmp, true).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&InUse::Listed));
+        let begin = Operation::Begin {
+            grant: Grant {
+                buyer_id: None,
+                lease_id: "ee983484-2e81-499a-b3d4-10708cde2747".into(),
+                alias: "rent-0123456789abcdef0123".into(),
+                tenant_email: "buyer@example.com".into(),
+                expires_at: 100,
+            },
+        };
+        workspace.apply(command(2, begin), seller, 5, true).unwrap();
+        for transfer in [false, true] {
+            let error = Workspace::ensure_idle(&tmp, transfer).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&InUse::Rented));
+        }
+        std::fs::write(tmp.join("market-lease.json"), b"{").unwrap();
+        assert!(Workspace::ensure_idle(&tmp, false).is_err());
         std::fs::remove_dir_all(tmp).unwrap();
     }
     #[test]

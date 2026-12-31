@@ -45,7 +45,7 @@
 | [deployment.md](guide/deployment.md) | 权威 | 生产部署 |
 | [alpine-128.md](guide/alpine-128.md) | 权威 | 默认自适应资源管理、Alpine 安装和隔离验证，单核 128 MiB 最低规格待验收 |
 | [service-alerts.md](guide/service-alerts.md) | 权威 | 服务异常通知：六种渠道、触发与恢复规则、Webhook 格式、排障 |
-| [data-migration.md](guide/data-migration.md) | 权威 | 数据目录跨环境迁移 |
+| [data-migration.md](guide/data-migration.md) | 权威 | 用下载的备份换机器，或整目录迁移 |
 | [remote-debugging.md](guide/remote-debugging.md) | 权威 | 远程环境调试 |
 
 ## Provider `docs/provider/`

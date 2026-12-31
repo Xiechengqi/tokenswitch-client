@@ -13,28 +13,74 @@ import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, readToken, WebRuntimeContext, writeToken } from "@/lib/runtime";
 import { clearRouterSessionTokens, SERVER_AUTH_EXPIRED_EVENT, usingApiToken } from "@/lib/routerAuth";
+import { cn } from "@/lib/utils";
 import { clearEmbeddedSession, initializeEmbeddedAuth, isTenantWindow, reportTenantReady } from "@/lib/embeddedAuth";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 
+import { CLIENT_MOVED_EVENT, type OtherInstallation } from "@/lib/backupFiles";
 import { CLIENT_STOPPING, type ClientResult } from "@/lib/clientLifecycle";
 import { ClientStopResult } from "@/components/settings/ClientLifecycleSettings";
 import { initializeClientBinding } from "@/lib/clientBinding";
 
 export default function App() {
   const [result, setResult] = useState<{ operation: ClientResult; home?: string }>();
+  const [moved, setMoved] = useState<OtherInstallation>();
   const queryClient = useQueryClient();
   useEffect(() => {
-    function stopped(event: Event) {
-      const { home, ...operation } = (event as CustomEvent<ClientResult & { home?: string }>).detail;
-      setResult({ operation, home });
+    function signOut() {
       queryClient.clear();
       writeToken(null);
       if (isRemoteWebMode()) clearRouterSessionTokens();
     }
+    function stopped(event: Event) {
+      const { home, ...operation } = (event as CustomEvent<ClientResult & { home?: string }>).detail;
+      setResult({ operation, home });
+      signOut();
+    }
+    function becameOther(event: Event) {
+      setMoved((event as CustomEvent<OtherInstallation>).detail);
+      signOut();
+    }
     window.addEventListener(CLIENT_STOPPING, stopped);
-    return () => window.removeEventListener(CLIENT_STOPPING, stopped);
+    window.addEventListener(CLIENT_MOVED_EVENT, becameOther);
+    return () => {
+      window.removeEventListener(CLIENT_STOPPING, stopped);
+      window.removeEventListener(CLIENT_MOVED_EVENT, becameOther);
+    };
   }, [queryClient]);
+  if (moved) return <ClientMoved original={moved} />;
   return result ? <ClientStopResult result={result.operation} home={result.home} /> : <ClientConsole />;
+}
+
+/** Shown while the Client restarts as the installation a backup came from. */
+function ClientMoved({ original }: { original: OtherInstallation }) {
+  const { t } = useTranslation();
+  return (
+    <EmptyState
+      className="p-6 text-center"
+      title={t("settings.backupManager.moved.title")}
+      value={t("settings.backupManager.moved.text")}
+    >
+      {original.ownerEmail && (
+        <span className="[overflow-wrap:anywhere]">
+          {t("settings.backupManager.moved.account", { email: original.ownerEmail })}
+        </span>
+      )}
+      {original.url && (
+        <>
+          <span className="[overflow-wrap:anywhere]">
+            {t("settings.backupManager.originalUrl", { url: original.url })}
+          </span>
+          <Button asChild variant="outline">
+            <a href={original.url} target="_top" rel="noopener noreferrer">
+              {t("settings.backupManager.moved.open")}
+            </a>
+          </Button>
+        </>
+      )}
+      <span>{t("settings.backupManager.moved.failed")}</span>
+    </EmptyState>
+  );
 }
 
 function ClientConsole() {
@@ -231,15 +277,17 @@ function ClientConsole() {
 function EmptyState({
   title,
   value,
+  className,
   children,
 }: {
   title: string;
   value: string;
+  className?: string;
   children?: React.ReactNode;
 }) {
   return (
     <main className="panel">
-      <div className="empty-state">
+      <div className={cn("empty-state", className)}>
         <Network size={24} />
         <h1 className="font-semibold">{title}</h1>
         <span>{value}</span>

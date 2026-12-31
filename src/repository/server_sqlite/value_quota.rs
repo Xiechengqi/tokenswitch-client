@@ -787,11 +787,16 @@ fn read_restore_fence(dir: &Path) -> anyhow::Result<RestoreFence> {
     Ok(fence)
 }
 pub(crate) fn write_restore_fence(dir: &Path) -> anyhow::Result<()> {
+    write_restore_fence_for(dir, dir)
+}
+/// A backup from another installation brings its own scopes, which the live
+/// database of `dir` has never seen. Fence the scopes of `source` in `dir`.
+pub(crate) fn write_restore_fence_for(dir: &Path, source: &Path) -> anyhow::Result<()> {
     let mut fence = read_restore_fence(dir)?;
-    if !is_committed(dir)? {
+    if !is_committed(source)? {
         return Ok(());
     }
-    let conn = open_database(&database_path(dir), true)?;
+    let conn = open_database(&database_path(source), true)?;
     let mut query = conn.prepare("SELECT scope FROM value_quota_coverage")?;
     for key in query.query_map([], |r| r.get::<_, String>(0))? {
         let value = fence.scopes.entry(key?).or_default();

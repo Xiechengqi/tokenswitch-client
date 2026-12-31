@@ -1321,7 +1321,13 @@ async fn web_invoke_dispatch(
             let backups = response
                 .backups
                 .iter()
-                .map(|item| crate::infra::backup::backup_entry_for_frontend(&item.manifest))
+                .map(|item| {
+                    let mut entry = crate::infra::backup::backup_entry_for_frontend(&item.manifest);
+                    if let Some(original) = &item.other_installation {
+                        entry["otherInstallation"] = json!(original);
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>();
             if web_optional_bool(&args, &["includeStatus"]) == Some(true) {
                 Ok(json!({ "backups": backups, "status": response.status }))
@@ -1338,9 +1344,13 @@ async fn web_invoke_dispatch(
         }
         "restore_db_backup" => {
             let id = web_arg_string_any(&args, &["id", "backupId", "filename"])?;
-            let response = restore_backup(State(state.clone()), headers.clone(), Path(id))
-                .await?
-                .0;
+            let body = Json(RestoreBackupRequest {
+                original_stopped: web_optional_bool(&args, &["originalStopped"]) == Some(true),
+            });
+            let response =
+                restore_backup(State(state.clone()), headers.clone(), Path(id), Some(body))
+                    .await?
+                    .0;
             Ok(json!(response.result))
         }
         "get_account_capabilities" => Ok(json!({

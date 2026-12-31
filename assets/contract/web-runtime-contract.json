@@ -296,6 +296,46 @@
       "authentication": "session",
       "responseEnvelope": "data_meta",
       "notes": "Returns one retained request lifecycle record by request ID with nullable failureClass, serviceFailureReason, optional shareBlock and original outcome."
+    },
+    {
+      "method": "POST",
+      "path": "/web-api/backups/:id/download",
+      "feature": "settings",
+      "authentication": "installation_owner",
+      "responseEnvelope": "binary",
+      "notes": "Body {password}, at least 10 characters. Streams an encrypted .tsbackup file. Refused while the Client is rented out. One download at a time (409 BACKUP_DOWNLOAD_BUSY)."
+    },
+    {
+      "method": "POST",
+      "path": "/web-api/backup-imports",
+      "feature": "settings",
+      "authentication": "installation_owner",
+      "responseEnvelope": "object",
+      "notes": "Body {password, size, header}; header is the first 57 bytes of the file in base64. Returns {importId, offset, chunkBytes, phase}. One import at a time (409 BACKUP_IMPORT_BUSY). Files over 2 GiB use the command line. Refused while the Client is rented out."
+    },
+    {
+      "method": "POST",
+      "path": "/web-api/backup-imports/:id",
+      "feature": "settings",
+      "authentication": "installation_owner",
+      "responseEnvelope": "object",
+      "notes": "Query offset, raw bytes of at most chunkBytes as the body. Repeated pieces are ignored. The last piece starts the check. Returns the import status."
+    },
+    {
+      "method": "GET",
+      "path": "/web-api/backup-imports/:id",
+      "feature": "settings",
+      "authentication": "installation_owner",
+      "responseEnvelope": "object",
+      "notes": "Import status. phase is receiving, checking, ready (with backupId) or failed (with code and message)."
+    },
+    {
+      "method": "DELETE",
+      "path": "/web-api/backup-imports/:id",
+      "feature": "settings",
+      "authentication": "installation_owner",
+      "responseEnvelope": "none",
+      "notes": "Cancels the import and removes its files. Returns 204."
     }
   ],
   "retainedFeatures": [
@@ -2214,7 +2254,7 @@
       "implemented": true,
       "feature": "settings",
       "endpoint": "GET /api/backup",
-      "notes": "Returns entries with filename, createdAt (milliseconds as text), sizeBytes, kind and displayName. With includeStatus=true returns {backups, status} including lastAutomaticAtMs, nextAutomaticAtMs and lastFailure ({atMs, reason} or null)."
+      "notes": "Returns entries with filename, createdAt (milliseconds as text), sizeBytes, kind and displayName. With includeStatus=true returns {backups, status} including lastAutomaticAtMs, nextAutomaticAtMs and lastFailure ({atMs, reason} or null). kind is automatic, manual, preRestore, import or other. Entries made by another installation add otherInstallation {url, ownerEmail}. status also has lastDownloadAtMs and, after a restore at startup left the data unchanged, lastRestoreFailure ({atMs, reason, code}; code only for a known BACKUP_* reason)."
     },
     {
       "name": "list_shares",
@@ -2441,7 +2481,7 @@
       "implemented": true,
       "feature": "settings",
       "endpoint": "POST /api/backup/:id/restore",
-      "notes": "Server-native Web compatibility command."
+      "notes": "Arguments: filename and originalStopped. Returns {restored, preRestore}. A backup of another installation needs the installation owner and originalStopped=true (otherwise 409 BACKUP_ORIGINAL_NOT_STOPPED). A listed Client gets 403 unlist_first, a rented Share or an open settlement 409 BACKUP_SHARES_RENTED. The Client then restarts and the result adds restarting {url, ownerEmail}."
     },
     {
       "name": "restore_env_backup",

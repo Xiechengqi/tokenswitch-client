@@ -94,18 +94,21 @@ pub fn load_or_create_root_key(config_dir: &Path) -> anyhow::Result<ResolvedCred
     })
 }
 
+pub(crate) fn environment_root_key() -> anyhow::Result<Option<[u8; 32]>> {
+    std::env::var(ROOT_KEY_ENV)
+        .ok()
+        .map(|value| decode_root_key(value.trim()).context("decode accounts encryption env key"))
+        .transpose()
+}
+
 pub fn load_root_key_if_present(
     config_dir: &Path,
 ) -> anyhow::Result<Option<ResolvedCredentialKey>> {
-    if let Ok(value) = std::env::var(ROOT_KEY_ENV) {
-        return decode_root_key(value.trim())
-            .context("decode accounts encryption env key")
-            .map(|key| {
-                Some(ResolvedCredentialKey {
-                    key,
-                    source: CredentialKeySource::Environment,
-                })
-            });
+    if let Some(key) = environment_root_key()? {
+        return Ok(Some(ResolvedCredentialKey {
+            key,
+            source: CredentialKeySource::Environment,
+        }));
     }
 
     let path = root_key_path(config_dir);

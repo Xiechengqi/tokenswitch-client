@@ -165,6 +165,7 @@ pub use account_checkin::spawn_account_checkin;
 pub(crate) use account_checkin::CheckinControlError;
 mod antigravity_retirement;
 mod background;
+pub(crate) mod backup_transfer;
 mod claude_limit_resets;
 #[path = "market_lease/commit.rs"]
 mod workspace_move;
@@ -1139,11 +1140,29 @@ pub(crate) struct KiroAuthorizedModel {
     pub refreshed: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackupFailure {
     at_ms: u128,
     reason: String,
+    /// Set for a known reason that the web page explains in its own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+}
+
+impl BackupFailure {
+    fn new(error: &anyhow::Error) -> Self {
+        Self {
+            at_ms: crate::infra::time::now_ms(),
+            reason: crate::logging::redact_sensitive_text(&error.to_string())
+                .chars()
+                .take(240)
+                .collect(),
+            code: error
+                .downcast_ref::<crate::infra::backup::archive::ArchiveError>()
+                .map(|error| error.code().to_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1154,6 +1173,9 @@ pub(crate) struct BackupStatus {
     last_automatic_at_ms: Option<u128>,
     next_automatic_at_ms: Option<u128>,
     last_failure: Option<BackupFailure>,
+    last_download_at_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_restore_failure: Option<BackupFailure>,
 }
 
 #[derive(Debug)]
@@ -1174,6 +1196,7 @@ pub struct ServerStateInner {
     // Serializes every filesystem operation under backups/ before persistent
     // store locks are acquired for a consistent snapshot or restore.
     backup_operations: AsyncMutex<()>,
+    backup_transfers: backup_transfer::BackupTransfers,
     // A backup needs a complete checkpoint and a restore replaces the files.
     // Neither can overlap a verifier, but ordinary archive work can.
     store_check_gate: RwLock<()>,
@@ -3649,6 +3672,7 @@ pub fn backup_targets(config_dir: &Path) -> Vec<PathBuf> {
         crate::domain::sharing::legacy_token_market_migration::retirement_audit_path(config_dir),
         crate::clients::router::tunnel::tunnels_path(config_dir),
         crate::domain::settings::service_alerts::service_alerts_path(config_dir),
+        crate::domain::settings::ui_settings::ui_settings_path(config_dir),
         grok_media_tasks_path(config_dir),
         // Retired workspace chat history, kept so existing files stay covered.
         config_dir.join("workspace-chat.json"),
@@ -4527,6 +4551,9 @@ fn validate_restore_stage_with_model_policy(
     }
     if includes("service-alerts.json") {
         ServiceAlertStore::load(stage_dir).context("validate staged service-alerts.json")?;
+    }
+    if includes("ui-settings.json") {
+        UiSettingsStore::load_or_default(stage_dir).context("validate staged ui-settings.json")?;
     }
     if includes("tunnels.json") {
         crate::clients::router::tunnel::validate_tunnel_store(stage_dir)
@@ -7000,6 +7027,8 @@ impl ServerStateInner {
         status.database_integrity_warning =
             crate::repository::server_sqlite::integrity::warning(&self.config_dir)
                 .unwrap_or_default();
+        status.last_download_at_ms = backup_transfer::last_download_at_ms(&self.config_dir);
+        status.last_restore_failure = backup_transfer::last_restore_failure(&self.config_dir);
         // A successful run in this process supersedes even a future-dated
         // manifest left by a clock rollback.
         status.last_automatic_at_ms = status.last_automatic_at_ms.or_else(|| {
@@ -7026,15 +7055,9 @@ impl ServerStateInner {
                 status.last_failure = None;
             }
             Err(error) => {
-                let reason: String = crate::logging::redact_sensitive_text(&error.to_string())
-                    .chars()
-                    .take(240)
-                    .collect();
-                tracing::warn!(%reason, "periodic backup failed");
-                status.last_failure = Some(BackupFailure {
-                    at_ms: crate::infra::time::now_ms(),
-                    reason,
-                });
+                let failure = BackupFailure::new(&error);
+                tracing::warn!(reason = %failure.reason, "periodic backup failed");
+                status.last_failure = Some(failure);
             }
         }
     }
@@ -7783,6 +7806,8 @@ impl ServerStateInner {
             .with_context(|| format!("create config dir {}", config_dir.display()))?;
         let data_directory_lock = crate::infra::storage::acquire_data_directory_lock(&config_dir)?;
         crate::infra::backup::recover_interrupted_restore(&config_dir)?;
+        crate::infra::backup::archive::remove_abandoned_imports(&config_dir)?;
+        backup_transfer::run_startup_restore(&config_dir)?;
         crate::infra::startup::advance("workspace_authorization", 0);
         let market_workspace = crate::market_lease::Workspace::open(config_dir)?;
         let config_dir = market_workspace.data_dir()?;
@@ -7920,8 +7945,10 @@ impl ServerStateInner {
             quota_restored || integrity_outcomes.iter().any(|outcome| outcome.changed());
         shares_changed |= shares.prune_orphaned_quota_sources();
         for share in &mut shares.shares {
-            shares_changed |= crate::domain::sharing::market_trials::recover(share, &usage, false)
-                .map_err(anyhow::Error::msg)?;
+            // A restore before this start rolled trial usage back, too.
+            shares_changed |=
+                crate::domain::sharing::market_trials::recover(share, &usage, quota_restored)
+                    .map_err(anyhow::Error::msg)?;
         }
         // USD trial usage is mirrored from the durable value ledger after
         // its commit; re-derive it before any admission can read a stale
@@ -8200,6 +8227,7 @@ impl ServerStateInner {
             request_body_limits,
             codex_quota_observer: codex_quota::CodexQuotaObserver::default(),
             backup_operations: AsyncMutex::new(()),
+            backup_transfers: Default::default(),
             store_check_gate: RwLock::new(()),
             config_persistence: StorePersistenceCoordinator::default(),
             config: RwLock::new(config),
@@ -39194,6 +39222,7 @@ mod tests {
     include!("state/share_capability_tests.rs");
     include!("state/usage_recovery_tests.rs");
     include!("state/accounting_tests.rs");
+    include!("state/backup_transfer_tests.rs");
 
     #[tokio::test]
     async fn value_quota_readiness_ignores_bound_but_disabled_apps() {

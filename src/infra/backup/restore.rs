@@ -45,6 +45,10 @@ fn present(path: &Path) -> io::Result<bool> {
 struct Replacement {
     name: String,
     existed: bool,
+    /// Moved away without a replacement. Omitted from ordinary journals, so
+    /// their checksum stays the same as in earlier releases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +65,7 @@ fn checksum(entries: &[Replacement]) -> anyhow::Result<String> {
 pub(super) fn run(
     config_dir: &Path,
     backup_id: &str,
+    replaces: &[PathBuf],
     validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
 ) -> anyhow::Result<BackupRestoreResult> {
     let root = backups_dir(config_dir);
@@ -89,10 +94,16 @@ pub(super) fn run(
         );
         let manifest = restorable_manifest(read_manifest(config_dir, backup_id)?);
         ensure!(manifest.id == backup_id, "backup id and manifest disagree");
-        let targets = manifest_targets(config_dir, &manifest)?;
+        let mut targets = manifest_targets(config_dir, &manifest)?;
+        let restored = targets.len();
+        for path in replaces {
+            if !targets.contains(path) && present(path)? {
+                targets.push(path.clone());
+            }
+        }
         check_space(&root, &expand_backup_sources(&targets)?, &manifest.files)?;
         fs::create_dir(&stage).context("create private restore stage")?;
-        let prepared = prepare(config_dir, &stage, manifest, targets, validate);
+        let prepared = prepare(config_dir, &stage, manifest, targets, restored, validate);
         if prepared.is_err() {
             cleanup_incomplete_backup_dir(&stage);
         }
@@ -116,6 +127,7 @@ fn prepare(
     stage: &Path,
     manifest: BackupManifest,
     targets: Vec<PathBuf>,
+    restored: usize,
     validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
 ) -> anyhow::Result<(BackupRestoreResult, Vec<Replacement>)> {
     set_private_directory_permissions(stage)?;
@@ -135,7 +147,7 @@ fn prepare(
             .map_err(|error| anyhow::anyhow!("stage backup file {}: {error:#}", file.file_name))?;
     }
     let mut replacements = Vec::with_capacity(targets.len());
-    for target in &targets {
+    for (at, target) in targets.iter().enumerate() {
         let name = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -148,17 +160,25 @@ fn prepare(
         replacements.push(Replacement {
             name: name.to_owned(),
             existed: present(target)?,
+            removed: at >= restored,
         });
     }
 
     validate(&incoming, &manifest)?;
-    let before = create_backup_inner(
-        config_dir,
-        &targets,
-        Some(format!("pre-restore {}", manifest.id)),
-        None,
-    )
-    .context("create mandatory pre-restore backup")?;
+    // Only an empty data directory has nothing to go back to.
+    let before = if expand_backup_sources(&targets)?.is_empty() {
+        None
+    } else {
+        Some(
+            create_backup_inner(
+                config_dir,
+                &targets,
+                Some(format!("pre-restore {}", manifest.id)),
+                None,
+            )
+            .context("create mandatory pre-restore backup")?,
+        )
+    };
     // An interrupted write is still inactive. Only a synced journal can
     // become pending, and its checksum covers even previously absent files.
     let journal = Journal {
@@ -173,7 +193,7 @@ fn prepare(
     Ok((
         BackupRestoreResult {
             restored: manifest,
-            pre_restore: Some(before),
+            pre_restore: before,
         },
         journal.replacements,
     ))
@@ -231,7 +251,9 @@ fn install(config_dir: &Path, pending: &Path, replacements: &[Replacement]) -> a
         if entry.existed {
             rename_synced(&live, &pending.join(PREVIOUS).join(&entry.name))?;
         }
-        rename_synced(&incoming.join(&entry.name), &live)?;
+        if !entry.removed {
+            rename_synced(&incoming.join(&entry.name), &live)?;
+        }
     }
     Ok(())
 }
@@ -333,7 +355,7 @@ pub fn recover_interrupted_restore(config_dir: &Path) -> anyhow::Result<()> {
             let live = config_dir.join(&entry.name);
             let old = pending.join(PREVIOUS).join(&entry.name);
             let staged = pending.join(INCOMING).join(&entry.name);
-            if !present(&staged)? {
+            if !entry.removed && !present(&staged)? {
                 ensure!(
                     present(&old)? == entry.existed,
                     "missing rollback evidence for {}",

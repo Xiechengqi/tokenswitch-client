@@ -62,6 +62,11 @@ pub enum Command {
         #[arg(long)]
         startup_contracts_only: bool,
     },
+    /// Move a downloaded backup into this data directory. Stop the Client first.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCommand,
+    },
     /// Print binary version and build metadata.
     Version {
         /// Print build metadata as JSON.
@@ -112,6 +117,17 @@ pub struct InitArgs {
     /// Fail when setup is already complete instead of exiting successfully.
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BackupCommand {
+    /// Decrypt a .tsbackup file and restore it. The current data is backed up first.
+    Import {
+        file: PathBuf,
+        /// Read the password from the first line of this file and do not ask anything.
+        #[arg(long, value_name = "FILE")]
+        password_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -242,6 +258,35 @@ mod tests {
             cli.config_dir,
             Some(PathBuf::from("/tmp/tokenswitch-client-test"))
         );
+    }
+
+    #[test]
+    fn backup_import_takes_a_file_and_never_a_password_argument() {
+        let cli = Cli::try_parse_from([
+            "tokenswitch-client",
+            "backup",
+            "import",
+            "saved.tsbackup",
+            "--password-file",
+            "/run/secret",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.effective_command(),
+            Command::Backup {
+                command: BackupCommand::Import { file, password_file },
+            } if file == std::path::Path::new("saved.tsbackup")
+                && password_file == Some(PathBuf::from("/run/secret"))
+        ));
+        assert!(Cli::try_parse_from([
+            "tokenswitch-client",
+            "backup",
+            "import",
+            "saved.tsbackup",
+            "--password",
+            "visible in ps",
+        ])
+        .is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::web::assets as web_assets;
 use crate::api::web::coverage::ProviderCoverage;
-use crate::cli::{Cli, ConfigCommand};
+use crate::cli::{BackupCommand, Cli, ConfigCommand};
 use crate::clients::router::tunnel::{tunnels_path, TunnelRuntimeStatus};
 use crate::domain::accounts::store::{accounts_path, AccountStore};
 use crate::domain::providers::store::{providers_path, ProviderStore};
@@ -51,6 +51,174 @@ pub fn run_config_command(cli: &Cli, command: ConfigCommand) -> anyhow::Result<(
             rollback_export,
         } => migrate_server_store(cli, apply, rollback_export),
     }
+}
+
+pub fn run_backup_command(cli: &Cli, command: BackupCommand) -> anyhow::Result<()> {
+    let BackupCommand::Import {
+        file,
+        password_file,
+    } = command;
+    let config_dir = cli.resolved_config_dir()?;
+    ensure_data_directory_owner(&config_dir)?;
+    let _lock = crate::infra::storage::acquire_data_directory_lock(&config_dir)?;
+    let asks = password_file.is_none();
+    let password = match &password_file {
+        Some(path) => {
+            let content = zeroize::Zeroizing::new(
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+            );
+            zeroize::Zeroizing::new(content.lines().next().unwrap_or_default().to_owned())
+        }
+        None => ask_password()?,
+    };
+    let confirm = |original: &crate::state::backup_transfer::OtherInstallation| {
+        println!("This backup belongs to another installation.");
+        println!(
+            "This machine becomes {}, including its web address and Shares.",
+            original.url.as_deref().unwrap_or("the original Client")
+        );
+        println!("Stop the original Client first. Two running copies disconnect each other.");
+        Ok(!asks || ask("Is the original Client stopped? Type yes to continue: ")? == "yes")
+    };
+    println!("Checking the backup...");
+    let result = import_backup(&config_dir, &file, &password, confirm)?;
+    println!("Restored the backup of {}.", local_time(&result.restored));
+    if let Some(before) = &result.pre_restore {
+        println!(
+            "The data that was here is kept in {}.",
+            config_dir.join("backups").join(&before.id).display()
+        );
+    }
+    println!("Start the Client the way you normally do.");
+    let config = ServerConfig::load_or_default(&config_dir)?;
+    if let Some(owner) = &config.owner.email {
+        println!("Then open the original web address and sign in as {owner}.");
+    }
+    Ok(())
+}
+
+fn local_time(manifest: &crate::infra::backup::BackupManifest) -> String {
+    chrono::DateTime::from_timestamp_millis(manifest.created_at_ms as i64)
+        .unwrap_or_default()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+/// The caller holds the data-directory lock. Unless this succeeds, neither the
+/// data nor the list of backups has changed.
+fn import_backup(
+    config_dir: &Path,
+    file: &Path,
+    password: &str,
+    confirm: impl FnOnce(&crate::state::backup_transfer::OtherInstallation) -> anyhow::Result<bool>,
+) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
+    use crate::state::backup_transfer::{
+        discard_restore_request, environment_key, import_file, other_installation, restore_offline,
+    };
+    anyhow::ensure!(
+        !crate::self_update::uninstall::pending(config_dir),
+        "this Client is being uninstalled"
+    );
+    crate::infra::backup::recover_interrupted_restore(config_dir)?;
+    crate::infra::backup::archive::remove_abandoned_imports(config_dir)?;
+    let mut input =
+        fs::File::open(file).with_context(|| format!("open backup {}", file.display()))?;
+    let total = input.metadata()?.len();
+    let imported = import_file(
+        config_dir,
+        &mut input,
+        total,
+        password,
+        environment_key()?.as_ref(),
+    )?;
+    let restored = (|| {
+        let current = ServerConfig::load_or_default(config_dir)?;
+        if let Some(original) = other_installation(&current, config_dir, &imported.id) {
+            anyhow::ensure!(confirm(&original)?, "Cancelled. Nothing was changed.");
+        }
+        restore_offline(config_dir, &imported.id)
+    })();
+    match &restored {
+        Ok(_) => discard_restore_request(config_dir),
+        Err(_) => {
+            let _ = crate::infra::backup::delete_backup(config_dir, &imported.id);
+        }
+    }
+    restored
+}
+
+/// Files written by root would be unreadable for a Client that runs as
+/// another user.
+fn ensure_data_directory_owner(config_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Ok(metadata) = fs::metadata(config_dir) {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let current = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            metadata.uid() == current,
+            "{} belongs to user id {}; run this command as that user, for example with `sudo -u '#{}'`",
+            config_dir.display(),
+            metadata.uid(),
+            metadata.uid()
+        );
+    }
+    Ok(())
+}
+
+fn terminal() -> anyhow::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("no terminal to ask for the password; use --password-file")
+}
+
+fn ask(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, Write};
+    let mut terminal = terminal()?;
+    write!(terminal, "{prompt}")?;
+    terminal.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(terminal).read_line(&mut line)?;
+    line.truncate(line.trim_end_matches(['\r', '\n']).len());
+    Ok(line)
+}
+
+/// Ask without showing what is typed.
+#[cfg(unix)]
+fn ask_password() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use std::os::fd::AsRawFd;
+    let terminal = terminal()?;
+    let fd = terminal.as_raw_fd();
+    // SAFETY: `terminal` keeps the descriptor open for every call, and termios
+    // is a plain C struct that tcgetattr fills in before it is read.
+    let before = unsafe {
+        let mut settings: libc::termios = std::mem::zeroed();
+        anyhow::ensure!(
+            libc::tcgetattr(fd, &mut settings) == 0,
+            "cannot read the password from this terminal; use --password-file"
+        );
+        settings
+    };
+    let mut hidden = before;
+    hidden.c_lflag &= !libc::ECHO;
+    // SAFETY: as above.
+    anyhow::ensure!(
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &hidden) } == 0,
+        "cannot hide the password on this terminal; use --password-file"
+    );
+    let password = ask("Password for this backup: ").map(zeroize::Zeroizing::new);
+    // SAFETY: as above.
+    unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &before) };
+    println!();
+    password
+}
+
+#[cfg(not(unix))]
+fn ask_password() -> anyhow::Result<zeroize::Zeroizing<String>> {
+    anyhow::bail!("use --password-file")
 }
 
 fn migrate_server_store(
@@ -1010,6 +1178,74 @@ mod tests {
         assert!(!output.contains("passwordConfigured"));
         assert!(output.contains("\"privateKeyConfigured\": true"));
         assert!(output.contains("\"controlSecretConfigured\": true"));
+    }
+
+    #[test]
+    fn backup_import_waits_until_the_client_stops_and_then_moves_in() {
+        use crate::infra::backup::archive::Export;
+        use crate::infra::backup::{create_backup, list_backups, BackupKind};
+
+        let source = temp_config_dir("backup-import-source");
+        fs::create_dir_all(&source).unwrap();
+        crate::infra::credentials::load_or_create_root_key(&source).unwrap();
+        let mut config = ServerConfig::empty();
+        config.owner.email = Some("owner@example.com".into());
+        config.router.url = Some("https://router.example.com".into());
+        config.router.identity = Some(RouterIdentity {
+            installation_id: "installation-1".into(),
+            public_key: "public-key-value".into(),
+            private_key: "synthetic-private-key".into(),
+            control_secret: None,
+        });
+        config.client.tunnel_subdomain = Some("ownerabcde".into());
+        config.save(&source).unwrap();
+        let names = ["accounts.key", "server.json"].map(str::to_owned);
+        let targets = names.clone().map(|name| source.join(name));
+        let backup = create_backup(&source, &targets, None, 3).unwrap();
+        let prepared = Export::open(&source, &backup.id, &names, None, None).unwrap();
+        let key = prepared.header.derive_key("synthetic password").unwrap();
+        let mut export = prepared.start(&key);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = export.next_chunk() {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        let file = source.join("moved.tsbackup");
+        fs::write(&file, bytes).unwrap();
+
+        let target = temp_config_dir("backup-import-target");
+        let import = |password: &str| {
+            let password_file = source.join("password.txt");
+            fs::write(&password_file, password).unwrap();
+            run_backup_command(
+                &test_cli(target.clone()),
+                BackupCommand::Import {
+                    file: file.clone(),
+                    password_file: Some(password_file),
+                },
+            )
+        };
+        let running = crate::infra::storage::acquire_data_directory_lock(&target).unwrap();
+        assert!(import("synthetic password\n").is_err());
+        assert!(!target.join("backups").exists());
+        drop(running);
+        let error = import("another password\n").unwrap_err();
+        assert!(!format!("{error:?}").contains("another password"));
+        assert!(!target.join("server.json").exists());
+        assert!(list_backups(&target).unwrap().is_empty());
+
+        import("synthetic password\n").unwrap();
+        for name in names {
+            assert_eq!(
+                fs::read(target.join(&name)).unwrap(),
+                fs::read(source.join(&name)).unwrap(),
+                "{name}"
+            );
+        }
+        let backups = list_backups(&target).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].kind(), BackupKind::Import);
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(target).unwrap();
     }
 
     #[test]

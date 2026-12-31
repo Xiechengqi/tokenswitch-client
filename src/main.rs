@@ -57,6 +57,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             check_port,
             startup_contracts_only,
         } => tokenswitch_client::admin::run_doctor(&cli, check_port, startup_contracts_only),
+        Command::Backup { command } => tokenswitch_client::admin::run_backup_command(&cli, command),
         Command::Version { json } => print_version(json),
         Command::Init(args) => tokenswitch_client::setup::run_cli_init(&cli, args).await,
         Command::Resume { no_start } => tokenswitch_client::self_update::shutdown::run_resume(
@@ -181,7 +182,7 @@ async fn serve(cli: Cli, log_capture: Arc<LogCapture>) -> anyhow::Result<()> {
     });
     tokenswitch_client::state::spawn_share_edit_event_listener(state.clone());
     tokenswitch_client::api::serve(state.clone()).await?;
-    if state.market_workspace.switch_required()
+    if state.restart_in_place_required()
         && !tokenswitch_client::self_update::uninstall::pending(&config_dir)
     {
         use std::os::unix::process::CommandExt;

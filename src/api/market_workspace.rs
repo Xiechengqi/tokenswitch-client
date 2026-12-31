@@ -859,11 +859,13 @@ pub(super) async fn export(
     export_zip(&state, Some(grant.lease_id)).await
 }
 
-pub(super) async fn owner_export(
-    State(state): State<ServerState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let _command = state.market_workspace.commands.lock().await;
+/// Only the owner of the installation, signed in through the Router, while no
+/// tenant uses it. No rental can begin before the returned guard is dropped.
+pub(super) async fn installation_owner<'a>(
+    state: &'a ServerState,
+    headers: &HeaderMap,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, ApiError> {
+    let command = state.market_workspace.commands.lock().await;
     let config = state.config_snapshot().await;
     if state.market_workspace.management_locked()
         || state.lifecycle_stopping()
@@ -871,7 +873,15 @@ pub(super) async fn owner_export(
     {
         return Err(ApiError::forbidden("installation owner required"));
     }
-    super::settings::require_installation_owner(&state, &headers, &config).await?;
+    super::settings::require_installation_owner(state, headers, &config).await?;
+    Ok(command)
+}
+
+pub(super) async fn owner_export(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let _command = installation_owner(&state, &headers).await?;
     export_zip(&state, None).await
 }
 

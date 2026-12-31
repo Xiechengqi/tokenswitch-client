@@ -9,7 +9,8 @@ test("backup list contract and storage guides describe status and separate reten
   const list = contract.commands.find(({ name }) => name === "list_db_backups");
   const storage = read("docs/architecture/storage.md");
   for (const field of ["includeStatus", "displayName", "kind", "sizeBytes", "createdAt",
-    "lastAutomaticAtMs", "nextAutomaticAtMs", "lastFailure"]) {
+    "lastAutomaticAtMs", "nextAutomaticAtMs", "lastFailure", "otherInstallation",
+    "lastDownloadAtMs", "lastRestoreFailure"]) {
     assert.ok(list.notes.includes(field) && storage.includes(field), field);
   }
   for (const guide of [storage, read("docs/guide/alpine-128.md")]) {

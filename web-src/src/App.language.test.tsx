@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { getWebRuntimeContext } from "@/lib/runtime";
+import { CLIENT_MOVED_EVENT } from "@/lib/backupFiles";
 import App from "./App";
 
 const rendered = vi.hoisted(() => vi.fn());
@@ -80,4 +81,20 @@ it("keeps the initial preference with older Clients that omit the language", asy
   loadContext.mockResolvedValue({ mode: "local-admin" });
   await openConsole();
   expect(rendered).toHaveBeenNthCalledWith(1, "en");
+});
+
+it("points to the original URL while the Client becomes another installation", async () => {
+  loadContext.mockResolvedValue({ mode: "local-admin" });
+  await openConsole();
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent(CLIENT_MOVED_EVENT, {
+      detail: { url: "https://old.example.com", ownerEmail: "owner@example.com" },
+    }));
+  });
+  expect(container.querySelector("a")?.getAttribute("href")).toBe("https://old.example.com");
+  expect(container.textContent).toContain("Sign-in email: owner@example.com");
+  // The old console must not keep asking a Client that is restarting.
+  loadContext.mockClear();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(loadContext).not.toHaveBeenCalled();
 });

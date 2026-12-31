@@ -5,11 +5,11 @@
   "currentSourceEvidence": [
     {
       "path": "src/admin.rs",
-      "sha256": "4caf9a62c2898ed15e728cbcb3b929d0a34af842c823e9ef44bfeca5cccec19d"
+      "sha256": "e53cf241ad8b1f21fa56694c15594f41b4b0bea56fc232a62c2334eeb9142b08"
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "bfce3da6264ac786a3168a59c00bf4ef34b88221873fc786595aaca2d04b2c93"
+      "sha256": "d433424f3bf58c5ae1314f1ba0c0eb039554c0853986f2ee32c7663c7ec4f3e8"
     },
     {
       "path": "src/api/providers.rs",
@@ -41,19 +41,19 @@
     },
     {
       "path": "src/infra/backup.rs",
-      "sha256": "1e8d2531ebff9d2608699b84a376494ee910c1f97bc4e8916b33cd54b44ee3b7"
+      "sha256": "9c6f2d9b6562af9e59c5410af9cbabcab9550af58494faccc71a679755733de6"
     },
     {
       "path": "src/infra/credentials.rs",
-      "sha256": "152f249b2deb7ad59d658f644ae61efaca747a66f95cb32ec91cff78433dba56"
+      "sha256": "c0f3850b0aa964b9b3ef2f5878d8e1099bccaf1ea413188ec9a95713ca74e429"
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "c8000dcbc839a2a6cad2b3fe82371300f9323d1db59186a454c1ffec97dbb578"
+      "sha256": "9503f725fdd50f69fc6c30b17d031dbd2ed6f83b36b160b79455aa64ec9a77e7"
     },
     {
       "path": "src/state.rs",
-      "sha256": "22502378d87a8b0ccb10adae6a5fa4c9f81399f6d3a9d9b83936bb4a98f80edf"
+      "sha256": "6ad634627948c717aa3558917babd5f8036132619853baaaf68becf9b557fb5b"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

@@ -60,6 +60,7 @@ fn owned_file(name: &str) -> bool {
             | "codex-cli-version-cache.json"
             | "opencode-zen-catalog.json"
             | "account-reset-restore-fence.json"
+            | "share-value-quota-restore-fence.json"
             | "share-value-quota-degraded.json"
             | ".codex-workspace-rebind-transaction.json"
             | "shutdown-latch.json"
@@ -135,11 +136,15 @@ fn owned_entry(parent: &str, name: &str, dir: bool) -> bool {
             })
         }
         ("backups", None) => {
-            dir && crate::infra::backup::is_generated_backup_id(
-                name.strip_prefix('.')
-                    .and_then(|s| s.strip_suffix(".creating"))
-                    .unwrap_or(name),
-            )
+            if !dir {
+                return crate::infra::backup::STATUS_FILES.contains(&name);
+            }
+            crate::infra::backup::archive::is_import_stage(name)
+                || crate::infra::backup::is_generated_backup_id(
+                    name.strip_prefix('.')
+                        .and_then(|s| s.strip_suffix(".creating"))
+                        .unwrap_or(name),
+                )
         }
         ("migration-backups", None) => dir && name.starts_with("server-store-"),
         ("workspaces", None) => {
@@ -464,6 +469,13 @@ mod tests {
         let snapshot = root.join("backups/backup-123456-12345678");
         fs::create_dir(&snapshot).unwrap();
         fs::write(snapshot.join("accounts.key"), b"data").unwrap();
+        for name in crate::infra::backup::STATUS_FILES {
+            fs::write(root.join("backups").join(name), b"{}").unwrap();
+        }
+        let import = root.join("backups/.backup-123456-12345678.importing");
+        fs::create_dir(&import).unwrap();
+        fs::write(import.join("accounts.key"), b"data").unwrap();
+        fs::write(root.join("share-value-quota-restore-fence.json"), b"{}").unwrap();
         let job = Job {
             request_id: "test-uninstall".into(),
             receipt: String::new(),

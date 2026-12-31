@@ -108,4 +108,4 @@ tokenswitch-client config migrate-provider-store --cleanup-snapshot
 
 ## 8. 数据目录迁移
 
-跨环境迁移必须先停止旧、新实例，再完整复制实际配置目录；不能只复制部分 JSON。具体步骤和 OAuth 加密密钥要求见 [`data-migration.md`](data-migration.md)。
+换机器时优先下载备份，再在新机器上恢复。也可以先停止旧、新实例，再完整复制实际配置目录；不能只复制部分 JSON。具体步骤和 OAuth 加密密钥要求见 [`data-migration.md`](data-migration.md)。

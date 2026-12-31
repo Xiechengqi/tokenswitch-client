@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Pencil, RotateCcw, Check, X, Download, Trash2 } from "lucide-react";
+import { Pencil, RotateCcw, Check, X, DatabaseBackup, Download, Trash2, Upload } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -18,11 +18,17 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { BackupEntry } from "@/lib/api/settings";
 import { useBackupManager } from "@/hooks/useBackupManager";
+import { CLIENT_MOVED_EVENT } from "@/lib/backupFiles";
+import { workspaceMessages } from "@/lib/providerErrors";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { BackupDownloadDialog, BackupImportDialog } from "./BackupFileDialogs";
+
+const DOWNLOAD_REMINDER_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface BackupListSectionProps {
   backupIntervalHours?: number;
@@ -72,15 +78,28 @@ export function BackupListSection({
     isDeleting,
   } = useBackupManager();
   const [restoreTarget, setRestoreTarget] = useState<BackupEntry | null>(null);
+  const [originalStopped, setOriginalStopped] = useState(false);
+  const [downloadTarget, setDownloadTarget] = useState<BackupEntry | null>(null);
+  const [importing, setImporting] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<BackupEntry | null>(null);
   const [editingFilename, setEditingFilename] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
 
+  const openRestore = (entry: BackupEntry) => {
+    setOriginalStopped(false);
+    setRestoreTarget(entry);
+  };
+
   const handleRestore = async () => {
     if (!restoreTarget) return;
     try {
-      const safetyId = (await restore(restoreTarget.filename)).preRestore?.id;
+      const result = await restore({ filename: restoreTarget.filename, originalStopped });
       setRestoreTarget(null);
+      if (result.restarting) {
+        window.dispatchEvent(new CustomEvent(CLIENT_MOVED_EVENT, { detail: result.restarting }));
+        return;
+      }
+      const safetyId = result.preRestore?.id;
       toast.success(
         t("settings.backupManager.restoreSuccess", {
           defaultValue: "Restore successful! Safety backup created",
@@ -159,6 +178,12 @@ export function BackupListSection({
   };
   const intervalValue = String(backupIntervalHours ?? 12);
   const retainValue = String(backupRetainCount ?? 3);
+  const restoreFailure = status?.lastRestoreFailure;
+  const restoreFailureText = restoreFailure?.code && workspaceMessages.get(restoreFailure.code);
+  const downloadDue =
+    !!status &&
+    backups.length > 0 &&
+    Date.now() - (status.lastDownloadAtMs ?? 0) > DOWNLOAD_REMINDER_MS;
 
   return (
     <div className="space-y-4">
@@ -273,6 +298,19 @@ export function BackupListSection({
           )}
         </div>
       )}
+      {restoreFailure && (
+        <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
+          {t("settings.backupManager.restoreFailedAtStart", {
+            reason: restoreFailureText ? t(restoreFailureText) : restoreFailure.reason,
+            time: formatDate(restoreFailure.atMs),
+          })}
+        </p>
+      )}
+      {downloadDue && (
+        <p className="text-sm text-amber-700 dark:text-amber-300">
+          {t("settings.backupManager.downloadReminder")}
+        </p>
+      )}
       {isError && <p className="text-sm text-destructive">{t("settings.backupManager.listFailed")}</p>}
 
       {/* Backup list */}
@@ -283,38 +321,50 @@ export function BackupListSection({
               defaultValue: "Database Backups",
             })}
           </h4>
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 px-2 text-xs"
-            disabled={isCreating || isRestoring}
-            onClick={async () => {
-              try {
-                await create();
-                toast.success(
-                  t("settings.backupManager.createSuccess", {
-                    defaultValue: "Backup created successfully",
-                  }),
-                );
-              } catch (error) {
-                const detail =
-                  extractErrorMessage(error) ||
-                  t("settings.backupManager.createFailed", {
-                    defaultValue: "Backup failed",
-                  });
-                toast.error(detail);
-              }
-            }}
-          >
-            <Download className="h-3 w-3 mr-1" />
-            {isCreating
-              ? t("settings.backupManager.creating", {
-                  defaultValue: "Backing up...",
-                })
-              : t("settings.backupManager.createBackup", {
-                  defaultValue: "Backup Now",
-                })}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={isRestoring}
+              onClick={() => setImporting(true)}
+            >
+              <Upload className="h-3 w-3 mr-1" />
+              {t("settings.backupManager.import")}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={isCreating || isRestoring}
+              onClick={async () => {
+                try {
+                  await create();
+                  toast.success(
+                    t("settings.backupManager.createSuccess", {
+                      defaultValue: "Backup created successfully",
+                    }),
+                  );
+                } catch (error) {
+                  const detail =
+                    extractErrorMessage(error) ||
+                    t("settings.backupManager.createFailed", {
+                      defaultValue: "Backup failed",
+                    });
+                  toast.error(detail);
+                }
+              }}
+            >
+              <DatabaseBackup className="h-3 w-3 mr-1" />
+              {isCreating
+                ? t("settings.backupManager.creating", {
+                    defaultValue: "Backing up...",
+                  })
+                : t("settings.backupManager.createBackup", {
+                    defaultValue: "Backup Now",
+                  })}
+            </Button>
+          </div>
         </div>
 
         {isLoading ? (
@@ -390,6 +440,16 @@ export function BackupListSection({
                       variant="ghost"
                       size="icon"
                       className="h-7 w-7"
+                      onClick={() => setDownloadTarget(backup)}
+                      disabled={isRestoring || isDeleting}
+                      title={t("settings.backupManager.download")}
+                    >
+                      <Download className="h-3 w-3" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
                       onClick={() => handleStartRename(backup)}
                       disabled={isRestoring || isRenaming || isDeleting}
                       title={t("settings.backupManager.rename", {
@@ -415,7 +475,7 @@ export function BackupListSection({
                       size="sm"
                       className="h-7 px-2 text-xs"
                       disabled={isRestoring || isDeleting}
-                      onClick={() => setRestoreTarget(backup)}
+                      onClick={() => openRestore(backup)}
                     >
                       <RotateCcw className="h-3 w-3 mr-1" />
                       {isRestoring
@@ -434,6 +494,25 @@ export function BackupListSection({
         )}
       </div>
 
+      {downloadTarget && (
+        <BackupDownloadDialog
+          backup={{ id: downloadTarget.filename, ...selection(downloadTarget) }}
+          onClose={() => setDownloadTarget(null)}
+          onDownloaded={() => void refetch()}
+        />
+      )}
+      {importing && (
+        <BackupImportDialog
+          onClose={() => setImporting(false)}
+          onImported={async (backupId) => {
+            const entry = (await refetch()).data?.backups.find(
+              (backup) => backup.filename === backupId,
+            );
+            if (entry) openRestore(entry);
+          }}
+        />
+      )}
+
       {/* Restore Confirmation Dialog */}
       <Dialog
         open={!!restoreTarget}
@@ -450,6 +529,30 @@ export function BackupListSection({
               {restoreTarget && t("settings.backupManager.confirmMessage", selection(restoreTarget))}
             </DialogDescription>
           </DialogHeader>
+          {restoreTarget?.otherInstallation && (
+            <div className="min-h-0 space-y-3 overflow-y-auto px-6 py-5 text-sm [overflow-wrap:anywhere]">
+              <p>{t("settings.backupManager.becomesOriginal")}</p>
+              {restoreTarget.otherInstallation.url && (
+                <p className="text-muted-foreground">
+                  {t("settings.backupManager.originalUrl", {
+                    url: restoreTarget.otherInstallation.url,
+                  })}
+                </p>
+              )}
+              <p className="font-medium">{t("settings.backupManager.stopOriginalFirst")}</p>
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="backup-original-stopped"
+                  checked={originalStopped}
+                  onCheckedChange={(checked) => setOriginalStopped(checked === true)}
+                  disabled={isRestoring}
+                />
+                <Label htmlFor="backup-original-stopped">
+                  {t("settings.backupManager.originalStopped")}
+                </Label>
+              </div>
+            </div>
+          )}
           <DialogFooter>
             <Button
               variant="outline"
@@ -458,7 +561,10 @@ export function BackupListSection({
             >
               {t("common.cancel", { defaultValue: "Cancel" })}
             </Button>
-            <Button onClick={handleRestore} disabled={isRestoring}>
+            <Button
+              onClick={handleRestore}
+              disabled={isRestoring || (!!restoreTarget?.otherInstallation && !originalStopped)}
+            >
               {isRestoring
                 ? t("settings.backupManager.restoring", {
                     defaultValue: "Restoring...",

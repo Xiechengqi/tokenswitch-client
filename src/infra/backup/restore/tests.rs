@@ -105,6 +105,68 @@ fn interruption_at_every_cutover_rename_restores_a_whole_generation() {
 }
 
 #[test]
+fn files_that_the_backup_lacks_leave_with_the_rest_or_come_back() {
+    // The nine renames of an ordinary restore and one for the removed file.
+    for at in 0..=10 {
+        let f = Fixture::new();
+        let left_over = f.dir.join("market-lease.json");
+        fs::write(&left_over, b"original").unwrap();
+        let absent = f.dir.join("tunnels.json");
+        let restore = || {
+            let replaces = [
+                left_over.clone(),
+                absent.clone(),
+                f.dir.join("accounts.key"),
+            ];
+            replace_with_backup(&f.dir, &f.id, &replaces, |stage, _| {
+                assert!(!stage.join("market-lease.json").exists());
+                Ok(())
+            })
+            .unwrap()
+        };
+        if at == 0 {
+            let safety = restore().pre_restore.unwrap();
+            assert!(safety
+                .files
+                .iter()
+                .any(|file| file.file_name == "market-lease.json"));
+        } else {
+            interrupt(at, || {
+                restore();
+            });
+            assert!(restore_pending(&f.dir));
+            recover_interrupted_restore(&f.dir).unwrap();
+            recover_interrupted_restore(&f.dir).unwrap();
+        }
+        let restored = at == 0 || at == 10;
+        f.assert_active(restored);
+        assert_eq!(left_over.exists(), !restored);
+        assert!(!absent.exists());
+    }
+}
+
+#[test]
+fn an_empty_data_directory_needs_no_safety_backup() {
+    let f = Fixture::new();
+    let empty = std::env::temp_dir().join(generate_backup_id());
+    let from = backup_dir(&f.dir, &f.id).unwrap();
+    let to = backup_dir(&empty, &f.id).unwrap();
+    fs::create_dir_all(to.join("usage")).unwrap();
+    for file in read_manifest(&f.dir, &f.id).unwrap().files {
+        fs::copy(from.join(&file.file_name), to.join(&file.file_name)).unwrap();
+    }
+    let manifest = BACKUP_MANIFEST_FILE_NAME;
+    fs::copy(from.join(manifest), to.join(manifest)).unwrap();
+    assert!(restore_backup(&empty, &f.id).unwrap().pre_restore.is_none());
+    let moved = Fixture {
+        dir: empty,
+        id: f.id.clone(),
+    };
+    moved.assert_active(true);
+    assert_eq!(list_backups(&moved.dir).unwrap().len(), 1);
+}
+
+#[test]
 fn failed_install_immediately_rolls_back_under_the_lock() {
     for at in 2..=8 {
         let f = Fixture::new();

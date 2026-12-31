@@ -4,8 +4,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { backupsApi, type BackupList } from "@/lib/api/settings";
+import { CLIENT_MOVED_EVENT } from "@/lib/backupFiles";
+import { HttpResponseError } from "@/lib/runtime";
+import { workspaceMessages } from "@/lib/providerErrors";
 import { ModelTestConfigPanel } from "@/components/usage/ModelTestConfigPanel";
 import { BackupListSection } from "./BackupListSection";
+
+const files = vi.hoisted(() => ({ downloadBackup: vi.fn(), importBackup: vi.fn() }));
+vi.mock("@/lib/backupFiles", async (original) => ({
+  ...(await original<typeof import("@/lib/backupFiles")>()),
+  ...files,
+}));
 
 vi.mock("@/lib/api", async () => import("@/lib/api/settings"));
 vi.mock("@/lib/api/providers", () => ({
@@ -20,7 +29,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const time = 1798565406266;
 const date = (ms: number) => new Date(ms).toLocaleString(i18n.language);
-const kinds = ["automatic", "manual", "preRestore", "other"] as const;
+const kinds = ["automatic", "manual", "preRestore", "import", "other"] as const;
 let client: QueryClient;
 let container: HTMLDivElement;
 let root: Root;
@@ -50,7 +59,27 @@ beforeEach(async () => {
     })),
     status: { lastAutomaticAtMs: time, nextAutomaticAtMs: time + 100000, lastFailure: null },
   };
+  files.downloadBackup.mockReset();
+  files.importBackup.mockReset();
 });
+
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const button = (label: string, scope: ParentNode = dialog()!) =>
+  Array.from(scope.querySelectorAll("button")).find((item) => item.textContent === label)!;
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+
+async function type(input: HTMLInputElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function chooseFile(file: File) {
+  const input = dialog()!.querySelector<HTMLInputElement>('input[type="file"]')!;
+  Object.defineProperty(input, "files", { configurable: true, value: [file] });
+  await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+}
 
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -60,7 +89,7 @@ afterEach(async () => {
 });
 
 describe("BackupListSection", () => {
-  it("shows localized milliseconds, names, all four kinds, sizes and full IDs", async () => {
+  it("shows localized milliseconds, names, all five kinds, sizes and full IDs", async () => {
     await i18n.changeLanguage("ja");
     list.backups.push({ ...list.backups[1], filename: "backup-extra", displayName: "保存版" });
     await render();
@@ -150,6 +179,180 @@ describe("BackupListSection", () => {
       .toContain(`删除“手动备份”（${date(time)}）？删除后无法找回。`);
   });
 
+  it("reminds only when no copy was downloaded within 30 days", async () => {
+    const reminder = "备份只在这台机器上，下载一份存到别处";
+    const day = 24 * 60 * 60 * 1000;
+    await render();
+    expect(container.textContent).toContain(reminder);
+    list = { ...list, status: { ...list.status, lastDownloadAtMs: Date.now() - 29 * day } };
+    await render();
+    expect(container.textContent).not.toContain(reminder);
+    list = { ...list, status: { ...list.status, lastDownloadAtMs: Date.now() - 31 * day } };
+    await render();
+    expect(container.textContent).toContain(reminder);
+    expect(dialog()).toBeNull();
+  });
+
+  it("downloads only with a long password entered twice", async () => {
+    files.downloadBackup.mockResolvedValue(undefined);
+    vi.spyOn(backupsApi, "listDbBackups").mockResolvedValue(list);
+    await render();
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('[title="下载"]')[1].click());
+    expect(dialog()!.textContent).toContain("备份里有账号和密钥，用这个密码加密。忘了就打不开。");
+    const [password, again] = dialog()!.querySelectorAll<HTMLInputElement>('input[type="password"]');
+    await type(password, "short");
+    await type(again, "short");
+    await act(async () => button("下载").click());
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe("密码至少要 10 位。");
+    await type(password, "long enough 1");
+    await act(async () => button("下载").click());
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe("两次输入的密码不一样");
+    expect(files.downloadBackup).not.toHaveBeenCalled();
+    await type(again, "long enough 1");
+    await act(async () => button("下载").click());
+    await settle();
+    expect(files.downloadBackup).toHaveBeenCalledWith("backup-manual", "long enough 1", expect.any(AbortSignal));
+    expect(dialog()).toBeNull();
+  });
+
+  it.each(["下载", "上传"])("keeps a running transfer when clicking beside the dialog: %s", async (start) => {
+    let signal!: AbortSignal;
+    const run = (_id: unknown, _password: string, given: AbortSignal) => {
+      signal = given;
+      return new Promise<never>(() => {});
+    };
+    files.downloadBackup.mockImplementation(run);
+    files.importBackup.mockImplementation(run);
+    await render();
+    if (start === "下载") {
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="下载"]')!.click());
+    } else {
+      await act(async () => button("从文件恢复", container).click());
+      await chooseFile(new File(["data"], "copy.tsbackup"));
+    }
+    for (const input of dialog()!.querySelectorAll<HTMLInputElement>('input[type="password"]')) {
+      await type(input, "long enough 1");
+    }
+    const outside = async () => {
+      await settle();
+      await act(async () => {
+        const overlay = document.querySelector<HTMLElement>(".fixed.inset-0")!;
+        overlay.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+        overlay.click();
+      });
+      await settle();
+    };
+    await act(async () => button(start).click());
+    await outside();
+    expect(dialog()).not.toBeNull();
+    expect(signal.aborted).toBe(false);
+    await act(async () => button("取消").click());
+    expect(signal.aborted).toBe(true);
+    // Before anything runs, a click beside the dialog closes it as usual.
+    await act(async () => container.querySelector<HTMLButtonElement>('[title="下载"]')!.click());
+    await outside();
+    expect(dialog()).toBeNull();
+  });
+
+  it("explains who may download", async () => {
+    files.downloadBackup.mockRejectedValue(new HttpResponseError("installation owner required", 403));
+    await render();
+    await act(async () => container.querySelector<HTMLButtonElement>('[title="下载"]')!.click());
+    for (const input of dialog()!.querySelectorAll<HTMLInputElement>("input")) await type(input, "long enough 1");
+    await act(async () => button("下载").click());
+    await settle();
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent)
+      .toBe("只有这台 Client 的主人登录后才能下载或导入备份，出租期间也不行。");
+  });
+
+  it("imports another installation, asks for a stopped original and announces the move", async () => {
+    const original = { url: "https://old.example.com", ownerEmail: "owner@example.com" };
+    let finish!: (id: string) => void;
+    files.importBackup.mockImplementation((_file, _password, _signal, progress) => {
+      progress(42);
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    const imported = { ...list.backups[3], filename: "backup-new", otherInstallation: original };
+    vi.spyOn(backupsApi, "listDbBackups").mockResolvedValue({ ...list, backups: [imported, ...list.backups] });
+    const restore = vi.spyOn(backupsApi, "restoreDbBackup").mockResolvedValue({
+      restored: { id: "backup-new", createdAtMs: time, files: [] }, restarting: original,
+    });
+    const moved = vi.fn();
+    window.addEventListener(CLIENT_MOVED_EVENT, moved);
+    await render();
+    await act(async () => button("从文件恢复", container).click());
+    const file = new File(["data"], "copy.tsbackup");
+    await chooseFile(file);
+    await type(dialog()!.querySelector<HTMLInputElement>('input[type="password"]')!, "long enough 1");
+    await act(async () => button("上传").click());
+    expect(files.importBackup.mock.calls[0].slice(0, 2)).toEqual([file, "long enough 1"]);
+    expect(dialog()!.textContent).toContain("正在上传 42%");
+    await act(async () => finish("backup-new"));
+    await settle();
+    expect(dialog()!.textContent).toContain("这台会变成原来那台，网址和分享都接过来");
+    expect(dialog()!.textContent).toContain("先确认原来那台已经停了，两台同时开会互相挤掉线");
+    expect(dialog()!.textContent).toContain(original.url);
+    expect(button("恢复").disabled).toBe(true);
+    await act(async () => dialog()!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    expect(button("恢复").disabled).toBe(false);
+    await act(async () => button("恢复").click());
+    await settle();
+    expect(restore).toHaveBeenCalledWith("backup-new", true);
+    expect(moved.mock.calls[0][0].detail).toEqual(original);
+    window.removeEventListener(CLIENT_MOVED_EVENT, moved);
+  });
+
+  it("cancels the upload when the dialog closes and shows a refusal in place", async () => {
+    let signal!: AbortSignal;
+    files.importBackup.mockImplementationOnce((_file, _password, given) => {
+      signal = given;
+      return new Promise(() => {});
+    });
+    await render();
+    const start = async () => {
+      await act(async () => button("从文件恢复", container).click());
+      await chooseFile(new File(["data"], "copy.tsbackup"));
+      await type(dialog()!.querySelector<HTMLInputElement>('input[type="password"]')!, "wrong password");
+      await act(async () => button("上传").click());
+    };
+    await start();
+    await act(async () => button("取消").click());
+    expect(signal.aborted).toBe(true);
+    expect(dialog()).toBeNull();
+    files.importBackup.mockRejectedValueOnce(
+      new HttpResponseError("密码不对，或者文件坏了。", 400, { code: "BACKUP_PASSWORD_OR_DAMAGED" }));
+    await start();
+    await settle();
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toBe("密码不对，或者文件坏了。");
+    expect(button("上传").disabled).toBe(false);
+  });
+
+  it("restores a backup of this installation without asking about another machine", async () => {
+    const restore = vi.spyOn(backupsApi, "restoreDbBackup").mockResolvedValue({
+      restored: { id: "backup-automatic", createdAtMs: time, files: [] },
+    });
+    vi.spyOn(backupsApi, "listDbBackups").mockResolvedValue(list);
+    await render();
+    await act(async () => button("恢复", container).click());
+    expect(dialog()!.querySelector('[role="checkbox"]')).toBeNull();
+    expect(dialog()!.textContent).not.toContain("原来那台");
+    await act(async () => button("恢复").click());
+    await settle();
+    expect(restore).toHaveBeenCalledWith("backup-automatic", false);
+  });
+
+  it("shows why the last restore left the data alone", async () => {
+    list.status.lastRestoreFailure = { atMs: time, reason: "空间不足" };
+    await render();
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toBe(`上次恢复没有成功，原来的数据没有改动：空间不足 · ${date(time)}`);
+    list = { ...list, status: { ...list.status, lastRestoreFailure:
+      { atMs: time, reason: "This Client is listed", code: "BACKUP_CLIENT_LISTED" } } };
+    await render();
+    expect(container.querySelector('[role="alert"]')?.textContent)
+      .toContain("先从 Client 市场下架这台 Client，再恢复。");
+  });
+
   it("provides backup copy and three visible model labels in every language", async () => {
     for (const locale of ["zh", "zh-TW", "en", "ja"]) {
       await act(async () => {
@@ -159,6 +362,11 @@ describe("BackupListSection", () => {
       for (const key of [
         ...kinds.map(kind => "kind." + kind), "schedule", "first", "disabled", "failed",
         "retainLabel", "retainHint", "confirmMessage", "deleteConfirmMessage", "listFailed",
+        ...Object.keys(i18n.getResource("zh", "translation", "settings.backupManager"))
+          .filter((key) => key !== "databaseIntegrityWarning"),
+        ...["title", "text", "account", "open", "failed"].map((key) => "moved." + key),
+        ...Array.from(workspaceMessages.keys()).filter((code) => code.startsWith("BACKUP_"))
+          .map((code) => "errors." + code),
       ]) {
         expect(i18n.getResource(locale, "translation", "settings.backupManager." + key)).toBeTruthy();
       }

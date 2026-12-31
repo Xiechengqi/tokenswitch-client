@@ -10,11 +10,16 @@ pub(in crate::api) async fn list_backups(
         .await
         .map_err(ApiError::internal)?;
     let status = state.backup_status(&backups, state.configured_backup_policy().await);
+    let origins = state
+        .backup_origins(backups.iter().map(|manifest| manifest.id.as_str()))
+        .await;
     let backups = backups
         .into_iter()
-        .map(|mut manifest| {
+        .zip(origins)
+        .map(|(mut manifest, other_installation)| {
             manifest.display_name = manifest.name().map(str::to_owned);
             BackupListItem {
+                other_installation,
                 kind: manifest.kind(),
                 size_bytes: manifest.size_bytes(),
                 manifest,
@@ -51,8 +56,34 @@ pub(in crate::api) async fn restore_backup(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Option<Json<RestoreBackupRequest>>,
 ) -> Result<Json<BackupRestoreResponse>, ApiError> {
     require_session(&state, &headers).await?;
+    let mut origins = state.backup_origins(std::iter::once(id.as_str())).await;
+    if let Some(original) = origins.pop().flatten() {
+        let _owner = market_workspace::installation_owner(&state, &headers).await?;
+        if !body.is_some_and(|Json(body)| body.original_stopped) {
+            return Err(backup_transfer::api_error(
+                crate::infra::backup::archive::ArchiveError::OriginalNotStopped.into(),
+            ));
+        }
+        let restored = crate::infra::backup::read_manifest(&state.config_dir, &id)
+            .map_err(ApiError::bad_request)?;
+        state
+            .restart_into_backup(id)
+            .await
+            .map_err(backup_transfer::api_error)?;
+        return Ok(Json(BackupRestoreResponse {
+            ok: true,
+            result: BackupRestoreOutcome {
+                result: crate::infra::backup::BackupRestoreResult {
+                    restored,
+                    pre_restore: None,
+                },
+                restarting: Some(original),
+            },
+        }));
+    }
     let result = state
         .restore_backup_command(id)
         .await
@@ -62,7 +93,13 @@ pub(in crate::api) async fn restore_backup(
             .id(result.restored.id.clone())
             .message("restored"),
     );
-    Ok(Json(BackupRestoreResponse { ok: true, result }))
+    Ok(Json(BackupRestoreResponse {
+        ok: true,
+        result: BackupRestoreOutcome {
+            result,
+            restarting: None,
+        },
+    }))
 }
 
 #[cfg(test)]

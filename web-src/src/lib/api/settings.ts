@@ -1,4 +1,5 @@
 import { invokeCommand } from "@/lib/runtime";
+import type { OtherInstallation } from "@/lib/backupFiles";
 import type { BackupManifest, BackupRestoreResult } from "@/lib/server-legacy-api";
 import type { Settings } from "@/types";
 
@@ -81,8 +82,10 @@ export interface BackupEntry {
   filename: string;
   sizeBytes: number;
   createdAt: string;
-  kind: "automatic" | "manual" | "preRestore" | "other";
+  kind: "automatic" | "manual" | "preRestore" | "import" | "other";
   displayName?: string | null;
+  /** Set when the backup was made by another installation. */
+  otherInstallation?: OtherInstallation;
 }
 
 export interface BackupList {
@@ -92,6 +95,8 @@ export interface BackupList {
     lastAutomaticAtMs: number | null;
     nextAutomaticAtMs: number | null;
     lastFailure: { atMs: number; reason: string } | null;
+    lastDownloadAtMs?: number | null;
+    lastRestoreFailure?: { atMs: number; reason: string; code?: string } | null;
   };
 }
 
@@ -104,8 +109,8 @@ export const backupsApi = {
     return await invokeCommand("list_db_backups", { includeStatus: true });
   },
 
-  async restoreDbBackup(filename: string): Promise<BackupRestoreResult> {
-    return await invokeCommand("restore_db_backup", { filename });
+  async restoreDbBackup(filename: string, originalStopped = false): Promise<BackupRestoreResult> {
+    return await invokeCommand("restore_db_backup", { filename, originalStopped });
   },
 
   async renameDbBackup(oldFilename: string, newName: string): Promise<string> {

@@ -488,7 +488,7 @@ export const SettingsPage = forwardRef<
                               <p className="text-xs font-normal text-muted-foreground">
                                 {tenant ? t("lease.portableBackup") : t("settings.advanced.backup.description", {
                                   defaultValue:
-                                    "Manage state snapshots for this installation; migrate hosts by copying the complete stopped data directory",
+                                    "View, download and restore backups. Use a downloaded backup to move to another machine",
                                 })}
                               </p>
                             </div>

@@ -1,3 +1,4 @@
+import type { OtherInstallation } from "@/lib/backupFiles";
 import { invokeCommand, jsonFetch } from "@/lib/runtime";
 
 export type AppKind = "claude" | "codex" | "gemini";
@@ -857,6 +858,8 @@ export interface BackupManifest {
 export interface BackupRestoreResult {
   restored: BackupManifest;
   preRestore?: BackupManifest | null;
+  /** The Client restarts and becomes this installation. */
+  restarting?: OtherInstallation;
 }
 
 export interface EmailCodeRequestResponse {

@@ -81,6 +81,66 @@ fn copy_exact(
     }
 }
 
+/// Reads a file of a known size without keeping large ones in the page cache.
+pub(super) struct Reader {
+    file: File,
+    offset: u64,
+    #[cfg(target_os = "linux")]
+    chunk: Option<u64>,
+    #[cfg(target_os = "linux")]
+    released: u64,
+}
+
+impl Reader {
+    pub(super) fn open(path: &Path, size: u64) -> anyhow::Result<Self> {
+        let mut read = OpenOptions::new();
+        read.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            read.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = read.open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() == size,
+            "backup file does not match its manifest"
+        );
+        Ok(Self {
+            file,
+            offset: 0,
+            #[cfg(target_os = "linux")]
+            chunk: crate::infra::resources::backup_copy_chunk(size),
+            #[cfg(target_os = "linux")]
+            released: 0,
+        })
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(out)?;
+        self.offset += read as u64;
+        #[cfg(target_os = "linux")]
+        if self
+            .chunk
+            .is_some_and(|chunk| self.offset - self.released >= chunk)
+        {
+            release(&self.file, self.released, self.offset - self.released);
+            self.released = self.offset;
+        }
+        Ok(read)
+    }
+}
+
+/// Make written data durable, then let the kernel drop it from the page cache.
+pub(super) fn flush(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(target_os = "linux")]
+    release(file, 0, file.metadata()?.len());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn release(file: &File, offset: u64, length: u64) {
     use std::os::fd::AsRawFd;

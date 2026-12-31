@@ -9,12 +9,42 @@ use serde_json::{json, Value};
 
 use crate::infra::time::now_ms;
 
+pub(crate) mod archive;
 mod file_copy;
 mod restore;
 pub use restore::{recover_interrupted_restore, restore_pending, restore_replacement_not_started};
 
 const BACKUPS_DIR_NAME: &str = "backups";
 const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
+const IMPORT_REASON: &str = "import";
+/// The last download time, and a restore that the next start carries out.
+pub(crate) const STATUS_FILES: [&str; 2] = ["last-download.json", "startup-restore.json"];
+
+/// Backups being read by a download, which nothing may remove meanwhile.
+static PINNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct Pin(PathBuf);
+
+impl Pin {
+    fn new(config_dir: &Path, backup_id: &str) -> Self {
+        let path = backups_dir(config_dir).join(backup_id);
+        PINNED.lock().unwrap().push(path.clone());
+        Self(path)
+    }
+
+    fn holds(path: &Path) -> bool {
+        PINNED.lock().unwrap().iter().any(|pinned| pinned == path)
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pinned = PINNED.lock().unwrap();
+        if let Some(at) = pinned.iter().position(|path| *path == self.0) {
+            pinned.swap_remove(at);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +64,7 @@ pub enum BackupKind {
     Automatic,
     Manual,
     PreRestore,
+    Import,
     Other,
 }
 
@@ -44,6 +75,7 @@ impl BackupManifest {
             None | Some("manual") => BackupKind::Manual,
             Some(reason) if reason.starts_with("label:") => BackupKind::Manual,
             Some(reason) if reason.starts_with("pre-restore ") => BackupKind::PreRestore,
+            Some(IMPORT_REASON) => BackupKind::Import,
             _ => BackupKind::Other,
         }
     }
@@ -234,7 +266,42 @@ pub fn restore_backup_with_validator(
     backup_id: &str,
     validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
 ) -> anyhow::Result<BackupRestoreResult> {
-    restore::run(config_dir, backup_id, validate)
+    restore::run(config_dir, backup_id, &[], validate)
+}
+
+/// Also moves each live path in `replaces` away that the backup does not
+/// contain, so that nothing of another installation stays behind.
+pub(crate) fn replace_with_backup(
+    config_dir: &Path,
+    backup_id: &str,
+    replaces: &[PathBuf],
+    validate: impl FnOnce(&Path, &BackupManifest) -> anyhow::Result<()>,
+) -> anyhow::Result<BackupRestoreResult> {
+    restore::run(config_dir, backup_id, replaces, validate)
+}
+
+/// Check up front what `replace_with_backup` would check after a restart.
+pub(crate) fn check_restore_space(
+    config_dir: &Path,
+    backup_id: &str,
+    replaces: &[PathBuf],
+) -> anyhow::Result<()> {
+    let manifest = read_manifest(config_dir, backup_id)?;
+    let mut targets = manifest_targets(config_dir, &manifest)?;
+    targets.extend(replaces.iter().cloned());
+    let mut sources = expand_backup_sources(&targets)?;
+    // A running database has a WAL. It is only required to be empty later.
+    let database = config_dir.join("server-store.sqlite3");
+    let live = sources.iter().position(|path| *path == database);
+    let extra = live.map(|at| sources.swap_remove(at));
+    let mut incoming = manifest.files;
+    if let Some(path) = extra {
+        incoming.push(BackupFile {
+            file_name: "server-store.sqlite3".into(),
+            size_bytes: fs::metadata(path)?.len(),
+        });
+    }
+    check_space(&backups_dir(config_dir), &sources, &incoming)
 }
 
 fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
@@ -374,7 +441,7 @@ pub fn prune_backups(config_dir: &Path, keep: usize) -> anyhow::Result<usize> {
             continue;
         }
         let count = match backup.kind() {
-            BackupKind::Manual => continue,
+            BackupKind::Manual | BackupKind::Import => continue,
             BackupKind::Automatic => &mut automatic,
             BackupKind::PreRestore | BackupKind::Other => &mut other,
         };
@@ -383,7 +450,7 @@ pub fn prune_backups(config_dir: &Path, keep: usize) -> anyhow::Result<usize> {
             continue;
         }
         let dir = backup_dir(config_dir, &backup.id)?;
-        if dir.exists() {
+        if dir.exists() && !Pin::holds(&dir) {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("remove old backup {}", dir.display()))?;
             pruned += 1;
@@ -395,6 +462,7 @@ pub fn prune_backups(config_dir: &Path, keep: usize) -> anyhow::Result<usize> {
 pub fn delete_backup(config_dir: &Path, backup_id: &str) -> anyhow::Result<()> {
     validate_backup_id(backup_id)?;
     let dir = backup_dir(config_dir, backup_id)?;
+    anyhow::ensure!(!Pin::holds(&dir), "this backup is being downloaded");
     if dir.exists() {
         fs::remove_dir_all(&dir).with_context(|| format!("remove backup {}", dir.display()))?;
     }
@@ -430,7 +498,7 @@ pub fn backup_entry_for_frontend(manifest: &BackupManifest) -> Value {
     })
 }
 
-fn read_manifest(config_dir: &Path, backup_id: &str) -> anyhow::Result<BackupManifest> {
+pub(crate) fn read_manifest(config_dir: &Path, backup_id: &str) -> anyhow::Result<BackupManifest> {
     validate_backup_id(backup_id)?;
     let path = backup_dir(config_dir, backup_id)?.join(BACKUP_MANIFEST_FILE_NAME);
     let input = fs::File::open(&path)
@@ -443,7 +511,7 @@ fn backups_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(BACKUPS_DIR_NAME)
 }
 
-fn backup_dir(config_dir: &Path, backup_id: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn backup_dir(config_dir: &Path, backup_id: &str) -> anyhow::Result<PathBuf> {
     validate_backup_id(backup_id)?;
     Ok(backups_dir(config_dir).join(backup_id))
 }

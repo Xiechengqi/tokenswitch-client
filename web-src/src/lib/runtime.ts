@@ -124,7 +124,7 @@ export class HttpResponseError extends Error {
   }
 }
 
-function httpResponseError(data: unknown, status: number): HttpResponseError {
+export function httpResponseError(data: unknown, status: number): HttpResponseError {
   const body = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
   const nested =
     body.error && typeof body.error === "object" ? (body.error as Record<string, unknown>) : body;

@@ -21,8 +21,11 @@ export function useBackupManager() {
   });
 
   const restoreMutation = useMutation({
-    mutationFn: (filename: string) => backupsApi.restoreDbBackup(filename),
-    onSuccess: async () => {
+    mutationFn: ({ filename, originalStopped }: { filename: string; originalStopped: boolean }) =>
+      backupsApi.restoreDbBackup(filename, originalStopped),
+    onSuccess: async (result) => {
+      // The Client is restarting into another installation; nothing here is current.
+      if (result.restarting) return;
       // Invalidate all queries to refresh data from restored database
       await queryClient.invalidateQueries();
       // Refetch backup list
