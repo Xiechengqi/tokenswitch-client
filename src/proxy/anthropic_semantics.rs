@@ -120,7 +120,6 @@ enum AnthropicContentBlockKind {
 struct AnthropicContentBlockState {
     kind: AnthropicContentBlockKind,
     partial_json: String,
-    saw_partial_json: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,7 +445,6 @@ impl AnthropicSseInspector {
             AnthropicContentBlockState {
                 kind,
                 partial_json: String::new(),
-                saw_partial_json: false,
             },
         );
         Ok(())
@@ -520,7 +518,6 @@ impl AnthropicSseInspector {
                                 "Anthropic input_json_delta is missing partial_json",
                             )
                         })?;
-                    block.saw_partial_json = true;
                     block.partial_json.push_str(partial_json);
                     true
                 }
@@ -547,7 +544,8 @@ impl AnthropicSseInspector {
                 "Anthropic content block stop references unopened index {index}"
             ))
         })?;
-        if block.kind == AnthropicContentBlockKind::ToolUse && block.saw_partial_json {
+        // A call without arguments streams only empty deltas. Together they mean `{}`.
+        if block.kind == AnthropicContentBlockKind::ToolUse && !block.partial_json.is_empty() {
             let parsed = serde_json::from_str::<Value>(&block.partial_json).map_err(|error| {
                 AnthropicProtocolError::new(format!(
                     "Anthropic tool input JSON for content block {index} is incomplete: {error}"
@@ -1279,6 +1277,33 @@ mod tests {
                     "usage": {"output_tokens": 1}}),
                 json!({"type": "message_stop"}),
             ] {
+                inspector
+                    .push(format!("data: {event}\n\n").as_bytes())
+                    .unwrap();
+            }
+            inspector.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn inspector_accepts_a_tool_call_without_arguments() {
+        for deltas in [0, 1, 2] {
+            let mut inspector = AnthropicSseInspector::default();
+            inspector.push(START.as_bytes()).unwrap();
+            let mut events = vec![json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "tool_1", "name": "TaskList",
+                    "input": {}}})];
+            events.extend((0..deltas).map(|_| {
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": ""}})
+            }));
+            events.extend([
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                    "usage": {"output_tokens": 4}}),
+                json!({"type": "message_stop"}),
+            ]);
+            for event in events {
                 inspector
                     .push(format!("data: {event}\n\n").as_bytes())
                     .unwrap();
