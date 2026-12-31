@@ -14,6 +14,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { shareApi, type ShareRecord, type ShareUserPolicy } from "@/lib/api/share";
+import { useIsTenant } from "@/lib/workspaceScope";
+import { canInvite, copySavedInvitation } from "./ShareInvitation";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { buildShareUserGrants, SHARE_TOKEN_PRESETS } from "@/utils/shareFormUtils";
@@ -170,6 +172,12 @@ export const ProviderShareSection = memo(function ProviderShareSection({
 }) {
   const { t, i18n } = useTranslation();
   const panel = useProviderPanel("share");
+  const tenant = useIsTenant();
+  const invitationFor = (email: string) => {
+    if (tenant || draft.freeAccess || !existingShare || existingShare.id !== draft.baseline?.shareId ||
+        existingShare.configRevision !== draft.baseline.configRevision || !canInvite(existingShare, email)) return;
+    return () => void copySavedInvitation(existingShare, email, t);
+  };
   const routerManagedEmails = useMemo(
     () =>
       new Set(
@@ -282,8 +290,9 @@ export const ProviderShareSection = memo(function ProviderShareSection({
           {shareUrl ? (
             <div className="space-y-2 md:col-span-2">
               <Label htmlFor="bundle-share-host">
-                {t("share.subdomain", { defaultValue: "Share 完整域名" })}
+                {t("share.subdomain")}
               </Label>
+              <p className="text-xs text-muted-foreground">{t("share.endpointHint")}</p>
               <div
                 id="bundle-share-host"
                 className="flex min-h-10 items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2"
@@ -308,7 +317,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
           ) : null}
           <div className="space-y-2">
             <Label htmlFor="bundle-share-subdomain">
-              {t("share.shareSlug", { defaultValue: "Share slug" })}
+              {t("share.shareSlug")}
             </Label>
             <div className="flex items-center gap-2">
               <Input
@@ -597,6 +606,7 @@ export const ProviderShareSection = memo(function ProviderShareSection({
               protectedEmails={routerManagedEmails}
               usageEdits={draft.userUsageEdits}
               savedGrants={draft.baseline?.userGrants ?? {}}
+              invitationFor={invitationFor}
               valueUsageInitializations={draft.userValueUsageInitializations}
               onValueUsageInitializationsChange={updateValueUsageInitializations}
               onUsageEditsChange={updateUserUsageEdits}

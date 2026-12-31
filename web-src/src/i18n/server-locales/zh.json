@@ -2463,8 +2463,8 @@
       "verify": "验证"
     },
     "settingsSetupHint": "请先在分享设置中配置连接。",
-    "shareSlug": "Share slug",
-    "subdomain": "Share 完整域名",
+    "shareSlug": "地址前缀",
+    "subdomain": "接口地址",
     "title": "分享",
     "toast": {
       "configureTunnelError": "保存隧道配置失败: {{error}}",
@@ -2493,8 +2493,8 @@
       "updateExpirationSuccess": "到期时间已更新",
       "updateParallelLimitError": "更新最大并发数失败: {{error}}",
       "updateParallelLimitSuccess": "最大并发数已更新",
-      "updateSubdomainError": "更新 Share slug 失败: {{error}}",
-      "updateSubdomainSuccess": "Share slug 已更新",
+      "updateSubdomainError": "更新地址前缀失败：{{error}}",
+      "updateSubdomainSuccess": "地址前缀已更新",
       "updateTokenLimitError": "更新 Token 上限失败: {{error}}",
       "updateTokenLimitSuccess": "Token 上限已更新"
     },
@@ -2605,7 +2605,7 @@
           "hintFromNow": "此处显示旧版本已经保存的计量起点；新提交的显式转换必须具备目标周期完整历史证据。",
           "hintNow": "保存后立即执行，并承接预览后新增的消费。"
         },
-        "confirmApply": "确认并应用",
+        "confirmApply": "确认并完成",
         "reasonCode": {
           "ready": "可以应用",
           "scheduled_next_window": "下一个完整周期开始生效",
@@ -2798,20 +2798,19 @@
       "anchor": "周期开始时间（UTC）",
       "anchorHint": "从该 UTC 时间起每隔固定天数重置，不可晚于当前时间。",
       "batchApply": "应用到 {{count}} 个用户",
-      "batchConsumedHint": "勾选后会把该值应用到所有已选用户。留空并保存表示不创建手工重基线。",
+      "batchConsumedHint": "填写后将所有已选用户的本周期用量校准为同一个值。留空不校准。",
       "batchEdit": "批量编辑",
       "batchEditSelected": "编辑已选（{{count}}）",
       "batchHint": "已选择 {{count}} 个用户。勾选的参数会应用到所有已选用户；空限额表示无限，空到期时间表示永久。",
       "batchTitle": "批量编辑用户限制",
-      "clearRebase": "清除重基线",
-      "consumedBelowObserved": "已消耗 Token 不能低于当前观测值（{{observed}}）。",
-      "consumedHint": "当前有效用量为 {{effective}}；观测值为 {{observed}}。只有主动修改此项才校准用量，普通配额修改不影响已用量。",
-      "consumedTokens": "已消耗 Token（当前周期）",
+      "clearRebase": "恢复系统统计",
+      "consumedBelowObserved": "校准后的用量不能低于系统统计的 {{observed}} Token。",
+      "consumedHint": "当前用量 {{effective}}，系统统计 {{observed}}。只修改额度不会改变已用量。",
+      "consumedTokens": "已用量校准（本周期 Token）",
       "currentWindow": "当前周期：{{start}} 至 {{end}}",
       "edit": "编辑用户限制",
       "invalidPolicy": "限制必须为正整数，且时间必须有效。",
-      "invalidUsage": "已消耗 Token 必须是大于等于 0 的整数。",
-      "newConsumedHint": "可填写 0；留空表示不创建手工重基线。",
+      "invalidUsage": "校准用量请填写大于等于 0 的整数。",
       "period": "额度周期",
       "periodDay": "每天",
       "periodLifetime": "累计",
@@ -2820,7 +2819,7 @@
       "periodThirtyDays": "每 30 天",
       "periodWeek": "自然周",
       "readOnly": "Share Market 管理，只读",
-      "rebaseTarget": "基线 {{value}}",
+      "rebaseTarget": "校准值 {{value}}",
       "savedQuotaHint": "服务端统计周期：{{start}} 至 {{end}}；手工修正 {{offset}}。",
       "selectAll": "选择全部可编辑用户",
       "selectUser": "选择 {{email}}",
@@ -2842,13 +2841,20 @@
       "privateHint": "只有列表中的用户可以调用，每人按自己的额度计算。",
       "publicHint": "公开模式下列表是个人限额覆盖；移除用户只取消其个人限额，不会阻止其调用。",
       "expiryHint": "留空表示永久；按本地时间填写。",
-      "batchPeriodHint": "勾选“{{label}}”后才能修改周期。"
+      "batchPeriodHint": "勾选“{{label}}”后才能修改周期。",
+      "optional": "限制用量（可选）",
+      "unsaved": "用户变更还没保存，点击页面底部的「保存」后生效。",
+      "noQuotaLimit": "不限额度",
+      "noParallelLimit": "不限并发",
+      "concurrent": "最多同时 {{limit}} 个请求",
+      "until": "有效期至 {{date}}"
     },
     "validation": {
       "invalidEmail": "邮箱格式无效",
       "invalidRouterDomain": "Router 域名无效。请填写域名、IPv4 地址或 host:port，不要包含路径。",
-      "invalidShareSlug": "Share slug 必须为 6-30 位小写 DNS 字符，以字母开头，不能以连字符结尾，且不能包含“--”或保留名称",
-      "required": "此字段为必填项"
+      "invalidShareSlug": "地址前缀需为 6–30 个字符，只能用小写字母、数字和连字符。以字母开头，不能以连字符结尾，不能含有“--”或使用保留名称。",
+      "required": "此字段为必填项",
+      "duplicateEmail": "这个邮箱已在用户列表中。"
     },
     "displayStatuses": {
       "not_created": "未创建",
@@ -2871,7 +2877,7 @@
       "offline": "离线",
       "unknown": "未知"
     },
-    "search": "按名称或 Share slug 搜索",
+    "search": "按名称或地址前缀搜索",
     "filter": {
       "status": "按状态筛选",
       "all": "全部状态"
@@ -2897,7 +2903,26 @@
     "noRequests": "还没有请求",
     "logsFailed": "请求记录加载失败",
     "routerNode": "Router",
-    "latestFailure": "最近失败 · {{time}} · {{reason}}"
+    "latestFailure": "最近失败 · {{time}} · {{reason}}",
+    "endpointHint": "填到工具里用。发给朋友请复制邀请或分享链接。",
+    "invite": {
+      "title": "把这段话发给他们",
+      "manual": "系统不会通知对方，请你把邀请分别发给每个人。",
+      "copy": "复制邀请",
+      "message": "我把「{{subdomain}}」分享给你了。\n1. 打开 {{link}}\n2. 用 {{email}} 登录，首次登录时请查收邮箱验证码。\n3. 在「{{subdomain}}」卡片右上角点链条图标（连接），生成自己的 API Key，按页面提示配置工具。",
+      "linkHint": "发给已授权的人，对方用获授权的邮箱登录。",
+      "blocked": "已保存，对方暂时还不能用",
+      "ownerOnly": "「先只给自己用」还开着。关闭并保存后，再从用户列表复制邀请。",
+      "paused": "分享已停用。恢复接入后，再从用户列表复制邀请。",
+      "expired": "分享已到期。延长有效期后，再从用户列表复制邀请。",
+      "exhausted": "分享总额度已用完。调整额度后，再从用户列表复制邀请。",
+      "offline": "公开连接还没连上。连接恢复后，再从用户列表复制邀请。",
+      "unsynced": "分享还没同步好，请检查连接状态后再复制邀请。",
+      "unavailable": "暂时无法确认分享链接。请刷新后从用户列表复制邀请。",
+      "userExpired": "{{email}} 的授权已到期，暂时不能使用。",
+      "userExhausted": "{{email}} 的个人额度已用完，暂时不能使用。",
+      "shareOffline": "这份分享的连接还没连上。连接恢复后，再从用户列表复制邀请。"
+    }
   },
   "streamCheck": {
     "claudeModel": "Claude 测试模型",

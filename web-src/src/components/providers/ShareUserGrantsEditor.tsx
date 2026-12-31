@@ -4,7 +4,7 @@ import { preservesCapabilitySchedule, type ShareOperation } from "@/lib/share-ca
 import { GrantCapabilityFields } from "./GrantCapabilityFields";
 import { grantQuotaTerms } from "@/lib/grant-capability-preview";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pencil, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, Copy, Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
@@ -48,6 +48,7 @@ import { shareApi } from "@/lib/api/share";
 import { isValidShareEmail, stageGrantPolicy, sharePolicyKey } from "@/utils/shareFormUtils";
 import {
   applyShareUserPolicyBatch,
+  DEFAULT_USER_PARALLEL_LIMIT,
   parseUserParallelLimit,
   patchedSharePolicy,
   shareParallelCeiling,
@@ -135,6 +136,7 @@ type ShareUserGrantsEditorProps = {
   valueUsageInitializations?: ShareUserValueUsageInitializationMap;
   onValueUsageInitializationsChange?: (value: ShareUserValueUsageInitializationMap) => void;
   savedGrants?: ShareUserGrantMap;
+  invitationFor?: (email: string) => (() => void) | undefined;
   disabled?: boolean;
   /** Public Share: rows are personal limits, not who may call it. */
   freeAccess?: boolean;
@@ -388,6 +390,7 @@ export function ShareUserGrantsEditor({
   valueUsageInitializations = {},
   onValueUsageInitializationsChange,
   savedGrants = value,
+  invitationFor,
   disabled,
   freeAccess = false,
   ownerOnly = false,
@@ -514,6 +517,24 @@ export function ShareUserGrantsEditor({
   const [batchDraft, setBatchDraft] = useState<BatchPolicyDraft | null>(null);
   const [batchError, setBatchError] = useState("");
   const [draftError, setDraftError] = useState("");
+  const [limitsOpen, setLimitsOpen] = useState(false);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const restoreFocus = (event: Event) => {
+    event.preventDefault();
+    const button = opener.current;
+    (button?.isConnected && !button.disabled ? button : document.getElementById("bundle-share-add"))?.focus();
+  };
+
+  const unsaved = useMemo(() =>
+    Object.keys(usageEdits).length > 0 || Object.keys(valueUsageInitializations).length > 0 ||
+    Object.values(savedGrants).some(g => g.active !== false && !value[g.email.trim().toLowerCase()]) ||
+    Object.values(value).some(g => {
+      const saved = savedGrants[g.email];
+      return g.active !== false && (!saved || saved.active === false
+        ? g.role !== "owner"
+        : sharePolicyKey(g.policy) !== sharePolicyKey(saved.policy) ||
+          !!g.pendingValueQuota !== !!saved.pendingValueQuota || !!g.reconfirmOperations?.length);
+    }), [savedGrants, usageEdits, value, valueUsageInitializations]);
 
   const grants = useMemo(
     () =>
@@ -661,6 +682,10 @@ export function ShareUserGrantsEditor({
   }, [defaultPolicy, normalizedOwner, onChange, value]);
 
   const editedEmail = draft?.email.trim().toLowerCase() ?? "";
+  const emailError = !draft ? undefined
+    : !isValidShareEmail(editedEmail) ? t("share.validation.invalidEmail")
+    : !editingEmail && (value[editedEmail]?.active || protectedEmails.has(editedEmail)) ? t("share.validation.duplicateEmail")
+    : undefined;
   const zh = i18n.language.startsWith("zh");
   const lookupMarket = editedEmail.startsWith("token@") || marketEmails.length > 0;
   const [market, setMarket] = useState<{
@@ -706,6 +731,7 @@ export function ShareUserGrantsEditor({
     setAmountAttempted(false);
     setDraftCycle(accountPreview?.accountQuotaCycle);
     setEditingEmail(null);
+    setLimitsOpen(false);
     setDraftError("");
     setDraft({
       ...policyDraft("", { ...defaultPolicy, tokenPeriod: accountReady ? "accountReset" : defaultPolicy.tokenPeriod }),
@@ -723,6 +749,10 @@ export function ShareUserGrantsEditor({
     setAmountAttempted(false);
     setDraftCycle(grant.accountQuotaCycle);
     setEditingEmail(grant.email);
+    const policy = grant.policy;
+    setLimitsOpen(!!(policy.tokenLimit != null || policy.valueQuota || policy.parallelLimit !== DEFAULT_USER_PARALLEL_LIMIT ||
+      policy.expiresAt || policy.tokenPeriod !== "lifetime" || policy.allowedOperations?.length ||
+      grant.pendingValueQuota || grant.usageRebase || grant.usageQuota?.rebaseApplies || usageEdits[grant.email]));
     setDraftError("");
     // A waiting USD policy is what the owner last asked for, so edit that.
     setDraft({
@@ -754,24 +784,30 @@ export function ShareUserGrantsEditor({
     setBatchDraft(batchPolicyDraft(firstSelected));
   };
 
+  const showLimitError = (message: string) => {
+    setLimitsOpen(true);
+    setDraftError(message);
+  };
+
   /** Applies `draft`; `shown` is the edited state it was settled from. */
   const applyDraft = async (draft: PolicyDraft, shown: PolicyDraft) => {
+    if (emailError) return;
     const parallelLimit = parseUserParallelLimit(draft.parallel);
     if (Number.isNaN(parallelLimit)) {
-      setDraftError(t("share.userLimit.parallelInvalid"));
+      showLimitError(t("share.userLimit.parallelInvalid"));
       return;
     }
     // Only the bound Router's canonical address is reserved. The server
     // checks it again on submit, including when no preview is available.
     if (marketGrant) {
-      setDraftError(marketWarning);
+      showLimitError(marketWarning);
       return;
     }
     if (draft.quotaUnit === "usdEquivalent" && !shareSaved) {
-      setDraftError(t("share.userLimit.valueQuota.saveFirst")); return;
+      showLimitError(t("share.userLimit.valueQuota.saveFirst")); return;
     }
     if (!draft.quotaUnlimited && blankMeansUnlimited(draft.quotaUnit, draft.tokenLimit)) {
-      setAmountAttempted(true); setDraftError(""); return;
+      setAmountAttempted(true); showLimitError(""); return;
     }
     // Editing other fields of a user already on this period needs no new
     // projection; only a new period, a new limit or a usage edit does. Lifting
@@ -783,12 +819,15 @@ export function ShareUserGrantsEditor({
     if (draft.tokenPeriod === "accountReset" && draft.quotaUnit === "tokens" && !accountQuotaUnchanged) {
       try {
         if (!await confirmAccountPreview({ [draft.email]: { tokenPeriod: "accountReset",
-          tokenLimit: draft.tokenLimit.trim() ? Number(draft.tokenLimit) : undefined } }, JSON.stringify(draft))) return;
-      } catch (error) { setDraftError(describeError(error)); return; }
+          tokenLimit: draft.tokenLimit.trim() ? Number(draft.tokenLimit) : undefined } }, JSON.stringify(draft))) {
+          if (currentDraft.current === shown) setLimitsOpen(true);
+          return;
+        }
+      } catch (error) { showLimitError(describeError(error)); return; }
     }
     const email = draft.email.trim().toLowerCase();
     if (draft.quotaUnit === "usdEquivalent" && !parseValueLimitInput(draft.tokenLimit).ok) {
-      setAmountAttempted(true); setDraftError(""); return;
+      setAmountAttempted(true); showLimitError(""); return;
     }
     const tokenLimit = draft.quotaUnit==="tokens" && draft.tokenLimit.trim()
       ? Number(draft.tokenLimit)
@@ -817,8 +856,6 @@ export function ShareUserGrantsEditor({
         consumedTokens < 0 ||
         (draft.tokenPeriod !== "accountReset" && consumedTokens < observedTokens));
     if (
-      !isValidShareEmail(email) ||
-      (editingEmail == null && (Boolean(value[email]?.active) || protectedEmails?.has(email))) ||
       tokenLimit === 0 ||
       (tokenLimit != null && (!Number.isInteger(tokenLimit) || tokenLimit < 1)) ||
       (expiresAt != null && !Number.isFinite(expiresAt)) ||
@@ -830,7 +867,7 @@ export function ShareUserGrantsEditor({
       usageInvalid
     ) {
       if (usageInvalid) {
-        setDraftError(
+        showLimitError(
           consumedTokens != null && consumedTokens < observedTokens
             ? t("share.userLimit.consumedBelowObserved", {
                 observed: observedTokens.toLocaleString(i18n.language),
@@ -838,18 +875,18 @@ export function ShareUserGrantsEditor({
             : t("share.userLimit.invalidUsage"),
         );
       } else {
-        setDraftError(t("share.userLimit.invalidPolicy"));
+        showLimitError(t("share.userLimit.invalidPolicy"));
       }
       return;
     }
     const usdPolicy = draft.quotaUnit === "usdEquivalent" ? usdPolicyFor(draft) : undefined;
     if (draft.quotaUnit === "usdEquivalent" && !usdPolicy) {
       // `$` is selected: never save a Token policy instead.
-      setDraftError(t("share.userLimit.invalidPolicy"));
+      showLimitError(t("share.userLimit.invalidPolicy"));
       return;
     }
     if (previous?.valueQuotaMalformed && !reuseMarketTombstone) {
-      setDraftError(t("share.userLimit.valueQuota.malformed"));
+      showLimitError(t("share.userLimit.valueQuota.malformed"));
       return;
     }
     setDraftError("");
@@ -886,16 +923,19 @@ export function ShareUserGrantsEditor({
     let initialization: ShareUserValueUsageInitializationMap[string] | undefined;
     if (!(savedGrants[email] && preservesCapabilitySchedule(savedGrants[email], requested)) && (requested.valueQuota || quotaConversionNeeded(savedGrants[email], requested))) {
       const preview = await resolveValuePreview(singlePreview);
-      if (!preview) return;
       if (currentDraft.current !== shown) return;
+      if (!preview || (!limitsOpen && valuePreviewNeedsConfirmation(preview))) {
+        setLimitsOpen(true);
+        return;
+      }
       const row = preview.rows.find(row => row.email === email);
       try {
         next.quotaUnitConversion = row && quotaConversionInput(row, {amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason});
         next.quotaUnitConversionPolicy = next.quotaUnitConversion ? sharePolicyKey(requested) : undefined;
-      } catch { setDraftError(t("share.userLimit.valueQuota.conversionCalibrationRequired")); return; }
+      } catch { showLimitError(t("share.userLimit.valueQuota.conversionCalibrationRequired")); return; }
       const parsed = parseInitialValueUsage(preview, email, row?.calibrationRequired ? "" : draft.consumedValue, draft.valueReason, !!savedGrants[email]);
       if (!parsed.ok || (parsed.initialization && !onValueUsageInitializationsChange)) {
-        setDraftError(t("share.userLimit.valueQuota.initialInvalid")); return;
+        showLimitError(t("share.userLimit.valueQuota.initialInvalid")); return;
       }
       initialization = parsed.initialization;
     }
@@ -965,6 +1005,11 @@ export function ShareUserGrantsEditor({
       onUsageEditsChange(nextEdits);
     }
     setDraft(null);
+  };
+
+  const submitDisabled = disabled || previewBusy || applying || !!emailError || marketGrant;
+  const submitDraft = () => {
+    if (!submitDisabled && draft && settledSingle) void applyDraft(settledSingle, draft);
   };
 
   const applyBatchDraft = async (batchDraft: BatchPolicyDraft) => {
@@ -1169,6 +1214,33 @@ export function ShareUserGrantsEditor({
     calendarMonth: t("share.userLimit.periodMonth"),
     thirtyDays: t("share.userLimit.periodThirtyDays"),
   };
+  const concurrency = draft && (shareParallelCeiling(draft.parallel, shareParallelLimit) ?? parseUserParallelLimit(draft.parallel));
+  const summary = draft && [
+    draft.quotaUnlimited ? t("share.userLimit.noQuotaLimit")
+      : [draft.quotaUnit === "tokens" ? draft.tokenLimit + " Token" : "US$" + draft.tokenLimit, periodLabels[draft.tokenPeriod]].join(" · "),
+    concurrency == null ? t("share.userLimit.noParallelLimit") : t("share.userLimit.concurrent", { limit: concurrency }),
+    draft.expiresAt ? t("share.userLimit.until", { date: new Date(draft.expiresAt).toLocaleString(i18n.language) }) : permanent,
+  ].join(" · ");
+  const toggleLimits = () => {
+    if (limitsOpen && settledSingle) {
+      const { quotaUnit, quotaUnlimited, tokenLimit, tokenPeriod, tokenPeriodAnchor } = settledSingle;
+      if (Number.isNaN(concurrency)) {
+        setDraftError(t("share.userLimit.parallelInvalid"));
+        return;
+      }
+      if (!quotaUnlimited && (quotaUnit === "usdEquivalent" ? !parseValueLimitInput(tokenLimit).ok : !tokenLimit.trim())) {
+        setAmountAttempted(true);
+        return;
+      }
+      if ((quotaUnit === "tokens" && tokenLimit && (!Number.isInteger(Number(tokenLimit)) || Number(tokenLimit) < 1))
+        || anchorInvalid(tokenPeriod, parseUtcDateTime(tokenPeriodAnchor))) {
+        setDraftError(t("share.userLimit.invalidPolicy"));
+        return;
+      }
+    }
+    setDraftError("");
+    setLimitsOpen(!limitsOpen);
+  };
   /** The disabled Account reset option says why, in a few words. */
   const periodOptionLabel = (period: ShareTokenPeriod) => period === "accountReset" && !accountSelectable
     ? t("share.userLimit.accountReset.optionUnavailable", { label: periodLabels.accountReset,
@@ -1226,7 +1298,7 @@ export function ShareUserGrantsEditor({
               selectableEmails.length === 0 ||
               (selecting && selectedEditableEmails.size === 0)
             }
-            onClick={openBatchEdit}
+            onClick={event => { opener.current = event.currentTarget; openBatchEdit(); }}
           >
             <Pencil className="mr-1.5 h-4 w-4" />
             {selecting
@@ -1239,13 +1311,14 @@ export function ShareUserGrantsEditor({
             size="sm"
             disabled={disabled}
             id="bundle-share-add"
-            onClick={openAdd}
+            onClick={event => { opener.current = event.currentTarget; openAdd(); }}
           >
             <Plus className="mr-1.5 h-4 w-4" />
             {t("share.userLimit.add")}
           </Button>
         </>}
       />
+      {unsaved && <p role="status" className="text-sm font-medium text-warning">{t("share.userLimit.unsaved")}</p>}
       {accountResetShown ? <ShareAccountResetStatus allowReview={!disabled} preview={accountPreview} saveFirst={!shareSaved}
         cycle={Object.values(value).find((grant) => grant.accountQuotaCycle)?.accountQuotaCycle}
         loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
@@ -1304,12 +1377,14 @@ export function ShareUserGrantsEditor({
               <TableHead className="h-9 w-[18%] px-3">{t("share.userLimit.quota")}</TableHead>
               <TableHead className="h-9 w-[22%] px-3">{t("share.userLimit.used")}</TableHead>
               <TableHead className="h-9 w-[12%] px-3">{t("share.expiration")}</TableHead>
-              <TableHead className="h-9 w-20 px-3"><span className="sr-only">{t("share.userLimit.actions")}</span></TableHead>
+              <TableHead className="h-9 min-w-28 px-3 sm:min-w-36"><span className="sr-only">{t("share.userLimit.actions")}</span></TableHead>
             </TableRow>
           </TableHeader>
           <TableBody className="max-sm:block">
             {visibleGrants.map((grant) => {
               const malformed = !!grant.valueQuotaMalformed;
+              const invite = grant.role === "shareto" && !protectedEmails.has(grant.email) && !malformed
+                ? invitationFor?.(grant.email) : undefined;
               const stored = grant;
               const enforcedPolicy = grant.policy;
               // A waiting USD policy is shown under the enforced one, which keeps
@@ -1385,14 +1460,23 @@ export function ShareUserGrantsEditor({
                 </TableCell>
                 <TableCell className="px-3 py-2"><span className="block text-xs text-muted-foreground sm:hidden">{t("share.expiration")}</span>{displayExpiry(grant.policy.expiresAt, permanent, i18n.language)}</TableCell>
                 <TableCell className="px-3 py-2 max-sm:col-span-2">
-                  <div className="flex justify-end gap-1">
+                  <div className="flex flex-wrap justify-end gap-1 sm:flex-nowrap sm:[&>button]:shrink-0">
+                    {invite && (
+                      <Button type="button" size="sm" variant="ghost" disabled={disabled} onClick={invite}
+                        title={t("share.invite.copy")}
+                        aria-label={t("share.invite.copy") + " · " + grant.email}
+                        className="h-auto min-h-8 whitespace-normal px-1 text-xs text-primary sm:size-9">
+                        <Copy className="hidden size-4 sm:block" aria-hidden="true" />
+                        <span className="sm:hidden">{t("share.invite.copy")}</span>
+                      </Button>
+                    )}
                     {grant.manager !== "routerShareMarket" && !protectedEmails?.has(grant.email) && !malformed ? (
                       <Button
                         type="button"
                         variant="ghost"
                         size="icon"
                         disabled={disabled}
-                        onClick={() => openEdit(grant)}
+                        onClick={event => { opener.current = event.currentTarget; openEdit(grant); }}
                         title={t("common.edit")}
                         aria-label={t("common.edit")}
                       >
@@ -1434,7 +1518,7 @@ export function ShareUserGrantsEditor({
 
       <Dialog open={draft != null} onOpenChange={(open) => !open && setDraft(null)}>
         {/* Provider editing uses a z-[60] FullScreenPanel. */}
-        <DialogContent className="max-w-xl" zIndex="top">
+        <DialogContent className="max-w-xl" zIndex="top" onCloseAutoFocus={restoreFocus}>
           <DialogHeader>
             <DialogTitle>
               {editingEmail
@@ -1443,13 +1527,32 @@ export function ShareUserGrantsEditor({
             </DialogTitle>
           </DialogHeader>
           {draft ? (
-            <div className="grid gap-4 overflow-y-auto px-6 py-5 sm:grid-cols-2">
-
-              <div className="space-y-2 sm:col-span-2">
+            <div className="min-h-0 space-y-4 overflow-y-auto px-6 py-5 [overflow-wrap:anywhere]">
+              <div className="space-y-2">
                 <Label htmlFor="share-user-email">{t("share.userLimit.email")}</Label>
-                <Input id="share-user-email" type="email" disabled={editingEmail != null} value={draft.email} onChange={(event) => setDraft({ ...draft, email: event.target.value })} />
+                <Input id="share-user-email" type="email" disabled={editingEmail != null} value={draft.email}
+                  aria-invalid={!!draft.email && !!emailError}
+                  aria-describedby={draft.email && emailError ? "share-user-email-error" : undefined}
+                  onKeyDown={event => {
+                    if (event.key !== "Enter") return;
+                    event.stopPropagation();
+                    if (event.nativeEvent.isComposing) return;
+                    event.preventDefault();
+                    if (!event.repeat && !singlePreview.loading && !checkingLedger) submitDraft();
+                  }}
+                  onChange={(event) => { setDraftError(""); setDraft({ ...draft, email: event.target.value }); }} />
+                {draft.email && emailError && <p role="alert" id="share-user-email-error" className="text-sm text-destructive">{emailError}</p>}
+                {!limitsOpen && <p className="text-xs text-muted-foreground">{summary}</p>}
                 {marketGrant && <p role="status" className="text-sm">{marketWarning} {listingLink}</p>}
               </div>
+              <Button type="button" variant="ghost" aria-expanded={limitsOpen} aria-controls="share-user-limits"
+                className="h-auto w-full justify-between whitespace-normal border px-3 py-2"
+                onClick={toggleLimits}>
+                {t("share.userLimit.optional")}
+                <ChevronDown className={limitsOpen ? "size-4 rotate-180" : "size-4"} />
+              </Button>
+              {draftError && <p className="text-sm text-destructive" role="alert">{draftError}</p>}
+              {limitsOpen && <div id="share-user-limits" onChange={() => setDraftError("")} className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 [&>*]:min-w-0">
               <div className="space-y-2">
                 <Label htmlFor="share-user-parallel">{t("share.parallelLimit")}</Label>
                 <Input id="share-user-parallel" inputMode="numeric" aria-label={t("share.parallelLimit")}
@@ -1496,7 +1599,8 @@ export function ShareUserGrantsEditor({
                 disabled={disabled || applying}
                 onChange={allowedOperations => setDraft({ ...draft, allowedOperations, reconfirmOperations: draft.reconfirmOperations?.filter(op => allowedOperations.includes(op)) })}
                 onReconfirm={operation => setDraft({ ...draft, reconfirmOperations: [...(draft.reconfirmOperations ?? []), operation] })} />}
-              <div className={draft.quotaUnit==="usdEquivalent"?"hidden":"space-y-2 sm:col-span-2"}>
+              {editingEmail && draft.quotaUnit === "tokens" && (
+              <div className="space-y-2 sm:col-span-2">
                 <Label htmlFor="share-user-consumed-tokens">
                   {t("share.userLimit.consumedTokens")}
                 </Label>
@@ -1521,9 +1625,7 @@ export function ShareUserGrantsEditor({
                     variant="outline"
                     size="sm"
                     disabled={
-                      !editingEmail ||
-                      (!value[editingEmail]?.usageRebase &&
-                        usageEdits[editingEmail]?.action !== "set")
+                      !value[editingEmail]?.usageRebase && usageEdits[editingEmail]?.action !== "set"
                     }
                     onClick={() =>
                       setDraft({
@@ -1536,7 +1638,7 @@ export function ShareUserGrantsEditor({
                     {t("share.userLimit.clearRebase")}
                   </Button>
                 </div>
-                {editingEmail && value[editingEmail] ? (
+                {value[editingEmail] && (
                   <>
                     <p className="text-xs text-muted-foreground">
                       {t("share.userLimit.consumedHint", {
@@ -1558,12 +1660,9 @@ export function ShareUserGrantsEditor({
                       </p>
                     ) : null}
                   </>
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    {t("share.userLimit.newConsumedHint")}
-                  </p>
                 )}
               </div>
+              )}
               {initialPreviewRow?.calibrationRequired ? <div className="grid gap-2 sm:col-span-2">
                 <Label>{t("share.userLimit.valueQuota.conversionCalibrationRequired")}</Label>
                 <Input inputMode="decimal" value={draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens}
@@ -1571,7 +1670,7 @@ export function ShareUserGrantsEditor({
                 <Input maxLength={1000} aria-label={t("share.userLimit.valueQuota.reason")} placeholder={t("share.userLimit.valueQuota.reason")}
                   value={draft.valueReason} onChange={event => setDraft({...draft, valueReason: event.target.value})} />
               </div> : null}
-              {settledSingle?.quotaUnit === "usdEquivalent" && !initialPreviewRow?.calibrationRequired ? <div className="space-y-2 sm:col-span-2">
+              {editingEmail && settledSingle?.quotaUnit === "usdEquivalent" && !initialPreviewRow?.calibrationRequired ? <div className="space-y-2 sm:col-span-2">
                 <span id="share-user-value-label" className="text-sm font-medium">{t("share.userLimit.valueQuota.consumed")}</span>
                 {!savedGrant ? <>
                   <Input id="share-user-initial-value" inputMode="decimal" autoComplete="off" placeholder="0"
@@ -1645,7 +1744,7 @@ export function ShareUserGrantsEditor({
                 <Input id="share-user-expiry" type="datetime-local" aria-describedby="share-user-expiry-hint" value={draft.expiresAt} onChange={(event) => setDraft({ ...draft, expiresAt: event.target.value })} />
                 <p id="share-user-expiry-hint" className="text-xs text-muted-foreground">{t("share.userLimit.expiryHint")}</p>
               </div>
-              {draftError ? <p className="text-sm text-destructive sm:col-span-2" role="alert">{draftError}</p> : null}
+              </div>}
             </div>
           ) : null}
           {draft?.tokenPeriod === "accountReset" && previewIntent && accountPreview ? <div className="space-y-0.5 px-6 text-xs" role="status">
@@ -1654,8 +1753,8 @@ export function ShareUserGrantsEditor({
           </div> : null}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setDraft(null)}>{t("common.cancel")}</Button>
-            <Button type="button" disabled={previewBusy || applying} aria-busy={applying || undefined} onClick={() => { if (draft && settledSingle) void applyDraft(settledSingle, draft); }}>
-              {(settledSingle?.quotaUnit === "usdEquivalent" && needsConfirmation(singlePreview)) || accountConfirmPending ? t("share.userLimit.valueQuota.confirmApply") : t("common.apply")}
+            <Button type="button" disabled={submitDisabled} aria-busy={applying || undefined} onClick={submitDraft}>
+              {(settledSingle?.quotaUnit === "usdEquivalent" && needsConfirmation(singlePreview)) || accountConfirmPending ? t("share.userLimit.valueQuota.confirmApply") : t(editingEmail ? "common.done" : "common.add")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1667,7 +1766,7 @@ export function ShareUserGrantsEditor({
           setBatchError("");
         }
       }}>
-        <DialogContent className="max-w-xl" zIndex="top">
+        <DialogContent className="max-w-xl" zIndex="top" onCloseAutoFocus={restoreFocus}>
           <DialogHeader>
             <DialogTitle>
               {t("share.userLimit.batchTitle")}

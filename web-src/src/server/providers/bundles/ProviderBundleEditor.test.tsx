@@ -17,6 +17,7 @@ import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
 
 const mocks = vi.hoisted(() => ({
+  connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
   getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
@@ -53,7 +54,8 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
 } }));
 vi.mock("@/lib/api/share", async (original) => ({
   ...await original<typeof import("@/lib/api/share")>(),
-  shareApi: { accountResetDetails: async () => undefined, suggestShareSlug:async()=>({subdomain:"generated-demo"}), saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
+  shareApi: { getConnectInfo: mocks.connectInfo, getClientTunnelStatus: mocks.publicStatus, getTunnelStatus: mocks.tunnelStatus,
+    accountResetDetails: async () => undefined, suggestShareSlug:async()=>({subdomain:"generated-demo"}), saveProviderBundleShare: mocks.shareSave, preflightProviderBundleShare: mocks.preflight, previewGrantCapabilities: mocks.previewGrant },
 }));
 vi.mock("@/lib/query", async (original) => ({
   ...await original<typeof import("@/lib/query")>(),
@@ -203,6 +205,143 @@ describe("Provider editor disclosures", () => {
     mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
     mocks.shareSave.mockResolvedValue({ ...share, configRevision: 2 });
   }
+
+  const friend = (email: string) => ({
+    email, role: "shareto" as const, active: true, manager: "manual" as const,
+    policy: { tokenPeriod: "lifetime" as const, parallelLimit: 10 },
+  });
+
+  it.each([
+    [1, "ready"], [3, "ready"], [11, "ready"], [1, "ownerOnly"], [1, "paused"], [1, "expired"],
+    [1, "exhausted"], [1, "offline"], [1, "shareOffline"], [1, "free"], [1, "failed"],
+    [1, "mismatch"], [1, "tenant"], [1, "rejected"], [0, "edited"], [1, "userExpired"],
+  ] as const)("handles %i new recipients after a %s save", async (count, state) => {
+    const bundle = fixture();
+    const share = normalizeShareRecord({
+      id: "demo&1", bindings: { codex: bundle.id }, ownerEmail: "owner@example.com",
+      name: "Private service name", apiKey: "internal-only", status: "active", shareSlug: "sample",
+      subdomain: "sample--client", configRevision: 1, ownerOnly: state === "ownerOnly",
+      freeAccess: state === "free", userGrants: {
+        "old@example.com": { ...friend("old@example.com"), policy: { tokenPeriod: "lifetime", parallelLimit: 7 } },
+        "market@example.com": { ...friend("market@example.com"), manager: "routerShareMarket" },
+        "buyer@example.com": { ...friend("buyer@example.com"), role: "token_market" },
+      },
+    })!;
+    mocks.realGrants = true;
+    mocks.shares = [share];
+    mocks.getBundles.mockResolvedValue([bundle]);
+    const emails = Array.from({ length: count }, (_, i) => "guest" + i + "@example.com");
+    const saved = { ...share, configRevision: 2,
+      ...(state === "rejected" ? { routerSync: { status: "rejected" as const } } : {}),
+      status: state === "paused" ? "paused" : "active",
+      ...(state === "expired" ? { expiresAt: "2020-01-01T00:00:00Z" } : {}),
+      ...(state === "exhausted" ? { tokenLimit: 5, tokensUsed: 5 } : {}),
+      userGrants: { ...share.userGrants, ...Object.fromEntries(emails.map(email => [email, friend(email)])) },
+    };
+    if (state === "userExpired") saved.userGrants[emails[0]].policy.expiresAt = 1;
+    if (state === "failed") mocks.shareSave.mockRejectedValue(new Error("save failed"));
+    else mocks.shareSave.mockImplementation(async () => { mocks.shares = [saved]; return saved; });
+    mocks.connectInfo.mockResolvedValue({ shareId: share.id, subdomain: state === "mismatch" ? "another" : share.subdomain,
+      routerDomain: "router.example.com", tunnelUrl: "https://unexpected.invalid", note: "internal-only",
+      snippets: [{ app: "codex", env: { OPENAI_API_KEY: "internal-only" } }] });
+    mocks.publicStatus.mockResolvedValue({ info: { healthy: state !== "offline" } });
+    mocks.tunnelStatus.mockResolvedValue({ info: { healthy: state !== "shareOffline" } });
+    const clipboard = vi.spyOn(await import("@/lib/clipboard"), "copyText").mockResolvedValue();
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      const scope: WorkspaceScopeValue = state === "tenant" ? { role: "tenant", commands: null } : OWNER_SCOPE;
+      await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
+        <ProviderBundlesPage />
+      </WorkspaceScope.Provider></QueryClientProvider>));
+      const openShare = async () => {
+        const selector = 'article button[title="' + i18n.t("providerBundle.editShare") + '"]';
+        await vi.waitFor(() => expect(container.querySelector(selector)).toBeTruthy());
+        await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click());
+        await vi.waitFor(() => expect(document.getElementById("bundle-share-add")).toBeTruthy());
+      };
+      await openShare();
+      if (state === "edited") {
+        const row = Array.from(container.querySelectorAll("tbody tr")).find(tr => tr.textContent?.includes("old@example.com"))!;
+        await act(async () => row.querySelector<HTMLButtonElement>('button[title="' + i18n.t("common.edit") + '"]')!.click());
+        await act(async () => inputValue(document.querySelector("#share-user-parallel")!, "3"));
+        await act(async () => control("common.done", document.querySelector('[role="dialog"]')!).click());
+      }
+      for (const email of emails) {
+        await act(async () => document.getElementById("bundle-share-add")!.click());
+        await act(async () => inputValue(document.querySelector("#share-user-email")!, email));
+        await act(async () => control("common.add", document.querySelector('[role="dialog"]')!).click());
+      }
+      const copyButtons = () => Array.from(document.querySelectorAll("button")).filter(b => b.textContent === i18n.t("share.invite.copy"));
+      const before = copyButtons().length;
+      await vi.waitFor(() => expect(document.activeElement?.id || document.activeElement?.getAttribute("title"))
+        .toBe(state === "edited" ? i18n.t("common.edit") : "bundle-share-add"));
+      await act(async () => saveButton().click());
+      expect(mocks.shareSave).toHaveBeenCalledOnce();
+      if (count) expect(JSON.parse(JSON.stringify(mocks.shareSave.mock.calls[0][0].userGrantEdits))).toEqual(
+        Object.fromEntries(emails.map(email => [email, { expectedRevision: 0, policy: friend(email).policy }])));
+      const dialog = document.querySelector('[role="dialog"]');
+      if (["free", "failed", "tenant", "rejected", "edited"].includes(state)) {
+        expect(before).toBe(state === "tenant" || state === "free" ? 0 : 1);
+        expect(dialog).toBeNull();
+        expect(mocks.connectInfo).not.toHaveBeenCalled();
+        return;
+      }
+      expect(dialog?.textContent).toContain(i18n.t("share.invite.manual"));
+      expect(before).toBe(1);
+      if (state !== "ready") {
+        expect(dialog?.textContent).toContain(i18n.t("share.invite.blocked"));
+        expect(dialog?.textContent).toContain(i18n.t("share.invite." + (state === "mismatch" ? "unavailable" : state), { email: emails[0] }));
+        expect(copyButtons()).toHaveLength(0);
+        return;
+      }
+      expect(copyButtons()).toHaveLength(count);
+      for (const [i, button] of copyButtons().entries()) {
+        const message = button.closest("section")!.querySelector("p")!.textContent!;
+        expect(message).toContain("https://router.example.com/?focusKind=share&focusId=demo%261");
+        expect(message).toContain("sample--client");
+        expect(message).toContain(emails[i]);
+        expect(message).not.toMatch(/internal-only|invalid|Private service|owner@|old@/);
+        expect(emails.filter(email => message.includes(email))).toEqual([emails[i]]);
+        await act(async () => button.click());
+        expect(clipboard).toHaveBeenLastCalledWith(message);
+        if (count > 1) expect(button.closest("section")!.textContent).toContain(i18n.t("connection.copied"));
+      }
+      await act(async () => control("common.done", dialog!).click());
+      await vi.waitFor(() => expect(document.activeElement?.getAttribute("aria-label")).toBe(i18n.t("common.refresh")));
+      await openShare();
+      expect(copyButtons()).toHaveLength(count + 1);
+      const again = copyButtons().find(b => b.closest("tr")!.textContent!.includes(emails[0]))!;
+      expect(again.title).toBe(i18n.t("share.invite.copy"));
+      expect(again.getAttribute("aria-label")).toContain(emails[0]);
+      expect(again.querySelector("svg")).toBeTruthy();
+      await act(async () => again.click());
+      expect(clipboard.mock.calls.at(-1)).toEqual(clipboard.mock.calls[0]);
+    } finally {
+      mocks.realGrants = false;
+      clipboard.mockRestore();
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
+  it.each([
+    ["zh", "更新地址前缀失败：原因", "地址前缀已更新", "按名称或地址前缀搜索"],
+    ["zh-TW", "更新地址前綴失敗：原因", "地址前綴已更新", "依名稱或地址前綴搜尋"],
+  ])("uses natural Chinese spacing for address prefix messages in %s", (lng, failure, success, search) => {
+    expect(i18n.t("share.toast.updateSubdomainError", { lng, error: "原因" })).toBe(failure);
+    expect(i18n.t("share.toast.updateSubdomainSuccess", { lng })).toBe(success);
+    expect(i18n.t("share.search", { lng })).toBe(search);
+  });
+
+  it.each(["zh", "zh-TW", "en", "ja"])("includes localized invitation and address guidance in %s", lang => {
+    for (const key of ["invite.message", "invite.copy", "invite.manual", "invite.linkHint", "endpointHint", "userLimit.optional", "userLimit.unsaved"]) {
+      expect(i18n.getResource(lang, "translation", "share." + key), key).toBeTruthy();
+    }
+    expect(i18n.getResource(lang, "translation", "share.shareSlug")).not.toMatch(/slug/i);
+  });
 
   it("focuses the blocked caller search, add button and total concurrency limit", async () => {
     const view = editorFixture();
@@ -2407,6 +2546,7 @@ describe("Provider Bundle editor Router sync outcome", () => {
     await renameAndSave(bundle, async () => {
       expect(mocks.toastSuccess).toHaveBeenCalledTimes(1);
       expect(mocks.toastWarning).not.toHaveBeenCalled();
+      expect(mocks.onSaved.mock.calls[0]).toHaveLength(1);
       expect(mocks.onSaved).toHaveBeenCalledTimes(1);
     });
   });

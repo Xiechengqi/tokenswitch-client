@@ -1,6 +1,7 @@
 import { SavedChecks } from "./SavedChecks";
 import type { CoreProviderApp } from "@/server/providerRegistry";
 import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose,DialogFooter } from "@/components/ui/dialog";
+import { ShareInvitationDialog, type ShareInvitation } from "./ShareInvitation";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
 import { canConnect } from "@/lib/shareConnection";
 import {
@@ -171,6 +172,7 @@ export function ProviderBundlesPage({
     desktopQuery.addEventListener("change", update);
     return () => desktopQuery.removeEventListener("change", update);
   }, [desktopQuery]);
+  const [invitation, setInvitation] = useState<ShareInvitation>();
   const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
   // Keep the complete collection for optimistic sorting and rollback. Archived
   // bundles retain their positions even though their cards cannot be dragged.
@@ -476,12 +478,15 @@ export function ProviderBundlesPage({
           editing.mode === "edit" ? editing.initialSection : undefined
         }
         onCancel={() => setEditing(null)}
-        onSaved={(saved, opened) => {
+        onSaved={(saved, opened, invites) => {
           setEditing(null);
           if (selected.length && !selected.includes(saved.familyId)) {
             setSelectedFamilies([...selected, saved.familyId]);
           }
-          if (opened) setAwaitingBundle(saved.id);
+          if (invites) {
+            setAwaitingBundle(undefined);
+            setInvitation(invites);
+          } else if (opened) setAwaitingBundle(saved.id);
         }}
         onOpenShareSettings={onOpenShareSettings}
       />
@@ -745,6 +750,10 @@ export function ProviderBundlesPage({
       )}
 
       {backToTop}
+      {invitation && !tenant && (
+        <ShareInvitationDialog invitation={invitation} close={() => setInvitation(undefined)}
+          restoreFocus={() => refreshButton.current?.focus()} />
+      )}
       {active &&
         (connection && canConnect(connection) ? (
           <ShareConnectionDialog

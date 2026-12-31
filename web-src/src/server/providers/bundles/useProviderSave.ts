@@ -38,6 +38,7 @@ import { bundleCredentialConflict, isBundleRefreshConflict } from "./bundleError
 import { firstBundleValidationIssue } from "./bundleValidation";
 import { bundleShareImpacts } from "./bundleMarketImpact";
 
+import { newInvitations, type ShareInvitation } from "./ShareInvitation";
 import type { useProviderDraft } from "./useProviderDraft";
 
 export function useProviderSave({
@@ -55,7 +56,7 @@ export function useProviderSave({
   validationState: ReturnType<typeof useProviderValidation>;
   focusIssue: (issue: BundleValidationIssue) => void;
   openShare: (field?: string) => void;
-  onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
+  onSaved: (bundle: ProviderBundleView, opened?: boolean, invitation?: ShareInvitation) => void;
   mergingPolicies: boolean;
   shareUnavailable: boolean;
 }) {
@@ -238,7 +239,10 @@ export function useProviderSave({
       } else {
         toast.success(tenant ? t("provider.tenantSaved") : t("providerBundle.saved", { defaultValue: "供应商已保存" }));
       }
-      if (effectiveShare.enabled && savedShare && (!existingShare || existingShare.status === "paused")) {
+      const invitation = !tenant && savedShare && newInvitations(effectiveShare, savedShare);
+      if (invitation) {
+        onSaved(saved, false, invitation);
+      } else if (effectiveShare.enabled && savedShare && (!existingShare || existingShare.status === "paused")) {
         onSaved(saved, true);
       } else {
         onSaved(saved);

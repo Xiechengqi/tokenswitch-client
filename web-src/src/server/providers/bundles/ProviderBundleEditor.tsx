@@ -10,6 +10,7 @@ import { OpenAiApiAccount } from "./OpenAiApiAccount";
 import { ProviderAccountOpsCard } from "./ProviderAccountOpsCard";
 import { protocolLabel, authSchemeLabel } from "./bundleFields";
 import { SurfaceRuntimeDetails } from "./SurfaceEditor";
+import type { ShareInvitation } from "./ShareInvitation";
 import { ProviderShareSection } from "./ProviderShareSection";
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -131,7 +132,7 @@ interface ProviderBundleEditorProps {
   repairAccountId?: string;
   initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey";
   onCancel: () => void;
-  onSaved: (bundle: ProviderBundleView, opened?: boolean) => void;
+  onSaved: (bundle: ProviderBundleView, opened?: boolean, invitation?: ShareInvitation) => void;
   onOpenShareSettings?: () => void;
 }
 

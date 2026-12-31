@@ -137,6 +137,7 @@ it("never requests a key on mount and clears it when changing apps", async () =>
   expect(document.body.textContent).not.toContain("example-secret");
   await act(async () => button("Copy Share link").click());
   expect(copy).toHaveBeenCalledWith(shareLink(info));
+  expect(document.body.textContent).toContain(i18n.t("share.invite.linkHint"));
 });
 it("isolates diagnostics, secrets and model results across app switches", async () => {
   await render();
