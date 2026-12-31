@@ -3,6 +3,11 @@
 @tailwind utilities;
 
 @layer base {
+  input::placeholder,
+  textarea::placeholder {
+    color: hsl(var(--muted-foreground));
+  }
+
   :root {
     --background: 0 0% 100%;
     --foreground: 0 0% 0%;
@@ -12,17 +17,19 @@
     --popover-foreground: 0 0% 0%;
 
     --primary: 210 100% 56%;
+    --primary-text: 211 100% 37%;
     --primary-foreground: 0 0% 100%;
 
     --secondary: 240 4.8% 95.9%;
     --secondary-foreground: 0 0% 0%;
 
     --muted: 240 4.8% 95.9%;
-    --muted-foreground: 240 3.8% 46.1%;
+    --muted-foreground: 240 3.8% 40%;
     --accent: 240 4.8% 95.9%;
     --accent-foreground: 0 0% 0%;
 
-    --destructive: 0 84.2% 60.2%;
+    --destructive: 0 74% 46%;
+    --destructive-text: 0 74% 41%;
     --destructive-foreground: 0 0% 98%;
 
     --border: 240 5.9% 90%;
@@ -30,9 +37,10 @@
     --ring: 210 100% 56%;
     --panel: var(--card);
     --subtle: var(--muted);
-    --success: 151 58% 34%;
-    --warning: 38 88% 43%;
-    --danger: 354 72% 48%;
+    --success: 151 58% 28%;
+    --warning: 38 88% 28%;
+    --danger: 354 72% 42%;
+    --chart-cache-read: 192 91% 29%;
 
     --radius: 0.5rem;
   }
@@ -46,17 +54,19 @@
     --popover-foreground: 0 0% 100%;
 
     --primary: 210 100% 54%;
+    --primary-text: 210 100% 70%;
     --primary-foreground: 0 0% 100%;
 
     --secondary: 240 5% 18%;
     --secondary-foreground: 0 0% 100%;
 
     --muted: 240 5% 18%;
-    --muted-foreground: 240 5% 64.9%;
+    --muted-foreground: 240 5% 67%;
     --accent: 240 5% 18%;
     --accent-foreground: 0 0% 100%;
 
     --destructive: 0 62.8% 30.6%;
+    --destructive-text: 0 96% 75%;
     --destructive-foreground: 0 0% 98%;
 
     --border: 240 5% 24%;
@@ -64,9 +74,10 @@
     --ring: 210 100% 54%;
     --panel: var(--card);
     --subtle: var(--muted);
-    --success: 151 58% 40%;
-    --warning: 38 88% 50%;
-    --danger: 354 72% 58%;
+    --success: 151 58% 46%;
+    --warning: 38 88% 56%;
+    --danger: 354 72% 74%;
+    --chart-cache-read: 188 86% 53%;
   }
 }
 

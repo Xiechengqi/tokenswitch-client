@@ -197,12 +197,12 @@ export function ServerStorageSettings() {
           : "";
   const dotClass =
     phase === "committed"
-      ? "bg-emerald-500"
+      ? "bg-success"
       : phase === "failed"
-        ? "bg-destructive"
+        ? "bg-danger"
         : phase
-          ? "bg-amber-500"
-          : "bg-muted-foreground/40";
+          ? "bg-warning"
+          : "bg-muted-foreground";
 
   const spinnerOr = (action: typeof busy, Icon: typeof RotateCcw) =>
     busy === action ? (
@@ -222,7 +222,7 @@ export function ServerStorageSettings() {
         <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
           <div className="flex min-w-0 flex-1 items-center gap-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-              <Database className="h-4 w-4 text-sky-500" aria-hidden="true" />
+              <Database className="h-4 w-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
             </div>
             <div className="min-w-0 space-y-1">
               <h3 id={titleId} className="text-sm font-medium leading-none">
@@ -326,7 +326,7 @@ export function ServerStorageSettings() {
                   })}
                 </p>
                 {serverStoreShadowStale(store) ? (
-                  <p className="text-amber-600 dark:text-amber-400">
+                  <p className="text-amber-700 dark:text-amber-400">
                     {t(p + "shadowStale")}
                   </p>
                 ) : null}

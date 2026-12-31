@@ -181,7 +181,7 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
             {t("subscription.utilization", { value: utilization })}
           </span>
           {resetCountdown && (
-            <span className="text-muted-foreground/60 flex items-center gap-px">
+            <span className="text-muted-foreground flex items-center gap-px">
               <Clock size={10} />
               {resetCountdown}
             </span>
@@ -202,13 +202,13 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
                 label={planTitle}
               />
             )}
-            <span className="min-w-0 truncate text-xs font-medium text-gray-500 dark:text-gray-400">
+            <span className="min-w-0 truncate text-xs font-medium text-muted-foreground">
               {t("subscription.kiroEstimatedUsage", {
                 defaultValue: "Estimated Usage",
               })}
             </span>
             {resetDate && (
-              <span className="flex-shrink-0 text-xs font-normal text-muted-foreground/70">
+              <span className="flex-shrink-0 text-xs font-normal text-muted-foreground">
                 {t("subscription.kiroResetsOn", {
                   date: resetDate,
                   defaultValue: `resets on ${resetDate}`,
@@ -219,7 +219,7 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
         </div>
         <div className="flex items-center gap-2">
           {(displayQueriedAt || failure) && (
-            <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
+            <span className="text-[10px] text-muted-foreground flex items-center gap-1">
               <Clock size={10} />
               {timeLabel}
             </span>
@@ -239,7 +239,7 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
       </div>
 
       <div className="flex items-center gap-3 text-xs">
-        <span className="text-gray-500 dark:text-gray-400 font-medium w-20 flex-shrink-0">
+        <span className="text-muted-foreground font-medium w-20 flex-shrink-0">
           {t("subscription.kiroCredits", { defaultValue: "Credits" })}
         </span>
         <div className="flex-1 min-w-0">
@@ -247,10 +247,10 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
             <div
               className={`h-full rounded-full transition-all ${
                 tier.utilization >= 90
-                  ? "bg-red-500"
+                  ? "bg-red-700 dark:bg-red-400"
                   : tier.utilization >= 70
-                    ? "bg-orange-500"
-                    : "bg-green-500"
+                    ? "bg-orange-700 dark:bg-orange-400"
+                    : "bg-green-700 dark:bg-green-400"
               }`}
               style={{ width: `${Math.min(tier.utilization, 100)}%` }}
             />

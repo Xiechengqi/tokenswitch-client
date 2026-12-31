@@ -332,7 +332,7 @@ export function UsageDateRangePicker({
         >
           <CalendarDays className="h-4 w-4 shrink-0" />
           <span className="min-w-0 truncate">{triggerLabel}</span>
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-50" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0" />
         </Button>
       </PopoverTrigger>
       <PopoverContent
@@ -490,11 +490,11 @@ export function UsageDateRangePicker({
                     aria-pressed={isEndpoint}
                     className={cn(
                       "relative h-7 rounded text-xs transition-colors",
-                      !isCurrentMonth && "text-muted-foreground/30",
+                      !isCurrentMonth && "text-muted-foreground",
                       isCurrentMonth && !inRange && "hover:bg-muted",
                       inRange && !isEndpoint && "bg-primary/10 text-primary",
                       isEndpoint &&
-                        "bg-primary text-primary-foreground font-medium",
+                        "bg-blue-600 text-primary-foreground font-medium",
                       isToday && !isEndpoint && "ring-1 ring-primary/40",
                     )}
                     onClick={() => handleDatePick(day)}

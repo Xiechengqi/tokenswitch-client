@@ -49,7 +49,7 @@ export function HostLockedCard({
     >
       <div className="flex min-w-0 items-center gap-3 p-4">
         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-          <Icon className={cn("h-4 w-4 opacity-60", iconClassName)} />
+          <Icon className={cn("h-4 w-4", iconClassName)} />
         </div>
         <div className="min-w-0 space-y-1">
           <h3 id={titleId} className="text-sm font-medium leading-none text-muted-foreground">

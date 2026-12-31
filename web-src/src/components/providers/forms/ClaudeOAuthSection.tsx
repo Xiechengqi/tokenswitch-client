@@ -280,7 +280,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
@@ -378,7 +378,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                 href={deviceCode.verification_uri}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={deviceCode.verification_uri}
               >
                 {deviceCode.verification_uri}
@@ -391,7 +391,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                 title={t("claudeOauth.copyLink", "复制链接")}
               >
                 {copied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -439,7 +439,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                 href={deviceCode.verification_uri}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={deviceCode.verification_uri}
               >
                 {deviceCode.verification_uri}
@@ -452,7 +452,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                 title={t("claudeOauth.copyLink", "复制链接")}
               >
                 {copied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -514,7 +514,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
                 )}
               </Button>
             </div>
-            {error && <p className="text-xs text-red-500">{error}</p>}
+            {error && <p className="text-xs text-destructive">{error}</p>}
           </div>
 
           <div className="text-center">
@@ -532,13 +532,13 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
       )}
 
       {authState !== "error" && !isWaitingPaste && error && (
-        <p className="text-sm text-red-500">{error}</p>
+        <p className="text-sm text-destructive">{error}</p>
       )}
 
       {/* 错误状态 */}
       {authState === "error" && error && (
         <div className="space-y-2">
-          <p className="text-sm text-red-500">{error}</p>
+          <p className="text-sm text-destructive">{error}</p>
           {renderLoginButtons("retry")}
           <div className="flex justify-end">
             <Button
@@ -560,7 +560,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
           variant="outline"
           onClick={event => removal.confirm(event)}
           disabled={isAddingAccount || isSubmittingPaste}
-          className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
+          className="w-full text-destructive hover:text-destructive hover:bg-red-50 dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("claudeOauth.logoutAll", "注销所有账号")}

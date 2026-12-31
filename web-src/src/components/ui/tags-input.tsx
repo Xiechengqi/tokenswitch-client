@@ -120,10 +120,7 @@ export function EmailTagsInput({
         id={inputId}
         value={draft}
         disabled={disabled}
-        className={cn(
-          "h-6 min-w-[8rem] flex-1 bg-transparent text-foreground placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed",
-          hidePlaceholderOnFocus && "placeholder:text-muted-foreground/60",
-        )}
+        className="h-6 min-w-[8rem] flex-1 bg-transparent text-foreground placeholder:text-muted-foreground focus:outline-none disabled:cursor-not-allowed"
         placeholder={
           value.length || (hidePlaceholderOnFocus && focused) ? "" : placeholder
         }

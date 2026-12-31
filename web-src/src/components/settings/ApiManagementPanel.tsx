@@ -192,7 +192,7 @@ export function ApiManagementPanel() {
   return (
     <div className="space-y-6">
       <div className="flex items-start gap-3 border-b border-border/60 pb-5">
-        <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
+        <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
         <p className="text-sm leading-6 text-muted-foreground">
           {t("settings.advanced.apiManagement.securityHint")}
         </p>

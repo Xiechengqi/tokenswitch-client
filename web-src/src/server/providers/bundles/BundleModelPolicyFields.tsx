@@ -368,7 +368,7 @@ export function BundleModelPolicyFields({
           )}
         </div>
         {binding?.enabled && (binding.providerDisabled || !surface.enabled) && (
-          <p className="text-xs text-amber-700">{t("providerBundle.disabledOnClient")}</p>
+          <p className="text-xs text-amber-700 dark:text-amber-400">{t("providerBundle.disabledOnClient")}</p>
         )}
         {hasDetail && expanded && (
           <div id={panelId} className="grid min-w-0 gap-3 pb-3 pt-1 sm:pl-6">

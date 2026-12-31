@@ -271,10 +271,10 @@ export function ShareValueUsageCell({ status, limitMicros, stale, onReconcile }:
     </div>
     {available ? <div className="h-1 w-full overflow-hidden rounded bg-muted" role="progressbar" aria-label={t(q + "details")}
       aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(available.percent)}>
-      <div className={cn("h-full rounded", available.exhausted ? "bg-destructive" : available.nearLimit ? "bg-warning" : "bg-primary")} style={{ width: `${Math.min(100, available.percent)}%` }} />
+      <div className={cn("h-full rounded", available.exhausted ? "bg-danger" : available.nearLimit ? "bg-warning" : "bg-blue-600 dark:bg-blue-400")} style={{ width: `${Math.min(100, available.percent)}%` }} />
     </div> : null}
     {blocked ? <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] font-medium text-destructive">
-      <span className="inline-flex items-center gap-1"><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-destructive" />{t(q + "needsReconcile")}</span>
+      <span className="inline-flex items-center gap-1"><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-danger" />{t(q + "needsReconcile")}</span>
       {onReconcile ? <button type="button" onClick={onReconcile} className="rounded underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t(q + "reconcile")}</button> : null}
     </div> : !status ? <div className="text-[11px] text-muted-foreground">{t(q + "pending")}</div>
       : available?.exhausted ? <div className="text-[11px] text-destructive">{t(q + "exhausted")}</div>

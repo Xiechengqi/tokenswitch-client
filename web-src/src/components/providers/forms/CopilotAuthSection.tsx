@@ -235,7 +235,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-muted-foreground hover:text-red-500"
+                    className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     aria-label={t("accountAuth.removeAccount")}
                     onClick={event => removal.confirm(event, account.id)}
                     disabled={isRemovingAccount}
@@ -251,7 +251,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       )}
 
       {migrationError && (
-        <p className="text-sm text-amber-600 dark:text-amber-400">
+        <p className="text-sm text-amber-700 dark:text-amber-400">
           {t("copilot.migrationFailed", {
             error: migrationError,
             defaultValue: `旧认证数据迁移失败：${migrationError}`,
@@ -352,7 +352,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                 title={t("copilot.copyCode", "复制代码")}
               >
                 {copied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -373,7 +373,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                 href={deviceCode.verification_uri}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-w-0 flex-1 truncate text-sm text-blue-500 hover:underline"
+                className="min-w-0 flex-1 truncate text-sm text-primary hover:underline"
                 title={deviceCode.verification_uri}
               >
                 {deviceCode.verification_uri}
@@ -386,7 +386,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
                 title={t("copilot.copyLink", "复制链接")}
               >
                 {linkCopied ? (
-                  <Check className="h-4 w-4 text-green-500" />
+                  <Check className="h-4 w-4 text-green-700 dark:text-green-400" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -422,7 +422,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       {/* 错误状态 */}
       {error && (
         <div className="space-y-2">
-          <p className="text-sm text-red-500">{error}</p>
+          <p className="text-sm text-destructive">{error}</p>
           {pollingState === "error" && (
             <div className="flex gap-2">
               <Button
@@ -453,7 +453,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
           variant="outline"
           onClick={event => removal.confirm(event)}
           disabled={isAddingAccount}
-          className="w-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
+          className="w-full text-destructive hover:text-destructive hover:bg-red-50 dark:hover:bg-red-950"
         >
           <LogOut className="mr-2 h-4 w-4" />
           {t("copilot.logoutAll", "注销所有账号")}

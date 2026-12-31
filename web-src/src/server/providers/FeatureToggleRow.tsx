@@ -53,7 +53,7 @@ export function FeatureToggleRow({
           <button
             type="button"
             aria-label={description}
-            className="shrink-0 rounded-full text-muted-foreground/60 transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="shrink-0 rounded-full text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <CircleHelp className="h-3.5 w-3.5" />
           </button>

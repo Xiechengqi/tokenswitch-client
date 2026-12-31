@@ -253,7 +253,7 @@ export function ShareOwnerChangeEmailDialog({
                 </Button>
               </div>
               {normalizedNewEmail === normalizedCurrentEmail ? (
-                <div className="text-xs text-amber-600 dark:text-amber-400">
+                <div className="text-xs text-amber-700 dark:text-amber-400">
                   {t("share.ownerChange.sameEmailHint", {
                     defaultValue:
                       "The new owner email must be different from the current owner.",

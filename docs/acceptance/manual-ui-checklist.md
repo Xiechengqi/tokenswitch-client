@@ -28,6 +28,8 @@ Run the checks manually at:
 - Tables scroll horizontally when needed instead of overflowing the viewport.
 - Buttons and inputs keep stable dimensions while loading or changing state.
 - Input and textarea placeholder text stays visibly lighter than entered values in both themes.
+- [ ] 分别在浅色、深色模式下核对首页的登录失效、检测失败、待检测、筛选数字和通知链接，编辑页的账号数量、诊断和额度时间，以及分享、使用统计、设置里的未选中标签、状态、图例、悬浮提示和升级日志。用实际叠色后的背景测量，小字对比度至少 4.5∶1，大字和传达状态的图标、圆点、额度条至少 3∶1。
+- [ ] 选中的标签有蓝底，未选中的标签无需悬停即可读。删除确认按钮的文字在常态和悬停时均达到 4.5∶1。蓝色主按钮、橙色添加按钮和禁用态保留原样。切换主题后在 390 和 320 像素宽度下复查文字、按钮和弹窗没有新增溢出。
 - No server-only hidden/excluded feature is visible.
 - No browser console or network error is ignored during manual inspection.
 

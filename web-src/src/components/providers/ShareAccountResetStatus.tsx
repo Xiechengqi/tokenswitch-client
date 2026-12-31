@@ -19,7 +19,7 @@ import { DetailPopover } from "@/server/providers/bundles/DetailPopover";
 
 const DOT: Record<string, string> = {
   ready: "bg-success",
-  initializing: "bg-muted-foreground/50",
+  initializing: "bg-muted-foreground",
   stale: "bg-warning",
   needsReconcile: "bg-warning",
   error: "bg-danger",
@@ -85,7 +85,7 @@ export function ShareAccountResetStatus({ preview, cycle, saveFirst, loadFailed,
   const time = (ms: number | null | undefined) => formatAccountResetTime(ms, i18n.language);
   return <div className={cn("space-y-0.5 text-xs text-muted-foreground", className)}>
     <div className="flex flex-wrap items-center gap-x-1.5" role="status">
-      <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", DOT[state?.syncStatus ?? ""] ?? "bg-muted-foreground/50")} />
+      <span aria-hidden="true" className={cn("h-1.5 w-1.5 rounded-full", DOT[state?.syncStatus ?? ""] ?? "bg-muted-foreground")} />
       <span className="font-medium text-foreground">{label}</span>
       <span>· {cycleLabel()}</span>
       {reasonKey ? <span>· {t(reasonKey)}</span> : null}

@@ -95,6 +95,6 @@ export function OAuthUpstreamModelInput({ catalog, ...input }: ModelInputProps &
     labels={{ choose: t("buddyModels.choose"), search: t("buddyModels.search"), refresh: t("buddyModels.refresh"), noMatch: t("buddyModels.noMatch") }}
     details={healthy && status} options={options}>
     {!healthy && status}
-    {!input.disabled && missing && <p role="status" className="text-xs text-amber-700">{t("oauthModelMenu.keepCurrent")}</p>}
+    {!input.disabled && missing && <p role="status" className="text-xs text-amber-700 dark:text-amber-400">{t("oauthModelMenu.keepCurrent")}</p>}
   </EditableModelInput>;
 }

@@ -40,9 +40,9 @@ const STATE_LABEL_KEYS: Record<CodingPlanQuotaState, string> = {
 };
 
 const STATE_CLASSES: Record<CodingPlanQuotaState, string> = {
-  supported: "text-green-600 dark:text-green-400",
-  stale: "text-amber-600 dark:text-amber-400",
-  unknown: "text-amber-600 dark:text-amber-400",
+  supported: "text-green-700 dark:text-green-400",
+  stale: "text-amber-700 dark:text-amber-400",
+  unknown: "text-amber-700 dark:text-amber-400",
   unavailable: "text-muted-foreground",
 };
 

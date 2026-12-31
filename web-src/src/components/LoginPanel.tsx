@@ -342,7 +342,7 @@ export function LoginPanel({
                   <span
                     className={
                       subdomainStatus === "unavailable"
-                        ? "text-xs text-red-600 dark:text-red-400"
+                        ? "text-xs text-red-700 dark:text-red-400"
                         : "text-xs text-muted-foreground"
                     }
                   >

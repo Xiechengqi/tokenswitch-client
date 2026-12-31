@@ -282,7 +282,7 @@ export function TerminalWindow({
             ))}
             {live && (
               <button
-                className="text-red-300"
+                className="text-red-300 hover:text-red-200"
                 onClick={() => {
                   show(false);
                   end();

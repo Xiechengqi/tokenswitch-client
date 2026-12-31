@@ -114,13 +114,13 @@ function BuddyReasoningDefault({ model, stale }: { model?: BuddyModel; stale?: b
   const caps = model?.raw?.capabilities;
   const observation = model?.raw?.observation;
   if (caps?.unavailableReason === "cooldown" && observation?.cooldownUntilMs) {
-    return <span className="block text-xs text-amber-700">
+    return <span className="block text-xs text-amber-700 dark:text-amber-400">
       {t(observation.outcome === "account_limited" ? "buddyModels.accountCooldown" : "buddyModels.modelCooldown",
         { time: new Date(observation.cooldownUntilMs).toLocaleString() })}
     </span>;
   }
   if (model && !isSelectableBuddyModel(model)) {
-    return <span className="block text-xs text-amber-700">
+    return <span className="block text-xs text-amber-700 dark:text-amber-400">
       {t(caps?.unavailableReason === "missing_reasoning_default" ? "buddyModels.missingDefault" : "buddyModels.reasoningUnknown")}
     </span>;
   }
@@ -287,10 +287,10 @@ function BuddyBoundModelInput({ catalog, ...input }: ModelInputProps & { catalog
           {catalog.data.stale && t("buddyModels.stale", {
             time: new Date(catalog.data.fetchedAtMs).toLocaleString(),
           })}
-          {!canAutoSelect ? <span className="block text-amber-700">{t(models.length || diagnostics.length ? "buddyModels.noEligible" : "buddyModels.empty")}</span> : null}
+          {!canAutoSelect ? <span className="block text-amber-700 dark:text-amber-400">{t(models.length || diagnostics.length ? "buddyModels.noEligible" : "buddyModels.empty")}</span> : null}
         </> : null}
     </div>
-    {missing ? <p className="text-xs text-amber-700">{t("buddyModels.missing")}</p> : null}
+    {missing ? <p className="text-xs text-amber-700 dark:text-amber-400">{t("buddyModels.missing")}</p> : null}
   </EditableModelInput>;
 }
 

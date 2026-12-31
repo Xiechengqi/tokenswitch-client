@@ -545,7 +545,7 @@ describe.each(["workbuddy_oauth", "codebuddy_oauth"] as const)("%s login site", 
     try {
       const connection = view.container.querySelector("section[aria-labelledby=bundle-card-connection]")!;
       expect(connection.textContent).toContain(i18n.t("accountRepair.invalid"));
-      expect(connection.querySelector(".bg-green-500")).toBeNull();
+      expect(connection.querySelector(".bg-green-700")).toBeNull();
       const add = Array.from(connection.querySelectorAll("button"))
         .find(button => button.textContent === i18n.t("accountAuth.addAnotherAccount"));
       expect(add?.classList.contains("border-input")).toBe(true);

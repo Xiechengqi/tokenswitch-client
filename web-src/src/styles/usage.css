@@ -7,7 +7,7 @@
 }.usage-data-source-chip.active{
   border-color: hsl(var(--primary) / 0.35);
   background: hsl(var(--primary) / 0.12);
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }.usage-tabs{
   display: flex;
   min-width: 0;
@@ -27,7 +27,7 @@
 }.usage-tabs button.active{
   border-color: hsl(var(--primary) / 0.35);
   background: hsl(var(--primary) / 0.12);
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }.usage-mini-metric strong,.usage-mini-metric span,.usage-mini-metric small{
   min-width: 0;
   overflow: hidden;

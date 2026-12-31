@@ -22,7 +22,7 @@ export function ManagedAccountBadge({ hasAnyAccount, selectionRequired, children
   return (
     <Badge
       variant={selectionRequired ? "destructive" : hasAnyAccount ? "default" : "secondary"}
-      className={hasAnyAccount && !selectionRequired ? "bg-green-500 hover:bg-green-600" : ""}
+      className={hasAnyAccount && !selectionRequired ? "bg-green-700 hover:bg-green-800" : ""}
     >
       {children}
     </Badge>

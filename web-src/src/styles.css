@@ -29,7 +29,7 @@
   border: 1px solid hsl(var(--border));
   border-radius: 8px;
   padding: 6px;
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
   background: hsl(var(--primary) / 0.1);
 }.icon-button,.primary-button{
   display: inline-flex;
@@ -42,7 +42,7 @@
 }.nav-item.active{
   border-color: hsl(var(--primary) / 0.35);
   background: hsl(var(--primary) / 0.12);
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }.icon-button{
   width: 34px;
   height: 34px;
@@ -99,7 +99,7 @@
   font-weight: 600;
   cursor: pointer;
 }.auth-language-switch button.active{
-  background: hsl(var(--primary));
+  @apply bg-blue-600;
   color: hsl(var(--primary-foreground, #fff));
 }.auth-language-switch button:not(.active):hover{
   color: hsl(var(--foreground));
@@ -128,7 +128,7 @@
   object-fit: contain;
 }.auth-panel-brand svg{
   padding: 8px;
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }.auth-panel-brand strong{
   display: block;
   font-size: 1rem;

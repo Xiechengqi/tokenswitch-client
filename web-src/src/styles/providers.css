@@ -60,7 +60,7 @@
 }
 .segmented button.active {
   background: hsl(var(--primary) / 0.12);
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }
 .compact-kv span,
 .provider-form-modal header p {
@@ -188,7 +188,7 @@
 }
 .provider-model-dropdown .icon-only.active {
   border-color: hsl(var(--primary) / 0.55);
-  color: hsl(var(--primary));
+  color: hsl(var(--primary-text));
 }
 .provider-model-option.active {
   background: hsl(var(--accent) / 0.62);

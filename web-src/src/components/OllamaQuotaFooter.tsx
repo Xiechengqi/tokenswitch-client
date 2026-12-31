@@ -24,9 +24,9 @@ interface OllamaQuotaFooterProps {
 }
 
 const STATUS_CLASSES: Record<OllamaCloudSnapshotStatus, string> = {
-  complete: "text-green-600 dark:text-green-400",
-  partial: "text-amber-600 dark:text-amber-400",
-  stale: "text-amber-600 dark:text-amber-400",
+  complete: "text-green-700 dark:text-green-400",
+  partial: "text-amber-700 dark:text-amber-400",
+  stale: "text-amber-700 dark:text-amber-400",
   error: "text-destructive",
   unconfigured: "text-muted-foreground",
 };

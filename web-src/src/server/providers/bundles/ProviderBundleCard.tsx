@@ -342,7 +342,7 @@ export function ProviderBundleCard({
             <button
               type="button"
               className={cn(
-                "-ml-1.5 flex shrink-0 cursor-grab items-center justify-center p-1.5 text-muted-foreground/50 transition-colors hover:text-muted-foreground active:cursor-grabbing",
+                "-ml-1.5 flex shrink-0 cursor-grab items-center justify-center p-1.5 text-muted-foreground transition-colors hover:text-foreground active:cursor-grabbing",
                 dragHandleProps.isDragging && "cursor-grabbing",
               )}
               aria-label={t("provider.dragHandle", {
