@@ -43,6 +43,7 @@ fn owned_file(name: &str) -> bool {
             | "email-auth.json"
             | "web-auth-sessions.json"
             | "ui-settings.json"
+            | "service-alerts.json"
             | "tunnels.json"
             | "provider-health.json"
             | "upgrade-helper.json"

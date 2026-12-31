@@ -19,6 +19,7 @@ import {
   FlaskConical,
   Gauge,
   ShieldCheck,
+  BellRing,
   Database,
   Store,
 } from "lucide-react";
@@ -53,6 +54,7 @@ import { ServerUpgradePolicySettings } from "@/components/settings/ServerUpgrade
 import { ServerVersionSettings } from "@/components/settings/ServerVersionSettings";
 import { ServerConfigDirSettings } from "@/components/settings/ServerConfigDirSettings";
 import { ServerStorageSettings } from "@/components/settings/ServerStorageSettings";
+import { ServiceAlertSettings } from "@/components/settings/ServiceAlertSettings";
 import { TenantSessionSettings } from "@/components/settings/TenantSessionSettings";
 import { WorkspaceBackupSection } from "@/components/settings/WorkspaceBackupSection";
 import { TenantApiTokenPanel } from "@/components/settings/TenantApiTokenPanel";
@@ -61,7 +63,10 @@ import {
   HostLockedNotice,
 } from "@/components/settings/HostLocked";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
-import { SERVER_STORAGE_SETTINGS_SECTION } from "@/lib/serverView";
+import {
+  SERVER_STORAGE_SETTINGS_SECTION,
+  SERVICE_ALERTS_SETTINGS_SECTION,
+} from "@/lib/serverView";
 import {
   ShareSettingsTab,
   type ShareSettingsSaveState,
@@ -363,6 +368,18 @@ export const SettingsPage = forwardRef<
                       />
                     ) : (
                       <ServerStorageSettings />
+                    )}
+                    {tenant ? (
+                      <HostLockedCard
+                        id={SERVICE_ALERTS_SETTINGS_SECTION}
+                        icon={BellRing}
+                        iconClassName="text-amber-500"
+                        title={t("settings.serviceAlerts.title")}
+                      />
+                    ) : (
+                      <ServiceAlertSettings
+                        defaultOpen={focusSection === SERVICE_ALERTS_SETTINGS_SECTION}
+                      />
                     )}
                     <ServerUpgradePolicySettings />
                     {!tenant && scope.canManageProcess && <ClientLifecycleSettings />}

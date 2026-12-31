@@ -512,7 +512,9 @@ pub(in crate::api) async fn usage_request_detail(
     ))
 }
 
-fn usage_query(params: UsageQueryParams) -> Result<(UsageQuery, UsageResponseMeta), ApiError> {
+pub(in crate::api) fn usage_query(
+    params: UsageQueryParams,
+) -> Result<(UsageQuery, UsageResponseMeta), ApiError> {
     let generated_at_ms = now_ms();
     let to_ms = params
         .to_ms

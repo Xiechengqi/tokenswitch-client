@@ -1,6 +1,6 @@
 # 本地存储与数据目录
 
-> 状态：**权威文档**。最后核对：2026-12-07。
+> 状态：**权威文档**。最后核对：2026-12-31。
 >
 > 本目录下的所有文件都可能含 token、密钥或用户数据，**任何情况下都不得提交到 git**。
 
@@ -23,6 +23,7 @@
 | `shares.json` | 首次 SQLite 迁移前的 Share 定义；提交后移入只读 migration backup | 是 |
 | `tunnels.json` | 隧道状态 | 是 |
 | `email-auth.json` | 邮箱验证码登录状态 | 是 |
+| `service-alerts.json` | [服务异常通知](../guide/service-alerts.md)的渠道地址、Token 和通知状态。只在设置后存在，关闭通知时删除 | 是 |
 | `provider-health.json` | Provider 健康采样 | 否 |
 | `model-pricing.json` | 模型定价表 | 否 |
 | `grok-media-tasks.json` | Grok 媒体任务队列 | 否 |
@@ -129,7 +130,7 @@ Web 命令 `list_db_backups` 默认仍返回数组，保留 `filename` 和毫秒
 跨存储写操作必须按字段声明顺序取锁：
 
 ```
-config → providers → accounts → usage → shares → ui_settings → sessions → oauth_logins
+config → providers → accounts → usage → shares → ui_settings → service_alerts → sessions → oauth_logins
 ```
 
 新代码禁止在 `state.rs` 之外对 `ServerStateInner` 的存储字段 `.write().await` 后直接改数据。shares 写路径只允许经由 `mutate_shares_immediate` / `try_mutate_shares_immediate` / `mutate_shares_debounced` / `mutate_share` / `replace_shares` / `validate_share_invocation`。完整规则见 [`../../AGENTS.md`](../../AGENTS.md)。

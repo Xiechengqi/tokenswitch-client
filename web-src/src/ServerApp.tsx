@@ -23,6 +23,7 @@ import {
   requestedServerView,
   SERVER_VIEW_QUERY_PARAM,
   SERVER_SETTINGS_SECTION_PARAM,
+  SERVICE_ALERTS_SETTINGS_SECTION,
   type ServerSettingsSection,
 } from "@/lib/serverView";
 import type { UsageEntry } from "@/types/usage";
@@ -86,13 +87,15 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     }
   }, [enableWebTerminal]);
 
-  const openPanel = useCallback((next: Panel, tab: SettingsTab = "general", entry?: UsageEntry) => {
+  const openPanel = useCallback((
+    next: Panel, tab: SettingsTab = "general", entry?: UsageEntry, section: ServerSettingsSection | null = null,
+  ) => {
     if (!panel && document.activeElement instanceof HTMLElement) {
       opener.current = document.activeElement;
     }
     setUsageEntry(entry);
     setSettingsDefaultTab(tab);
-    setSettingsSection(null);
+    setSettingsSection(section);
     setPanel(next);
   }, [panel]);
 
@@ -201,6 +204,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
             renderOverview={panel ? renderPanel : undefined}
             onOpenUsage={entry => openPanel("settings", "usage", entry)}
             onOpenShareSettings={() => openPanel("settings", "share")}
+            onOpenAlertSettings={() => openPanel("settings", "general", undefined, SERVICE_ALERTS_SETTINGS_SECTION)}
             backToTop={showBackToTop && !panel && (
               <Button
                 type="button"

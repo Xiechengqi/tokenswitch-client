@@ -118,6 +118,11 @@ impl Streak {
         Ok(())
     }
 
+    /// Latest successful request or probe seen for this interface.
+    pub(super) fn last_good_ms(&self) -> Option<u128> {
+        (self.reset > 0).then_some(self.reset)
+    }
+
     pub(super) fn finish(self) -> Option<Failing> {
         let mut failures = self.failures.into_iter().filter(|f| f.0 > self.reset);
         let (at, status_code, reason) = failures.next()?;

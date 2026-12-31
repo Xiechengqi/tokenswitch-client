@@ -1149,6 +1149,48 @@ export async function saveUpgradePolicy(
   );
 }
 
+export type ServiceAlertChannelType =
+  | "bark" | "telegram" | "feishu" | "wecom" | "dingtalk" | "webhook";
+
+export type ServiceAlertChannelInput =
+  | { type: Exclude<ServiceAlertChannelType, "telegram">; url: string }
+  | { type: "telegram"; token: string; chatId: string };
+
+export type ServiceAlertError =
+  | { code: "address" | "rejected" | "keyword" | "unreachable" | "timeout" }
+  | { code: "status"; status: number };
+
+/** The saved address only ever comes back masked. */
+export interface ServiceAlertSettings {
+  channel: { type: ServiceAlertChannelType; host: string; tail: string } | null;
+  notifyQuota: boolean;
+  lastSentAtMs: number | null;
+  lastFailure: { atMs: number; error: ServiceAlertError } | null;
+}
+
+export async function loadServiceAlerts(): Promise<ServiceAlertSettings> {
+  return invokeCommand<ServiceAlertSettings>("get_service_alerts");
+}
+
+/** Without a channel the saved address stays as it is. */
+export async function saveServiceAlerts(input: {
+  channel?: ServiceAlertChannelInput;
+  notifyQuota: boolean;
+}): Promise<ServiceAlertSettings> {
+  return invokeCommand<ServiceAlertSettings>("save_service_alerts", input);
+}
+
+export async function disableServiceAlerts(): Promise<ServiceAlertSettings> {
+  return invokeCommand<ServiceAlertSettings>("disable_service_alerts");
+}
+
+export async function testServiceAlerts(): Promise<{
+  error: ServiceAlertError | null;
+  settings: ServiceAlertSettings;
+}> {
+  return invokeCommand("test_service_alerts");
+}
+
 export interface AdminUpgradeStatus {
   taskId: string;
   status: "running" | "success" | "failed";

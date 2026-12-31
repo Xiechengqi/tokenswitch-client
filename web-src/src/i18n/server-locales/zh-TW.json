@@ -1114,6 +1114,7 @@
   },
   "health": {
     "filter": "異常 {{count}}",
+    "notifyMe": "異常時通知我",
     "checkedAt": "檢測時間：{{value}}",
     "confirmationPending": "待複查",
     "degraded": "回應較慢",
@@ -2116,6 +2117,52 @@
       "keepEditing": "繼續編輯",
       "message": "離開後，未儲存的變更會遺失。",
       "title": "放棄未儲存的設定？"
+    },
+    "serviceAlerts": {
+      "title": "服務異常通知",
+      "off": "服務停了時傳訊息告訴你",
+      "on": "已開啟 · {{channel}}",
+      "lastFailed": "上次沒發出去：{{reason}} · {{time}}",
+      "loadFailed": "沒讀到通知設定，請重新整理頁面再試。",
+      "sendTo": "發到",
+      "address": "網址",
+      "token": "機器人 Token",
+      "chatId": "Chat ID",
+      "channels": {
+        "bark": "Bark",
+        "telegram": "Telegram",
+        "feishu": "飛書群機器人",
+        "wecom": "企業微信群機器人",
+        "dingtalk": "釘釘群機器人",
+        "webhook": "自訂 Webhook"
+      },
+      "hints": {
+        "bark": "在 Bark 裡複製推送網址",
+        "telegram": "用 @BotFather 建立機器人，再傳一則訊息給它",
+        "chatId": "傳訊息給 @userinfobot 可以查到自己的 ID",
+        "feishu": "在群設定裡新增自訂機器人，複製網址",
+        "wecom": "在群裡新增機器人，複製網址",
+        "dingtalk": "安全設定選自訂關鍵字，填 TokenSwitch",
+        "webhook": "收到 JSON POST"
+      },
+      "quota": "額度用完也通知",
+      "quotaHint": "方案額度到點會自己恢復，預設不發",
+      "saveAndTest": "儲存並發一則測試",
+      "test": "發一則測試",
+      "sent": "已發出，看看有沒有收到",
+      "savedNotSent": "已儲存，但沒發出去：{{reason}}",
+      "notSent": "沒發出去：{{reason}}",
+      "replace": "更換",
+      "disable": "關閉通知",
+      "errors": {
+        "address": "網址不對",
+        "telegram": "Token 或 Chat ID 不對",
+        "rejected": "被對方拒絕",
+        "keyword": "被對方拒絕，檢查關鍵字是不是 TokenSwitch",
+        "unreachable": "連不上",
+        "timeout": "逾時",
+        "status": "對方回傳 {{status}}"
+      }
     },
     "upgradePolicy": {
       "rolledBack": "你已退回，不會自動裝回版本 {{commit}}。後續新版本會照常升級。",

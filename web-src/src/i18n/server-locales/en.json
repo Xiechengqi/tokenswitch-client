@@ -1115,6 +1115,7 @@
   },
   "health": {
     "filter": "Issues {{count}}",
+    "notifyMe": "Notify me",
     "checkedAt": "Checked: {{value}}",
     "confirmationPending": "Recheck pending",
     "degraded": "Slow response",
@@ -2128,6 +2129,52 @@
       "keepEditing": "Keep editing",
       "message": "Leaving will discard your unsaved changes.",
       "title": "Discard unsaved settings?"
+    },
+    "serviceAlerts": {
+      "title": "Service alerts",
+      "off": "Get a message when a service stops working",
+      "on": "On · {{channel}}",
+      "lastFailed": "Last message not sent: {{reason}} · {{time}}",
+      "loadFailed": "Could not read the alert settings. Refresh the page to try again.",
+      "sendTo": "Send to",
+      "address": "Address",
+      "token": "Bot token",
+      "chatId": "Chat ID",
+      "channels": {
+        "bark": "Bark",
+        "telegram": "Telegram",
+        "feishu": "Feishu group bot",
+        "wecom": "WeCom group bot",
+        "dingtalk": "DingTalk group bot",
+        "webhook": "Custom webhook"
+      },
+      "hints": {
+        "bark": "Copy the push address from Bark",
+        "telegram": "Create a bot with @BotFather, then send it a message",
+        "chatId": "Message @userinfobot to find your own ID",
+        "feishu": "Add a custom bot in the group settings and copy its address",
+        "wecom": "Add a bot to the group and copy its address",
+        "dingtalk": "Choose custom keywords in its security settings and enter TokenSwitch",
+        "webhook": "Receives a JSON POST"
+      },
+      "quota": "Also when a quota runs out",
+      "quotaHint": "Plan quotas come back on their own, so this is off by default",
+      "saveAndTest": "Save and send a test",
+      "test": "Send a test",
+      "sent": "Sent. Check whether it arrived",
+      "savedNotSent": "Saved, but not sent: {{reason}}",
+      "notSent": "Not sent: {{reason}}",
+      "replace": "Change",
+      "disable": "Turn off",
+      "errors": {
+        "address": "wrong address",
+        "telegram": "wrong token or chat ID",
+        "rejected": "refused by the other side",
+        "keyword": "refused, check that the keyword is TokenSwitch",
+        "unreachable": "cannot connect",
+        "timeout": "timed out",
+        "status": "the other side returned {{status}}"
+      }
     },
     "upgradePolicy": {
       "waiting_one": "Version {{commit}} downloaded. Restarting after the last request finishes or by {{deadline}}, whichever comes first.",

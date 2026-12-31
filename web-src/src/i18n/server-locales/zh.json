@@ -1115,6 +1115,7 @@
   },
   "health": {
     "filter": "异常 {{count}}",
+    "notifyMe": "异常时通知我",
     "checkedAt": "检测时间：{{value}}",
     "confirmationPending": "待复查",
     "degraded": "响应较慢",
@@ -2123,6 +2124,52 @@
       "keepEditing": "继续编辑",
       "message": "离开后，未保存的更改会丢失。",
       "title": "放弃未保存的设置？"
+    },
+    "serviceAlerts": {
+      "title": "服务异常通知",
+      "off": "服务停了时发消息告诉你",
+      "on": "已开启 · {{channel}}",
+      "lastFailed": "上次没发出去：{{reason}} · {{time}}",
+      "loadFailed": "没读到通知设置，请刷新页面重试。",
+      "sendTo": "发到",
+      "address": "地址",
+      "token": "机器人 Token",
+      "chatId": "Chat ID",
+      "channels": {
+        "bark": "Bark",
+        "telegram": "Telegram",
+        "feishu": "飞书群机器人",
+        "wecom": "企业微信群机器人",
+        "dingtalk": "钉钉群机器人",
+        "webhook": "自定义 Webhook"
+      },
+      "hints": {
+        "bark": "在 Bark 里复制推送地址",
+        "telegram": "用 @BotFather 建机器人，再给它发一条消息",
+        "chatId": "给 @userinfobot 发消息可以查到自己的 ID",
+        "feishu": "在群设置里添加自定义机器人，复制地址",
+        "wecom": "在群里添加机器人，复制地址",
+        "dingtalk": "安全设置选自定义关键词，填 TokenSwitch",
+        "webhook": "收到 JSON POST"
+      },
+      "quota": "额度用完也通知",
+      "quotaHint": "套餐额度到点会自己恢复，默认不发",
+      "saveAndTest": "保存并发一条测试",
+      "test": "发一条测试",
+      "sent": "已发出，看看有没有收到",
+      "savedNotSent": "已保存，但没发出去：{{reason}}",
+      "notSent": "没发出去：{{reason}}",
+      "replace": "更换",
+      "disable": "关闭通知",
+      "errors": {
+        "address": "地址不对",
+        "telegram": "Token 或 Chat ID 不对",
+        "rejected": "被对方拒绝",
+        "keyword": "被对方拒绝，检查关键词是不是 TokenSwitch",
+        "unreachable": "连不上",
+        "timeout": "超时",
+        "status": "对方返回 {{status}}"
+      }
     },
     "upgradePolicy": {
       "rolledBack": "你已退回，不会自动装回版本 {{commit}}。有更新的版本会照常升级。",

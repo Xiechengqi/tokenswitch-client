@@ -170,6 +170,7 @@ async fn serve(cli: Cli, log_capture: Arc<LogCapture>) -> anyhow::Result<()> {
     tokenswitch_client::state::spawn_workbuddy_activities(state.clone());
     tokenswitch_client::state::spawn_codex_banked_resets(state.clone());
     tokenswitch_client::state::spawn_codex_cli_version_sync(state.clone());
+    tokenswitch_client::state::spawn_service_alerts(state.clone());
     let status_state = state.clone();
     tokio::spawn(async move {
         if let Err(error) =

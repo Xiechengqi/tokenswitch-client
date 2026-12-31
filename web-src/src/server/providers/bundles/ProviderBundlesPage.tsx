@@ -65,6 +65,7 @@ import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
 import { providerBundleKeys, useProviderBundlesQuery } from "@/lib/query/providerBundles";
+import { useServiceAlertsQuery } from "@/lib/query/serviceAlerts";
 import { OpenAccountService, type EditAccountService } from "@/components/providers/forms/useAccountRemoval";
 
 const commonFamilies = [
@@ -113,6 +114,7 @@ interface ProviderBundlesPageProps {
   renderOverview?: (resolve: ResolveShareService, edit: EditAccountService, troubleCount: number, showTrouble: () => void) => ReactNode;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
+  onOpenAlertSettings?: () => void;
   toolbarActions?: ReactNode;
   backToTop?: ReactNode;
 }
@@ -152,6 +154,7 @@ export function ProviderBundlesPage({
   renderOverview,
   onOpenUsage,
   onOpenShareSettings,
+  onOpenAlertSettings,
   toolbarActions,
   backToTop,
 }: ProviderBundlesPageProps) {
@@ -251,6 +254,8 @@ export function ProviderBundlesPage({
         denied ? undefined : byBundle.get(bundle.id), healthFor(bundle)).troubled) troubled.add(bundle.id);
     }
   }
+  const alerts = useServiceAlertsQuery(troubled.size > 0 && !tenant && !!onOpenAlertSettings &&
+    (!commands || commands.has("get_service_alerts")));
   useEffect(() => {
     if (troubleOnly && !loading && !troubled.size) {
       setTroubleOnly(false);
@@ -548,6 +553,17 @@ export function ProviderBundlesPage({
               >
                 {t("health.filter", { count: troubled.size })}
               </button>
+            )}
+            {troubled.size > 0 && !tenant && alerts.data?.channel === null && (
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                className="shrink-0 px-2 focus-visible:ring-inset"
+                onClick={onOpenAlertSettings}
+              >
+                {t("health.notifyMe")}
+              </Button>
             )}
             <div className="scrollbar-hidden flex min-w-0 items-center gap-1 overflow-x-auto">
               {filters.map(({ id, label, count }) => {

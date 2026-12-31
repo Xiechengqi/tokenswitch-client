@@ -1741,6 +1741,38 @@
       "notes": "Persists server.json upgradePolicy; local server owner only."
     },
     {
+      "name": "get_service_alerts",
+      "workspaceAccess": "host",
+      "support": "shim",
+      "implemented": true,
+      "feature": "settings",
+      "notes": "Reads the owner's service alert channel masked, with the last delivery result; refused while the workspace is rented."
+    },
+    {
+      "name": "save_service_alerts",
+      "workspaceAccess": "host",
+      "support": "shim",
+      "implemented": true,
+      "feature": "settings",
+      "notes": "Persists service-alerts.json; the address is write-only and may be omitted to keep the saved one."
+    },
+    {
+      "name": "disable_service_alerts",
+      "workspaceAccess": "host",
+      "support": "shim",
+      "implemented": true,
+      "feature": "settings",
+      "notes": "Turns service alerts off and deletes the saved address."
+    },
+    {
+      "name": "test_service_alerts",
+      "workspaceAccess": "host",
+      "support": "shim",
+      "implemented": true,
+      "feature": "settings",
+      "notes": "Sends one test message through the saved channel and returns the delivery result without the address."
+    },
+    {
       "name": "generate_debug_token",
       "workspaceAccess": "host",
       "support": "shim",

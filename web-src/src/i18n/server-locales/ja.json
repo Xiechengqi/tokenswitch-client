@@ -1114,6 +1114,7 @@
   },
   "health": {
     "filter": "異常 {{count}}",
+    "notifyMe": "異常時に通知",
     "checkedAt": "検査日時：{{value}}",
     "confirmationPending": "再確認待ち",
     "degraded": "応答低下",
@@ -2116,6 +2117,52 @@
       "keepEditing": "編集を続ける",
       "message": "未保存の変更は失われます。",
       "title": "未保存の設定を破棄しますか？"
+    },
+    "serviceAlerts": {
+      "title": "サービス異常の通知",
+      "off": "サービスが止まったらメッセージで知らせます",
+      "on": "オン · {{channel}}",
+      "lastFailed": "前回は送信できませんでした：{{reason}} · {{time}}",
+      "loadFailed": "通知設定を読み込めませんでした。ページを再読み込みしてください。",
+      "sendTo": "送信先",
+      "address": "アドレス",
+      "token": "ボットのトークン",
+      "chatId": "Chat ID",
+      "channels": {
+        "bark": "Bark",
+        "telegram": "Telegram",
+        "feishu": "Feishu グループボット",
+        "wecom": "WeCom グループボット",
+        "dingtalk": "DingTalk グループボット",
+        "webhook": "カスタム Webhook"
+      },
+      "hints": {
+        "bark": "Bark でプッシュ用アドレスをコピーします",
+        "telegram": "@BotFather でボットを作り、メッセージを 1 通送ります",
+        "chatId": "@userinfobot にメッセージを送ると自分の ID を確認できます",
+        "feishu": "グループ設定でカスタムボットを追加し、アドレスをコピーします",
+        "wecom": "グループにボットを追加し、アドレスをコピーします",
+        "dingtalk": "セキュリティ設定でカスタムキーワードを選び、TokenSwitch と入力します",
+        "webhook": "JSON を POST で受け取ります"
+      },
+      "quota": "利用枠を使い切ったときも通知",
+      "quotaHint": "プランの利用枠は時間がたつと戻るため、初期設定はオフです",
+      "saveAndTest": "保存してテスト送信",
+      "test": "テスト送信",
+      "sent": "送信しました。届いたか確認してください",
+      "savedNotSent": "保存しましたが、送信できませんでした：{{reason}}",
+      "notSent": "送信できませんでした：{{reason}}",
+      "replace": "変更",
+      "disable": "通知をオフ",
+      "errors": {
+        "address": "アドレスが正しくありません",
+        "telegram": "トークンか Chat ID が正しくありません",
+        "rejected": "相手側に拒否されました",
+        "keyword": "相手側に拒否されました。キーワードが TokenSwitch か確認してください",
+        "unreachable": "接続できません",
+        "timeout": "タイムアウトしました",
+        "status": "相手側が {{status}} を返しました"
+      }
     },
     "upgradePolicy": {
       "rolledBack": "元の版に戻したため、バージョン {{commit}} は自動で再インストールしません。次の新版から通常どおり更新します。",

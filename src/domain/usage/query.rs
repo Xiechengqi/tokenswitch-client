@@ -350,6 +350,9 @@ pub struct UsageTrendPoint {
 #[serde(rename_all = "camelCase")]
 pub struct BundleSurfaceUsage {
     pub failing: Option<traffic::Failing>,
+    /// Recovery evidence for service alerts; the page has no use for it.
+    #[serde(skip)]
+    pub last_good_ms: Option<u128>,
     pub app: AppKind,
     pub provider_id: String,
     pub provider_type: ProviderType,
@@ -1145,17 +1148,17 @@ impl UsageStore {
                 surfaces: group
                     .surfaces
                     .into_iter()
-                    .map(
-                        |(app, (provider_id, provider_type, _, metrics))| BundleSurfaceUsage {
-                            failing: streaks
-                                .remove(&(app, provider_id.clone()))
-                                .and_then(traffic::Streak::finish),
+                    .map(|(app, (provider_id, provider_type, _, metrics))| {
+                        let streak = streaks.remove(&(app, provider_id.clone()));
+                        BundleSurfaceUsage {
+                            last_good_ms: streak.as_ref().and_then(traffic::Streak::last_good_ms),
+                            failing: streak.and_then(traffic::Streak::finish),
                             app,
                             provider_id,
                             provider_type,
                             metrics: metrics.finish(),
-                        },
-                    )
+                        }
+                    })
                     .collect(),
             })
             .collect::<Vec<_>>();

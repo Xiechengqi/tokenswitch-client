@@ -8,10 +8,13 @@ export const SERVER_SETTINGS_SECTION_PARAM = "section";
  */
 export const SERVER_SETTINGS_SECTIONS = {
   "server-storage": "general",
+  "service-alerts": "general",
 } as const;
 export type ServerSettingsSection = keyof typeof SERVER_SETTINGS_SECTIONS;
 export const SERVER_STORAGE_SETTINGS_SECTION: ServerSettingsSection =
   "server-storage";
+export const SERVICE_ALERTS_SETTINGS_SECTION: ServerSettingsSection =
+  "service-alerts";
 
 export const SERVER_VIEWS = [
   "providers",

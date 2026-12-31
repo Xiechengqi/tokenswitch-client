@@ -7,6 +7,7 @@ import {
   requestedSettingsSection,
   SERVER_SETTINGS_SECTIONS,
   SERVER_STORAGE_SETTINGS_SECTION,
+  SERVICE_ALERTS_SETTINGS_SECTION,
   serverSettingsSectionUrl,
 } from "./serverView";
 
@@ -39,6 +40,10 @@ describe("serverView", () => {
     expect(requestedSettingsSection("?view=settings")).toBeNull();
     expect(requestedSettingsSection("")).toBeNull();
     expect(SERVER_SETTINGS_SECTIONS[SERVER_STORAGE_SETTINGS_SECTION]).toBe("general");
+    expect(requestedSettingsSection("?view=settings&section=service-alerts")).toBe(
+      SERVICE_ALERTS_SETTINGS_SECTION,
+    );
+    expect(SERVER_SETTINGS_SECTIONS[SERVICE_ALERTS_SETTINGS_SECTION]).toBe("general");
   });
 
   it("links to a settings section on the same page", () => {

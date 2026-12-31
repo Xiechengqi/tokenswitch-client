@@ -2,7 +2,7 @@
 
 > 本文件是 tokenswitch-client 全部文档的**唯一索引**。新增文档必须在此登记并标注状态，否则 `scripts/static-checks.sh` 的文档检查会失败。
 >
-> 最后核对：2026-12-07。
+> 最后核对：2026-12-31。
 
 ## 状态标记
 
@@ -44,6 +44,7 @@
 | [router-integration.md](guide/router-integration.md) | 权威 | Router 联调步骤、验收重点、相关 API、排障 |
 | [deployment.md](guide/deployment.md) | 权威 | 生产部署 |
 | [alpine-128.md](guide/alpine-128.md) | 权威 | 默认自适应资源管理、Alpine 安装和隔离验证，单核 128 MiB 最低规格待验收 |
+| [service-alerts.md](guide/service-alerts.md) | 权威 | 服务异常通知：六种渠道、触发与恢复规则、Webhook 格式、排障 |
 | [data-migration.md](guide/data-migration.md) | 权威 | 数据目录跨环境迁移 |
 | [remote-debugging.md](guide/remote-debugging.md) | 权威 | 远程环境调试 |
 

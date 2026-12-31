@@ -79,6 +79,9 @@ vi.mock("@/components/settings/ServerSecuritySettings", () => ({
 vi.mock("@/components/settings/ServerStorageSettings", () => ({
   ServerStorageSettings: hostPanel("storage"),
 }));
+vi.mock("@/components/settings/ServiceAlertSettings", () => ({
+  ServiceAlertSettings: hostPanel("serviceAlerts"),
+}));
 vi.mock("@/components/settings/ServerConfigDirSettings", () => ({
   ServerConfigDirSettings: hostPanel("configDir"),
 }));
@@ -235,7 +238,7 @@ describe("SettingsPage in tenant scope", () => {
     expect(accordionTitles()).toEqual(owner);
   });
 
-  it("swaps the password card for the lease session and locks storage in place", async () => {
+  it("swaps the password card for the lease session and locks storage and alerts in place", async () => {
     await mount(TENANT_SCOPE);
     expect(mocks.hostMounted).toEqual([]);
     expect(container.querySelector('[data-shared-panel="version"]')).not.toBeNull();
@@ -243,6 +246,7 @@ describe("SettingsPage in tenant scope", () => {
     expect(container.textContent).toContain(i18n.t("lease.sessionTitle"));
     expect(container.textContent).toContain(i18n.t("lease.hostManaged"));
     expect(container.textContent).toContain(i18n.t("settings.serverStorage.title"));
+    expect(container.textContent).toContain(i18n.t("settings.serviceAlerts.title"));
 
     const signOut = Array.from(container.querySelectorAll("button")).filter(
       (button) => button.textContent === i18n.t("lease.leaveWorkspace"),
@@ -307,6 +311,6 @@ describe("SettingsPage in owner scope", () => {
     expect(container.textContent).not.toContain(i18n.t("lease.listed"));
     await remount({ ...OWNER_SCOPE, marketListed: true });
     expect(container.textContent).toContain(i18n.t("lease.listed"));
-    expect(mocks.hostMounted).toEqual(expect.arrayContaining(["security", "storage"]));
+    expect(mocks.hostMounted).toEqual(expect.arrayContaining(["security", "storage", "serviceAlerts"]));
   });
 });

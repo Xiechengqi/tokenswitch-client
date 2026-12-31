@@ -1,0 +1,482 @@
+{
+  "description": "Shared by serviceTrouble.test.ts and the Rust service alert tests, so the home page and the alerts agree on what counts as broken.",
+  "cases": [
+    {
+      "name": "nothing wrong",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": null,
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "signed in and healthy",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": false,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "healthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": null,
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "login expired",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [],
+      "health": null,
+      "expected": {
+        "troubled": true,
+        "reason": "login",
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "login expired hides failures and probes",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": true,
+        "reason": "login",
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "consecutive failures",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "upstream",
+          "sinceMs": 100
+        }
+      ],
+      "health": null,
+      "expected": {
+        "troubled": true,
+        "reason": "upstream",
+        "sinceMs": 100
+      }
+    },
+    {
+      "name": "failures of a disabled interface",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "claude"
+      ],
+      "requiresLogin": null,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "upstream",
+          "sinceMs": 100
+        }
+      ],
+      "health": null,
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "earliest failing interface comes first",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "claude",
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [
+        {
+          "app": "claude",
+          "reason": "timeout",
+          "sinceMs": 200
+        },
+        {
+          "app": "codex",
+          "reason": "network",
+          "sinceMs": 100
+        }
+      ],
+      "health": null,
+      "expected": {
+        "troubled": true,
+        "reason": "network",
+        "sinceMs": 100
+      }
+    },
+    {
+      "name": "failures come before the probe",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "quota",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 50
+      },
+      "expected": {
+        "troubled": true,
+        "reason": "quota",
+        "sinceMs": 100
+      }
+    },
+    {
+      "name": "probe failed",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": true,
+        "reason": "probe",
+        "sinceMs": 500
+      }
+    },
+    {
+      "name": "probe failed for a known reason",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "auth",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": true,
+        "reason": "auth",
+        "sinceMs": 500
+      }
+    },
+    {
+      "name": "probe waits for confirmation",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": true,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "probe unsupported",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "unsupported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "probe slow but passed",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "degraded",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": null,
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "probe unknown",
+      "familyId": "family.custom_http",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": null,
+      "failing": [],
+      "health": {
+        "app": "codex",
+        "status": "unknown",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": null,
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived cursor_oauth",
+      "familyId": "family.cursor_oauth",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived cursor_api_key",
+      "familyId": "family.cursor_api_key",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived antigravity_cli",
+      "familyId": "family.antigravity_cli",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived antigravity_oauth",
+      "familyId": "family.antigravity_oauth",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived google_oauth",
+      "familyId": "family.google_oauth",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    },
+    {
+      "name": "retired or archived deepseek_account",
+      "familyId": "family.deepseek_account",
+      "enabledApps": [
+        "codex"
+      ],
+      "requiresLogin": true,
+      "failing": [
+        {
+          "app": "codex",
+          "reason": "auth",
+          "sinceMs": 100
+        }
+      ],
+      "health": {
+        "app": "codex",
+        "status": "unhealthy",
+        "probe_support": "supported",
+        "confirmation_pending": false,
+        "failure_reason": "unknown",
+        "checkedAtMs": 500
+      },
+      "expected": {
+        "troubled": false,
+        "reason": null,
+        "sinceMs": null
+      }
+    }
+  ]
+}

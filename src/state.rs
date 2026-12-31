@@ -128,6 +128,7 @@ use crate::domain::settings::config::{
     ClientSubdomainAdoption, ClientSubdomainAdoptionStatus, ClientTunnelClaimIntent,
     RequestBodyLimits, RouterIdentity, ServerConfig, SetupCompletionNotificationStatus,
 };
+use crate::domain::settings::service_alerts::ServiceAlertStore;
 use crate::domain::settings::ui_settings::{self, UiSettingsStore};
 use crate::domain::sharing::credential_source::resolve_provider_credential_source;
 use crate::domain::sharing::previous_response_cache::{
@@ -181,6 +182,8 @@ pub mod ollama_device;
 pub(crate) mod openai_account;
 mod provider_bundle;
 pub(crate) mod provider_model_menu;
+mod service_alerts;
+pub use service_alerts::spawn_service_alerts;
 mod share_capability;
 mod share_counter_repair;
 mod share_edit_stream;
@@ -1175,7 +1178,7 @@ pub struct ServerStateInner {
     // Neither can overlap a verifier, but ordinary archive work can.
     store_check_gate: RwLock<()>,
     // Persistent store locks and commit gates follow:
-    // config -> providers -> accounts -> usage -> shares -> ui_settings.
+    // config -> providers -> accounts -> usage -> shares -> ui_settings -> service_alerts.
     config_persistence: StorePersistenceCoordinator,
     pub(crate) config: RwLock<ServerConfig>,
     pub(crate) providers: RwLock<ProviderStore>,
@@ -1206,6 +1209,8 @@ pub struct ServerStateInner {
     share_lifecycle: AsyncMutex<()>,
     ui_settings_persistence: StorePersistenceCoordinator,
     pub(crate) ui_settings: RwLock<UiSettingsStore>,
+    service_alerts_persistence: StorePersistenceCoordinator,
+    service_alerts: RwLock<ServiceAlertStore>,
     pub(crate) sessions: RwLock<Vec<Session>>,
     pub(crate) oauth_logins: RwLock<OAuthLoginStore>,
     pub(crate) copilot_upstream_auth: RwLock<BTreeMap<String, CachedCopilotUpstreamAuth>>,
@@ -3643,6 +3648,7 @@ pub fn backup_targets(config_dir: &Path) -> Vec<PathBuf> {
         crate::domain::sharing::shares::shares_path(config_dir),
         crate::domain::sharing::legacy_token_market_migration::retirement_audit_path(config_dir),
         crate::clients::router::tunnel::tunnels_path(config_dir),
+        crate::domain::settings::service_alerts::service_alerts_path(config_dir),
         grok_media_tasks_path(config_dir),
         // Retired workspace chat history, kept so existing files stay covered.
         config_dir.join("workspace-chat.json"),
@@ -4518,6 +4524,9 @@ fn validate_restore_stage_with_model_policy(
         staged_shares.as_mut(),
     ) {
         validate_references(providers, accounts, shares)?;
+    }
+    if includes("service-alerts.json") {
+        ServiceAlertStore::load(stage_dir).context("validate staged service-alerts.json")?;
     }
     if includes("tunnels.json") {
         crate::clients::router::tunnel::validate_tunnel_store(stage_dir)
@@ -6920,6 +6929,7 @@ impl ServerStateInner {
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
+        let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let backup_policy = {
             let ui_settings = self.ui_settings.read().await;
             ui_settings::backup_policy(&ui_settings)
@@ -8122,6 +8132,7 @@ impl ServerStateInner {
         }
         crate::infra::startup::advance("local_state", 0);
         let ui_settings = UiSettingsStore::load_or_default(&config_dir)?;
+        let service_alerts = ServiceAlertStore::load_or_unset(&config_dir);
         let parsed_log_config =
             ui_settings::parse_log_config(&ui_settings::log_config_for_frontend(&ui_settings));
         log_capture.apply_config(&parsed_log_config, &config_dir);
@@ -8217,6 +8228,8 @@ impl ServerStateInner {
             share_lifecycle: AsyncMutex::new(()),
             ui_settings_persistence: StorePersistenceCoordinator::default(),
             ui_settings: RwLock::new(ui_settings),
+            service_alerts_persistence: StorePersistenceCoordinator::default(),
+            service_alerts: RwLock::new(service_alerts),
             sessions: RwLock::new(Vec::new()),
             oauth_logins: RwLock::new(OAuthLoginStore::default()),
             copilot_upstream_auth: RwLock::new(BTreeMap::new()),
@@ -9535,6 +9548,7 @@ impl ServerStateInner {
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
+        let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let _grok_media_task_commit = self.grok_media_task_persistence.lock().await;
         self.reload_persistent_stores_under_provider_commit(false)
             .await
@@ -9676,6 +9690,7 @@ impl ServerStateInner {
             persist_state_snapshot(&self.config_dir, shares.clone()).await?;
         }
         let ui_settings = UiSettingsStore::load_or_default(&self.config_dir)?;
+        let service_alerts = ServiceAlertStore::load_or_unset(&self.config_dir);
         crate::domain::sharing::subscription_identity::validate_subscription_reference_graph(
             &providers, &accounts, &shares,
         )
@@ -9724,6 +9739,7 @@ impl ServerStateInner {
         *self.usage.write().await = usage;
         *self.shares.write().await = shares;
         *self.ui_settings.write().await = ui_settings;
+        *self.service_alerts.write().await = service_alerts;
         *self
             .grok_media_tasks
             .lock()
@@ -9735,6 +9751,7 @@ impl ServerStateInner {
         self.usage_persistence.mark_published();
         self.shares_persistence.mark_published();
         self.ui_settings_persistence.mark_published();
+        self.service_alerts_persistence.mark_published();
         self.periodic_backup_wakeup.notify_one();
         crate::proxy::reasoning_bridge::rotate(&reasoning_root_key.key)?;
         self.grok_resources.rotate(&reasoning_root_key.key)?;
@@ -9778,6 +9795,7 @@ impl ServerStateInner {
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
+        let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let _media_commit = self.grok_media_task_persistence.lock().await;
         if self.market_workspace.boot_lease.is_some() {
             anyhow::ensure!(

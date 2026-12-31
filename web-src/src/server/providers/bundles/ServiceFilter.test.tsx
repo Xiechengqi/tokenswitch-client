@@ -7,6 +7,7 @@ import i18n from "@/i18n";
 import { WorkspaceScope, OWNER_SCOPE } from "@/lib/workspaceScope";
 import { providerHealthKeys } from "@/lib/query/providerHealth";
 import { providerHealthApi } from "@/lib/api/providerHealth";
+import { serviceAlertsKey } from "@/lib/query/serviceAlerts";
 
 const bundles = ["A", "B", "C"].map(id => ({
   id, name: id, familyId: id === "C" ? "family.openai_api_key" : "family.custom_http",
@@ -107,6 +108,21 @@ it("combines type and trouble, resets both on All or recovery and reads the app 
   await update("C");
   expect(trouble()?.getAttribute("aria-pressed")).toBe("false");
   expect(providerHealthApi.list).toHaveBeenCalledExactlyOnceWith("codex");
+});
+
+it("offers alerts next to the trouble filter until they are set", async () => {
+  const settings = (channel: object | null) => ({ channel, notifyQuota: false, lastSentAtMs: null, lastFailure: null });
+  client.setDefaultOptions({ queries: { staleTime: Infinity } });
+  client.setQueryData(serviceAlertsKey, settings(null));
+  await mount();
+  expect(button("异常时通知我")).toBeUndefined();
+  await update("A");
+  expect(trouble()?.nextElementSibling).toBe(button("异常时通知我"));
+  await act(async () => {
+    client.setQueryData(serviceAlertsKey, settings({ type: "bark", host: "api.day.app", tail: "" }));
+    await new Promise(resolve => setTimeout(resolve, 5));
+  });
+  expect(button("异常时通知我")).toBeUndefined();
 });
 
 it("waits for the initial usage load before showing a count", async () => {

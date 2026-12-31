@@ -31,12 +31,12 @@ pub(in crate::api) async fn web_provider_health_json(
         .ok_or_else(|| ApiError::not_found("provider not found"))?;
     let accounts = state.accounts.read().await;
     let usage = state.usage.read().await;
-    Ok(web_current_health(
+    Ok(web_provider_health_value(&web_current_health(
         provider,
         &providers,
         &accounts,
         &usage.provider_health,
-    ))
+    )))
 }
 
 pub(in crate::api) async fn web_provider_health_list_json(
@@ -52,18 +52,23 @@ pub(in crate::api) async fn web_provider_health_list_json(
             .iter()
             .filter(|provider| provider.app == app)
             .map(|provider| {
-                web_current_health(provider, &providers, &accounts, &usage.provider_health)
+                web_provider_health_value(&web_current_health(
+                    provider,
+                    &providers,
+                    &accounts,
+                    &usage.provider_health,
+                ))
             })
             .collect(),
     )
 }
 
-fn web_current_health(
+pub(in crate::api) fn web_current_health(
     provider: &StoredProvider,
     providers: &ProviderStore,
     accounts: &AccountStore,
     store: &crate::domain::health::ProviderHealthStore,
-) -> Value {
+) -> crate::domain::health::ProviderHealth {
     use crate::domain::health::{ProviderHealthStatus, ProviderHealthStore};
     let plan = providers.runtime_plan(provider.app, &provider.provider.id);
     // Only the Web view forgets local preflight failures. The scheduler and
@@ -93,7 +98,7 @@ fn web_current_health(
         });
     let empty = ProviderHealthStore::default();
     let current = if recovered { &empty } else { store };
-    web_provider_health_value(&current.snapshot_for_plan(provider, plan.as_deref()))
+    current.snapshot_for_plan(provider, plan.as_deref())
 }
 
 fn web_provider_health_value(health: &crate::domain::health::ProviderHealth) -> Value {
@@ -5381,7 +5386,7 @@ pub(in crate::api) async fn require_secure_manual_cli_origin(
     Ok(())
 }
 
-async fn configured_client_authority(state: &ServerState) -> Option<(String, Option<u16>)> {
+pub(in crate::api) async fn configured_client_url(state: &ServerState) -> Option<String> {
     let config = state.config_snapshot().await;
     let router_domain = state
         .ui_settings
@@ -5392,7 +5397,11 @@ async fn configured_client_authority(state: &ServerState) -> Option<(String, Opt
         .and_then(Value::as_str)
         .map(str::to_string)?;
     let client_subdomain = config.share_client_subdomain()?;
-    let url = expected_client_tunnel_url(client_subdomain, &router_domain)?;
+    expected_client_tunnel_url(client_subdomain, &router_domain)
+}
+
+async fn configured_client_authority(state: &ServerState) -> Option<(String, Option<u16>)> {
+    let url = configured_client_url(state).await?;
     url::Url::parse(&url)
         .ok()
         .and_then(|url| url_authority(&url))

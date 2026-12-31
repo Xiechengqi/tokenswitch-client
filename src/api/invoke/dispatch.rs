@@ -165,6 +165,18 @@ async fn web_invoke_dispatch(
                 crate::api::settings::save_upgrade_policy(state, headers.clone(), policy).await?
             ))
         }
+        "get_service_alerts" => Ok(json!(
+            crate::api::service_alerts::read_service_alerts(state, headers).await?
+        )),
+        "save_service_alerts" => Ok(json!(
+            crate::api::service_alerts::save_service_alerts(state, headers, args.clone()).await?
+        )),
+        "disable_service_alerts" => Ok(json!(
+            crate::api::service_alerts::disable_service_alerts(state, headers).await?
+        )),
+        "test_service_alerts" => {
+            crate::api::service_alerts::test_service_alerts(state, headers).await
+        }
         "get_provider_request_defaults" => Ok(json!(state
             .config
             .read()

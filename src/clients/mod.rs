@@ -1,3 +1,4 @@
+pub(crate) mod alerts;
 pub mod coding_plan_quota;
 pub mod deepseek;
 pub(crate) mod muse_web;
