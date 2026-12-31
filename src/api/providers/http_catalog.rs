@@ -152,7 +152,14 @@ pub(in crate::api) async fn fetch(
     wire: CatalogWire,
     audience: CatalogAudience,
 ) -> Result<ProviderModelsFetchResult, ApiError> {
-    let models = tokio::time::timeout(timeout, read_pages(client, &url, &headers, wire))
+    let read = read_pages_inner(
+        client,
+        &url,
+        &headers,
+        wire,
+        audience == CatalogAudience::Draft,
+    );
+    let models = tokio::time::timeout(timeout, read)
         .await
         .map_err(|_| {
             ApiError::bad_gateway("incomplete model catalog: discovery deadline exceeded")
@@ -161,6 +168,13 @@ pub(in crate::api) async fn fetch(
             let mut api = ApiError::bad_gateway(error.message);
             // The admin client uses HTTP 401 to invalidate its own login session.
             if audience == CatalogAudience::Management {
+                return api;
+            }
+            if let Some(failure) = error
+                .invalid_response
+                .filter(|_| audience == CatalogAudience::Draft)
+            {
+                api.code = Some(failure.code());
                 return api;
             }
             match error.status {
@@ -233,6 +247,7 @@ pub(super) fn classify(error: &ApiError) -> CatalogFailure {
 
 pub(super) struct CatalogReadError {
     pub(super) status: Option<StatusCode>,
+    invalid_response: Option<crate::proxy::adapters::ResponseFailure>,
     pub(super) incomplete: bool,
     retry_after_ms: Option<i64>,
     message: String,
@@ -243,6 +258,16 @@ pub(super) async fn read_pages(
     url: &str,
     headers: &HeaderMap,
     wire: CatalogWire,
+) -> Result<Vec<FetchedProviderModel>, CatalogReadError> {
+    read_pages_inner(client, url, headers, wire, false).await
+}
+
+async fn read_pages_inner(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    wire: CatalogWire,
+    draft: bool,
 ) -> Result<Vec<FetchedProviderModel>, CatalogReadError> {
     let mut models = Vec::<FetchedProviderModel>::new();
     let mut indices = BTreeMap::<String, usize>::new();
@@ -256,6 +281,7 @@ pub(super) async fn read_pages(
     for page in 1..=16 {
         let incomplete = |why: &str| CatalogReadError {
             status: None,
+            invalid_response: None,
             incomplete: true,
             retry_after_ms: None,
             message: format!("incomplete model catalog on page {page}: {why}"),
@@ -273,7 +299,18 @@ pub(super) async fn read_pages(
         })?;
         if !response.status().is_success() {
             let status = response.status();
+            let invalid_response = if draft && matches!(status.as_u16(), 404 | 405) {
+                read_provider_control_response_body(&mut response, remaining)
+                    .await
+                    .ok()
+                    .and_then(|body| {
+                        crate::proxy::adapters::ResponseFailure::path(status.as_u16(), &body)
+                    })
+            } else {
+                None
+            };
             return Err(CatalogReadError {
+                invalid_response,
                 status: Some(status),
                 incomplete: page > 1,
                 retry_after_ms: crate::proxy::retry_after_ms_from_headers(response.headers())
@@ -285,8 +322,20 @@ pub(super) async fn read_pages(
             .await
             .map_err(|_| incomplete("page read failed or cumulative byte limit exceeded"))?;
         remaining -= body.len();
-        let raw = serde_json::from_slice(&body).map_err(|_| incomplete("invalid models page"))?;
-        let (rows, cursor) = wire.page(raw).map_err(incomplete)?;
+        let invalid = |why: &str, failure| CatalogReadError {
+            invalid_response: Some(failure),
+            ..incomplete(why)
+        };
+        let raw = serde_json::from_slice(&body)
+            .map_err(|_| invalid("invalid models page", Default::default()))?;
+        let failure = if draft {
+            crate::proxy::adapters::ResponseFailure::declared_failure(&raw, None)
+        } else {
+            None
+        };
+        let (rows, cursor) = wire
+            .page(raw)
+            .map_err(|why| invalid(why, failure.unwrap_or_default()))?;
         for row in rows {
             if let Some(&index) = indices.get(&row.id) {
                 let old = &models[index].raw;
@@ -334,6 +383,7 @@ pub(super) async fn read_pages(
     }
     Err(CatalogReadError {
         status: None,
+        invalid_response: None,
         incomplete: true,
         retry_after_ms: None,
         message: "incomplete model catalog: page limit exceeded".into(),

@@ -1,6 +1,6 @@
 use super::{ReportBudget, UsageLog, UsageStore};
 use crate::domain::providers::runtime::{ProviderRuntimePlan, RuntimeAuthRef};
-use crate::domain::usage::traffic::{classify, FailureReason, Traffic};
+use crate::domain::usage::traffic::{classify, unknown_service_request, StreakReason, Traffic};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -10,7 +10,7 @@ pub struct Failing {
     pub since_ms: u128,
     pub last_at_ms: u128,
     pub status_code: u16,
-    pub reason: FailureReason,
+    pub reason: StreakReason,
 }
 
 #[derive(Default)]
@@ -18,7 +18,7 @@ pub(super) struct Streak {
     reset: u128,
     account: Option<(String, u64)>,
     fingerprint: Option<String>,
-    failures: Vec<(u128, u16, FailureReason)>,
+    failures: Vec<(u128, u16, StreakReason)>,
 }
 
 fn generation_source(source: &str) -> bool {
@@ -100,20 +100,23 @@ impl Streak {
         }
         let at = log.completed_at_ms;
         if at > self.reset {
-            match classify(log) {
-                Traffic::Success => self.reset = at,
-                Traffic::Failure(reason) => {
-                    // Visits need not be ordered by completion. Retain only compact
-                    // terminal evidence, charging vector capacity before growth.
-                    if self.failures.len() == self.failures.capacity() {
-                        let extra = self.failures.len().max(4);
-                        budget.charge(extra * std::mem::size_of::<(u128, u16, FailureReason)>())?;
-                        self.failures.reserve_exact(extra);
-                    }
-                    self.failures.push((at, log.status_code, reason));
+            let reason = match classify(log) {
+                Traffic::Success => {
+                    self.reset = at;
+                    return Ok(());
                 }
-                Traffic::Ignore => {}
+                Traffic::Failure(reason) => StreakReason::Service(reason),
+                Traffic::Ignore if unknown_service_request(log) => StreakReason::Unknown,
+                Traffic::Ignore => return Ok(()),
+            };
+            // Visits need not be ordered by completion. Retain only compact
+            // terminal evidence, charging vector capacity before growth.
+            if self.failures.len() == self.failures.capacity() {
+                let extra = self.failures.len().max(4);
+                budget.charge(extra * std::mem::size_of::<(u128, u16, StreakReason)>())?;
+                self.failures.reserve_exact(extra);
             }
+            self.failures.push((at, log.status_code, reason));
         }
         Ok(())
     }

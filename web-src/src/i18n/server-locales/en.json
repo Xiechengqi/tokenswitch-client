@@ -1147,6 +1147,8 @@
     "details": "View details",
     "lastCheck": "Last check",
     "advice": {
+      "response": "Run the check again later. If this continues, contact the service’s support team.",
+      "responseAddress": "Check the API address and type. You may have entered a web page address.",
       "account": "Sign in to the account again.",
       "key": "Check that the key is valid.",
       "address": "Check the address and network connection.",
@@ -3200,6 +3202,7 @@
     },
     "allFailed": "All failures",
     "traffic": {
+      "unknown": "Unknown cause",
       "requests": "{{total}} requests in 24 hours",
       "success": "All succeeded",
       "failures": "{{total}} failed",
@@ -3209,6 +3212,7 @@
       "view": "View failures"
     },
     "serviceFailure": {
+      "response": "Unrecognized response from the service",
       "auth": "Key or sign-in rejected",
       "quota": "Quota used up",
       "rate_limit": "Rate limit reached",

@@ -16,7 +16,7 @@ import {
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
-import { checkReason, healthAdvice, healthDetails, healthReason } from "@/components/providers/healthExplanation";
+import { checkReason, healthAdvice, healthDetails, healthReason, serviceAdvice } from "@/components/providers/healthExplanation";
 import { useModelTest } from "@/hooks/useModelTest";
 import { useStreamCheck } from "@/hooks/useStreamCheck";
 import type { StreamCheckResult } from "@/lib/api/model-test";
@@ -173,7 +173,7 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
           </div>
           {health.status === "unhealthy" && <p>{healthAdvice(health, resource, t)}</p>}
           <p className="text-muted-foreground">{healthDetails(health, t).join(" · ")}</p>
-          {role === "owner" && health.status === "unhealthy" && health.last_error && (
+          {role === "owner" && health.status === "unhealthy" && health.failure_reason !== "response" && health.last_error && (
             <pre className="select-text whitespace-pre-wrap break-all rounded bg-muted p-2">{health.last_error}</pre>
           )}
         </section>
@@ -201,7 +201,7 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
                   <p className="text-xs leading-relaxed text-muted-foreground">
                     {t("upstreamChecks." + kind + "Desc")}
                   </p>
-                  {result !== undefined && <CheckResult kind={kind} result={result} />}
+                  {result !== undefined && <CheckResult kind={kind} result={result} profileId={resource?.profileId} />}
                 </div>
                 <Button
                   size="sm"
@@ -240,7 +240,7 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
   );
 }
 
-function CheckResult({ kind, result }: { kind: CheckKind; result: StreamCheckResult | null }) {
+function CheckResult({ kind, result, profileId }: { kind: CheckKind; result: StreamCheckResult | null; profileId?: string | null }) {
   const { t } = useTranslation();
   const ok = !!result?.success;
   const reason = checkReason(result?.errorCategory);
@@ -257,7 +257,10 @@ function CheckResult({ kind, result }: { kind: CheckKind; result: StreamCheckRes
         {t(ok ? (kind === "network" ? "bundleActions.reachable" : "connection.ok") : "connection.failed")}
       </span>
       {!ok && reason !== "unknown" && <span>{t(`usage.serviceFailure.${reason}`)}</span>}
-      <span className="flex flex-wrap gap-x-3 font-mono text-muted-foreground">
+      {!ok && reason === "response" && (
+        <span className="basis-full [overflow-wrap:anywhere]">{serviceAdvice(reason, { profileId }, t)}</span>
+      )}
+      <span className="flex min-w-0 flex-wrap gap-x-3 font-mono text-muted-foreground">
         {result?.httpStatus && <span>HTTP {result.httpStatus}</span>}
         {result?.modelUsed && <span className="break-all">{result.modelUsed}</span>}
         {result?.responseTimeMs != null && <span>{result.responseTimeMs} ms</span>}

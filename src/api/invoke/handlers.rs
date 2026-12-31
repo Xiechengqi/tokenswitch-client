@@ -328,6 +328,9 @@ fn provider_test_error_category(response: &TestProviderResponse) -> Option<Strin
             return Some("upstream".into());
         }
     }
+    if let Some(failure) = response.invalid_response {
+        return Some(failure.code().into());
+    }
     if response.network_stream_completed == Some(false)
         && response
             .network_status_code

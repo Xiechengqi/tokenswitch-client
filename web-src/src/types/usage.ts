@@ -99,11 +99,11 @@ export interface UsageTrendPoint {
   metrics: UsageMetrics;
 }
 
-export const SERVICE_FAILURE_REASONS = ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local"] as const;
+export const SERVICE_FAILURE_REASONS = ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "response", "local"] as const;
 export type ServiceFailureReason = typeof SERVICE_FAILURE_REASONS[number];
 export type FailureClass = "service" | "stopped" | "blocked" | "rejected" | "unknown";
 
-export type UsageEntry = Pick<UsageFilters, "bundleId" | "outcome" | "shareId" | "failure">;
+export type UsageEntry = Pick<UsageFilters, "app" | "bundleId" | "outcome" | "shareId" | "failure">;
 
 export interface BundleSurfaceUsage {
   failing?: {
@@ -111,7 +111,7 @@ export interface BundleSurfaceUsage {
     sinceMs: number;
     lastAtMs: number;
     statusCode: number;
-    reason: ServiceFailureReason;
+    reason: ServiceFailureReason | "unknown";
   } | null;
   app: UsageApp;
   providerId: string;

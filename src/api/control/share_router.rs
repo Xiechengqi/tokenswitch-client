@@ -512,6 +512,21 @@ fn model_health_evidence(
         return ("failure", Some("quota"), "quota_blocked".to_string());
     }
     let category = check.result.error_category.as_deref().unwrap_or("unknown");
+    use crate::domain::usage::store::ResponseFailure;
+    let category = match ResponseFailure::from_code(Some(category)) {
+        Some(ResponseFailure::RateLimit) => "rateLimit",
+        Some(ResponseFailure::Upstream) => "upstream",
+        Some(ResponseFailure::Auth) => "auth",
+        // The upstream reported quota in a completed probe. The Router
+        // reserves its quota domain for a probe blocked before submission.
+        Some(ResponseFailure::Quota) => return ("failure", Some("upstream"), category.into()),
+        Some(ResponseFailure::Invalid) => match check.result.http_status {
+            Some(404) => "modelNotFound",
+            Some(405) => "protocol",
+            _ => "streamIncomplete",
+        },
+        None => category,
+    };
     let (domain, reason) = match category {
         "auth" => ("provider_config", "provider_auth"),
         "invalidConfig" => ("provider_config", "provider_invalid_config"),
@@ -852,8 +867,8 @@ mod tests {
     }
 
     #[test]
-    fn batch_evidence_classifies_missing_credentials_as_provider_configuration() {
-        let check = crate::api::provider_health_scheduler::ShareBindingHealthCheck {
+    fn batch_evidence_distinguishes_credentials_and_declared_errors() {
+        let mut check = crate::api::provider_health_scheduler::ShareBindingHealthCheck {
             result: crate::domain::stream_check::StreamCheckResult {
                 status: crate::domain::stream_check::HealthStatus::Failed,
                 success: false,
@@ -885,5 +900,32 @@ mod tests {
                 "provider_missing_credential".to_string()
             )
         );
+        check.result.http_status = Some(200);
+        for (category, domain, reason) in [
+            (
+                "upstream_response_rate_limit",
+                "upstream",
+                "upstream_rate_limited",
+            ),
+            ("upstream_response_error", "upstream", "upstream_failure"),
+            ("upstream_response_auth", "provider_config", "provider_auth"),
+            (
+                "upstream_response_quota",
+                "upstream",
+                "upstream_response_quota",
+            ),
+            (
+                "upstream_response_invalid",
+                "upstream",
+                "upstream_stream_incomplete",
+            ),
+        ] {
+            check.result.error_category = Some(category.into());
+            assert_eq!(
+                model_health_evidence(&check, "failed"),
+                ("failure", Some(domain), reason.to_string())
+            );
+            assert!(!check.quota_blocked);
+        }
     }
 }

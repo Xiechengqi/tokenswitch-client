@@ -15777,8 +15777,23 @@ impl ServerStateInner {
                     return;
                 }
                 log.status_code = status_code;
-                log.outcome = outcome;
-                log.failure_kind = update_failure_kind;
+                // HTTP finalization has only a generic status code. Keep the
+                // response validator's evidence, including passthrough HTTP 200.
+                if !interrupted
+                    && crate::domain::usage::store::ResponseFailure::from_code(
+                        log.failure_kind.as_deref(),
+                    )
+                    .is_some()
+                {
+                    log.outcome = if outcome == UsageOutcome::Success {
+                        UsageOutcome::UpstreamError
+                    } else {
+                        outcome
+                    };
+                } else {
+                    log.outcome = outcome;
+                    log.failure_kind = update_failure_kind;
+                }
                 log.share_block = share_block;
                 log.completed_at_ms = completed_at_ms;
                 log.end_to_end_duration_ms = duration_ms;

@@ -96,7 +96,7 @@ use crate::state::{
 #[cfg(test)]
 use super::account_headers::account_header_override_blocked;
 use super::account_headers::apply_account_header_overrides;
-use super::adapters::{self, ProviderAdapter, UpstreamFormat};
+use super::adapters::{self, ProviderAdapter, ResponseFailure, UpstreamFormat};
 use super::anthropic_semantics::{
     self, AnthropicJsonObservation, AnthropicObservation, AnthropicSseInspector, AnthropicTerminal,
 };
@@ -1376,6 +1376,63 @@ fn publish_failed_route(
                 },
             );
         }
+    }
+}
+
+fn observe_invalid_response(sent: &mut SentRoute, failure: ResponseFailure) {
+    if let Some((_, route)) = sent {
+        route.failure_kind = Some(failure.code());
+    }
+}
+
+// The semantic inspector may see frames before transport normalization.
+fn missing_response(
+    detector: &UpstreamTerminalDetector,
+    inspector: Option<&ResponsesSseInspector>,
+) -> Option<ResponseFailure> {
+    let observed = detector.response_evidence();
+    let raw = inspector
+        .map(ResponsesSseInspector::response_evidence)
+        .unwrap_or_default();
+    if observed.started || raw.started {
+        None
+    } else if raw.failure != ResponseFailure::Invalid {
+        Some(raw.failure)
+    } else {
+        Some(observed.failure)
+    }
+}
+
+// A protocol/bridge failure can return before the normal logging point.
+// Keep the existing fallback when there is no receipt, but never discard
+// actual upstream counters just because the client gets an error.
+async fn record_invalid_response(
+    sent: &mut SentRoute,
+    state: &ServerState,
+    stored: &StoredProvider,
+    request: &adapters::AdapterRequest,
+    context: &UsageLogContext,
+    started: Instant,
+    (failure, usage): (ResponseFailure, TokenUsage),
+) {
+    observe_invalid_response(sent, failure);
+    if usage.has_observation() {
+        log_invocation_usage(
+            state,
+            stored,
+            StatusCode::BAD_GATEWAY.as_u16(),
+            started.elapsed().as_millis(),
+            model_metadata(request),
+            usage,
+            UsageLogContext {
+                is_streaming: request.stream_requested,
+                usage_state: Some(UsageState::Observed),
+                failure_kind: Some(failure.code().into()),
+                error_message: Some(failure.usage_message().into()),
+                ..context.clone()
+            },
+        )
+        .await;
     }
 }
 
@@ -6222,6 +6279,7 @@ async fn forward_with_attempt_inner(
                         stream_status: "encode_error",
                         provider_outcome: Some(ProviderOutcome::Failure { status_code: 502 }),
                         semantic_failure: None,
+                        invalid_response: None,
                         saw_business_output: false,
                     };
                     record_openai_responses_aggregation_failure(
@@ -6250,6 +6308,17 @@ async fn forward_with_attempt_inner(
         let gemini_action = gemini_path_for_request
             .as_deref()
             .and_then(adapters::gemini_action);
+        let generation_request = request_context.request_kind == RequestKind::Text
+            && match route {
+                ProxyRoute::ClaudeMessages
+                | ProxyRoute::CodexChatCompletions
+                | ProxyRoute::CodexResponses => true,
+                ProxyRoute::Gemini => matches!(
+                    gemini_action,
+                    Some("generateContent" | "streamGenerateContent")
+                ),
+                ProxyRoute::ClaudeCountTokens | ProxyRoute::CodexResponsesCompact => false,
+            };
         let public_gemini_generation = route == ProxyRoute::Gemini
             && execution.driver_is("http.gemini_native")
             && stored.provider_type == ProviderType::Gemini
@@ -6529,6 +6598,7 @@ async fn forward_with_attempt_inner(
                 let mut detected_anthropic_error = None;
                 let mut semantic_decision = None;
                 let mut semantic_protocol_error = None;
+                let mut prelude_capacity = false;
                 let mut anthropic_event_ready = false;
                 let semantic_commit_deadline = (prime_generation
                     || inspect_responses_semantics
@@ -6673,6 +6743,7 @@ async fn forward_with_attempt_inner(
                                             "http_stream_prime",
                                             "protocol_error",
                                         );
+                                        prelude_capacity |= error.is_capacity();
                                         semantic_protocol_error = Some(error.to_string());
                                     }
                                 }
@@ -6720,6 +6791,7 @@ async fn forward_with_attempt_inner(
                                     0,
                                 )?;
                                 if let Err(error) = terminal_result {
+                                    prelude_capacity |= matches!(error, super::terminal_detector::TerminalDetectorError::EventTooLarge);
                                     semantic_protocol_error = Some(
                                         error.proxy_message(terminal_detector.max_event_bytes()),
                                     );
@@ -6760,6 +6832,7 @@ async fn forward_with_attempt_inner(
                                                 "http_stream_prime",
                                                 "protocol_error",
                                             );
+                                            prelude_capacity |= error.is_capacity();
                                             semantic_protocol_error = Some(error.to_string());
                                         }
                                     }
@@ -6841,6 +6914,7 @@ async fn forward_with_attempt_inner(
                                         && !terminal_detector.generation_prelude_ready()
                                         && terminal_detector.terminal().is_none()))
                             {
+                                prelude_capacity = true;
                                 semantic_protocol_error = Some(
                                     "Upstream semantic prelude exceeded 1 MiB before a complete event"
                                         .to_string(),
@@ -6888,6 +6962,7 @@ async fn forward_with_attempt_inner(
                                                     if let Err(error) =
                                                         terminal_detector.push(&batch.normalized)
                                                     {
+                                                        prelude_capacity |= matches!(error, super::terminal_detector::TerminalDetectorError::EventTooLarge);
                                                         semantic_protocol_error =
                                                             Some(error.proxy_message(
                                                                 terminal_detector.max_event_bytes(),
@@ -6918,6 +6993,7 @@ async fn forward_with_attempt_inner(
                                                 "http_stream_prime",
                                                 "protocol_error",
                                             );
+                                            prelude_capacity |= error.is_capacity();
                                             semantic_protocol_error = Some(error.to_string());
                                         }
                                     }
@@ -7048,6 +7124,30 @@ async fn forward_with_attempt_inner(
                             }
                         }
                         if let Some(error) = semantic_protocol_error {
+                            if let Some(failure) = (generation_request && !prelude_capacity)
+                                .then(|| {
+                                    missing_response(
+                                        &terminal_detector,
+                                        responses_semantics.as_ref(),
+                                    )
+                                })
+                                .flatten()
+                            {
+                                let mut receipt = StreamUsageAccumulator::new(
+                                    adapters::usage_input_semantics_for(&stored, route),
+                                );
+                                receipt.push(&chunk);
+                                Box::pin(record_invalid_response(
+                                    sent_route,
+                                    &state,
+                                    &stored,
+                                    &adapter_request,
+                                    &request_context,
+                                    started,
+                                    (failure, receipt.finish()),
+                                ))
+                                .await;
+                            }
                             record_provider_outcome(
                                 &state,
                                 &stored,
@@ -7206,6 +7306,17 @@ async fn forward_with_attempt_inner(
                     }
                     Ok(None) => {
                         if let Some(error) = semantic_protocol_error {
+                            if let Some(failure) = (generation_request && !prelude_capacity)
+                                .then(|| {
+                                    missing_response(
+                                        &terminal_detector,
+                                        responses_semantics.as_ref(),
+                                    )
+                                })
+                                .flatten()
+                            {
+                                observe_invalid_response(sent_route, failure);
+                            }
                             record_provider_outcome(
                                 &state,
                                 &stored,
@@ -7462,6 +7573,8 @@ async fn forward_with_attempt_inner(
                 anthropic_semantics,
                 semantic_provider_outcome_recorded,
                 terminal_frame_sent: false,
+                generation_request,
+                invalid_response: None,
                 terminal_usage_claimed: false,
                 finalizer_runtime: tokio::runtime::Handle::current(),
                 pending_image_transport_chunk: responses_image_transport
@@ -7704,11 +7817,7 @@ async fn forward_with_attempt_inner(
                                             "http_stream",
                                             "protocol_error",
                                         );
-                                        return stream_state
-                                            .terminate_transform_error(ProxyError::bad_gateway(
-                                                error,
-                                            ))
-                                            .await;
+                                        return stream_state.terminate_semantic_error(error).await;
                                     }
                                 };
                                 if let Err(error) = stream_state.resize_semantic_transport_memory()
@@ -7755,8 +7864,11 @@ async fn forward_with_attempt_inner(
                                 }
                                 if let Err(error) = terminal_result {
                                     let message = error.proxy_message(max_event_bytes);
+                                    if matches!(error, super::terminal_detector::TerminalDetectorError::EventTooLarge) {
+                                        return stream_state.terminate_transform_error(ProxyError::bad_gateway(message)).await;
+                                    }
                                     return stream_state
-                                        .terminate_transform_error(ProxyError::bad_gateway(message))
+                                        .terminate_response_error(ProxyError::bad_gateway(message))
                                         .await;
                                 }
                             }
@@ -7794,11 +7906,7 @@ async fn forward_with_attempt_inner(
                                                 "http_stream",
                                                 "protocol_error",
                                             );
-                                            return stream_state
-                                                .terminate_transform_error(ProxyError::bad_gateway(
-                                                    error,
-                                                ))
-                                                .await;
+                                            return stream_state.terminate_semantic_error(error).await;
                                         }
                                     };
                                     for observation in &observations {
@@ -7856,7 +7964,7 @@ async fn forward_with_attempt_inner(
                                                 "protocol_error",
                                             );
                                             return stream_state
-                                                .terminate_transform_error(ProxyError::bad_gateway(
+                                                .terminate_response_error(ProxyError::bad_gateway(
                                                     error,
                                                 ))
                                                 .await;
@@ -7996,13 +8104,13 @@ async fn forward_with_attempt_inner(
                     Ok(None) => {
                         Box::pin(async move {
                             if let Err(error) = stream_state.terminal_detector.finish() {
-                                return stream_state.terminate_transform_error(error).await;
+                                return stream_state.terminate_response_error(error).await;
                             }
                             if stream_state.stored.provider_type == ProviderType::OllamaCloud
                                 && stream_state.terminal_detector.terminal().is_none()
                             {
                                 return stream_state
-                                    .terminate_transform_error(ProxyError::bad_gateway(
+                                    .terminate_response_error(ProxyError::bad_gateway(
                                         "Ollama Cloud stream ended before [DONE]",
                                     ))
                                     .await;
@@ -8027,11 +8135,7 @@ async fn forward_with_attempt_inner(
                                             "http_stream",
                                             "protocol_error",
                                         );
-                                        return stream_state
-                                            .terminate_transform_error(ProxyError::bad_gateway(
-                                                error,
-                                            ))
-                                            .await;
+                                        return stream_state.terminate_semantic_error(error).await;
                                     }
                                 };
                                 if let Err(error) = stream_state.resize_semantic_transport_memory()
@@ -8069,8 +8173,11 @@ async fn forward_with_attempt_inner(
                                 }
                                 if let Err(error) = terminal_result {
                                     let message = error.proxy_message(max_event_bytes);
+                                    if matches!(error, super::terminal_detector::TerminalDetectorError::EventTooLarge) {
+                                        return stream_state.terminate_transform_error(ProxyError::bad_gateway(message)).await;
+                                    }
                                     return stream_state
-                                        .terminate_transform_error(ProxyError::bad_gateway(message))
+                                        .terminate_response_error(ProxyError::bad_gateway(message))
                                         .await;
                                 }
                                 batch.normalized
@@ -8119,11 +8226,7 @@ async fn forward_with_attempt_inner(
                                                     "http_stream",
                                                     "protocol_error",
                                                 );
-                                                return stream_state
-                                                    .terminate_transform_error(
-                                                        ProxyError::bad_gateway(error),
-                                                    )
-                                                    .await;
+                                                return stream_state.terminate_semantic_error(error).await;
                                             }
                                         };
                                         for observation in &observations {
@@ -8239,11 +8342,7 @@ async fn forward_with_attempt_inner(
                                                 "http_stream",
                                                 "protocol_error",
                                             );
-                                            return stream_state
-                                                .terminate_transform_error(ProxyError::bad_gateway(
-                                                    error,
-                                                ))
-                                                .await;
+                                            return stream_state.terminate_semantic_error(error).await;
                                         }
                                     };
                                     for observation in &observations {
@@ -8270,7 +8369,7 @@ async fn forward_with_attempt_inner(
                                         "protocol_error",
                                     );
                                     return stream_state
-                                        .terminate_transform_error(ProxyError::bad_gateway(error))
+                                        .terminate_response_error(ProxyError::bad_gateway(error))
                                         .await;
                                 }
                             }
@@ -8755,6 +8854,20 @@ async fn forward_with_attempt_inner(
             adapters::upstream_format_for_route(&stored, Some(route), &adapter_request.body)
                 .unwrap_or_else(|| adapters::downstream_format_for_route(route));
         let mut semantic_provider_outcome_recorded = false;
+        let check_document = generation_request
+            && status.is_success()
+            && !preserve_content_encoding
+            && !super::bedrock::is_profile(&stored);
+        let invalid_document_usage = || {
+            if !check_document {
+                return None;
+            }
+            let mut invalid = Some(ResponseFailure::Invalid);
+            let usage = adapter.parse_usage_observing(&bytes, &stored, route, |value| {
+                invalid = ResponseFailure::document(value);
+            });
+            invalid.map(|failure| (failure, usage))
+        };
         let anthropic_json_observation = if status.is_success()
             && response_semantics::semantic_guard_enabled()
             && matches!(
@@ -8792,6 +8905,18 @@ async fn forward_with_attempt_inner(
                         ProviderOutcome::Failure { status_code: 502 },
                     )
                     .await;
+                    if let Some(receipt) = invalid_document_usage() {
+                        Box::pin(record_invalid_response(
+                            sent_route,
+                            &state,
+                            &stored,
+                            &adapter_request,
+                            &request_context,
+                            started,
+                            receipt,
+                        ))
+                        .await;
+                    }
                     return Err(ProxyError::bad_gateway(error));
                 }
             }
@@ -8855,6 +8980,18 @@ async fn forward_with_attempt_inner(
                         ProviderOutcome::Failure { status_code: 502 },
                     )
                     .await;
+                    if let Some(receipt) = invalid_document_usage() {
+                        Box::pin(record_invalid_response(
+                            sent_route,
+                            &state,
+                            &stored,
+                            &adapter_request,
+                            &request_context,
+                            started,
+                            receipt,
+                        ))
+                        .await;
+                    }
                     return Err(ProxyError::bad_gateway(error));
                 }
             };
@@ -8999,6 +9136,13 @@ async fn forward_with_attempt_inner(
             status.is_success(),
         )?;
         let mut response_model_evidence = ResponseModelEvidence::default();
+        // Reuse the usage parser's upstream JSON. A missing callback means
+        // parsing failed. Do not infer the source of an error from its message.
+        let check_path = generation_request
+            && matches!(provider_status.as_u16(), 404 | 405)
+            && !preserve_content_encoding;
+        let mut invalid_response =
+            (check_document || check_path).then_some(ResponseFailure::Invalid);
         let mut chat_failure = None;
         let mut native_gemini_result = None;
         let mut codex_image_output_observed = false;
@@ -9006,6 +9150,13 @@ async fn forward_with_attempt_inner(
             TokenUsage::default()
         } else {
             adapter.parse_usage_observing(&bytes, &stored, route, |value| {
+                // A recognized Anthropic rejection may already have mapped
+                // the HTTP 200 to an auth, policy or rate-limit status.
+                invalid_response = if check_document && status.is_success() {
+                    ResponseFailure::document(value)
+                } else {
+                    None
+                };
                 if status.is_success() {
                     policy_signal = super::policy::Signal::document(value).or(policy_signal);
                 }
@@ -9142,6 +9293,20 @@ async fn forward_with_attempt_inner(
                     return Err(error);
                 }
                 Err(error) => {
+                    if let Some(failure) =
+                        invalid_response.filter(|_| error.status == StatusCode::BAD_GATEWAY)
+                    {
+                        Box::pin(record_invalid_response(
+                            sent_route,
+                            &state,
+                            &stored,
+                            &adapter_request,
+                            &request_context,
+                            started,
+                            (failure, usage),
+                        ))
+                        .await;
+                    }
                     record_provider_outcome(
                         &state,
                         &stored,
@@ -9244,6 +9409,20 @@ async fn forward_with_attempt_inner(
             status
         };
         let status_code = status.as_u16();
+        if let Some(failure) = invalid_response.filter(|_| {
+            request_context.failure_kind.is_none()
+                && policy_signal.is_none()
+                && claude_thread_commit_error.is_none()
+        }) {
+            request_context.failure_kind = Some(failure.code().into());
+            // Keep an existing diagnostic without adding one to passthrough replies.
+            request_context.error_message = request_context
+                .error_message
+                .map(|_| failure.usage_message().into());
+            if status.is_success() {
+                request_context.outcome = Some(UsageOutcome::UpstreamError);
+            }
+        }
         if route == ProxyRoute::ClaudeCountTokens {
             crate::metrics::record_claude_count_tokens_outcome(count_tokens_metric_outcome(status));
         } else if !is_count_tokens_request {
@@ -35081,6 +35260,7 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
                             provider_outcome: (!memory_exhausted)
                                 .then_some(ProviderOutcome::Failure { status_code: 502 }),
                             semantic_failure: None,
+                            invalid_response: None,
                             saw_business_output: true,
                         };
                         lifecycle
@@ -35189,6 +35369,7 @@ impl ResponsesImageJsonLifecycleGuard {
                 parse_error,
                 usage_estimated: false,
                 resources: self.request_context.value_resources.take(),
+                invalid_response: None,
                 codex_image_output_observed: false,
                 response_model: ResponseModelEvidence::default(),
                 streamed_text_bytes: 0,
@@ -35265,6 +35446,7 @@ struct OpenAiResponsesAggregationFailure {
     stream_status: &'static str,
     provider_outcome: Option<ProviderOutcome>,
     semantic_failure: Option<SemanticFailure>,
+    invalid_response: Option<ResponseFailure>,
     saw_business_output: bool,
 }
 
@@ -35298,6 +35480,7 @@ impl OpenAiResponsesAggregationFailure {
             stream_status,
             provider_outcome,
             semantic_failure: Some(failure),
+            invalid_response: None,
             saw_business_output,
         }
     }
@@ -35305,8 +35488,7 @@ impl OpenAiResponsesAggregationFailure {
     fn from_aggregation_error(
         error: ResponsesSseAggregationError,
         usage: TokenUsage,
-        semantic_terminal: Option<SemanticTerminal>,
-        saw_business_output: bool,
+        semantics: &ResponsesSseInspector,
     ) -> Self {
         let kind = error.kind;
         let usage_state = match kind {
@@ -35316,46 +35498,55 @@ impl OpenAiResponsesAggregationFailure {
             | ResponsesSseAggregationErrorKind::Capacity => observed_or_missing_usage_state(usage),
         };
         let mut proxy_error = error.into_proxy_error();
-        let (stream_status, provider_outcome, semantic_failure) = match semantic_terminal {
-            Some(SemanticTerminal::Failure(failure)) => match failure.origin {
-                FailureOrigin::Client => {
-                    proxy_error.status = StatusCode::BAD_REQUEST;
-                    if let Some(signal) = super::policy::Signal::failure(&failure.code) {
-                        proxy_error = signal.into_error();
+        let (stream_status, provider_outcome, semantic_failure) =
+            match semantics.terminal().cloned() {
+                Some(SemanticTerminal::Failure(failure)) => match failure.origin {
+                    FailureOrigin::Client => {
+                        proxy_error.status = StatusCode::BAD_REQUEST;
+                        if let Some(signal) = super::policy::Signal::failure(&failure.code) {
+                            proxy_error = signal.into_error();
+                        }
+                        ("client_error", None, Some(failure))
                     }
-                    ("client_error", None, Some(failure))
-                }
-                FailureOrigin::Provider => {
-                    let provider_outcome = if is_openai_capacity_shed_failure(&failure) {
-                        Some(capacity_shed_provider_outcome())
-                    } else {
-                        Some(ProviderOutcome::Failure { status_code: 502 })
+                    FailureOrigin::Provider => {
+                        let provider_outcome = if is_openai_capacity_shed_failure(&failure) {
+                            Some(capacity_shed_provider_outcome())
+                        } else {
+                            Some(ProviderOutcome::Failure { status_code: 502 })
+                        };
+                        ("provider_failed", provider_outcome, Some(failure))
+                    }
+                },
+                _ => {
+                    let stream_status = match kind {
+                        ResponsesSseAggregationErrorKind::ParseError => "parse_error",
+                        ResponsesSseAggregationErrorKind::MissingTerminal => "missing_terminal",
+                        ResponsesSseAggregationErrorKind::UpstreamFailure => "provider_failed",
+                        ResponsesSseAggregationErrorKind::Capacity => "aggregate_too_large",
                     };
-                    ("provider_failed", provider_outcome, Some(failure))
+                    (
+                        stream_status,
+                        Some(ProviderOutcome::Failure { status_code: 502 }),
+                        None,
+                    )
                 }
-            },
-            _ => {
-                let stream_status = match kind {
-                    ResponsesSseAggregationErrorKind::ParseError => "parse_error",
-                    ResponsesSseAggregationErrorKind::MissingTerminal => "missing_terminal",
-                    ResponsesSseAggregationErrorKind::UpstreamFailure => "provider_failed",
-                    ResponsesSseAggregationErrorKind::Capacity => "aggregate_too_large",
-                };
-                (
-                    stream_status,
-                    Some(ProviderOutcome::Failure { status_code: 502 }),
-                    None,
-                )
-            }
-        };
+            };
         Self {
             error: proxy_error,
             usage,
             usage_state,
             stream_status,
             provider_outcome,
+            invalid_response: (!semantics.response_evidence().started
+                && semantic_failure.is_none()
+                && matches!(
+                    kind,
+                    ResponsesSseAggregationErrorKind::ParseError
+                        | ResponsesSseAggregationErrorKind::MissingTerminal
+                ))
+            .then_some(semantics.response_evidence().failure),
             semantic_failure,
-            saw_business_output,
+            saw_business_output: semantics.saw_business(),
         }
     }
 
@@ -35369,6 +35560,7 @@ impl OpenAiResponsesAggregationFailure {
             stream_status,
             provider_outcome,
             semantic_failure: None,
+            invalid_response: None,
             saw_business_output: false,
         }
     }
@@ -35376,8 +35568,7 @@ impl OpenAiResponsesAggregationFailure {
     fn from_semantic_protocol_error(
         error: SemanticProtocolError,
         usage: TokenUsage,
-        semantic_terminal: Option<SemanticTerminal>,
-        saw_business_output: bool,
+        semantics: &ResponsesSseInspector,
     ) -> Self {
         let (status, usage_state, stream_status) = if error.is_capacity() {
             (
@@ -35409,11 +35600,13 @@ impl OpenAiResponsesAggregationFailure {
             provider_outcome: Some(ProviderOutcome::Failure {
                 status_code: status.as_u16(),
             }),
-            semantic_failure: match semantic_terminal {
+            semantic_failure: match semantics.terminal().cloned() {
                 Some(SemanticTerminal::Failure(failure)) => Some(failure),
                 _ => None,
             },
-            saw_business_output,
+            invalid_response: (!semantics.response_evidence().started && !error.is_capacity())
+                .then_some(semantics.response_evidence().failure),
+            saw_business_output: semantics.saw_business(),
         }
     }
 }
@@ -35434,6 +35627,9 @@ async fn record_openai_responses_aggregation_failure(
     started: Instant,
     failure: &OpenAiResponsesAggregationFailure,
 ) {
+    let invalid_response = failure
+        .invalid_response
+        .filter(|_| failure.error.status == StatusCode::BAD_GATEWAY);
     log_invocation_usage(
         state,
         stored,
@@ -35445,7 +35641,25 @@ async fn record_openai_responses_aggregation_failure(
             is_streaming: false,
             stream_status: Some(failure.stream_status.to_string()),
             usage_state: Some(failure.usage_state),
-            error_message: Some(failure.error.client_message().to_string()),
+            failure_kind: invalid_response
+                .map(|cause| cause.code().into())
+                .or_else(|| request_context.failure_kind.clone()),
+            error_message: Some(
+                match (invalid_response, failure.stream_status) {
+                    // Missing-terminal diagnostics are local constants. Parse errors
+                    // and provider failures can contain fields from the response.
+                    (_, "missing_terminal") => failure.error.client_message(),
+                    (Some(cause), _) => cause.usage_message(),
+                    (_, "provider_failed") => "OpenAI Responses stream reported failure",
+                    (_, "client_error")
+                        if super::policy::Signal::from_error(&failure.error).is_none() =>
+                    {
+                        "OpenAI Responses request rejected"
+                    }
+                    _ => failure.error.client_message(),
+                }
+                .into(),
+            ),
             ..request_context.clone()
         },
     )
@@ -35565,8 +35779,7 @@ async fn aggregate_openai_responses_upstream(
                     OpenAiResponsesAggregationFailure::from_semantic_protocol_error(
                         error,
                         usage.finish(),
-                        semantics.terminal().cloned(),
-                        semantics.saw_business(),
+                        &semantics,
                     ),
                 );
             }
@@ -35626,8 +35839,7 @@ async fn aggregate_openai_responses_upstream(
             return Err(OpenAiResponsesAggregationFailure::from_aggregation_error(
                 error,
                 usage.finish(),
-                semantics.terminal().cloned(),
-                semantics.saw_business(),
+                &semantics,
             ));
         }
         if let Some(reservation) = semantic_prelude_memory.as_ref() {
@@ -35662,8 +35874,7 @@ async fn aggregate_openai_responses_upstream(
                 OpenAiResponsesAggregationFailure::from_semantic_protocol_error(
                     error,
                     usage.finish(),
-                    semantics.terminal().cloned(),
-                    semantics.saw_business(),
+                    &semantics,
                 ),
             );
         }
@@ -35683,8 +35894,7 @@ async fn aggregate_openai_responses_upstream(
         return Err(OpenAiResponsesAggregationFailure::from_aggregation_error(
             error,
             usage.finish(),
-            semantics.terminal().cloned(),
-            semantics.saw_business(),
+            &semantics,
         ));
     }
     if let Some(reservation) = semantic_prelude_memory.as_ref() {
@@ -35699,12 +35909,7 @@ async fn aggregate_openai_responses_upstream(
             })?;
     }
     let aggregation = aggregator.finish().map_err(|error| {
-        OpenAiResponsesAggregationFailure::from_aggregation_error(
-            error,
-            usage.finish(),
-            semantics.terminal().cloned(),
-            semantics.saw_business(),
-        )
+        OpenAiResponsesAggregationFailure::from_aggregation_error(error, usage.finish(), &semantics)
     })?;
     Ok(BudgetedOpenAiResponsesAggregation {
         response: aggregation.response,
@@ -37079,6 +37284,8 @@ struct StreamForwardState {
     grok_reasoning_replay: Option<grok_provider::ReplayStreamWrite>,
     kimi_thinking_replay: Option<KimiThinkingReplayStreamWrite>,
     stream_transform: super::stream_transforms::StreamEventTransformer,
+    generation_request: bool,
+    invalid_response: Option<ResponseFailure>,
     terminal_detector: UpstreamTerminalDetector,
     claude_tool_name_stream_patcher: super::claude_oauth::ClaudeToolNameStreamPatcher,
     claude_thread_alias_write: Option<ClaudeThreadAliasWrite>,
@@ -37341,6 +37548,13 @@ impl StreamForwardState {
         self.resize_grok_stream_memory()
     }
 
+    fn missing_generation_response(&self) -> Option<ResponseFailure> {
+        if !self.generation_request {
+            return None;
+        }
+        missing_response(&self.terminal_detector, self.responses_semantics.as_ref())
+    }
+
     fn transform_stream_chunk(&mut self, chunk: Bytes) -> Result<Bytes, ProxyError> {
         if let Some(error) = self.pending_grok_stream_error.take() {
             return Err(error);
@@ -37356,6 +37570,12 @@ impl StreamForwardState {
                 .map_err(|error| error.into_proxy_error())?;
         }
         let transformed = self.stream_transform.push(chunk);
+        if transformed
+            .as_ref()
+            .is_err_and(|error| error.status == StatusCode::BAD_GATEWAY)
+        {
+            self.invalid_response = self.missing_generation_response();
+        }
         self.resize_claude_stream_memory()?;
         self.resize_stream_transform_memory()?;
         transformed
@@ -37363,6 +37583,12 @@ impl StreamForwardState {
 
     fn finish_stream_transform(&mut self) -> Result<Bytes, ProxyError> {
         let transformed = self.stream_transform.finish();
+        if transformed
+            .as_ref()
+            .is_err_and(|error| error.status == StatusCode::BAD_GATEWAY)
+        {
+            self.invalid_response = self.missing_generation_response();
+        }
         self.resize_claude_stream_memory()?;
         self.resize_stream_transform_memory()?;
         transformed
@@ -37950,6 +38176,12 @@ impl StreamForwardState {
             }
             _ => self.status_code,
         };
+        if bridge_failure.is_some()
+            || (stream_status == "provider_failed" && terminal_status_code == 502)
+            || (!has_semantic_inspector && stream_status == "completed")
+        {
+            self.invalid_response = self.missing_generation_response();
+        }
         let terminal_error_message = match (&anthropic_terminal, &semantic_terminal) {
             (Some(AnthropicTerminal::SchemaIncomplete), _) => {
                 Some("schema_enforcement_failed".to_string())
@@ -38103,6 +38335,29 @@ impl StreamForwardState {
         if let Some(metrics) = self.image_transport.as_mut() {
             metrics.emit(heartbeat);
         }
+    }
+
+    async fn terminate_semantic_error(
+        self: Box<Self>,
+        error: SemanticProtocolError,
+    ) -> Result<Option<(Bytes, Box<Self>)>, std::io::Error> {
+        if error.is_capacity() {
+            return self
+                .terminate_transform_error(ProxyError::bad_gateway(error))
+                .await;
+        }
+        self.terminate_response_error(ProxyError::bad_gateway(error))
+            .await
+    }
+
+    async fn terminate_response_error(
+        mut self: Box<Self>,
+        error: ProxyError,
+    ) -> Result<Option<(Bytes, Box<Self>)>, std::io::Error> {
+        if error.status == StatusCode::BAD_GATEWAY {
+            self.invalid_response = self.missing_generation_response();
+        }
+        self.terminate_transform_error(error).await
     }
 
     async fn terminate_transform_error(
@@ -39013,6 +39268,13 @@ impl StreamForwardState {
         let first = self.first_token_ms;
         // Upstream parsing can precede a failed transform, or continue after
         // disconnect to collect a receipt. Count only text handed downstream.
+        let invalid_response = self.invalid_response.filter(|_| {
+            matches!(
+                terminal,
+                "provider_failed" | "protocol_error" | "transform_error" | "completed"
+            )
+        });
+        let message = message.filter(|_| invalid_response.is_none());
         let delivered = self.delivered_text_bytes;
         // Check retained parser and usage memory while both still belong to this stream.
         let drain = if terminal == "client_cancelled" {
@@ -39042,6 +39304,7 @@ impl StreamForwardState {
                         model
                     };
                     let mut usage = usage.finish_with_status();
+                    usage.invalid_response = invalid_response;
                     if terminal != "completed" {
                         usage.streamed_text_bytes = delivered;
                     }
@@ -57220,6 +57483,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             stream_status: "provider_failed",
             provider_outcome: None,
             semantic_failure: None,
+            invalid_response: None,
             saw_business_output: false,
         };
         let wire = responses_image_json_error_body(&failure);

@@ -220,7 +220,7 @@
     "queryTokensAllowed": false
   },
   "usageFilters": {
-    "failure": ["service", "stopped", "blocked", "rejected", "unknown", "auth", "quota", "rate_limit", "timeout", "network", "upstream", "local", "user_exhausted", "user_expired", "unauthorized", "app_not_allowed", "user_parallel_limit", "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable"],
+    "failure": ["service", "stopped", "blocked", "rejected", "unknown", "auth", "quota", "rate_limit", "timeout", "network", "upstream", "response", "local", "user_exhausted", "user_expired", "unauthorized", "app_not_allowed", "user_parallel_limit", "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable"],
     "usageState": ["pending", "observed", "missing", "parse_error", "interrupted", "not_applicable", "missing_on_success"],
     "notes": "All usage reports combine filters before aggregation and pagination. Invalid failure values return 400. missing_on_success selects successful user requests with missing or unparseable usage."
   },
@@ -287,7 +287,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta_cursor",
-      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window. Includes nullable failureClass (service, stopped, blocked, rejected, unknown) and serviceFailureReason (auth, quota, rate_limit, timeout, network, upstream, local) alongside the original outcome. Blocked rows include shareBlock with reason and optional concurrency limit."
+      "notes": "Returns cursor-paginated user inference requests from the 32-day detail retention window. Includes nullable failureClass (service, stopped, blocked, rejected, unknown) and serviceFailureReason (auth, quota, rate_limit, timeout, network, upstream, response, local) alongside the original outcome. Blocked rows include shareBlock with reason and optional concurrency limit."
     },
     {
       "method": "GET",

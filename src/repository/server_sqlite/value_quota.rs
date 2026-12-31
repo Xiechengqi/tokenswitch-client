@@ -2596,6 +2596,21 @@ fn partial_tokens(
         cache_write_unknown,
     }
 }
+fn has_usage_evidence(log: &UsageLog) -> bool {
+    log.processed_tokens() > 0
+        || log.raw_input_tokens.unwrap_or(0) > 0
+        || log.total_tokens.unwrap_or(0) > 0
+        || log.value_resources.as_ref().is_some_and(|usage| {
+            usage.quantities.values().any(|quantity| *quantity > 0)
+                || usage
+                    .codex_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.has_image_usage())
+        })
+        || log.image_count.unwrap_or(0) > 0
+        || log.video_duration_seconds.unwrap_or(0) > 0
+}
+
 /// Outcome classification of one usage log for one admitted attempt.
 fn classify_log(
     log: &crate::domain::usage::store::UsageLog,
@@ -2663,19 +2678,7 @@ fn classify_log(
     };
     // Incomplete or inconsistent usage is not proof of a free error. In
     // particular an HTTP error may report input/cache without output usage.
-    let has_usage = tokens.is_some_and(|t| t != ValueTokens::default())
-        || log.processed_tokens() > 0
-        || log.raw_input_tokens.unwrap_or(0) > 0
-        || log.total_tokens.unwrap_or(0) > 0
-        || log.value_resources.as_ref().is_some_and(|usage| {
-            usage.quantities.values().any(|quantity| *quantity > 0)
-                || usage
-                    .codex_receipt
-                    .as_ref()
-                    .is_some_and(|r| r.has_image_usage())
-        })
-        || log.image_count.unwrap_or(0) > 0
-        || log.video_duration_seconds.unwrap_or(0) > 0;
+    let has_usage = tokens.is_some_and(|t| t != ValueTokens::default()) || has_usage_evidence(log);
     let partial = || {
         if hosted_text {
             tokens
@@ -2866,6 +2869,11 @@ fn settle_log_in_tx(
     log: &crate::domain::usage::store::UsageLog,
     force_terminal: bool,
 ) -> anyhow::Result<bool> {
+    // Fallback receipts restore their original attribution for billing.
+    // Retain the typed response observation solely for releasing empty risk.
+    let invalid_response =
+        crate::domain::usage::store::ResponseFailure::from_code(log.failure_kind.as_deref())
+            .is_some();
     let log = &*log.settlement_view();
     if log.operation == crate::domain::usage::store::InferenceOperation::VideoStatus {
         return resource_tasks::observe_task_in_tx(tx, log);
@@ -2918,6 +2926,25 @@ fn settle_log_in_tx(
         "VALUE_QUOTA_USAGE_SCOPE_CONFLICT"
     );
     let meta = read_attempt_meta(tx, &log.request_id, &attempt)?;
+    if invalid_response
+        && meta.as_ref().is_some_and(|m| m.evidence_only)
+        && !in_progress_log(log)
+        && !has_usage_evidence(log)
+        && log.value_streamed_text_bytes.unwrap_or(0) == 0
+        && log.credit_usage.unwrap_or_default() == 0.0
+        && log.value_generation_usage.is_none()
+        && read_attempt_row(tx, &log.request_id, &attempt)?.is_some_and(|row| row.5 == "0")
+    {
+        // Release even if the lifetime guard got here first. This is a
+        // correctable unknown, never proof that replay is safe.
+        return settle_outcome_in_tx(
+            tx,
+            &log.request_id,
+            &attempt,
+            AttemptOutcome::ReleaseHold,
+            false,
+        );
+    }
     let (outcome, tokens, observed_tier) =
         classify_log(log, &model, &tier, meta.as_ref(), force_terminal);
     let hosted = meta

@@ -9,7 +9,7 @@ use url::Url;
 use crate::domain::health::{ProbeFailureReason, ProviderHealthStatus, ProviderProbeSupport};
 use crate::domain::providers::model::{AppKind, ProviderType};
 use crate::domain::providers::registry::{family_by_id, profile_by_id};
-use crate::domain::usage::traffic::FailureReason;
+use crate::domain::usage::traffic::{FailureReason, StreakReason};
 
 const FILE_NAME: &str = "service-alerts.json";
 const MAX_URL_CHARS: usize = 2048;
@@ -220,6 +220,16 @@ pub enum TroubleReason {
     Upstream,
     Local,
     Probe,
+    Unknown,
+}
+
+impl From<StreakReason> for TroubleReason {
+    fn from(reason: StreakReason) -> Self {
+        match reason {
+            StreakReason::Service(reason) => reason.into(),
+            StreakReason::Unknown => Self::Unknown,
+        }
+    }
 }
 
 impl From<FailureReason> for TroubleReason {
@@ -230,7 +240,7 @@ impl From<FailureReason> for TroubleReason {
             FailureReason::RateLimit => Self::RateLimit,
             FailureReason::Timeout => Self::Timeout,
             FailureReason::Network => Self::Network,
-            FailureReason::Upstream => Self::Upstream,
+            FailureReason::Upstream | FailureReason::Response => Self::Upstream,
             FailureReason::Local => Self::Local,
         }
     }
@@ -246,13 +256,55 @@ impl From<ProbeFailureReason> for TroubleReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(into = "StoredTrouble", from = "StoredTrouble")]
 pub struct Trouble {
     pub reason: TroubleReason,
     /// The interface that broke. A login problem belongs to the whole service.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppKind>,
     pub since_ms: u128,
+}
+
+// Older clients discard the entire settings file on an unknown enum value.
+// They can ignore the additional flag and still track the same outage.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTrouble {
+    reason: TroubleReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app: Option<AppKind>,
+    since_ms: u128,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unknown_request: bool,
+}
+
+impl From<Trouble> for StoredTrouble {
+    fn from(t: Trouble) -> Self {
+        let unknown_request = t.reason == TroubleReason::Unknown;
+        Self {
+            reason: if unknown_request {
+                TroubleReason::Probe
+            } else {
+                t.reason
+            },
+            app: t.app,
+            since_ms: t.since_ms,
+            unknown_request,
+        }
+    }
+}
+
+impl From<StoredTrouble> for Trouble {
+    fn from(t: StoredTrouble) -> Self {
+        Self {
+            reason: if t.unknown_request {
+                TroubleReason::Unknown
+            } else {
+                t.reason
+            },
+            app: t.app,
+            since_ms: t.since_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -747,8 +799,8 @@ struct Words {
     more: &'static str,
     test_title: &'static str,
     test_body: &'static str,
-    /// Login, Auth, Quota, RateLimit, Timeout, Network, Upstream, Local, Probe.
-    reasons: [&'static str; 9],
+    /// Login, Auth, Quota, RateLimit, Timeout, Network, Upstream, Local, Probe, Unknown.
+    reasons: [&'static str; 10],
 }
 
 impl Words {
@@ -788,6 +840,7 @@ const ZH: Words = Words {
         "对方服务出错",
         "本机账号不可用",
         "检测没通过",
+        "请求失败，原因不明",
     ],
 };
 
@@ -813,6 +866,7 @@ const ZH_TW: Words = Words {
         "對方服務出錯",
         "本機帳號不可用",
         "檢測沒通過",
+        "請求失敗，原因不明",
     ],
 };
 
@@ -838,6 +892,7 @@ const EN: Words = Words {
         "the other side returned errors",
         "local account unavailable",
         "check failed",
+        "requests failed for an unknown reason",
     ],
 };
 
@@ -863,6 +918,7 @@ const JA: Words = Words {
         "接続先でエラーが発生しました",
         "このサーバーのアカウントが使えません",
         "チェックに失敗しました",
+        "リクエスト失敗（原因不明）",
     ],
 };
 

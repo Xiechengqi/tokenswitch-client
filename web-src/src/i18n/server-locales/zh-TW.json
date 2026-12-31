@@ -1146,6 +1146,8 @@
     "details": "查看詳情",
     "lastCheck": "上次檢測",
     "advice": {
+      "response": "稍後重新檢測。如果一直這樣，請聯絡對方客服。",
+      "responseAddress": "檢查 API 位址和介面類型，可能填成了網頁位址。",
       "account": "請重新登入帳號。",
       "key": "請檢查金鑰是否有效。",
       "address": "檢查位址和網路連線。",
@@ -3185,6 +3187,7 @@
     },
     "allFailed": "所有失敗",
     "traffic": {
+      "unknown": "原因不明",
       "requests": "近 24 小時 {{total}} 次請求",
       "success": "全部成功",
       "failures": "{{total}} 次失敗",
@@ -3194,6 +3197,7 @@
       "view": "查看失敗記錄"
     },
     "serviceFailure": {
+      "response": "無法識別對方傳回的內容",
       "auth": "金鑰或登入遭拒",
       "quota": "額度已用完",
       "rate_limit": "請求過於頻繁",

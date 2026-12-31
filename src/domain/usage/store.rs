@@ -584,6 +584,43 @@ fn router_log_sync_backoff_ms(attempt_count: u32, request_id: &str) -> u128 {
     u128::from(base_secs.saturating_mul(1_000).saturating_add(jitter_ms))
 }
 
+// Keep these observations distinct from HTTP rejections. For example,
+// a credential error inside HTTP 200 does not prove non-execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ResponseFailure {
+    #[default]
+    Invalid,
+    Auth,
+    Quota,
+    RateLimit,
+    Upstream,
+}
+
+impl ResponseFailure {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Invalid => "upstream_response_invalid",
+            Self::Auth => "upstream_response_auth",
+            Self::Quota => "upstream_response_quota",
+            Self::RateLimit => "upstream_response_rate_limit",
+            Self::Upstream => "upstream_response_error",
+        }
+    }
+
+    pub(crate) fn from_code(code: Option<&str>) -> Option<Self> {
+        let code = code?;
+        [
+            Self::Invalid,
+            Self::Auth,
+            Self::Quota,
+            Self::RateLimit,
+            Self::Upstream,
+        ]
+        .into_iter()
+        .find(|failure| failure.code() == code)
+    }
+}
+
 impl UsageLog {
     pub(crate) fn attribute_failure(&mut self, route: UsageRoute) {
         self.fallback_receipt = Some(Box::new(FallbackReceipt {

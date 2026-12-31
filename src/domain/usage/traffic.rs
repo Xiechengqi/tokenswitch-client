@@ -1,5 +1,5 @@
 //! Display-only interpretation of retained user requests. Never used for routing or billing.
-use super::store::{UsageLog, UsageOutcome, UsageState};
+use super::store::{ResponseFailure, UsageLog, UsageOutcome, UsageState};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
@@ -11,6 +11,7 @@ pub enum FailureReason {
     Timeout,
     Network,
     Upstream,
+    Response,
     Local,
 }
 
@@ -23,6 +24,15 @@ pub enum Traffic {
 
 pub(crate) fn failure_reason_for_code(code: Option<&str>) -> Option<FailureReason> {
     use FailureReason::*;
+    if let Some(failure) = ResponseFailure::from_code(code) {
+        return Some(match failure {
+            ResponseFailure::Invalid => Response,
+            ResponseFailure::Auth => Auth,
+            ResponseFailure::Quota => Quota,
+            ResponseFailure::RateLimit => RateLimit,
+            ResponseFailure::Upstream => Upstream,
+        });
+    }
     match code {
         Some(
             "missingCredential"
@@ -82,7 +92,10 @@ pub fn classify(log: &UsageLog) -> Traffic {
         || log.completed_at_ms == 0
         || log.outcome == UsageOutcome::Pending
         || log.usage_state == UsageState::Pending
-        || log.delivery_failure.is_some()
+        // A caller can close as soon as it receives the upstream error.
+        // Actual cancellation terminals remain excluded below.
+        || (log.delivery_failure.is_some()
+            && ResponseFailure::from_code(log.failure_kind.as_deref()).is_none())
         || matches!(
             log.provider_id.as_str(),
             "pending-route" | "unresolved-route"
@@ -109,6 +122,11 @@ pub fn classify(log: &UsageLog) -> Traffic {
         return Success;
     }
     let status = log.status_code;
+    if matches!(status, 404 | 405)
+        && log.failure_kind.as_deref() == Some(ResponseFailure::Invalid.code())
+    {
+        return Failure(Response);
+    }
     if (400..500).contains(&status) && !matches!(status, 401..=403 | 408 | 429) {
         return Ignore;
     }
@@ -174,6 +192,30 @@ pub fn classify(log: &UsageLog) -> Traffic {
         }
         _ => Ignore,
     }
+}
+
+// Unknown is a streak explanation only. It must never enter service counts.
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakReason {
+    Unknown,
+    #[serde(untagged)]
+    Service(FailureReason),
+}
+
+pub(crate) fn unknown_service_request(log: &UsageLog) -> bool {
+    (500..600).contains(&log.status_code)
+        && !log.provider_id.is_empty()
+        && !matches!(
+            log.provider_id.as_str(),
+            "pending-route" | "unresolved-route"
+        )
+        && !log.is_health_check
+        && log.usage_state != UsageState::Pending
+        && !matches!(log.stream_status.as_deref(), Some("pending" | "streaming"))
+        && log.failure_kind.as_deref() != Some("server_restarted")
+        && failure_class(log) == Some(FailureClass::Unknown)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
@@ -371,6 +413,47 @@ mod tests {
         );
         log.failure_kind = kind.map(str::to_string);
         log
+    }
+
+    #[test]
+    fn response_evidence_survives_delivery_failure_but_not_caller_cancellation() {
+        use FailureReason::*;
+        for (failure, reason) in [
+            (ResponseFailure::Invalid, Response),
+            (ResponseFailure::Auth, Auth),
+            (ResponseFailure::Quota, Quota),
+            (ResponseFailure::RateLimit, RateLimit),
+            (ResponseFailure::Upstream, Upstream),
+        ] {
+            let mut log = request(502, Some(failure.code()));
+            log.is_streaming = true;
+            log.delivery_failure = Some("downstream_cancelled".into());
+            for terminal in ["provider_failed", "protocol_error", "transform_error"] {
+                log.stream_status = Some(terminal.into());
+                assert_eq!(classify(&log), Traffic::Failure(reason), "{failure:?}");
+                assert_eq!(failure_class(&log), Some(Service));
+                assert!(FailureFilter::Reason(reason).matches(&log));
+                assert!(!FailureFilter::Class(Stopped).matches(&log));
+            }
+            for terminal in ["client_cancelled", "cancelled", "canceled", "interrupted"] {
+                log.stream_status = Some(terminal.into());
+                assert_eq!(classify(&log), Traffic::Ignore);
+                assert_eq!(failure_class(&log), Some(Stopped));
+            }
+        }
+        for kind in [
+            None,
+            Some("upstream_connect_error"),
+            Some("timeout"),
+            Some("provider_failed"),
+            Some("upstream_response_other"),
+        ] {
+            let mut log = request(502, kind);
+            log.stream_status = Some("provider_failed".into());
+            log.delivery_failure = Some("downstream_cancelled".into());
+            assert_eq!(classify(&log), Traffic::Ignore);
+            assert_eq!(failure_class(&log), Some(Stopped));
+        }
     }
 
     #[test]

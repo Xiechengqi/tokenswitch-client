@@ -1,6 +1,6 @@
 mod route_failures {
     use super::*;
-    use crate::domain::usage::store::{UsageLog, UsageState};
+    use crate::domain::usage::store::{UsageLog, UsageOutcome, UsageState};
     use crate::domain::usage::traffic::{classify, FailureReason, Traffic};
     use tokio::net::TcpSocket;
 
@@ -8,6 +8,10 @@ mod route_failures {
     const OWNER: &str = "owner@example.com";
 
     async fn fixture() -> (ServerState, TcpSocket) {
+        fixture_with_chat(false).await
+    }
+
+    async fn fixture_with_chat(chat: bool) -> (ServerState, TcpSocket) {
         // Reserve a port without listening. No other test can take it.
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -21,7 +25,7 @@ mod route_failures {
             ("gemini", "gemini_native", "api_key", origin),
         ].map(|(app, protocol, auth, endpoint)| json!({
             "app":app, "enabled":true,"profileId":format!("{app}.custom_http"),"endpoint":endpoint,
-            "customBinding":{"upstreamProtocol":protocol,"authScheme":auth},
+            "customBinding":{"upstreamProtocol":if chat {"open_ai_chat"} else {protocol},"authScheme":if chat {"bearer"} else {auth}},
             "credentialPatches":{"/settingsConfig/apiKey":{"action":"replace","value":"fixture"}}
         }));
         let bundle = state.upsert_provider_bundle_command(serde_json::from_value(json!({
@@ -90,12 +94,7 @@ mod route_failures {
         )
     }
 
-    async fn invoke_bytes(
-        state: &ServerState,
-        req: Request,
-        share: &str,
-        email: &str,
-    ) -> (StatusCode, HeaderMap, axum::body::Bytes, UsageLog) {
+    async fn signed_inference(req: Request, share: &str, email: &str) -> (String, Request) {
         let id = unique_test_ingress_request_id("req_transport");
         let signed = signed_catalog_request(
             req,
@@ -107,6 +106,16 @@ mod route_failures {
             email,
         )
         .await;
+        (id, signed)
+    }
+
+    async fn invoke_bytes(
+        state: &ServerState,
+        req: Request,
+        share: &str,
+        email: &str,
+    ) -> (StatusCode, HeaderMap, axum::body::Bytes, UsageLog) {
+        let (id, signed) = signed_inference(req, share, email).await;
         let response = app_router(state.clone()).oneshot(signed).await.unwrap();
         let (parts, body) = response.into_parts();
         let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
@@ -207,6 +216,475 @@ mod route_failures {
             .await
             .unwrap();
         assert_eq!(consumed.0, 0);
+    }
+
+    fn chat_request(stream: bool) -> Request {
+        let mut req = inference(AppKind::Codex, stream);
+        *req.uri_mut() = "/v1/chat/completions".parse().unwrap();
+        *req.body_mut() = Body::from(
+            json!({
+                "model":"text-a","messages":[{"role":"user","content":"hi"}],"stream":stream
+            })
+            .to_string(),
+        );
+        req
+    }
+
+    #[tokio::test]
+    async fn responses_passthrough_preserves_wire_and_metered_errors_reach_router() {
+        use crate::clients::router::client::RouterShareCapabilities;
+        use crate::domain::sharing::router_contract::ShareRequestLogEntry;
+        for (body, failed, tokens) in [
+            (
+                r#"{"error":{"message":"private"},"usage":{"input_tokens":7,"output_tokens":2}}"#,
+                true,
+                9,
+            ),
+            (r#"{"code":401,"msg":"private"}"#, true, 0),
+            (
+                r#"{"choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+                false,
+                9,
+            ),
+            (r#"{"vendor_result":"hello"}"#, false, 0),
+        ] {
+            let (state, socket) = fixture().await;
+            // Signed ingress already has an installation identity. Capability
+            // negotiation also needs the API base of that installation.
+            let mut config = state.config_snapshot().await;
+            config.router.api_base = Some("http://127.0.0.1:9".into());
+            state.replace_config(config).await.unwrap();
+            let config = state.config_snapshot().await;
+            assert!(config.registered_router_identity().is_some());
+            assert!(config.router_api_base().is_some());
+            state
+                .record_router_quota_capability(
+                    &config,
+                    RouterShareCapabilities {
+                        share_contract_version: 7,
+                        capabilities: vec!["shareServiceTerminalV1".into()],
+                    },
+                )
+                .await;
+            let listener = socket.listen(16).unwrap();
+            let server = axum::Router::new()
+                .fallback(move || async move { ([("content-type", "application/json")], body) });
+            let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+            let (status, headers, bytes, log) =
+                invoke_bytes(&state, inference(AppKind::Codex, false), "codex", OWNER).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers["content-type"], "application/json");
+            assert_eq!(bytes.as_ref(), body.as_bytes());
+            assert_eq!(
+                log.outcome,
+                if failed {
+                    UsageOutcome::UpstreamError
+                } else {
+                    UsageOutcome::Success
+                }
+            );
+            assert_eq!(log.quota_tokens(), tokens);
+            assert_eq!(log.share_counter_tokens, Some(tokens));
+            let entry = crate::state::share_request_log_entry(&state, &log)
+                .await
+                .unwrap();
+            let signed_bytes = serde_json::to_vec(&entry).unwrap();
+            let decoded: ShareRequestLogEntry = serde_json::from_slice(&signed_bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&decoded).unwrap(), signed_bytes);
+            assert_eq!(decoded.quota_tokens, Some(tokens as u32));
+            assert!(decoded.error_message.is_none());
+            let terminal = decoded.service_terminal.unwrap();
+            assert_eq!(terminal.outcome, log.outcome.as_str());
+            assert_eq!(
+                terminal.failure_kind.as_deref(),
+                failed.then_some("upstream_response_invalid")
+            );
+            assert!(terminal.completed_at_ms >= decoded.started_at_ms.unwrap());
+            task.abort();
+        }
+    }
+
+    // A transport chunk can be empty or split a single application event.
+    // Stop immediately after the expected bytes, without polling for EOF.
+    async fn close_after_payload(body: Body, expected: &[u8]) {
+        use futures_util::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = body.into_data_stream();
+            let mut bytes = Vec::new();
+            for _ in 0..32 {
+                let chunk = stream
+                    .next()
+                    .await
+                    .expect("EOF before expected payload")
+                    .unwrap();
+                assert!(bytes.len() + chunk.len() <= 65536);
+                bytes.extend_from_slice(&chunk);
+                if bytes.windows(expected.len()).any(|part| part == expected) {
+                    return;
+                }
+            }
+            panic!("expected payload missing after 32 chunks");
+        })
+        .await
+        .expect("timed out waiting for payload");
+    }
+
+    #[tokio::test]
+    async fn closing_after_codex_error_keeps_service_failure_across_usage_and_alerts() {
+        use crate::domain::settings::service_alerts::TroubleReason;
+        const ERROR: &str = r#"{"error":{"message":"private","type":"new_api_error"}}"#;
+
+        let (state, socket) = fixture().await;
+        let listener = socket.listen(16).unwrap();
+        let server = axum::Router::new()
+            .fallback(|| async { ([("content-type", "application/json")], ERROR) });
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        for count in 1..=3 {
+            let (id, req) = signed_inference(inference(AppKind::Codex, true), "codex", OWNER).await;
+            let response = app_router(state.clone()).oneshot(req).await.unwrap();
+            close_after_payload(response.into_body(), ERROR.as_bytes()).await;
+            state.drain_usage_finalizers().await;
+            let detail = usage_page(&state, &format!("/web-api/usage/requests/{id}")).await;
+            let row = &detail["data"];
+            assert_eq!(row["statusCode"], 502);
+            assert_eq!(row["streamStatus"], "provider_failed");
+            assert_eq!(row["failureKind"], "upstream_response_invalid");
+            assert_eq!(row["errorMessage"], "Unrecognized upstream response");
+            assert_eq!(row["deliveryFailure"], "downstream_cancelled");
+            assert_eq!(row["failureClass"], "service");
+            assert_eq!(row["serviceFailureReason"], "response");
+
+            let page = usage_page(&state, "/web-api/usage/provider-bundles").await;
+            let surface = page["data"][0]["surfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["app"] == "codex")
+                .unwrap();
+            assert_eq!(surface["metrics"]["serviceFailureCount"], count);
+            assert_eq!(surface["metrics"]["stoppedCount"], 0);
+            let statuses = crate::api::service_alerts::service_statuses(&state)
+                .await
+                .unwrap();
+            let status = statuses.iter().find(|s| s.id == BUNDLE).unwrap();
+            if count < 3 {
+                assert!(surface["failing"].is_null());
+                assert!(status.failing.is_empty());
+            } else {
+                assert_eq!(surface["failing"]["count"], 3);
+                assert_eq!(surface["failing"]["reason"], "response");
+                assert_eq!(status.failing.len(), 1);
+                assert_eq!(status.failing[0].app, Some(AppKind::Codex));
+                assert_eq!(status.failing[0].reason, TroubleReason::Upstream);
+            }
+        }
+        let page = usage_page(
+            &state,
+            "/web-api/usage/requests?bundleId=test-http&failure=response",
+        )
+        .await;
+        assert_eq!(page["meta"]["total"], 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_before_or_during_stream_has_no_response_failure() {
+        use crate::domain::usage::store::ResponseFailure;
+        use crate::domain::usage::traffic::{failure_class, FailureClass};
+
+        let streams = [
+            (AppKind::Claude, concat!(
+                "event: message_start\n",
+                r#"data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"text-a","content":[],"usage":{"input_tokens":2,"output_tokens":0}}}"#,
+                "\n\n"
+            )),
+            (AppKind::Codex, concat!(
+                r#"data: {"type":"response.created","response":{"id":"resp_test","status":"in_progress"}}"#,
+                "\n\n",
+                r#"data: {"type":"response.output_text.delta","delta":"hello"}"#,
+                "\n\n"
+            )),
+            (AppKind::Gemini, "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]}}]}\n\n"),
+        ];
+        for (app, first) in streams {
+            for partial in [false, true] {
+                let (state, socket) = fixture().await;
+                let listener = socket.listen(16).unwrap();
+                let waiting = std::sync::Arc::new(tokio::sync::Notify::new());
+                let signal = waiting.clone();
+                let server = axum::Router::new().fallback(move || async move {
+                    let body = Body::from_stream(async_stream::stream! {
+                        if partial {
+                            yield Ok::<_, std::convert::Infallible>(first);
+                        } else {
+                            signal.notify_one();
+                        }
+                        // Keep the provider open. Neither case should observe an upstream EOF.
+                        std::future::pending::<()>().await;
+                    });
+                    ([("content-type", "text/event-stream")], body)
+                });
+                let task =
+                    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+                let (id, req) = signed_inference(inference(app, true), app.as_str(), OWNER).await;
+                let read = async {
+                    let response = app_router(state.clone()).oneshot(req).await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let marker = if app == AppKind::Claude {
+                        "message_start"
+                    } else {
+                        "hello"
+                    };
+                    close_after_payload(response.into_body(), marker.as_bytes()).await;
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::select! {
+                        _ = waiting.notified(), if !partial => {},
+                        () = read => assert!(partial),
+                    }
+                })
+                .await
+                .unwrap();
+                state.drain_usage_finalizers().await;
+                let log = state
+                    .query_usage(move |usage| usage.find_request(&id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    ResponseFailure::from_code(log.failure_kind.as_deref()),
+                    None
+                );
+                assert_eq!(classify(&log), Traffic::Ignore);
+                assert_eq!(
+                    failure_class(&log),
+                    Some(FailureClass::Stopped),
+                    "{app:?} partial={partial}"
+                );
+                if partial {
+                    assert_eq!(log.stream_status.as_deref(), Some("client_cancelled"));
+                    assert_eq!(
+                        log.delivery_failure.as_deref(),
+                        Some("downstream_cancelled")
+                    );
+                }
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_error_event_with_numeric_401_is_auth_on_real_requests() {
+        for chat in [false, true] {
+            let (state, socket) = fixture_with_chat(chat).await;
+            let listener = socket.listen(16).unwrap();
+            let server = axum::Router::new().fallback(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "event: error\ndata: {\"code\":401,\"msg\":\"overloaded_error\"}\n\n",
+                )
+            });
+            let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+            for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
+                let (_, _, _, log) =
+                    invoke_bytes(&state, inference(app, true), app.as_str(), OWNER).await;
+                assert_eq!(
+                    log.failure_kind.as_deref(),
+                    Some("upstream_response_auth"),
+                    "{app:?} chat={chat}"
+                );
+                assert_eq!(classify(&log), Traffic::Failure(FailureReason::Auth));
+                assert!(!log
+                    .error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("overloaded_error"));
+            }
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_error_causes_survive_http_and_stream_finalization() {
+        for (kind, reason) in [
+            ("overloaded_error", FailureReason::Upstream),
+            ("rate_limit_error", FailureReason::RateLimit),
+            ("new_api_error", FailureReason::Response),
+        ] {
+            for (app, chat, stream) in [
+                (AppKind::Claude, false, true),
+                (AppKind::Codex, true, false),
+                (AppKind::Codex, true, true),
+                (AppKind::Codex, false, false),
+                (AppKind::Codex, false, true),
+                (AppKind::Gemini, false, false),
+                (AppKind::Gemini, false, true),
+            ] {
+                let (state, socket) = fixture_with_chat(chat).await;
+                let body = json!({"error":{"type":kind,"message":"private"}}).to_string();
+                let wire = if app == AppKind::Claude {
+                    format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":\"private\"}}}}\n\n")
+                } else {
+                    body.clone()
+                };
+                let server = axum::Router::new().fallback(move || async move {
+                    let mime = if app == AppKind::Claude {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    ([("content-type", mime)], wire)
+                });
+                let listener = socket.listen(16).unwrap();
+                let task =
+                    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+                let (status, _, bytes, log) =
+                    invoke_bytes(&state, inference(app, stream), app.as_str(), OWNER).await;
+                if app == AppKind::Codex && !chat && !stream {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(bytes.as_ref(), body.as_bytes());
+                }
+                assert_eq!(
+                    classify(&log),
+                    Traffic::Failure(reason),
+                    "{app:?} {kind} chat={chat} stream={stream}"
+                );
+                assert_ne!(log.outcome, UsageOutcome::Success);
+                assert_eq!(log.quota_tokens(), 0);
+                assert_eq!(log.attempt_count, 1);
+                assert!(!log
+                    .error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("private"));
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_upstream_bodies_preserve_wire_and_receipts_across_surfaces() {
+        const METERED: &str =
+            r#"{"error":{"message":"private"},"usage":{"input_tokens":7,"output_tokens":2}}"#;
+        for chat in [false, true] {
+            for (status, body) in [
+                (200, METERED),
+                (200, "<html>private</html>"),
+                (200, ""),
+                (200, r#"{"error":{"message":"private"}}"#),
+                (200, r#"{"code":401,"msg":"private"}"#),
+                (404, "<html>private</html>"),
+                (405, ""),
+                (404, r#"{"error":{"message":"model"}}"#),
+                (400, "bad request"),
+            ] {
+                let (state, socket) = fixture_with_chat(chat).await;
+                let listener = socket.listen(16).unwrap();
+                let upstream = axum::serve(
+                    listener,
+                    axum::Router::new().fallback(move || async move {
+                        (StatusCode::from_u16(status).unwrap(), body)
+                    }),
+                );
+                let task = tokio::spawn(async move { upstream.await.unwrap() });
+                for (app, chat_path) in [
+                    (AppKind::Claude, false),
+                    (AppKind::Codex, false),
+                    (AppKind::Codex, true),
+                    (AppKind::Gemini, false),
+                ] {
+                    for stream in [false, true] {
+                        let (wire, headers, bytes, log) = invoke_bytes(
+                            &state,
+                            if chat_path {
+                                chat_request(stream)
+                            } else {
+                                inference(app, stream)
+                            },
+                            app.as_str(),
+                            OWNER,
+                        )
+                        .await;
+                        assert_eq!(log.bundle_id, BUNDLE);
+                        assert_eq!(log.attempt_count, 1);
+                        let plan = state
+                            .provider_runtime_plan(app, &log.provider_id)
+                            .await
+                            .unwrap();
+                        assert!(state
+                            .share_model_cooldown(
+                                app.as_str(),
+                                &plan.runtime_fingerprint,
+                                "text-a",
+                                chrono::Utc::now().timestamp_millis()
+                            )
+                            .is_none());
+                        if !chat
+                            && app == AppKind::Claude
+                            && !stream
+                            && status == 200
+                            && body.starts_with('<')
+                        {
+                            assert_eq!(wire, StatusCode::BAD_GATEWAY);
+                            assert_eq!(
+                                headers["x-tokenswitch-error-code"],
+                                "tokenswitch_forward_failed"
+                            );
+                            assert_eq!(headers["x-should-retry"], "true");
+                            let error: Value = serde_json::from_slice(&bytes).unwrap();
+                            assert_eq!(error["error"]["message"], "proxy upstream request failed: Anthropic body is not valid JSON: expected value at line 1 column 1");
+                            assert_eq!(error["error"]["details"]["retryable"], true);
+                        }
+                        if status >= 400 {
+                            assert_eq!(wire.as_u16(), status);
+                            assert_eq!(bytes.as_ref(), body.as_bytes());
+                        }
+                        if status == 400 || (status == 404 && body.starts_with('{')) {
+                            assert_eq!(classify(&log), Traffic::Ignore);
+                        } else {
+                            let tokens = if body == METERED { 9 } else { 0 };
+                            assert_eq!(
+                                log.quota_tokens(),
+                                tokens,
+                                "{app:?} chat={chat} stream={stream}"
+                            );
+                            if tokens > 0 {
+                                assert_eq!(log.share_counter_tokens, Some(tokens));
+                                if !chat && app == AppKind::Claude && !stream {
+                                    assert_eq!(
+                                        log.error_message.as_deref(),
+                                        Some("Unrecognized upstream response")
+                                    );
+                                }
+                            }
+                            assert_ne!(log.outcome, UsageOutcome::Success);
+                            assert_eq!(
+                                log.failure_kind.as_deref(),
+                                Some("upstream_response_invalid")
+                            );
+                            assert_eq!(
+                                classify(&log),
+                                Traffic::Failure(FailureReason::Response),
+                                "{app:?} {status} {stream}"
+                            );
+                            assert!(!log
+                                .error_message
+                                .as_deref()
+                                .unwrap_or_default()
+                                .contains("private"));
+                            let mut before = log.clone();
+                            before.failure_kind = None;
+                            assert_eq!(
+                                log.metering_digest().unwrap(),
+                                before.metering_digest().unwrap()
+                            );
+                            assert_eq!(log.quota_tokens(), before.quota_tokens());
+                        }
+                    }
+                }
+                task.abort();
+            }
+        }
     }
 
     #[tokio::test]

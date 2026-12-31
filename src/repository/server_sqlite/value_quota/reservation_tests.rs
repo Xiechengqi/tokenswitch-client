@@ -164,6 +164,74 @@ fn output_without_receipts_is_limited_by_end_time_until_expiry_or_correction() {
 }
 
 #[test]
+fn invalid_generation_releases_empty_hold_and_preserves_receipts() {
+    use crate::domain::usage::store::{UsageOutcome, UsageState};
+    for code in [
+        "upstream_response_invalid",
+        "upstream_response_rate_limit",
+        "upstream_response_auth",
+        "upstream_response_quota",
+        "upstream_response_error",
+    ] {
+        for stream in [false, true] {
+            for receipt in [false, true] {
+                let (mut db, scope, w, quota, rev) = setup();
+                let tx = db.transaction().unwrap();
+                let a = retention_admission(&scope, &w, &quota, &rev, "invalid", 1);
+                admit_in_tx(&tx, &a).unwrap();
+                let mut log = log_for(&scope, "invalid");
+                if stream {
+                    log.is_streaming = true;
+                    log.stream_status = Some("pending".into());
+                    log.usage_state = UsageState::Pending;
+                    settle_usage_log(&tx, &log).unwrap();
+                    log.stream_status = Some("transform_error".into());
+                }
+                if !stream {
+                    // The guard can finish before the HTTP fallback is persisted.
+                    settle_attempt_outcome_in_tx(&tx, "invalid", "1", AttemptOutcome::Unknown)
+                        .unwrap();
+                }
+                assert_ne!(
+                    status_in_tx(&tx, &scope, &w).unwrap().pending_risk_picos,
+                    "0"
+                );
+                log.usage_revision += 1;
+                log.outcome = UsageOutcome::UpstreamError;
+                log.failure_kind = Some(code.into());
+                log.usage_state = if stream {
+                    UsageState::ParseError
+                } else {
+                    UsageState::Missing
+                };
+                if receipt {
+                    log.input_tokens = Some(7);
+                    log.output_tokens = Some(2);
+                    log.usage_state = UsageState::Observed;
+                }
+                settle_usage_log(&tx, &log).unwrap();
+                settle_attempt_outcome_in_tx(&tx, "invalid", "1", AttemptOutcome::Unknown).unwrap();
+                let view = status_in_tx(&tx, &scope, &w).unwrap();
+                if receipt {
+                    assert_eq!(view.used_picos, "9000000");
+                } else {
+                    assert_eq!(
+                        (view.used_picos.as_str(), view.pending_risk_picos.as_str()),
+                        ("0", "0")
+                    );
+                    // Releasing risk is not proof of non-execution. A later actual receipt wins.
+                    log.usage_revision += 1;
+                    log.usage_state = UsageState::Observed;
+                    log.input_tokens = Some(7);
+                    log.output_tokens = Some(2);
+                    settle_usage_log(&tx, &log).unwrap();
+                    assert_eq!(status_in_tx(&tx, &scope, &w).unwrap().used_picos, "9000000");
+                }
+            }
+        }
+    }
+}
+#[test]
 fn complete_relay_error_releases_risk_but_does_not_prove_free_execution() {
     use crate::domain::usage::value_pricing::{classify_upstream_error, empty_http_error};
     for status in [400, 404, 429, 529, 500] {

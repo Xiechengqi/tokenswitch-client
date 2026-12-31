@@ -1147,6 +1147,8 @@
     "details": "查看详情",
     "lastCheck": "上次检测",
     "advice": {
+      "response": "稍后重新检测。如果一直这样，请联系对方客服。",
+      "responseAddress": "检查接口地址和接口类型，可能填成了网页地址。",
       "account": "请重新登录账号。",
       "key": "请检查密钥是否有效。",
       "address": "检查地址和网络连接。",
@@ -3187,6 +3189,7 @@
     },
     "allFailed": "所有失败",
     "traffic": {
+      "unknown": "原因不明",
       "requests": "近 24 小时 {{total}} 次请求",
       "success": "全部成功",
       "failures": "{{total}} 次失败",
@@ -3196,6 +3199,7 @@
       "view": "查看失败记录"
     },
     "serviceFailure": {
+      "response": "对方返回的内容无法识别",
       "auth": "密钥或登录被拒绝",
       "quota": "额度已用完",
       "rate_limit": "被限流",

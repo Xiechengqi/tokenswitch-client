@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::adapters::UpstreamFormat;
+use super::adapters::{ResponseEvidence, UpstreamFormat};
 use super::responses_transport::{ResponsesTransportDecoder, ResponsesTransportItem};
 
 const MAX_TERMINAL_EVENT_BYTES: usize = 8 * 1024 * 1024;
@@ -35,6 +35,7 @@ pub(super) struct UpstreamTerminalDetector {
     format: UpstreamFormat,
     pending: Vec<u8>,
     terminal: Option<UpstreamTerminal>,
+    evidence: ResponseEvidence,
     chat_failure: Option<&'static str>,
     chat_length: bool,
     chat_has_output: bool,
@@ -56,6 +57,7 @@ impl UpstreamTerminalDetector {
             timing: None,
             pending: Vec::new(),
             terminal: None,
+            evidence: ResponseEvidence::default(),
             chat_failure: None,
             chat_length: false,
             chat_has_output: false,
@@ -85,6 +87,25 @@ impl UpstreamTerminalDetector {
 
     pub(super) fn terminal(&self) -> Option<UpstreamTerminal> {
         self.terminal
+    }
+
+    pub(super) fn response_evidence(&self) -> ResponseEvidence {
+        if let Some(decoder) = &self.responses {
+            return decoder.evidence;
+        }
+        let mut evidence = self.evidence;
+        // Observe an unframed final event without changing wire termination.
+        if !evidence.started
+            && !self.pending.is_empty()
+            && self.pending.len() <= self.max_event_bytes
+        {
+            if let Some((declared, Some(payload))) = event_payload(&self.pending) {
+                if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                    evidence.observe(&value, declared);
+                }
+            }
+        }
+        evidence
     }
 
     pub(super) fn observe_gemini_candidates(&mut self) {
@@ -257,14 +278,8 @@ fn value_terminal(format: UpstreamFormat, value: &Value) -> Option<UpstreamTermi
     }
 }
 
-fn event_terminal(
-    detector: &mut UpstreamTerminalDetector,
-    event: &[u8],
-) -> Option<UpstreamTerminal> {
-    let format = detector.format;
-    let Ok(text) = std::str::from_utf8(event) else {
-        return None;
-    };
+fn event_payload(event: &[u8]) -> Option<(Option<&str>, Option<String>)> {
+    let text = std::str::from_utf8(event).ok()?;
     let mut declared_event = None;
     let data = super::sse_transport::lines_with_endings(text)
         .filter_map(|(line, _)| {
@@ -282,13 +297,30 @@ fn event_terminal(
     } else {
         Some(data.join("\n").trim().to_string())
     };
-    if let Some(terminal) = declared_event.and_then(|event| declared_event_terminal(format, event))
+    Some((declared_event, payload))
+}
+
+fn event_terminal(
+    detector: &mut UpstreamTerminalDetector,
+    event: &[u8],
+) -> Option<UpstreamTerminal> {
+    let (declared_event, payload) = event_payload(event)?;
+    if let Some(terminal) =
+        declared_event.and_then(|event| declared_event_terminal(detector.format, event))
     {
+        if terminal == UpstreamTerminal::Failed && !detector.evidence.started {
+            if let Some(value) = payload
+                .as_deref()
+                .and_then(|p| serde_json::from_str::<Value>(p).ok())
+            {
+                detector.evidence.observe(&value, declared_event);
+            }
+        }
         return Some(terminal);
     }
     payload
         .as_deref()
-        .and_then(|payload| payload_terminal(detector, payload))
+        .and_then(|payload| payload_terminal(detector, payload, declared_event))
 }
 
 fn declared_event_terminal(format: UpstreamFormat, event: &str) -> Option<UpstreamTerminal> {
@@ -314,6 +346,7 @@ fn declared_event_terminal(format: UpstreamFormat, event: &str) -> Option<Upstre
 fn payload_terminal(
     detector: &mut UpstreamTerminalDetector,
     payload: &str,
+    declared_event: Option<&str>,
 ) -> Option<UpstreamTerminal> {
     let format = detector.format;
     if payload == "[DONE]" {
@@ -330,6 +363,7 @@ fn payload_terminal(
     let Ok(value) = serde_json::from_str::<Value>(payload) else {
         return None;
     };
+    detector.evidence.observe(&value, declared_event);
     if format == UpstreamFormat::OpenAiChat {
         detector.chat_failure = detector
             .chat_failure
@@ -396,6 +430,40 @@ fn sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recognizable_event_starts_the_response() {
+        for (format, event) in [
+            (
+                UpstreamFormat::AnthropicMessages,
+                r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+            ),
+            (
+                UpstreamFormat::OpenAiResponses,
+                r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+            ),
+            (
+                UpstreamFormat::OpenAiChat,
+                r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            ),
+            (
+                UpstreamFormat::GeminiNative,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+            ),
+        ] {
+            let mut detector = UpstreamTerminalDetector::new(format);
+            detector.push(b": heartbeat\n\n").unwrap();
+            assert!(!detector.response_evidence().started);
+            let wire = format!("data: {event}\n\n");
+            for byte in wire.as_bytes() {
+                detector.push(std::slice::from_ref(byte)).unwrap();
+            }
+            assert!(detector.response_evidence().started);
+            let _ = detector.push(b"data: junk\n\n");
+            assert!(detector.response_evidence().started);
+            assert_eq!(detector.terminal(), None);
+        }
+    }
 
     #[test]
     fn detects_terminals_across_chunk_boundaries() {

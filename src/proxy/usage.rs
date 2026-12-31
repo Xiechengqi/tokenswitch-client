@@ -224,6 +224,7 @@ pub(super) async fn update_stream_usage(
         None,
         None,
         stream_status,
+        None,
     )
     .await;
 }
@@ -253,6 +254,7 @@ pub(super) async fn update_stream_usage_result(
         result.resources,
         (result.streamed_text_bytes > 0).then_some(result.streamed_text_bytes),
         stream_status,
+        result.invalid_response,
     )
     .await
 }
@@ -272,6 +274,7 @@ async fn update_stream_usage_with_parse_status(
     resources: Option<crate::domain::usage::value_pricing::ResourceUsage>,
     streamed_text_bytes: Option<u64>,
     stream_status: Option<&str>,
+    invalid_response: Option<super::adapters::ResponseFailure>,
 ) -> bool {
     // Bridge streams release their Drop guard before yielding here. Keep the
     // terminal evidence alive even during the initial lookup and gate wait.
@@ -312,6 +315,15 @@ async fn update_stream_usage_with_parse_status(
                     usage_estimated,
                     stream_status,
                 );
+                if let Some(failure) = invalid_response
+                    .filter(|_| log.failure_kind.as_deref() != Some("upstream_outcome_unknown"))
+                {
+                    log.failure_kind = Some(failure.code().into());
+                    log.error_message = Some(failure.usage_message().into());
+                    if log.outcome == UsageOutcome::Success {
+                        log.outcome = UsageOutcome::UpstreamError;
+                    }
+                }
                 if stream_status != Some("not_sent") {
                     log.include_in_share_counters();
                 }

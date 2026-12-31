@@ -70,6 +70,7 @@ pub struct StreamUsageResult {
     /// UTF-8 bytes of generated text deltas (text, thinking, tool arguments).
     pub streamed_text_bytes: u64,
     pub resources: Option<crate::domain::usage::value_pricing::ResourceUsage>,
+    pub(super) invalid_response: Option<super::adapters::ResponseFailure>,
     pub(super) codex_image_output_observed: bool,
 }
 
@@ -547,6 +548,7 @@ impl StreamUsageAccumulator {
             response_model: self.response_model.clone(),
             streamed_text_bytes: self.streamed_text_bytes,
             resources: self.resources.usage(),
+            invalid_response: None,
             codex_image_output_observed: self.codex_image_output_observed,
         }
     }
@@ -669,6 +671,7 @@ impl StreamUsageAccumulator {
             response_model: self.response_model,
             streamed_text_bytes: self.streamed_text_bytes,
             resources: self.resources.usage(),
+            invalid_response: None,
             codex_image_output_observed: self.codex_image_output_observed,
         }
     }

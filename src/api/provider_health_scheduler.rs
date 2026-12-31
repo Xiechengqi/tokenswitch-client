@@ -976,10 +976,19 @@ pub(crate) async fn record_probe_observation(
                 error_message: (!result.success)
                     .then(|| redact_provider_test_error(&result.message)),
                 transient_failure: !result.success
-                    && result
-                        .error_category
-                        .as_deref()
-                        .is_some_and(is_transient_probe_category),
+                    && match result.error_category.as_deref() {
+                        // A broken successful response follows the same confirmation
+                        // policy as streamIncomplete. Path errors remain definitive.
+                        category
+                            if crate::domain::usage::store::ResponseFailure::from_code(
+                                category,
+                            )
+                            .is_some() =>
+                        {
+                            matches!(result.http_status, Some(200..=299))
+                        }
+                        other => other.is_some_and(is_transient_probe_category),
+                    },
             },
             policy,
         )

@@ -414,6 +414,8 @@ pub(in crate::api) struct TestProviderResponse {
     pub(in crate::api) network_checked: bool,
     pub(in crate::api) network_status_code: Option<u16>,
     pub(in crate::api) network_latency_ms: Option<u128>,
+    #[serde(skip)]
+    pub(in crate::api) invalid_response: Option<crate::proxy::adapters::ResponseFailure>,
     pub(in crate::api) network_stream_completed: Option<bool>,
     pub(in crate::api) network_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
