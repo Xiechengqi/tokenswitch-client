@@ -151,6 +151,13 @@ Run the checks manually at:
 - [ ] 分别点击首页请求摘要、连续失败的「查看请求记录」和多人被挡提醒。核对近 24 小时的服务、失败结果或分享被挡筛选，记录加载后自动滚到请求列表。关闭后焦点回到原按钮。从顶栏重新打开时显示当天数据，不沿用卡片筛选。
 - [ ] 四种语言下核对自动刷新关闭及每 10、30、60 秒选项，以及当天、近 24 小时、近 7、14、30 天的范围。菜单、选中值和趋势图范围均使用本地语言，不显示 `30s`、`7d` 等缩写。
 
+- [ ] 在简体中文、繁体中文、英文和日文下切换浅色与深色。对照分享与使用统计中的同一条请求，核对本地时间、使用者、服务、模型、Token 合计、耗时、结果文字、颜色和状态码。分享记录在 1360 像素宽度下六列完整，390 和 320 像素下时间和结果同排。长邮箱、服务名和模型名不会撑宽页面。
+- [ ] 混合成功、进行中和状态码为 200 但回答中断的记录。收起分享记录后，成功和失败数按结果统计，进行中不计入两者，摘要显示最近一次失败的原因。翻页再收起仍显示首页摘要。
+- [ ] 在两张表中分别用鼠标、Tab 后按 Enter 或空格打开详情。焦点框清晰，读屏能读出查看请求的操作和时间。滚动时标题和关闭按钮固定，按 Esc 或点关闭只关详情，回到原行，页码、滚动位置和筛选不变。
+- [ ] 在 1360×1000 和 390×800 下打开失败记录，首屏可见原因、处理建议和可用的「打开服务」。核对密钥或登录、额度、限流、超时、网络、对方服务、本机账号、模型、回答未结束、分享限制、调用方停止、请求被拒和未查明各类提示。分享限制指向相应设置并保留并发上限。
+- [ ] 从两处详情打开对应服务，核对分享被挡时按分享绑定找到服务，已归档、退役或找不到的服务没有按钮。进入编辑页后没有残留弹框。租客只能查看当前工作区内原有权限允许的内容，独立分享授权视图不能打开工作区请求详情。
+- [ ] 成功和进行中的详情无处理建议，首屏无空值占位符和内部代码。核对模型变更箭头、客户端版本、耗时和首字、输入输出和缓存读写及合计、超过一次的尝试、图片数量和尺寸。零值仍可见。必要信息后可按原方式展开「用量与美元额度」。默认收起的「技术信息」首行能复制请求 ID，展开后核对原始结果、错误、路由、账号、推理等级、FAST、流状态和用量信息。
+
 - Overview cards and trends use the same half-open time range and global filters as every table. Request count includes only user inference; supplemental calls add Token volume without adding requests; health probes stay absent.
 - The five tabs are Requests, Providers, Models, Share / Users, and Clients. Provider rows aggregate a Bundle once and show its Claude/Codex/Gemini Surface breakdown; models are grouped by `(Surface, actual upstream model)`; clients are grouped by `(client family, version)` with non-success outcomes, the top failure kinds, and the last success and failure times. Records written before client detection appear as Not recorded.
 - Filters for Claude/Codex/Gemini Surface, Provider Bundle, Share, normalized user email, `(Surface, actual model)`, outcome, Usage state, agent client, and time range remain usable. Selecting a model also selects its Surface.

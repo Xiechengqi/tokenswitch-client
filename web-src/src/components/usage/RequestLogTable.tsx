@@ -2,7 +2,8 @@ import { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { ProviderIcon } from "@/components/ProviderIcon";
+import { RequestLogRow } from "./RequestLogRow";
+import { useRequestDetail } from "./RequestDetailPanel";
 import { Button } from "@/components/ui/button";
 import {
   Table,
@@ -13,25 +14,17 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useUsageRequests } from "@/lib/query/usage";
-import {
-  requestProcessedTokens,
-  type UsageApp,
-  type UsageFilters,
-  type UsageRangeSelection,
-} from "@/types/usage";
-import { fmtInt, usageService, usageModel, getLocaleFromLanguage, outcomeLabelKey } from "./format";
-
-const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
+import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
 
 interface RequestLogTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
   refreshIntervalMs: number;
-  onSelect: (requestId: string) => void;
 }
 
-export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }: RequestLogTableProps) {
-  const { t, i18n } = useTranslation();
+export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLogTableProps) {
+  const { t } = useTranslation();
+  const { select, detail } = useRequestDetail();
   const [page, setPage] = useState(0);
   const [cursors, setCursors] = useState<Array<string | undefined>>([undefined]);
   const cursor = cursors[page];
@@ -42,7 +35,6 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
     limit: 50,
     options: { refetchInterval: refreshIntervalMs || false },
   });
-  const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
   const rows = response.data?.data ?? [];
   const meta = response.data?.meta;
 
@@ -57,7 +49,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
     <div className="space-y-3">
       <div className="overflow-x-auto rounded-md border bg-card">
         <Table>
-          <TableHeader>
+          <TableHeader className="[&_th]:normal-case">
             <TableRow>
               <TableHead>{t("usage.time", "时间")}</TableHead>
               <TableHead>{t("usage.surface", "应用接口")}</TableHead>
@@ -77,23 +69,9 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
             ) : rows.length === 0 ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
-            ) : rows.map((row) => {
-              const service = usageService(t, row);
-              const model = usageModel(t, row.actualModel || row.requestedModel || row.model);
-              return (
-                <TableRow key={row.requestId} className="cursor-pointer" onClick={() => onSelect(row.requestId)}>
-                  <TableCell className="whitespace-nowrap text-xs">{new Date(row.startedAtMs).toLocaleString(locale)}</TableCell>
-                  <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={17} /><span className="text-xs">{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
-                  <TableCell className="max-w-[210px]"><div className="truncate text-sm" title={service.name}>{service.name}</div><div className="truncate font-mono text-[11px] text-muted-foreground" title={service.id}>{service.id}</div></TableCell>
-                  <TableCell className="max-w-[220px] truncate font-mono text-xs" title={model}>{model}</TableCell>
-                  <TableCell className="max-w-[180px] truncate font-mono text-xs" title={row.userEmail || row.accountDisplay || "-"}>{row.userEmail || row.accountDisplay || "-"}</TableCell>
-                  <TableCell className="text-right tabular-nums">{row.usageState === "observed" ? fmtInt(requestProcessedTokens(row), locale) : row.outcome !== "success" ? "-" : t(`usage.usageState.${row.usageState}`, row.usageState)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-"}</TableCell>
-                  <TableCell className="text-right tabular-nums">{row.attemptCount}</TableCell>
-                  <TableCell className="whitespace-nowrap"><span className={row.outcome === "success" ? "text-emerald-700 dark:text-emerald-400" : row.outcome === "pending" ? "text-amber-700 dark:text-amber-400" : "text-red-700 dark:text-red-400"}>{t(outcomeLabelKey(row), row.outcome)}</span><span className="ml-1 text-xs text-muted-foreground">{row.statusCode}</span></TableCell>
-                </TableRow>
-              );
-            })}
+            ) : rows.map(row => (
+              <RequestLogRow key={row.requestId} row={row} onSelect={select} />
+            ))}
           </TableBody>
         </Table>
       </div>
@@ -105,6 +83,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs, onSelect }:
           <Button type="button" size="icon" variant="outline" title={t("common.next", "下一页")} disabled={!meta?.nextCursor} onClick={nextPage}><ChevronRight className="h-4 w-4" /></Button>
         </div>
       </div>
+      {detail}
     </div>
   );
 }

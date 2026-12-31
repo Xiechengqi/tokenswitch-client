@@ -1,3 +1,4 @@
+import * as clipboard from "@/lib/clipboard";
 import * as routerAuth from "@/lib/routerAuth";
 import { SharePage } from "@/components/share/SharePage";
 import { shareKeys } from "@/lib/query/share";
@@ -788,6 +789,115 @@ describe("Usage failure diagnostics", () => {
     return pages;
   }
 
+  it("opens usage details by keyboard, keeps the diagnosis first and returns focus on Escape", async () => {
+    const pages = await open();
+    const [row] = dialog().querySelectorAll<HTMLTableRowElement>("tbody tr");
+    const { data: [request] } = await pages.mock.results[0].value;
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: {
+      ...request, supportedApps: ["codex"], recordKind: "user_inference", actualModelSource: "route.model",
+    } } as UsageResponse<UsageRequest>);
+    expect(row.tabIndex).toBe(0);
+    expect(row.getAttribute("aria-label")).toContain(new Date(request.startedAtMs).toLocaleString("en-US"));
+    row.focus();
+    await act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.textContent).toContain(i18n.t("usage.serviceFailure.network") + " (502)");
+    expect(detail.textContent).toContain(i18n.t("health.advice.network"));
+    expect(detail.textContent).toContain(i18n.t("usage.openService"));
+    expect(detail.textContent!.indexOf(i18n.t("usage.openService"))).toBeLessThan(detail.textContent!.indexOf("Main"));
+    expect(detail.querySelector("details")?.textContent).toContain("upstream_connect_error");
+    await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    await settle();
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("shows only recorded essentials before metering and keeps raw values and a copyable ID in technical details", async () => {
+    const pages = await open();
+    const request = {
+      requestId: "test-123", supportedApps: ["codex"], app: "codex", recordKind: "user_inference",
+      actualModelSource: "route.model", familyId: "family.custom_http", shareId: "s1", shareName: "Team",
+      requestedModel: "small", actualModel: "large", requestedReasoningEffort: "high", serviceTierDecision: "client_standard",
+      outcome: "success", statusCode: 200, usageState: "observed", startedAtMs: 1700000000000, completedAtMs: 1700000000100,
+      attemptCount: 1, firstTokenMs: 0, endToEndDurationMs: 100, inputTokens: 1000, outputTokens: 12, cacheReadTokens: 3, cacheCreationTokens: 0,
+      userEmail: " ", imageCount: 2, imageWidth: 256, imageHeight: 512,
+    } as UsageRequest;
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue();
+    pages.mockResolvedValue({ data: [request], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    await click(i18n.t("usage.viewRecords"));
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    const [metering, technical] = detail.querySelectorAll("details");
+    expect(metering.querySelector("summary")?.textContent).toBe(i18n.t("share.grantMedia.metering"));
+    expect(technical.open).toBe(false);
+    expect(technical.querySelector("summary")?.textContent).toBe(i18n.t("share.technicalInfo"));
+    const essentials = detail.textContent!.split(metering.textContent!)[0];
+    for (const value of [i18n.t("usage.outcomeValue.success"), "small → large", "1,015", "0 ms", "256 × 512"]) {
+      expect(essentials).toContain(value);
+    }
+    expect(essentials).not.toMatch(/user_inference|route.model|family.custom_http|test-123/);
+    for (const label of ["attempts", "user", "openService"]) expect(essentials).not.toContain(i18n.t("usage." + label));
+    expect(Array.from(detail.querySelectorAll("dd")).every(el => el.textContent?.trim() && el.textContent.trim() !== "-")).toBe(true);
+    await act(async () => technical.querySelector("summary")!.click());
+    expect(technical.querySelector("dd")?.textContent).toBe("test-123");
+    for (const value of ["user_inference", "route.model", "family.custom_http", "high", i18n.t("usage.serviceTierDecision.client_standard")]) {
+      expect(technical.textContent).toContain(value);
+    }
+    await act(async () => technical.querySelector("button")!.click());
+    expect(copy).toHaveBeenCalledWith("test-123");
+    await act(async () => detail.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("common.close")}"]`)!.click());
+    await settle();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it.each([
+    ["auth", "health.advice.key"], ["local", "health.advice.account"], ["quota", "health.advice.quota"],
+    ["rate_limit", "health.advice.rate_limit"], ["timeout", "usage.requestAdvice.timeout"], ["upstream", "health.advice.upstream"],
+    ["model_not_found", "health.advice.model"], ["empty_incomplete_response", "health.advice.incomplete"],
+    ["stopped", "usage.requestAdvice.stopped"], ["rejected", "usage.requestAdvice.rejected"], ["unknown", "usage.requestAdvice.unknown"],
+  ])("explains %s even after the service is gone", async (reason, advice) => {
+    const pages = await open();
+    const { data: [row] } = await pages.mock.results[0].value;
+    const kind = reason === "model_not_found" || reason === "empty_incomplete_response";
+    const failureClass = ["stopped", "rejected", "unknown"].includes(reason) ? reason : "service";
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: {
+      ...row, bundleId: "gone", supportedApps: ["codex"], failureClass, failureKind: kind ? reason : null,
+      serviceFailureReason: !kind && failureClass === "service" ? reason : null,
+    } } as UsageResponse<UsageRequest>);
+    await act(async () => dialog().querySelector<HTMLTableRowElement>("tbody tr")!.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.textContent).toContain(i18n.t(advice));
+    expect(detail.textContent).not.toContain(i18n.t("usage.openService"));
+  });
+
+  it.each([
+    ["server_restarted", "unknown", "usage.serverRestarted", "usage.requestAdvice.serverRestarted"],
+    ["client_cancelled", "stopped", "usage.failureClass.stopped", "usage.requestAdvice.stopped"],
+  ])("explains %s without offering to edit an existing service", async (failureKind, failureClass, label, advice) => {
+    const pages = await open();
+    const record = {
+      requestId: "interrupted", app: "codex", supportedApps: ["codex"], bundleId: service.id,
+      startedAtMs: 1700000000000, outcome: "interrupted", failureClass, failureKind, streamStatus: "interrupted",
+    } as UsageRequest;
+    pages.mockResolvedValue({ data: [record], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: record } as UsageResponse<UsageRequest>);
+    await click(i18n.t("usage.viewRecords"));
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    expect.soft(row.textContent).toContain(i18n.t(label));
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect.soft(detail.querySelector("h3")?.textContent).toContain(i18n.t(label));
+    expect.soft(detail.textContent).toContain(i18n.t(advice));
+    expect.soft(detail.textContent).not.toContain(i18n.t("usage.requestAdvice.unknown"));
+    expect.soft(detail.textContent).not.toContain(i18n.t("usage.openService"));
+  });
+
   it("shows blocked groups, filters by caller and reason and explains the limit in request details", async () => {
     const caller = { shareId: share.id, shareName: "Team", userEmail: "alice@example.com", active: false, lastAtMs: 1700000000000, count: 4 };
     const pages = await open({ ...data, metrics: { ...metrics, blockedCount: 8 }, serviceFailures: [],
@@ -807,12 +917,12 @@ describe("Usage failure diagnostics", () => {
     expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: share.id, userEmail: caller.userEmail, failure: "user_parallel_limit" });
     const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
     expect(row.cells[2].textContent).toBe("Team");
-    expect(row.textContent).toContain(reason);
-    expect(row.textContent).toContain("409");
+    expect.soft(row.textContent).toContain(reason + ": 1 (409)");
     await act(async () => row.click());
     await settle();
-    expect(document.body.textContent).toContain(reason + " 1 (409)");
-    expect(document.body.textContent).toContain(i18n.t("usage.blockAction.user_parallel_limit"));
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect.soft(detail.querySelector("h3")?.textContent).toBe(reason + ": 1 (409)");
+    expect.soft(detail.querySelector("p")?.textContent).toMatch(/limit in the access list\.$/);
   });
 
   it("collapses long blocked lists, leaves unknown states unmarked and replaces every filter on the next row", async () => {
@@ -961,6 +1071,96 @@ describe("Share overview", () => {
     await settle();
   }
 
+  it.each([true, false])("dates the last failure and only highlights it when still the latest settled request (recovered=%s)", async recovered => {
+    const now = Date.now();
+    const failure = {
+      ...page(now - 2 * 86400_000).data[0], outcome: "interrupted", failureKind: "server_restarted",
+      failureClass: "unknown", requestId: "restart",
+    } as UsageRequest;
+    const success = { ...page(now - 60_000).data[0], outcome: "success", requestId: "done" } as UsageRequest;
+    vi.spyOn(usageApi, "requests").mockResolvedValue({
+      ...page(now), data: [
+        { ...success, requestId: "running", outcome: "pending", startedAtMs: now },
+        ...(recovered ? [success] : []), failure,
+      ],
+    });
+    await open();
+    const summary = dialog().querySelector("section span")!;
+    expect.soft(summary.textContent).toContain("Last failure · 2 days ago · " + i18n.t("usage.serverRestarted"));
+    expect.soft(summary.classList.contains("text-red-700")).toBe(!recovered);
+    expect.soft(summary.classList.contains("dark:text-red-400")).toBe(!recovered);
+    await act(async () => button("share.requestLogsExpand").click());
+    expect.soft(dialog().querySelector("tbody tr:last-child")?.textContent).toContain(i18n.t("usage.serverRestarted"));
+  });
+
+  it("counts outcomes, explains the latest failure and opens the bound service from a share row", async () => {
+    const request = {
+      ...page(1700000000000).data[0], statusCode: 200, outcome: "upstream_error", shareId: record.id,
+      bundleId: "unresolved-route", shareName: "Team", app: "codex", supportedApps: ["codex"],
+      failureClass: "blocked", shareBlock: { reason: "share_parallel_limit", limit: 8 }, usageState: "observed",
+      actualModel: "actual", requestedModel: "requested", inputTokens: 1700, outputTokens: 230,
+      requestedReasoningEffort: "high", serviceTierDecision: "client_standard",
+    } as UsageRequest;
+    vi.spyOn(usageApi, "requests").mockResolvedValue({
+      ...page(1), data: [
+        { ...request, requestId: "running", outcome: "pending", shareBlock: undefined },
+        request,
+        { ...request, requestId: "older", shareBlock: undefined, serviceFailureReason: "network", startedAtMs: 100 },
+        { ...request, requestId: "done", outcome: "success", shareBlock: undefined },
+      ],
+    });
+    const get = vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
+    await open();
+    const card = dialog();
+    expect(card.textContent).toContain(i18n.t("share.requestLogsSummary", { count: 4, success: 1, failed: 2, avg: 45 }));
+    const reason = i18n.t("usage.blockReason.share_parallel_limit");
+    expect(card.textContent).toContain(reason);
+    expect(card.textContent).not.toContain(i18n.t("usage.serviceFailure.network"));
+    await act(async () => button("share.requestLogsExpand").click());
+    expect(card.querySelectorAll("thead th")).toHaveLength(6);
+    const row = card.querySelectorAll<HTMLTableRowElement>("tbody tr")[1];
+    expect.soft(row.textContent).toContain(reason + ": 8 (200)");
+    expect.soft(row.classList.contains("max-lg:[&>td]:border-0")).toBe(true);
+    expect(row.textContent).toContain("1,930");
+    expect(row.textContent).toContain("actual");
+    expect(row.textContent).not.toContain("high");
+    expect(row.tabIndex).toBe(0);
+    expect(row.getAttribute("aria-label")).toContain(new Date(request.startedAtMs).toLocaleString("en-US"));
+    row.focus();
+    await act(async () => { row.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true })); });
+    await settle();
+    expect(get).toHaveBeenCalledWith(request.requestId);
+    expect.soft(document.body.textContent).toContain(i18n.t("usage.blockAction.share_parallel_limit") + ".");
+    await act(async () => button("usage.openService").click());
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(container.querySelector("#bundle-title")?.textContent).toBe(service.name);
+  });
+
+  it("uses the recorded login type for a removed tenant service and returns to the same share row", async () => {
+    const request = {
+      ...page(1700000000000).data[0], app: "codex", supportedApps: ["codex"], shareId: record.id,
+      bundleId: "removed", profileId: "codex.openai_oauth", outcome: "client_error", statusCode: 401,
+      failureClass: "service", serviceFailureReason: "auth",
+    } as UsageRequest;
+    vi.spyOn(usageApi, "requests").mockResolvedValue({ ...page(1), data: [request] });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
+    await mount("tenant", [service], [record]);
+    await navigate(i18n.t("share.title"));
+    await settle();
+    await act(async () => button("share.requestLogsExpand").click());
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.textContent).toContain(i18n.t("health.advice.account"));
+    expect(detail.textContent).not.toContain(i18n.t("usage.openService"));
+    await act(async () => detail.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("common.close")}"]`)!.click());
+    await settle();
+    expect(document.activeElement).toBe(row);
+    expect(button("share.requestLogsCollapse")).toBeTruthy();
+  });
+
   it("shows only Codex and keeps the latest request across pages", async () => {
     const latest = Date.now() - 120_000;
     const logs = vi.spyOn(usageApi, "requests").mockResolvedValueOnce(page(latest, "more"))
@@ -972,7 +1172,7 @@ describe("Share overview", () => {
     expect(card.textContent).not.toMatch(/Claude|Gemini/);
     expect(card.textContent?.split(bundle.name)).toHaveLength(2);
     expect(card.textContent).toContain(recent);
-    expect(card.querySelector(`[title="${formatUtcDateTime(latest)}"]`)).toBeTruthy();
+    expect(card.querySelector(`[title="${new Date(latest).toLocaleString("en-US")}"]`)).toBeTruthy();
     expect(card.textContent).toContain(i18n.t("share.requestsCount", { count: 13 }));
     expect(card.textContent).toContain(i18n.t("share.requestLogsSummary", { count: 1, success: 0, failed: 1, avg: 45 }));
     expect(card.textContent).not.toContain("∞");
@@ -984,7 +1184,7 @@ describe("Share overview", () => {
     await settle();
     expect(logs).toHaveBeenCalledTimes(2);
     expect(card.textContent).toContain(recent);
-    expect(card.textContent).toContain(formatUtcDateTime(latest - 86400_000));
+    expect(card.textContent).toContain(new Date(latest - 86400_000).toLocaleString("en-US"));
   });
 
   it("hides technical details until expanded and shows finite limits", async () => {
@@ -1078,7 +1278,7 @@ describe("Share overview", () => {
   it.each(["viewer", "owner"])("preserves shareScoped controls for %s", async role => {
     const email = role + "@example.test";
     vi.spyOn(routerAuth, "getRouterSessionStatus").mockResolvedValue({ authenticated: true, user: { id: role, email } });
-    vi.spyOn(usageApi, "requests").mockResolvedValue(page());
+    vi.spyOn(usageApi, "requests").mockResolvedValue(page(Date.now()));
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
     client.setQueryData(shareKeys.list(), [normalizeShareRecord(record)]);
     const resolveService = vi.fn();
@@ -1091,6 +1291,8 @@ describe("Share overview", () => {
     expect(container.textContent).toContain(i18n.t(role === "owner" ? "share.routerOwner.signedInOwner" : "share.routerOwner.signedInReadOnly",
       { email, owner: record.ownerEmail }));
     expect(resolveService).not.toHaveBeenCalled();
+    await act(async () => button("share.requestLogsExpand").click());
+    expect(container.querySelector("tbody tr")?.tabIndex).toBe(-1);
     expect(button("common.logout")).toBeTruthy();
     for (const key of ["editSharing", "enable", "disable", "resetUsage", "delete"]) {
       expect(button("share." + key)).toBeUndefined();

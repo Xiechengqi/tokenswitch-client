@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp } from "lucide-react";
+import { formatRelativeTime } from "@/utils/providerQuotaUi";
 import { useUsageRequests } from "@/lib/query/usage";
-import { hasObservedUsage, requestProcessedTokens, usageToken } from "@/types/usage";
-import { formatUtcDateTime } from "@/utils/shareUtils";
+import { RequestLogRow } from "@/components/usage/RequestLogRow";
+import { useRequestDetail } from "@/components/usage/RequestDetailPanel";
+import { isFailedRequest, outcomeLabelKey } from "@/components/usage/format";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,8 +46,12 @@ export function useShareRequestLogs(shareId: string) {
   return { query, page, first, next, prev: () => setPage(Math.max(0, page - 1)) };
 }
 
-export function ShareRequestLogTable({ history }: { history: ReturnType<typeof useShareRequestLogs> }) {
+export function ShareRequestLogTable({ history, shareScoped }: {
+  history: ReturnType<typeof useShareRequestLogs>;
+  shareScoped?: boolean;
+}) {
   const { t } = useTranslation();
+  const { select, detail } = useRequestDetail();
   const [expanded, setExpanded] = useState(false);
   const { page, first, query: { data, isLoading, isError } } = history;
   const logs = data?.data ?? [];
@@ -71,16 +77,21 @@ export function ShareRequestLogTable({ history }: { history: ReturnType<typeof u
     if (!logs?.length) {
       return null;
     }
-    const success = logs.filter(
-      (log) => log.statusCode >= 200 && log.statusCode < 400,
-    ).length;
-    const failed = logs.length - success;
+    const success = logs.filter(log => log.outcome === "success").length;
+    const failures = logs.filter(isFailedRequest);
+    const latest = failures[0];
+    const lastSettled = logs.find(log => log.outcome !== "pending");
     const avgLatency =
       logs.reduce((sum, log) => sum + log.endToEndDurationMs, 0) / logs.length;
     return {
       count: logs.length,
       success,
-      failed,
+      failed: failures.length,
+      latest: latest && {
+        reason: outcomeLabelKey(latest),
+        at: latest.startedAtMs,
+        highlight: latest === lastSettled,
+      },
       avg: Math.round(avgLatency),
     };
   }, [first]);
@@ -93,6 +104,14 @@ export function ShareRequestLogTable({ history }: { history: ReturnType<typeof u
           {!expanded && summary ? (
             <div className="text-xs text-muted-foreground">
               {t("share.requestLogsSummary", summary)}
+              {summary.latest && (
+                <span className={summary.latest.highlight ? "text-red-700 dark:text-red-400" : "text-muted-foreground"}>
+                  {" · "}{t("share.latestFailure", {
+                    time: formatRelativeTime(summary.latest.at, Date.now(), t),
+                    reason: t(summary.latest.reason, t("usage.failureClass.unknown")),
+                  })}
+                </span>
+              )}
             </div>
           ) : null}
           {!expanded && !summary && first ? (
@@ -124,123 +143,23 @@ export function ShareRequestLogTable({ history }: { history: ReturnType<typeof u
         <>
           <Card className="border-border-default/70 bg-muted/10">
             <CardContent className="px-0 py-0">
-              <Table className="min-w-max">
-                <TableHeader>
+              <Table className="block min-w-0 lg:table lg:table-fixed">
+                <TableHeader className="sr-only lg:not-sr-only [&_th]:px-3 [&_th]:normal-case">
                   <TableRow>
-                    <TableHead>{t("share.requestTime")}</TableHead>
-                    <TableHead>{t("share.requestUser")}</TableHead>
-                    <TableHead>{t("share.requestModel")}</TableHead>
-                    <TableHead>{t("share.requestInput")}</TableHead>
-                    <TableHead>{t("share.requestOutput")}</TableHead>
-                    <TableHead>{t("share.requestCacheRead")}</TableHead>
-                    <TableHead>{t("share.requestCacheCreate")}</TableHead>
-                    <TableHead>{t("share.requestTotal")}</TableHead>
-                    <TableHead>{t("share.requestStatus")}</TableHead>
-                    <TableHead>{t("share.requestLatency")}</TableHead>
+                    <TableHead className="w-[18%]">{t("usage.time")}</TableHead>
+                    <TableHead className="w-[18%]">{t("usage.user")}</TableHead>
+                    <TableHead className="w-[20%]">{t("share.requestModel")}</TableHead>
+                    <TableHead className="w-[12%] text-right">{t("usage.tokens")}</TableHead>
+                    <TableHead className="w-[12%] text-right">{t("usage.endToEnd")}</TableHead>
+                    <TableHead>{t("usage.outcome")}</TableHead>
                   </TableRow>
                 </TableHeader>
-                <TableBody>
-                  {isLoading ? (
-                    <TableRow>
-                      <TableCell
-                        colSpan={10}
-                        className="h-24 text-center text-muted-foreground"
-                      >
-                        {t("common.loading")}
-                      </TableCell>
-                    </TableRow>
-                  ) : logs.length ? (
-                    logs.map((log) => {
-                      const usageObserved = hasObservedUsage(log);
-                      const usageStateLabel = t(
-                        `usage.usageState.${log.usageState || "observed"}`,
-                        { defaultValue: log.usageState || "observed" },
-                      );
-                      const requestedEffort = log.requestedReasoningEffort;
-                      const effectiveEffort = log.effectiveReasoningEffort;
-                      const reasoningPath =
-                        requestedEffort &&
-                        effectiveEffort &&
-                        requestedEffort !== effectiveEffort
-                          ? `${requestedEffort} → ${effectiveEffort}`
-                          : requestedEffort || effectiveEffort;
-                      const clientTier = log.clientServiceTier;
-                      const effectiveTier = log.effectiveServiceTier;
-                      const tierPath =
-                        clientTier &&
-                        effectiveTier &&
-                        clientTier !== effectiveTier
-                          ? `${clientTier} → ${effectiveTier}`
-                          : effectiveTier || clientTier;
-                      const fastDecision = log.serviceTierDecision
-                        ? t(
-                            `usage.serviceTierDecision.${log.serviceTierDecision}`,
-                            {
-                              defaultValue: log.serviceTierDecision,
-                            },
-                          )
-                        : null;
-                      return (
-                        <TableRow key={log.requestId}>
-                          <TableCell className="whitespace-nowrap">
-                            {formatUtcDateTime(log.startedAtMs)}
-                          </TableCell>
-                          <TableCell className="max-w-48 truncate">
-                            {log.userEmail || "-"}
-                          </TableCell>
-                          <TableCell>
-                            <div className="font-medium">
-                              {log.requestAgent || log.app} ·{" "}
-                              {log.actualModel || log.model || "-"}
-                            </div>
-                            <div className="text-xs text-muted-foreground">
-                              {log.requestedModel || log.model || "-"}
-                            </div>
-                            {(reasoningPath || fastDecision) && (
-                              <div className="mt-1 text-[10px] text-muted-foreground">
-                                {reasoningPath && (
-                                  <div>
-                                    {t("usage.reasoningEffortShort")}:{" "}
-                                    {reasoningPath}
-                                  </div>
-                                )}
-                                {fastDecision && (
-                                  <div>
-                                    {t("usage.fastModeShort")}: {fastDecision}
-                                    {tierPath ? ` (${tierPath})` : ""}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </TableCell>
-                          <TableCell title={log.streamStatus || undefined}>
-                            {usageObserved ? usageToken(log.inputTokens) : usageStateLabel}
-                          </TableCell>
-                          <TableCell>
-                            {usageObserved ? usageToken(log.outputTokens) : "-"}
-                          </TableCell>
-                          <TableCell>
-                            {usageObserved ? usageToken(log.cacheReadTokens) : "-"}
-                          </TableCell>
-                          <TableCell>
-                            {usageObserved ? usageToken(log.cacheCreationTokens) : "-"}
-                          </TableCell>
-                          <TableCell>
-                            {usageObserved
-                              ? requestProcessedTokens(log)
-                              : "-"}
-                          </TableCell>
-                          <TableCell>{log.shareBlock && `${t(`usage.blockReason.${log.shareBlock.reason}`)} `}{log.statusCode}</TableCell>
-                          <TableCell>{log.endToEndDurationMs} ms</TableCell>
-                        </TableRow>
-                      );
-                    })
-                  ) : (
-                    <TableRow>
-                      <TableCell
-                        colSpan={10}
-                        className="h-24 text-center text-muted-foreground"
-                      >
+                <TableBody className="block lg:table-row-group">
+                  {!isLoading && logs.length ? logs.map(log => (
+                    <RequestLogRow key={log.requestId} row={log} compact onSelect={shareScoped ? undefined : select} />
+                  )) : (
+                    <TableRow className="block lg:table-row">
+                      <TableCell colSpan={6} className="block h-24 text-center text-muted-foreground lg:table-cell">
                         {t(isError ? "share.logsFailed" : isLoading ? "common.loading" : "share.requestLogsEmpty")}
                       </TableCell>
                     </TableRow>
@@ -278,6 +197,7 @@ export function ShareRequestLogTable({ history }: { history: ReturnType<typeof u
           </div>
         </>
       ) : null}
+      {detail}
     </section>
   );
 }

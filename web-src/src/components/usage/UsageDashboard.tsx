@@ -31,7 +31,6 @@ import { ClientStatsTable } from "./ClientStatsTable";
 import { usageService, usageModel, getLocaleFromLanguage } from "./format";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
-import { RequestDetailPanel } from "./RequestDetailPanel";
 import { RequestLogTable } from "./RequestLogTable";
 import { ShareUsageTable } from "./ShareUsageTable";
 import { UsageDateRangePicker } from "./UsageDateRangePicker";
@@ -66,7 +65,6 @@ export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
   const [jump, setJump] = useState(0);
   const [clientFamily, setClientFamily] = useState<string>();
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
-  const [requestId, setRequestId] = useState<string>();
 
   useUsageEventBridge();
 
@@ -232,14 +230,13 @@ export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
           <TabsTrigger value="shares" className="gap-2"><Share2 className="h-4 w-4" />{t("usage.shareUsers", "分享和用户")}</TabsTrigger>
           <TabsTrigger value="clients" className="gap-2"><Bot className="h-4 w-4" />{t("usage.clientStats", "客户端")}</TabsTrigger>
         </TabsList>
-        <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} onSelect={setRequestId} /></TabsContent>
+        <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="providers" className="mt-4"><ProviderStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="models" className="mt-4"><ModelStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="shares" className="mt-4"><ShareUsageTable onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="clients" className="mt-4"><ClientStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
       </Tabs>
 
-      {requestId && <RequestDetailPanel requestId={requestId} onClose={() => setRequestId(undefined)} />}
     </div>
   );
 }

@@ -178,6 +178,7 @@ export function SharePage({
           pendingAction={pendingActionShareId}
           resolveService={shareScoped ? undefined : resolveService}
           onCloseOverview={onCloseOverview}
+          shareScoped={shareScoped}
           readOnly={effectiveReadOnly}
           hideRuntimeActions={shareScoped || effectiveReadOnly}
           onRetry={() => void refetch()}

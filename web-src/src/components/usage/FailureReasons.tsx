@@ -1,10 +1,6 @@
-import { Fragment, useContext, useState } from "react";
+import { Fragment, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
-import { useProviderBundlesQuery } from "@/lib/query/providerBundles";
-import { isArchivedFamily } from "@/server/providerRegistry";
-import { isRetiredBundle } from "@/server/providers/bundles/bundleCard";
-import { useSharesQuery } from "@/lib/query/share";
+import { useFailureServices } from "./useFailureServices";
 import { type UsageFilters, type UsageOverview } from "@/types/usage";
 import { getLocaleFromLanguage } from "./format";
 
@@ -15,9 +11,7 @@ export function FailureReasons({ overview, onRecords }: {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [blocksExpanded, setBlocksExpanded] = useState(false);
-  const edit = useContext(OpenAccountService);
-  const bundles = useProviderBundlesQuery().data;
-  const shares = useSharesQuery().data;
+  const { edit, serviceFor } = useFailureServices();
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language);
   const { serviceFailures: rows, omittedServiceFailureCount, blockedCallers = [], omittedBlockedCallerCount = 0, metrics } = overview;
   const others = ([
@@ -26,12 +20,12 @@ export function FailureReasons({ overview, onRecords }: {
     ["rejected", metrics.rejectedCount],
     ["unknown", metrics.unknownFailureCount],
   ] as const).filter(([, count]) => count > 0);
-  function actions(lastAtMs: number, filters: UsageFilters, bundleId?: string) {
-    const bundle = bundles?.find(item => item.id === bundleId);
+  function actions(lastAtMs: number, filters: UsageFilters) {
+    const bundle = serviceFor(filters);
     return <>
       <span className="text-xs text-muted-foreground">{t("usage.lastFailure")} {new Date(lastAtMs).toLocaleString(locale)}</span>
       <button type="button" className="text-primary hover:underline" onClick={() => onRecords(filters)}>{t("usage.viewRecords")}</button>
-      {bundle && !isArchivedFamily(bundle.familyId) && !isRetiredBundle(bundle) && (
+      {bundle && (
         <button type="button" className="text-primary hover:underline" onClick={() => edit(bundle)}>{t("usage.openService")}</button>
       )}
     </>;
@@ -51,7 +45,7 @@ export function FailureReasons({ overview, onRecords }: {
           <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
             <strong>{row.providerName || row.bundleId}</strong> · {t(`usage.serviceFailure.${row.reason}`)} · {t("usage.failureTimes", { count: row.count })}
           </div>
-          {actions(row.lastAtMs, { bundleId: row.bundleId, failure: row.reason }, row.bundleId)}
+          {actions(row.lastAtMs, { bundleId: row.bundleId, failure: row.reason })}
         </div>
       ))}
       {more(rows.length, expanded, setExpanded)}
@@ -60,16 +54,13 @@ export function FailureReasons({ overview, onRecords }: {
       )}
       {blockedCallers.length > 0 && <h4 className="font-medium">{t("usage.failureClass.blocked")}</h4>}
       {(blocksExpanded ? blockedCallers : blockedCallers.slice(0, 5)).map(({ shareId, shareName, userEmail, reason, active, count, lastAtMs }) => {
-        const share = shares?.find(item => item.id === shareId);
-        const ids = Object.values(share?.bindings ?? {});
-        const bundle = bundles?.find(item => ids.includes(item.id));
         return (
           <div key={`${shareId}:${reason}:${userEmail}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
               <strong>{shareName || shareId}</strong> · {t(`usage.blockReason.${reason}`)} · {userEmail} · {t("usage.blockTimes", { count })}
               {active === false && <span className="ml-2 text-xs text-muted-foreground">{t("usage.blockResolved")}</span>}
             </div>
-            {actions(lastAtMs, { shareId, userEmail, failure: reason }, bundle?.id)}
+            {actions(lastAtMs, { shareId, userEmail, failure: reason })}
           </div>
         );
       })}

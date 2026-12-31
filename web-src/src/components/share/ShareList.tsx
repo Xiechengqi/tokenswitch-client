@@ -16,6 +16,7 @@ interface ShareListProps {
   pendingAction?: string | null;
   resolveService?: ResolveShareService;
   onCloseOverview?: () => void;
+  shareScoped?: boolean;
   readOnly?: boolean;
   hideRuntimeActions?: boolean;
   onRetry: () => void;
@@ -35,6 +36,7 @@ export function ShareList({
   pendingAction,
   resolveService,
   onCloseOverview,
+  shareScoped,
   readOnly = false,
   hideRuntimeActions = false,
   onRetry,
@@ -121,6 +123,7 @@ export function ShareList({
           tunnelConfig={tunnelConfig}
           tunnelConfigured={tunnelConfigured}
           pendingAction={pendingAction}
+          shareScoped={shareScoped}
           readOnly={readOnly}
           hideRuntimeActions={hideRuntimeActions}
           onDelete={onDelete ?? (() => undefined)}

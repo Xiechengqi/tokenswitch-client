@@ -65,3 +65,51 @@ it("keeps share block keys aligned and uses plain wording in all four languages"
     expect(JSON.stringify(labels)).not.toMatch(/provider|反代/i);
   }
 });
+
+it("recognizes model and incomplete failures without overriding success or a caller stop", () => {
+  const row = { outcome: "upstream_error", failureKind: "empty_incomplete_response", serviceFailureReason: "upstream" } as UsageRequest;
+  expect(outcomeLabelKey(row)).toBe("usage.serviceFailure.incomplete");
+  expect(outcomeLabelKey({ ...row, outcome: "success" })).toBe("usage.outcomeValue.success");
+  expect(outcomeLabelKey({ ...row, serviceFailureReason: null, failureClass: "stopped" })).toBe("usage.failureClass.stopped");
+  expect(outcomeLabelKey({ ...row, serviceFailureReason: null, failureClass: "rejected", failureKind: "model_not_found" })).toBe("usage.modelUnavailable");
+});
+
+it("localizes request actions and accessible row names in every language", () => {
+  for (const { usage, health, share } of [zh, tw, en, ja]) {
+    expect(usage.viewRequest).toContain("{{time}}");
+    expect(usage.modelUnavailable).toBeTruthy();
+    expect(share.latestFailure).toContain("{{reason}}");
+    for (const key of ["stopped", "rejected", "unknown", "blocked"] as const) expect(usage.requestAdvice[key]).toBeTruthy();
+    for (const key of ["account", "key", "network", "address", "quota", "rate_limit", "timeout", "upstream", "model", "incomplete"] as const) {
+      expect(health.advice[key]).toBeTruthy();
+    }
+  }
+});
+
+it.each([
+  [{ failureKind: "upstream_model_rejected", failureClass: "rejected" }, "usage.modelUnavailable"],
+  [{ streamStatus: "missing_terminal", failureClass: "unknown" }, "usage.serviceFailure.incomplete"],
+  [{ streamStatus: "incomplete", serviceFailureReason: "upstream" }, "usage.serviceFailure.incomplete"],
+] as const)("uses explicit request evidence for %o", (evidence, key) => {
+  const row = { outcome: "upstream_error", ...evidence } as UsageRequest;
+  expect(outcomeLabelKey(row)).toBe(key);
+  expect(outcomeLabelKey({ ...row, outcome: "pending" })).toBe("usage.outcomeValue.pending");
+  expect(outcomeLabelKey({ ...row, serviceFailureReason: "timeout", failureClass: "service" })).toBe("usage.serviceFailure.timeout");
+});
+
+it.each([
+  [zh, "诊断", "客服", "模型", "：", "。"],
+  [tw, "診斷", "客服", "模型", "：", "。"],
+  [en, "Diagnostics", "support", "model", ": ", "."],
+  [ja, "診断", "サポート", "モデル", "：", "。"],
+] as const)("localizes request-specific guidance and punctuation #%#", ({ usage, health, share }, diagnosis, support, model, colon, period) => {
+  expect.soft(usage.requestAdvice.unknown.indexOf(diagnosis)).toBeGreaterThanOrEqual(0);
+  expect.soft(usage.requestAdvice.unknown.indexOf(support)).toBeGreaterThan(usage.requestAdvice.unknown.indexOf(diagnosis));
+  expect.soft(usage.requestAdvice.timeout).toContain(model);
+  expect.soft(usage.requestAdvice.timeout).not.toBe(health.advice.timeout);
+  expect.soft(usage.serverRestarted).toContain("Client");
+  expect.soft(usage.requestAdvice.serverRestarted).toBeTruthy();
+  expect.soft(usage.resultWithLimit).toBe("{{reason}}" + colon + "{{limit}}");
+  expect.soft(usage.requestAdvice.blockAction).toBe("{{action}}" + period);
+  expect.soft(share.latestFailure).toContain("{{time}}");
+});

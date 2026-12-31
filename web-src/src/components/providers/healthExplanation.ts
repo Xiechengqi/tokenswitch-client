@@ -26,10 +26,19 @@ export function healthReason(health: ProviderHealth, t: TFunction) {
 }
 
 export function healthAdvice(health: ProviderHealth, resource: ProviderResource, t: TFunction) {
-  const reason = reasonOf(health);
-  const profile = resource.profileId && profileById(resource.profileId);
+  return serviceAdvice(reasonOf(health), resource, t);
+}
+
+export function serviceAdvice(
+  reason: ProbeFailureReason,
+  { profileId, provider }: { profileId?: string | null; provider?: ProviderResource["provider"] },
+  t: TFunction,
+) {
+  const profile = profileId && profileById(profileId);
   if (reason === "auth" || reason === "local") {
-    const managed = resource.provider.meta?.authBinding?.accountId || (profile && profile.credentialPolicy.mode === "managed_account");
+    const managed = provider?.meta?.authBinding?.accountId
+      || (profile && profile.credentialPolicy.mode === "managed_account")
+      || (!provider && !profile && reason === "local");
     return t(managed ? "health.advice.account" : "health.advice.key");
   }
   if (reason === "network" && profile && profileAllowsEndpointEditing(profile)) {

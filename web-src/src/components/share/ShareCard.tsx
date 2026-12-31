@@ -30,6 +30,7 @@ import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
 import { formatShareRouterDisplay } from "@/utils/shareRouter";
 import { ShareDisplayStatusBadge } from "./ShareDisplayStatusBadge";
+import { getLocaleFromLanguage } from "@/components/usage/format";
 import { ShareRequestLogTable, useShareRequestLogs } from "./ShareRequestLogTable";
 import {
   formatShareTokenUsage,
@@ -55,6 +56,7 @@ interface ShareCardProps {
   tunnelConfig: TunnelConfig;
   tunnelConfigured: boolean;
   pendingAction?: string | null;
+  shareScoped?: boolean;
   readOnly?: boolean;
   hideRuntimeActions?: boolean;
   onDelete: (share: ShareRecord) => void;
@@ -73,6 +75,7 @@ export function ShareCard({
   tunnelConfig,
   tunnelConfigured,
   pendingAction,
+  shareScoped,
   readOnly = false,
   hideRuntimeActions = false,
   onDelete,
@@ -135,7 +138,7 @@ export function ShareCard({
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
               {latest ? (
-                <span title={formatUtcDateTime(latest)}>
+                <span title={new Date(latest).toLocaleString(getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language))}>
                   {t("share.recentUse", { time: formatRelativeTime(latest, Date.now(), t) })}
                 </span>
               ) : history.first?.data?.length === 0 && (
@@ -222,7 +225,7 @@ export function ShareCard({
           </div>
         </div>
 
-        <ShareRequestLogTable history={history} />
+        <ShareRequestLogTable history={history} shareScoped={shareScoped} />
         <section className="space-y-3 border-t pt-3">
           <CollapsibleSectionHeader
             title={t("share.technicalInfo")}

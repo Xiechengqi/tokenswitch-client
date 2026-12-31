@@ -12,11 +12,41 @@ export function usageModel(t: TFunction, model?: string | null) {
   return !model || model === "unknown" ? t("usage.unknownModel", "未知") : model;
 }
 
+export function isFailedRequest(row: UsageRequest) {
+  return row.outcome !== "success" && row.outcome !== "pending";
+}
+
+// The request API groups incomplete responses under upstream and can report
+// unavailable models as rejections. Only refine these with explicit codes.
+export function requestServiceReason(row: UsageRequest) {
+  if (row.failureClass === "stopped" || row.failureClass === "blocked") return;
+  if (row.serviceFailureReason && row.serviceFailureReason !== "upstream") return row.serviceFailureReason;
+  switch (row.failureKind) {
+    case "upstream_model_rejected":
+    case "modelNotFound":
+    case "model_not_found":
+    case "model_not_available":
+    case "tokenswitch_devin_model_access_denied":
+      return "model";
+    case "upstream_closed_before_terminal":
+    case "streamIncomplete":
+    case "stream_incomplete":
+    case "empty_incomplete_response":
+      return "incomplete";
+    default:
+      return row.streamStatus === "missing_terminal" || row.streamStatus === "incomplete"
+        ? "incomplete" : row.serviceFailureReason;
+  }
+}
+
 export function outcomeLabelKey(row: UsageRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
+  if (row.failureKind === "server_restarted") return "usage.serverRestarted";
   if (row.shareBlock) return `usage.blockReason.${row.shareBlock.reason}`;
-  return row.serviceFailureReason
-    ? `usage.serviceFailure.${row.serviceFailureReason}`
+  const reason = requestServiceReason(row);
+  if (reason === "model") return "usage.modelUnavailable";
+  return reason
+    ? `usage.serviceFailure.${reason}`
     : `usage.failureClass.${row.failureClass ?? "unknown"}`;
 }
 
