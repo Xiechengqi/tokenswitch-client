@@ -1,6 +1,23 @@
 /// Delay in milliseconds before each event, built from the response ID.
 type ScriptedEvents = fn(&str) -> Vec<(u64, Value)>;
 
+fn codex_r6_script_stream(
+    events: Vec<(u64, Value)>,
+    release_completion: Option<Arc<tokio::sync::Notify>>,
+) -> impl futures_util::Stream<Item = Value> {
+    async_stream::stream! {
+        for (delay, event) in events {
+            if event["type"] == "response.completed" {
+                if let Some(release) = &release_completion {
+                    release.notified().await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            yield event;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CodexR6Behavior {
     Complete,
@@ -199,6 +216,14 @@ impl CodexR6Fixture {
     }
 
     async fn with_behavior(name: &str, behavior: CodexR6Behavior) -> Self {
+        Self::with_completion_gate(name, behavior, None).await
+    }
+
+    async fn with_completion_gate(
+        name: &str,
+        behavior: CodexR6Behavior,
+        release_completion: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
         let observations = Arc::new(StdMutex::new(Vec::new()));
         let observed = observations.clone();
         let http_observed = observations.clone();
@@ -210,7 +235,9 @@ impl CodexR6Fixture {
         let closed = Arc::new(AtomicUsize::new(0));
         let ws_closed = closed.clone();
         let http_calls = Arc::new(AtomicUsize::new(0));
+        let ws_release = release_completion.clone();
         let ws_route = axum::routing::get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+            let release = ws_release.clone();
             let observed = observed.clone();
             let closed = ws_closed.clone();
             captured_handshakes.lock().unwrap().push(headers.clone());
@@ -276,8 +303,9 @@ impl CodexR6Fixture {
                             continue;
                         }
                         if let CodexR6Behavior::Script { events, .. } = behavior {
-                            for (delay, event) in events(&id) {
-                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            let events = codex_r6_script_stream(events(&id), release.clone());
+                            tokio::pin!(events);
+                            while let Some(event) = events.next().await {
                                 if socket.send(AxumWsMessage::Text(event.to_string())).await.is_err() { return; }
                             }
                             continue;
@@ -346,6 +374,7 @@ impl CodexR6Fixture {
             }
         });
         let route = ws_route.post(move |headers: HeaderMap, body: Bytes| {
+            let release = release_completion.clone();
             let observed = http_observed.clone();
             let call = http_calls.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
@@ -373,12 +402,11 @@ impl CodexR6Fixture {
                     CodexR6Behavior::Window(reply) => reply.http_reply(),
                     CodexR6Behavior::Script { events, .. } => (
                         [(CONTENT_TYPE, "text/event-stream")],
-                        Body::from_stream(futures_util::stream::iter(events("resp_r6_http")).then(
-                            |(delay, event)| async move {
-                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                        Body::from_stream(
+                            codex_r6_script_stream(events("resp_r6_http"), release).map(|event| {
                                 Ok::<_, std::convert::Infallible>(format!("data: {event}\n\n"))
-                            },
-                        )),
+                            }),
+                        ),
                     )
                         .into_response(),
                     CodexR6Behavior::InvalidImage {
