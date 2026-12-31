@@ -210,6 +210,7 @@ export function ShareConnectionDialog({
         ) : (
           <ConnectionPanel
             key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision, tenant, remote])}
+            privateShare={!share.freeAccess}
             tenant={tenant}
             remote={remote}
             bundle={bundle}
@@ -263,6 +264,7 @@ function FieldLabel({ children }: { children: ReactNode }) {
 }
 
 function ConnectionPanel({
+  privateShare,
   tenant,
   remote,
   bundle,
@@ -272,6 +274,7 @@ function ConnectionPanel({
   snippet,
   close,
 }: {
+  privateShare: boolean;
   tenant: boolean;
   remote: boolean;
   info: ConnectInfo;
@@ -810,7 +813,10 @@ function ConnectionPanel({
         )}
       </div>
       <DialogFooter className="flex-row flex-wrap items-center justify-between gap-2 px-5 py-3 sm:justify-between sm:px-6">
-        {shareLinkButton}
+        <div className="min-w-0 flex-1 basis-52">
+          {shareLinkButton}
+          {privateShare && !tenant && <p className="text-xs text-muted-foreground">{t("share.invite.linkHint")}</p>}
+        </div>
         {remote && tab === "setup" && (
           <Button
             size="sm"

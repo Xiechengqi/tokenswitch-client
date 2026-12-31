@@ -551,9 +551,9 @@ export function useUpdateShareSubdomainMutation() {
       shareApi.updateSubdomain({ shareId, subdomain }),
     {
       successKey: "share.toast.updateSubdomainSuccess",
-      successDefault: "Share slug 已更新",
+      successDefault: "地址前缀已更新",
       errorKey: "share.toast.updateSubdomainError",
-      errorDefault: "更新 Share slug 失败: {{error}}",
+      errorDefault: "更新地址前缀失败：{{error}}",
     },
     ({ shareId }) => shareId,
   );

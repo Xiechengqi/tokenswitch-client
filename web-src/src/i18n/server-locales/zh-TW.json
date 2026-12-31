@@ -2462,8 +2462,8 @@
       "verify": "驗證"
     },
     "settingsSetupHint": "請先在分享設定中設定連線。",
-    "shareSlug": "Share slug",
-    "subdomain": "Share 完整網域",
+    "shareSlug": "地址前綴",
+    "subdomain": "介面位址",
     "title": "分享",
     "toast": {
       "configureTunnelError": "儲存隧道設定失敗：{{error}}",
@@ -2492,8 +2492,8 @@
       "updateExpirationSuccess": "到期時間已更新",
       "updateParallelLimitError": "更新並行上限失敗：{{error}}",
       "updateParallelLimitSuccess": "並行上限已更新",
-      "updateSubdomainError": "更新 Share slug 失敗：{{error}}",
-      "updateSubdomainSuccess": "Share slug 已更新",
+      "updateSubdomainError": "更新地址前綴失敗：{{error}}",
+      "updateSubdomainSuccess": "地址前綴已更新",
       "updateTokenLimitError": "更新 Token 上限失敗：{{error}}",
       "updateTokenLimitSuccess": "Token 上限已更新"
     },
@@ -2604,7 +2604,7 @@
           "hintFromNow": "此處顯示舊版已儲存的計量起點；新提交的明確轉換必須具備目標週期完整歷史證據。",
           "hintNow": "儲存後立即執行，並承接預覽後新增的消費。"
         },
-        "confirmApply": "確認並套用",
+        "confirmApply": "確認並完成",
         "reasonCode": {
           "ready": "可以套用",
           "scheduled_next_window": "下一個完整週期開始生效",
@@ -2797,20 +2797,19 @@
       "anchor": "週期開始時間（UTC）",
       "anchorHint": "從該 UTC 時間起每隔固定天數重設，不可晚於目前時間。",
       "batchApply": "套用至 {{count}} 位使用者",
-      "batchConsumedHint": "勾選後會把該值套用到所有已選使用者。留空並儲存表示不建立手動重基線。",
+      "batchConsumedHint": "填寫後將所有已選使用者的本週期用量校準為同一個值。留空不校準。",
       "batchEdit": "批次編輯",
       "batchEditSelected": "編輯已選（{{count}}）",
       "batchHint": "已選取 {{count}} 位使用者。勾選的參數會套用到所有已選使用者；空白限制表示無限制，空白到期時間表示永久。",
       "batchTitle": "批次編輯使用者限制",
-      "clearRebase": "清除重設基線",
-      "consumedBelowObserved": "已消耗 Token 不得低於目前觀測值（{{observed}}）。",
-      "consumedHint": "目前有效用量為 {{effective}}；觀測值為 {{observed}}。只有主動修改此項才會校正用量，一般配額修改不影響已用量。",
-      "consumedTokens": "已消耗 Token（目前週期）",
+      "clearRebase": "恢復系統統計",
+      "consumedBelowObserved": "校準後的用量不能低於系統統計的 {{observed}} Token。",
+      "consumedHint": "目前用量 {{effective}}，系統統計 {{observed}}。只修改額度不會改變已用量。",
+      "consumedTokens": "已用量校準（本週期 Token）",
       "currentWindow": "目前週期：{{start}} 至 {{end}}",
       "edit": "編輯使用者限制",
       "invalidPolicy": "限制必須是正整數，且時間必須有效。",
-      "invalidUsage": "已消耗 Token 必須是大於或等於 0 的整數。",
-      "newConsumedHint": "可填寫 0；留空表示不建立手動基線。",
+      "invalidUsage": "校準用量請填寫大於等於 0 的整數。",
       "period": "額度週期",
       "periodDay": "每天",
       "periodLifetime": "累計",
@@ -2819,7 +2818,7 @@
       "periodThirtyDays": "每 30 天",
       "periodWeek": "自然週",
       "readOnly": "由 Share Market 管理，唯讀",
-      "rebaseTarget": "基線 {{value}}",
+      "rebaseTarget": "校準值 {{value}}",
       "savedQuotaHint": "伺服器統計週期：{{start}} 至 {{end}}；手動修正 {{offset}}。",
       "selectAll": "選取所有可編輯的使用者",
       "selectUser": "選取 {{email}}",
@@ -2841,13 +2840,20 @@
       "privateHint": "只有列表中的使用者可以呼叫，每人按自己的額度計算。",
       "publicHint": "公開模式下清單是個人限額覆蓋；移除使用者只取消其個人限額，不會阻止其呼叫。",
       "expiryHint": "留空表示永久；按本地時間填寫。",
-      "batchPeriodHint": "勾選「{{label}}」後才能修改週期。"
+      "batchPeriodHint": "勾選「{{label}}」後才能修改週期。",
+      "optional": "限制用量（選填）",
+      "unsaved": "使用者變更還沒儲存，點選頁面底部的「儲存」後生效。",
+      "noQuotaLimit": "不限額度",
+      "noParallelLimit": "不限並行數",
+      "concurrent": "最多同時 {{limit}} 個請求",
+      "until": "有效期限至 {{date}}"
     },
     "validation": {
       "invalidEmail": "電子郵件格式無效",
       "invalidRouterDomain": "Router 網域無效。請填寫網域、IPv4 位址或 host:port，不要包含路徑。",
-      "invalidShareSlug": "Share slug 必須為 6-30 位小寫 DNS 字元，以字母開頭，不得以連字號結尾，且不得包含「--」或保留名稱",
-      "required": "此欄位為必填"
+      "invalidShareSlug": "地址前綴需為 6–30 個字元，只能用小寫字母、數字和連字號。以字母開頭，不能以連字號結尾，不能含有「--」或使用保留名稱。",
+      "required": "此欄位為必填",
+      "duplicateEmail": "這個信箱已在使用者清單中。"
     },
     "displayStatuses": {
       "not_created": "未建立",
@@ -2870,7 +2876,7 @@
       "offline": "離線",
       "unknown": "未知"
     },
-    "search": "依名稱或 Share slug 搜尋",
+    "search": "依名稱或地址前綴搜尋",
     "filter": {
       "status": "依狀態篩選",
       "all": "全部狀態"
@@ -2896,7 +2902,26 @@
     "noRequests": "還沒有請求",
     "logsFailed": "請求記錄載入失敗",
     "routerNode": "Router",
-    "latestFailure": "最近失敗 · {{time}} · {{reason}}"
+    "latestFailure": "最近失敗 · {{time}} · {{reason}}",
+    "endpointHint": "填入工具使用。要傳給朋友，請複製邀請或分享連結。",
+    "invite": {
+      "title": "把這段話傳給他們",
+      "manual": "系統不會通知對方，請你將邀請分別傳給每個人。",
+      "copy": "複製邀請",
+      "message": "我把「{{subdomain}}」分享給你了。\n1. 開啟 {{link}}\n2. 用 {{email}} 登入，首次登入時請到信箱收取驗證碼。\n3. 在「{{subdomain}}」卡片右上角點選鏈條圖示（連線），產生自己的 API Key，再依照頁面說明設定工具。",
+      "linkHint": "傳給已授權的人，對方用獲授權的信箱登入。",
+      "blocked": "已儲存，對方暫時還不能用",
+      "ownerOnly": "「先只給自己用」仍開啟。關閉並儲存後，再從使用者清單複製邀請。",
+      "paused": "分享已停用。恢復連線後，再從使用者清單複製邀請。",
+      "expired": "分享已到期。延長有效期限後，再從使用者清單複製邀請。",
+      "exhausted": "分享總額度已用完。調整額度後，再從使用者清單複製邀請。",
+      "offline": "公開連線尚未連上。連線恢復後，再從使用者清單複製邀請。",
+      "unsynced": "分享尚未同步，請檢查連線狀態後再複製邀請。",
+      "unavailable": "暫時無法確認分享連結。請重新整理後從使用者清單複製邀請。",
+      "userExpired": "{{email}} 的授權已到期，暫時無法使用。",
+      "userExhausted": "{{email}} 的個人額度已用完，暫時無法使用。",
+      "shareOffline": "這份分享的連線尚未連上。連線恢復後，再從使用者清單複製邀請。"
+    }
   },
   "streamCheck": {
     "claudeModel": "Claude 測試模型",

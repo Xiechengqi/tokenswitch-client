@@ -2476,8 +2476,8 @@
       "verify": "Verify"
     },
     "settingsSetupHint": "Set up your connection in sharing settings first.",
-    "shareSlug": "Share slug",
-    "subdomain": "Share host",
+    "shareSlug": "Address prefix",
+    "subdomain": "API endpoint",
     "title": "Sharing",
     "toast": {
       "configureTunnelError": "Failed to save tunnel config: {{error}}",
@@ -2506,8 +2506,8 @@
       "updateExpirationSuccess": "Expiration updated",
       "updateParallelLimitError": "Failed to update max concurrency: {{error}}",
       "updateParallelLimitSuccess": "Max concurrency updated",
-      "updateSubdomainError": "Failed to update share slug: {{error}}",
-      "updateSubdomainSuccess": "Share slug updated",
+      "updateSubdomainError": "Failed to update address prefix: {{error}}",
+      "updateSubdomainSuccess": "Address prefix updated",
       "updateTokenLimitError": "Failed to update token limit: {{error}}",
       "updateTokenLimitSuccess": "Token limit updated"
     },
@@ -2618,7 +2618,7 @@
           "hintFromNow": "This is an existing legacy metering origin. New explicit conversions require complete target-window evidence.",
           "hintNow": "Saving takes effect immediately and includes consumption accrued after this preview."
         },
-        "confirmApply": "Confirm & apply",
+        "confirmApply": "Confirm and finish",
         "reasonCode": {
           "ready": "Ready",
           "scheduled_next_window": "Starts at the next full period",
@@ -2811,20 +2811,19 @@
       "anchor": "Period start (UTC)",
       "anchorHint": "Resets at fixed intervals from this UTC time. It cannot be in the future.",
       "batchApply": "Apply to {{count}} users",
-      "batchConsumedHint": "When checked, this value is applied to every selected user. Leave it blank to skip a manual baseline.",
+      "batchConsumedHint": "Set the same usage for everyone selected this period. Leave blank to skip the adjustment.",
       "batchEdit": "Batch edit",
       "batchEditSelected": "Edit selected ({{count}})",
       "batchHint": "{{count}} users selected. Checked parameters are applied to every selected user. Blank limits mean unlimited, and a blank expiration means permanent.",
       "batchTitle": "Batch edit user limits",
-      "clearRebase": "Clear baseline",
-      "consumedBelowObserved": "Consumed tokens cannot be below current observed usage ({{observed}}).",
-      "consumedHint": "Effective usage: {{effective}}; observed: {{observed}}. Only explicitly editing this field changes the baseline; ordinary quota edits leave usage unchanged.",
-      "consumedTokens": "Consumed tokens (current period)",
+      "clearRebase": "Use system count",
+      "consumedBelowObserved": "Usage can’t be lower than the system count of {{observed}} tokens.",
+      "consumedHint": "Current usage is {{effective}}. The system counted {{observed}}. Editing the quota alone leaves usage unchanged.",
+      "consumedTokens": "Adjust tokens used this period",
       "currentWindow": "Current period: {{start}} to {{end}}",
       "edit": "Edit user limits",
       "invalidPolicy": "Limits must be positive integers and times must be valid.",
-      "invalidUsage": "Consumed tokens must be an integer greater than or equal to 0.",
-      "newConsumedHint": "You may enter 0. Leave it blank to avoid creating a manual baseline.",
+      "invalidUsage": "Enter a whole number of tokens, zero or more.",
       "period": "Quota period",
       "periodDay": "Daily",
       "periodLifetime": "Lifetime",
@@ -2833,7 +2832,7 @@
       "periodThirtyDays": "Every 30 days",
       "periodWeek": "Calendar week",
       "readOnly": "Managed by Share Market; read-only",
-      "rebaseTarget": "Baseline {{value}}",
+      "rebaseTarget": "Adjusted to {{value}}",
       "savedQuotaHint": "Server-side window: {{start}} to {{end}}; manual correction {{offset}}.",
       "selectAll": "Select all editable users",
       "selectUser": "Select {{email}}",
@@ -2855,13 +2854,20 @@
       "privateHint": "Only the users listed here can call this Share, each within their own quota.",
       "publicHint": "In public mode this list only sets personal limits; removing someone drops their limit but does not stop them calling.",
       "expiryHint": "Leave empty for no expiry; local time.",
-      "batchPeriodHint": "Check \"{{label}}\" to change the period."
+      "batchPeriodHint": "Check \"{{label}}\" to change the period.",
+      "optional": "Usage limits (optional)",
+      "unsaved": "User changes are pending. Save at the bottom of the page to apply them.",
+      "noQuotaLimit": "No quota limit",
+      "noParallelLimit": "No concurrency limit",
+      "concurrent": "Up to {{limit}} concurrent requests",
+      "until": "Expires {{date}}"
     },
     "validation": {
       "invalidEmail": "Invalid email address",
       "invalidRouterDomain": "Router domain is invalid. Use a hostname, IPv4 address, or host:port without paths.",
-      "invalidShareSlug": "Share slug must be 6-30 lowercase DNS characters, start with a letter, not end with a hyphen, and contain neither '--' nor a reserved name",
-      "required": "This field is required"
+      "invalidShareSlug": "Use 6–30 lowercase letters, digits or hyphens for the address prefix. Start with a letter. Avoid trailing or consecutive hyphens and reserved names.",
+      "required": "This field is required",
+      "duplicateEmail": "This email is already on the user list."
     },
     "displayStatuses": {
       "not_created": "Not created",
@@ -2884,7 +2890,7 @@
       "offline": "Offline",
       "unknown": "Unknown"
     },
-    "search": "Search by name or Share slug",
+    "search": "Search by name or address prefix",
     "filter": {
       "status": "Filter by status",
       "all": "All statuses"
@@ -2910,7 +2916,26 @@
     "noRequests": "No requests yet",
     "logsFailed": "Could not load requests",
     "routerNode": "Router",
-    "latestFailure": "Last failure · {{time}} · {{reason}}"
+    "latestFailure": "Last failure · {{time}} · {{reason}}",
+    "endpointHint": "Use this address in your tool. Send friends an invitation or the share link.",
+    "invite": {
+      "title": "Send each person their invitation",
+      "manual": "No notification is sent automatically. Copy and send each invitation yourself.",
+      "copy": "Copy invitation",
+      "message": "I’ve shared “{{subdomain}}” with you.\n1. Open {{link}}\n2. Sign in with {{email}}. Check your inbox for a verification code the first time you sign in.\n3. On the “{{subdomain}}” card, click the chain icon (Connect) at the top right. Generate your own API key and follow the setup steps for your tool.",
+      "linkHint": "Send this link to people you’ve authorized. They sign in with the email you added.",
+      "blocked": "Saved, but access isn’t ready",
+      "ownerOnly": "Only you have access. Turn off the owner-only setting and save, then copy the invitation from the user list.",
+      "paused": "Sharing is paused. Resume sharing, then copy the invitation from the user list.",
+      "expired": "This share has expired. Extend it, then copy the invitation from the user list.",
+      "exhausted": "The share’s quota is used up. Adjust it, then copy the invitation from the user list.",
+      "offline": "The public connection is offline. Once it reconnects, copy the invitation from the user list.",
+      "unsynced": "The share hasn’t synced. Check the connection before copying the invitation.",
+      "unavailable": "Couldn’t verify the share link. Refresh and copy the invitation from the user list.",
+      "userExpired": "Access has expired for {{email}}.",
+      "userExhausted": "{{email}} has used up their quota and can’t connect yet.",
+      "shareOffline": "The share is offline. Once it reconnects, copy the invitation from the user list."
+    }
   },
   "streamCheck": {
     "claudeModel": "Claude test model",

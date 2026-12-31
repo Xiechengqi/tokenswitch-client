@@ -129,6 +129,10 @@ Run the checks manually at:
 - With Just me for now off, Share cards and read-only views summarize access as Private or Public free and derive the authorized-user list from active `userGrants`, not legacy ACL projections.
 - Managed access has no stop or delete action. Paused legacy access requires explicit resumption. Restoring transport never resumes expired or exhausted access.
 - [ ] 在 390 像素宽度下检查“访问方式”下的“先只给自己用”。开关有名称和说明，无横向溢出。切换后底部保存才生效，摘要与首页卡片同步更新。分别验证私有和公开免费访问，站长能用，其他普通用户被挡。关闭并保存后恢复访问，授权名单、额度和已用量保留。正在出租或挂售时不能开启，已有付费授权仍可用。
+- [ ] 简体中文、繁体中文、英文和日文下，在 390 和 1360 像素宽度、浅色和深色模式检查「接入与授权」。核对「地址前缀」及其报错、「接口地址」的工具用途，以及「连接」里分享链接旁的登录说明。
+- [ ] 用键盘添加用户。默认只填邮箱，核对摘要中的额度、实际并发上限和有效期。输入错误格式、大小写不同的重复邮箱，核对即时提示。展开限制后检查无已用量校准，非法值不会藏在折叠区。添加后焦点回到原按钮，列表提示还没保存。编辑和批量编辑仍可校准用量、恢复系统统计。
+- [ ] 私有分享分别新增 1、3 和 11 个邮箱后保存。逐人核对邀请中的邮箱、分享名和链接，复制结果与画面相同，不含其他人的邮箱、密钥、接口地址、上游信息或后台名称。长列表可滚动，按 Esc 关闭后焦点回到首页。重开编辑页可再次复制。所有者、未保存用户、市场管理的授权和租户视角没有邀请按钮。
+- [ ] 用单独的合成用户打开分享链接，以受邀邮箱登录，在对应卡片右上角点链条图标，核对能生成自己的 Key 并看到配置步骤。核对系统不会自动发邀请。只改名称、只改已有额度、保存失败或公开免费时不弹邀请。开启「先只给自己用」、停用、到期、额度用尽或断开连接后，核对不可用原因和恢复后的重新复制。
 - Share connect info can be inspected without exposing excluded client-only features.
 - Automatic Share monitoring selects one probe-capable App from the Share's own enabled bindings in fixed Codex → Claude → Gemini order. A Claude-only Share does not cause an extra unused Codex Bundle probe. Router-driven monitoring and the local fallback reuse an identical runtime's half-hour observation; historical other-App records remain history. Manual per-App connection tests remain available and do not change automatic selection. Local tests do not imply deployed Router or upstream acceptance.
 - The full Shares page scrolls vertically to the bottom at both target viewports; expanding settings or request logs does not leave content clipped below the shell.

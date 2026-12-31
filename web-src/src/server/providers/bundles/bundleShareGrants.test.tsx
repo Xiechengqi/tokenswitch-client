@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { shareApi, type ShareUserGrantMap } from "@/lib/api/share";
+import { shareApi, type AccountResetPreview, type ShareUserGrantMap, type ShareUserPolicy } from "@/lib/api/share";
 import { ShareUserGrantsEditor } from "@/components/providers/ShareUserGrantsEditor";
 import { grantCapabilityEdits } from "@/lib/grant-capability-preview";
 import {
@@ -53,6 +53,119 @@ function typeInto(input: HTMLInputElement, value: string) {
   setter?.call(input, value);
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
+
+describe("adding a user from the email field", () => {
+  const enter = (input: HTMLInputElement, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+    input.dispatchEvent(event);
+    return event;
+  };
+
+  async function withDialog(policy: ShareUserPolicy, saved: boolean, run: (
+    email: HTMLInputElement, change: ReturnType<typeof vi.fn>, outerKey: ReturnType<typeof vi.fn>,
+  ) => Promise<void>) {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const change = vi.fn();
+    const outerKey = vi.fn();
+    try {
+      await act(async () => root.render(
+        <form onKeyDown={outerKey}>
+          <ShareUserGrantsEditor value={GRANT} ownerEmail="" defaultPolicy={policy} onChange={change}
+            {...(saved ? { shareId: "saved", configRevision: 1 } : {})} />
+        </form>,
+      ));
+      await act(async () => document.getElementById("bundle-share-add")!.click());
+      await run(document.querySelector<HTMLInputElement>("#share-user-email")!, change, outerKey);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.restoreAllMocks();
+    }
+  }
+
+  it("adds once on Enter, ignoring invalid, duplicate, composing and held keys without reaching the outer form", async () => {
+    await withDialog({ tokenPeriod: "lifetime" }, false, async (input, change, outerKey) => {
+      for (const address of ["", "wrong", "FRIEND@example.com"]) {
+        await act(async () => typeInto(input, address));
+        await act(async () => { enter(input); });
+      }
+      await act(async () => typeInto(input, "new@example.com"));
+      await act(async () => { enter(input, { isComposing: true }); });
+      await act(async () => { enter(input, { repeat: true }); });
+      expect(change).not.toHaveBeenCalled();
+      await act(async () => { expect(enter(input).defaultPrevented).toBe(true); });
+      expect(change).toHaveBeenCalledOnce();
+      expect(change.mock.calls[0][0]["new@example.com"].policy.parallelLimit).toBe(10);
+      expect(outerKey).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+    });
+  });
+
+  it("opens collapsed limits to show an error on Enter", async () => {
+    await withDialog({ tokenPeriod: "accountReset" }, false, async (input, change) => {
+      await act(async () => typeInto(input, "new@example.com"));
+      await act(async () => { enter(input); });
+      expect(document.getElementById("share-user-limits")).toBeTruthy();
+      expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent)
+        .toBe(i18n.t("share.userLimit.accountReset.saveFirst"));
+      expect(change).not.toHaveBeenCalled();
+    });
+  });
+
+  const account: AccountResetPreview = {
+    shareId: "saved", configRevision: 1, complete: true, usageWatermark: 0, rows: [],
+    defaultTokenPeriod: "accountReset",
+    accountResetCapability: { support: "supported", syncStatus: "ready", minimumContractVersion: 8 },
+  };
+
+  it("waits for the account preview and requires a fresh press to confirm", async () => {
+    vi.spyOn(shareApi, "accountResetDetails").mockResolvedValue(account);
+    vi.spyOn(shareApi, "previewValueQuota").mockResolvedValue({ ready: true, configRevision: 1, rows: [] });
+    let resolve!: (value: AccountResetPreview) => void;
+    const preview = vi.spyOn(shareApi, "previewAccountReset").mockReturnValue(new Promise(done => { resolve = done; }));
+    await withDialog({ tokenPeriod: "accountReset" }, true, async (input, change) => {
+      await act(async () => typeInto(input, "new@example.com"));
+      await act(async () => { enter(input); });
+      await act(async () => { enter(input); });
+      expect(preview).toHaveBeenCalledOnce();
+      expect(document.getElementById("share-user-limits")).toBeNull();
+      await act(async () => resolve(account));
+      expect(document.getElementById("share-user-limits")).toBeTruthy();
+      await act(async () => { enter(input, { repeat: true }); });
+      expect(change).not.toHaveBeenCalled();
+      await act(async () => { enter(input); });
+      expect(change).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("keeps limits collapsed during a successful add and ignores Enter while applying", async () => {
+    vi.spyOn(shareApi, "accountResetDetails").mockResolvedValue({
+      ...account, accountResetCapability: { ...account.accountResetCapability, syncStatus: "initializing" },
+    });
+    vi.spyOn(shareApi, "valueQuotaStatus").mockResolvedValue({ items: [] });
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    vi.spyOn(shareApi, "previewValueQuota").mockImplementation(async (_, configRevision, policies) => {
+      const rows = Object.keys(policies ?? {}).map(email => ({ email, effectiveFromMs: 1 }));
+      if (rows.length) await done;
+      return { ready: true, configRevision, rows, checks: [] };
+    });
+    await withDialog({ tokenPeriod: "lifetime", valueQuota: { limitUsdMicros: "1000000", tariffPolicyId: "api-equivalent-v1" } },
+      true, async (input, change) => {
+        await act(async () => typeInto(input, "new@example.com"));
+        const add = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+          .find(button => button.textContent === i18n.t("common.add"))!;
+        await act(async () => add.click());
+        expect(add.disabled).toBe(true);
+        expect(document.getElementById("share-user-limits")).toBeNull();
+        await act(async () => { enter(input); });
+        await act(async () => finish());
+        expect(change).toHaveBeenCalledOnce();
+        expect(document.querySelector('[role="dialog"]')).toBeNull();
+      });
+  });
+});
 
 describe("Provider Bundle share user grants", () => {
   it("batches every editable match across pages and drops selected rows when filtering", async () => {
@@ -206,6 +319,87 @@ describe("Provider Bundle share user grants", () => {
     }
   });
 
+  it("starts with email, checks it inline and expands invalid limits", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<ShareUserGrantsEditor value={GRANT} ownerEmail=""
+        defaultPolicy={{ tokenPeriod: "lifetime", tokenLimit: 500 }} shareParallelLimit={8} onChange={vi.fn()} />));
+      await act(async () => document.getElementById("bundle-share-add")!.click());
+      const dialog = document.querySelector('[role="dialog"]')!;
+      const email = dialog.querySelector<HTMLInputElement>("#share-user-email")!;
+      expect(dialog.querySelectorAll("input")).toHaveLength(1);
+      expect(dialog.textContent).toContain("500");
+      expect(dialog.textContent).toContain("8");
+      for (const [address, key] of [["wrong", "invalidEmail"], ["FRIEND@example.com", "duplicateEmail"]]) {
+        await act(async () => typeInto(email, address));
+        expect(email.getAttribute("aria-invalid")).toBe("true");
+        expect(dialog.querySelector('[role="alert"]')?.textContent).toBe(i18n.t("share.validation." + key));
+      }
+      await act(async () => typeInto(email, "other@example.com"));
+      const limits = dialog.querySelector<HTMLButtonElement>('button[aria-controls="share-user-limits"]')!;
+      await act(async () => limits.click());
+      expect(dialog.querySelector("#share-user-consumed-tokens")).toBeNull();
+      expect(dialog.textContent).not.toContain(i18n.t("share.userLimit.clearRebase"));
+      await act(async () => typeInto(dialog.querySelector("#share-user-parallel")!, "0"));
+      await act(async () => limits.click());
+      expect(limits.getAttribute("aria-expanded")).toBe("true");
+      await act(async () => Array.from(dialog.querySelectorAll("button")).find(b => b.textContent === i18n.t("common.add"))!.click());
+      expect(limits.getAttribute("aria-expanded")).toBe("true");
+      expect(dialog.textContent).toContain(i18n.t("share.userLimit.parallelInvalid"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("keeps the exact grant edits for customized limits and for single and batch usage correction", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    let latest = createBundleShareDraft();
+    function Harness() {
+      const [draft, setDraft] = useState(latest);
+      latest = draft;
+      return <ShareUserGrantsEditor value={draft.userGrants} savedGrants={{}} ownerEmail=""
+        defaultPolicy={{ tokenPeriod: "day" }} {...bundleShareGrantHandlers(setDraft)} />;
+    }
+    const field = (id: string) => document.getElementById("share-user-" + id) as HTMLInputElement;
+    const submit = (label: string) => act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+      .find(button => button.textContent === label)!.click());
+    const email = "friend@example.com";
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => document.getElementById("bundle-share-add")!.click());
+      await act(async () => typeInto(field("email"), email));
+      await act(async () => document.querySelector<HTMLButtonElement>('button[aria-controls="share-user-limits"]')?.click());
+      await act(async () => typeInto(field("parallel"), "3"));
+      await act(async () => typeInto(field("token"), "12345"));
+      await act(async () => typeInto(field("expiry"), "2037-03-15T20:30"));
+      await submit(i18n.t("common.add"));
+      expect(JSON.parse(JSON.stringify(changedBundleUserGrants({}, latest.userGrants)))).toEqual({
+        [email]: { expectedRevision: 0, policy: {
+          tokenPeriod: "day", tokenLimit: 12345, parallelLimit: 3, expiresAt: new Date("2037-03-15T20:30").getTime(),
+        } },
+      });
+      expect(latest.userUsageEdits).toEqual({});
+      await act(async () => container.querySelector<HTMLButtonElement>('button[title="' + i18n.t("common.edit") + '"]')!.click());
+      await act(async () => typeInto(field("consumed-tokens"), "230"));
+      await submit(i18n.t("common.done"));
+      expect(latest.userUsageEdits[email]).toEqual({ action: "set", targetTokens: 230, period: "day", source: "manual" });
+      await act(async () => findButton(i18n.t("share.userLimit.batchEdit")).click());
+      await act(async () => container.querySelector<HTMLButtonElement>('thead button[role="checkbox"]')!.click());
+      await act(async () => findButton(i18n.t("share.userLimit.batchEditSelected", { count: 1 })).click());
+      await act(async () => field("batch-consumed-enabled").click());
+      await act(async () => findButton(i18n.t("share.userLimit.clearRebase")).click());
+      await submit(i18n.t("share.userLimit.batchApply", { count: 1 }));
+      expect(latest.userUsageEdits[email]).toEqual({ action: "clear", period: "day" });
+      expect(container.textContent).toContain(i18n.t("share.userLimit.unsaved"));
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
   it("adds an authorized user to a brand-new Bundle Share draft", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -244,7 +438,7 @@ describe("Provider Bundle share user grants", () => {
     });
     expect(document.querySelector('[role="dialog"] [role="switch"]')).toBeNull();
     await act(async () => {
-      findButton(i18n.t("common.apply", { defaultValue: "应用" })).click();
+      Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(b => b.textContent === i18n.t("common.add"))!.click();
     });
 
     expect(Object.keys(latest.userGrants).sort()).toEqual([
@@ -391,7 +585,7 @@ describe("scheduled quota permission editing", () => {
       const toggle = permissionField?.querySelector<HTMLButtonElement>('[role="switch"]')!;
       expect(toggle.getAttribute("aria-checked")).toBe("true");
       await act(async () => toggle.click());
-      await act(async () => findButton(i18n.t("common.apply" )).click());
+      await act(async () => findButton(i18n.t("common.done")).click());
       expect(document.querySelector('[role="dialog"]')).toBeNull();
       expect(latest["waiting@example.com"].policy.allowedOperations).toEqual([]);
       expect(latest["waiting@example.com"].pendingValueQuota).toEqual(waiting["waiting@example.com"].pendingValueQuota);
@@ -458,11 +652,11 @@ describe("lifting a USD-equivalent limit", () => {
       expect(checkbox().getAttribute("aria-checked")).toBe("false");
       // A cleared amount is an unfinished edit, not "unlimited".
       await act(async () => typeInto(amount(), ""));
-      await act(async () => findButton(i18n.t("common.apply")).click());
+      await act(async () => findButton(i18n.t("common.done")).click());
       expect(document.querySelector('[role="dialog"]')?.textContent).toContain(i18n.t("share.userLimit.valueQuota.amountError.empty"));
       await act(async () => checkbox().click());
       await act(async () => new Promise((resolve) => setTimeout(resolve, 500)));
-      await act(async () => findButton(i18n.t("common.apply")).click());
+      await act(async () => findButton(i18n.t("common.done")).click());
       expect(document.querySelector('[role="dialog"]')).toBeNull();
       expectLifted(latest()[email]);
     });

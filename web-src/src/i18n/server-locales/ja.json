@@ -2462,8 +2462,8 @@
       "verify": "確認"
     },
     "settingsSetupHint": "先に共有設定で接続を設定してください。",
-    "shareSlug": "Share slug",
-    "subdomain": "Share ホスト",
+    "shareSlug": "アドレスの先頭部分",
+    "subdomain": "API アドレス",
     "title": "共有",
     "toast": {
       "configureTunnelError": "Tunnel 設定の保存に失敗しました: {{error}}",
@@ -2492,8 +2492,8 @@
       "updateExpirationSuccess": "期限を更新しました",
       "updateParallelLimitError": "最大同時実行数の更新に失敗しました: {{error}}",
       "updateParallelLimitSuccess": "最大同時実行数を更新しました",
-      "updateSubdomainError": "Share slug の更新に失敗しました: {{error}}",
-      "updateSubdomainSuccess": "Share slug を更新しました",
+      "updateSubdomainError": "アドレスの先頭部分 の更新に失敗しました: {{error}}",
+      "updateSubdomainSuccess": "アドレスの先頭部分 を更新しました",
       "updateTokenLimitError": "Token 上限の更新に失敗しました: {{error}}",
       "updateTokenLimitSuccess": "Token 上限を更新しました"
     },
@@ -2604,7 +2604,7 @@
           "hintFromNow": "以前のバージョンで保存された計量開始点です。新しい単位変更には対象期間の完全な履歴証拠が必要です。",
           "hintNow": "Saving takes effect immediately and includes consumption accrued after this preview."
         },
-        "confirmApply": "確認して適用",
+        "confirmApply": "確認して完了",
         "reasonCode": {
           "ready": "適用できます",
           "scheduled_next_window": "次の完全な期間から開始",
@@ -2797,20 +2797,19 @@
       "anchor": "周期開始日時（UTC）",
       "anchorHint": "この UTC 日時を起点に固定間隔でリセットします。未来の日時は指定できません。",
       "batchApply": "{{count}} 人に適用",
-      "batchConsumedHint": "チェックすると、この値を選択中の全ユーザーに適用します。空欄のまま保存すると手動ベースラインは作成しません。",
+      "batchConsumedHint": "選択した全員の今期の使用量を同じ値に補正します。空欄の場合は補正しません。",
       "batchEdit": "一括編集",
       "batchEditSelected": "選択中を編集（{{count}}）",
       "batchHint": "{{count}} 人のユーザーを選択中です。チェックした項目は選択中の全ユーザーに適用されます。空欄の制限は無制限、空欄の有効期限は無期限を意味します。",
       "batchTitle": "ユーザー制限を一括編集",
-      "clearRebase": "基準をクリア",
-      "consumedBelowObserved": "消費済み Token は現在の観測値（{{observed}}）未満にできません。",
-      "consumedHint": "現在の有効使用量は {{effective}}、観測値は {{observed}} です。この項目を明示的に変更した場合のみ使用量を補正します。通常のクォータ変更では使用量は変わりません。",
-      "consumedTokens": "消費済み Token（現在の期間）",
+      "clearRebase": "システムの集計に戻す",
+      "consumedBelowObserved": "システム集計の {{observed}} トークン以上を指定してください。",
+      "consumedHint": "現在の使用量は {{effective}}、システムの集計は {{observed}} です。上限のみ変更しても使用量は変わりません。",
+      "consumedTokens": "今期のトークン使用量を補正",
       "currentWindow": "現在の期間：{{start}} ～ {{end}}",
       "edit": "ユーザー制限を編集",
       "invalidPolicy": "制限には正の整数を指定し、日時は有効な値にしてください。",
-      "invalidUsage": "消費済み Token には 0 以上の整数を指定してください。",
-      "newConsumedHint": "0 を入力できます。空欄のままなら手動基準を作成しません。",
+      "invalidUsage": "使用量には 0 以上の整数を入力してください。",
       "period": "クォータ周期",
       "periodDay": "日次",
       "periodLifetime": "累計",
@@ -2819,7 +2818,7 @@
       "periodThirtyDays": "30 日ごと",
       "periodWeek": "暦週",
       "readOnly": "Share Market 管理（読み取り専用）",
-      "rebaseTarget": "基準 {{value}}",
+      "rebaseTarget": "補正値 {{value}}",
       "savedQuotaHint": "サーバー側の集計期間: {{start}} 〜 {{end}}、手動補正 {{offset}}。",
       "selectAll": "編集可能なユーザーをすべて選択",
       "selectUser": "{{email}} を選択",
@@ -2841,13 +2840,20 @@
       "privateHint": "ここに載っているユーザーだけが呼び出せ、各自のクォータ内で計算されます。",
       "publicHint": "公開モードではこの一覧は個人の上限設定です。削除しても上限が外れるだけで、呼び出しは止まりません。",
       "expiryHint": "空欄で無期限。ローカル時刻で入力します。",
-      "batchPeriodHint": "周期を変更するには「{{label}}」にチェックしてください。"
+      "batchPeriodHint": "周期を変更するには「{{label}}」にチェックしてください。",
+      "optional": "利用制限（任意）",
+      "unsaved": "ユーザーの変更は未保存です。ページ下部で保存すると反映されます。",
+      "noQuotaLimit": "利用量の上限なし",
+      "noParallelLimit": "同時実行数の上限なし",
+      "concurrent": "同時リクエスト数は最大 {{limit}} 件",
+      "until": "{{date}} まで有効"
     },
     "validation": {
       "invalidEmail": "メールアドレスが無効です",
       "invalidRouterDomain": "Router ドメインが不正です。ホスト名、IPv4 アドレス、または host:port を入力し、パスは含めないでください。",
-      "invalidShareSlug": "Share slug は 6～30 文字の小文字 DNS 文字列で、英字から始まり、ハイフンで終わらず、「--」または予約名を含まない必要があります",
-      "required": "必須項目です"
+      "invalidShareSlug": "アドレスの先頭部分には、小文字の英字、数字、ハイフンを 6～30 文字で入力してください。先頭は英字にし、末尾のハイフン、連続するハイフン、予約名は使用できません。",
+      "required": "必須項目です",
+      "duplicateEmail": "このメールアドレスはすでに登録されています。"
     },
     "displayStatuses": {
       "not_created": "未作成",
@@ -2870,7 +2876,7 @@
       "offline": "オフライン",
       "unknown": "不明"
     },
-    "search": "名前または Share slug で検索",
+    "search": "名前または アドレスの先頭部分 で検索",
     "filter": {
       "status": "ステータスで絞り込み",
       "all": "すべてのステータス"
@@ -2896,7 +2902,26 @@
     "noRequests": "まだリクエストはありません",
     "logsFailed": "リクエスト履歴を読み込めませんでした",
     "routerNode": "Router",
-    "latestFailure": "直近の失敗 · {{time}} · {{reason}}"
+    "latestFailure": "直近の失敗 · {{time}} · {{reason}}",
+    "endpointHint": "ツールに設定するアドレスです。友だちには招待文か共有リンクを送ってください。",
+    "invite": {
+      "title": "招待文を送りましょう",
+      "manual": "相手には自動で通知されません。招待文をコピーして、それぞれの相手に送ってください。",
+      "copy": "招待文をコピー",
+      "message": "「{{subdomain}}」を共有しました。\n1. {{link}} を開きます。\n2. {{email}} でログインします。初回はメールに届く確認コードを入力してください。\n3. 「{{subdomain}}」のカード右上にある鎖のアイコン（接続）を押して自分の API キーを発行し、画面の案内に沿ってツールを設定します。",
+      "linkHint": "許可した相手にこのリンクを送り、登録したメールアドレスでログインしてもらいます。",
+      "blocked": "保存しましたが、まだ利用できません",
+      "ownerOnly": "「今は自分だけで使う」がオンです。解除して保存し、ユーザー一覧から招待文をコピーしてください。",
+      "paused": "共有は停止中です。再開してからユーザー一覧で招待文をコピーしてください。",
+      "expired": "共有の期限が切れています。延長してからユーザー一覧で招待文をコピーしてください。",
+      "exhausted": "共有全体の上限に達しました。上限を変更してからユーザー一覧で招待文をコピーしてください。",
+      "offline": "公開接続が切れています。復旧後、ユーザー一覧から招待文をコピーしてください。",
+      "unsynced": "共有がまだ同期されていません。接続を確認してから招待文をコピーしてください。",
+      "unavailable": "共有リンクを確認できませんでした。更新してからユーザー一覧で招待文をコピーしてください。",
+      "userExpired": "{{email}} の利用期限が切れています。",
+      "userExhausted": "{{email}} は利用上限に達したため、現在利用できません。",
+      "shareOffline": "この共有の接続が切れています。復旧後、ユーザー一覧から招待文をコピーしてください。"
+    }
   },
   "streamCheck": {
     "claudeModel": "Claude のテストモデル",
