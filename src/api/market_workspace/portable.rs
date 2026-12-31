@@ -54,6 +54,7 @@ fn login(mut a: Account) -> Account {
     a.quota_next_refresh_at = None;
     a.quota_refreshed_at = None;
     a.last_refresh_error = None;
+    a.quota_refresh_failure = None;
     a.rate_limited_until = None;
     a.refresh_consecutive_failures = 0;
     a.capacity_pool_limits.clear();

@@ -15,6 +15,7 @@ export function ProviderInUseTag() {
 
 interface ProviderQuotaMetaRowProps {
   timeLabel: string;
+  failed?: boolean;
   loading?: boolean;
   onRefresh: (event: MouseEvent<HTMLButtonElement>) => void;
   refreshTitle: string;
@@ -24,6 +25,7 @@ interface ProviderQuotaMetaRowProps {
 
 export function ProviderQuotaMetaRow({
   timeLabel,
+  failed,
   loading = false,
   onRefresh,
   refreshTitle,
@@ -31,10 +33,13 @@ export function ProviderQuotaMetaRow({
   className,
 }: ProviderQuotaMetaRowProps) {
   return (
-    <div className={cn("flex items-center gap-2 justify-end", className)}>
+    <div className={cn("flex min-w-0 max-w-full items-center gap-2 justify-end", className)}>
       {leading}
-      <span className="flex items-center gap-1 text-[10px] text-muted-foreground/70">
-        <Clock size={10} />
+      <span className={cn(
+        "flex min-w-0 items-center gap-1 text-right text-[10px] whitespace-normal [overflow-wrap:anywhere]",
+        failed ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground/70",
+      )}>
+        <Clock size={10} className="shrink-0" />
         {timeLabel}
       </span>
       <button

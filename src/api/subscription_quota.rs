@@ -19,13 +19,6 @@ use crate::domain::providers::model::ProviderType;
 #[allow(dead_code)]
 pub(in crate::api) fn subscription_quota_from_account(account: &Account, tool: &str) -> Value {
     let credential_status = account_credential_status(account);
-    if account.quota.is_none()
-        && resolved_subscription_expiry(account)
-            .expires_at_ms
-            .is_none()
-    {
-        return subscription_quota_not_found(tool);
-    }
     subscription_quota_from_parts(account, tool, credential_status, account.quota.as_ref())
 }
 
@@ -36,14 +29,13 @@ pub(in crate::api) fn subscription_quota_from_response(
 ) -> Value {
     let credential_status = account_credential_status(account);
     let quota = response.quota.as_ref().or(account.quota.as_ref());
-    if quota.is_none()
-        && resolved_subscription_expiry(account)
-            .expires_at_ms
-            .is_none()
-    {
-        return subscription_quota_not_found(tool);
+    let mut view = subscription_quota_from_parts(account, tool, credential_status, quota);
+    // Older accounts only have free-form last_refresh_error. Keep the Web
+    // commands' nullable error contract, without exposing that text to Web.
+    if view["refreshFailure"].is_object() && view["error"].is_string() {
+        view["error"] = json!("Quota refresh failed");
     }
-    subscription_quota_from_parts(account, tool, credential_status, quota)
+    view
 }
 
 pub(in crate::api) fn cached_oauth_quota_from_response(
@@ -124,8 +116,28 @@ fn subscription_quota_from_parts(
     credential_status: &str,
     quota: Option<&AccountQuota>,
 ) -> Value {
-    if credential_status == "not_found" {
-        return subscription_quota_not_found(tool);
+    let failure = account
+        .quota_refresh_failure
+        .map(|failure| json!(failure))
+        .or_else(|| {
+            account
+                .last_refresh_error
+                .as_ref()
+                .filter(|error| !error.trim().is_empty())
+                .map(|_| json!({"reason": "other", "atMs": null}))
+        });
+    if credential_status == "not_found"
+        || (quota.is_none()
+            && resolved_subscription_expiry(account)
+                .expires_at_ms
+                .is_none())
+    {
+        let mut view = subscription_quota_not_found(tool);
+        if let Some(failure) = failure {
+            view["refreshFailure"] = failure;
+            view["credentialStatus"] = json!(credential_status);
+        }
+        return view;
     }
 
     let public_quota = account_quota_public_view(account, quota);
@@ -215,6 +227,7 @@ fn subscription_quota_from_parts(
             .map(|s|s.public(crate::infra::time::now_ms() as i64)),
         "bankedReset": banked_reset_for_ui(quota.and_then(|quota| quota.extra_usage.as_ref())),
         "error": error,
+        "refreshFailure": failure,
         "queriedAt": queried_at,
     })
 }
@@ -247,7 +260,6 @@ fn buddy_official_usage_for_ui(account: &Account, quota: Option<&AccountQuota>) 
             "coverage",
             "reportedTotal",
             "fetchedCount",
-            "error",
         ] {
             if let Some(value) = raw.get(key) {
                 usage[key] = value.clone();
@@ -405,6 +417,7 @@ fn account_credential_status(account: &Account) -> &'static str {
     if account
         .expires_at
         .is_some_and(|expires_at| expires_at > 0 && expires_at <= now_ms)
+        && !crate::clients::oauth::refresh::account_needs_native_refresh(account, now_ms)
     {
         return "expired";
     }
@@ -503,9 +516,44 @@ mod tests {
             capacity_pool_limits: Default::default(),
             capability_observations: Default::default(),
             antigravity_access_generations: Default::default(),
+            quota_refresh_failure: None,
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }
+    }
+
+    #[test]
+    fn quota_failure_is_independent_of_cached_success_and_renewable_access_expiry() {
+        let mut account = sample_account(AccountQuota {
+            success: true,
+            ..Default::default()
+        });
+        account.expires_at = Some(1);
+        let view = |a: &Account| subscription_quota_from_account(a, "codex_oauth");
+        assert_eq!(view(&account)["credentialStatus"], "valid");
+        assert!(view(&account)["refreshFailure"].is_null());
+        account.last_refresh_error = Some("private diagnostic".into());
+        let cached = view(&account);
+        assert_eq!(cached["success"], true);
+        assert!(cached["error"].is_null());
+        assert_eq!(cached["refreshFailure"]["reason"], "other");
+        assert!(cached["refreshFailure"]["atMs"].is_null());
+        account.quota = None;
+        account.quota_refreshed_at = None;
+        account.quota_refresh_failure =
+            Some(serde_json::from_value(json!({"reason":"network","atMs":42})).unwrap());
+        let failed = view(&account);
+        assert_eq!(failed["success"], false);
+        assert_eq!(
+            failed["refreshFailure"],
+            json!({"reason":"network","atMs":42})
+        );
+        assert!(!failed.to_string().contains("private diagnostic"));
+        account.needs_relogin = true;
+        assert_eq!(view(&account)["credentialStatus"], "expired");
+        account.needs_relogin = false;
+        account.refresh_token = None;
+        assert_eq!(account_credential_status(&account), "expired");
     }
 
     fn claude_max_account(stale: bool, tiers: Vec<AccountQuotaTier>) -> Account {

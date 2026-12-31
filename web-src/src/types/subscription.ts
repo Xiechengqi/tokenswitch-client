@@ -127,7 +127,10 @@ export type QuotaStatus =
   | "unavailable"
   | "spending_limited";
 
+export type QuotaFailureReason = "network" | "rate_limited" | "login" | "service" | "unreadable" | "other";
+
 export interface SubscriptionQuota {
+  refreshFailure?: { reason: QuotaFailureReason; atMs?: number | null } | null;
   tool: string;
   credentialStatus: CredentialStatus;
   credentialMessage: string | null;

@@ -45,6 +45,19 @@ function snapshot(
 }
 
 describe("CodingPlanQuotaFooter formatting", () => {
+  it("omits reset plan amounts independently for each window", () => {
+    const plan = snapshot("stale");
+    plan.quota.observedAtMs = 1;
+    plan.quota.windows = [
+      { kind: "five_hour", utilization: 100, used: 9, limit: 9 },
+      { kind: "weekly", utilization: 12 },
+    ];
+    const text = formatCodingPlanQuotaSummary(plan, i18n.getFixedT("zh"), 86_400_000);
+    expect(text).toContain("已重置，等待更新");
+    expect(text).not.toMatch(/100%|9\/9/);
+    expect(text).toContain("12%");
+  });
+
   it("formats amount, utilization, and reset without dropping zero usage", () => {
     expect(
       formatCodingPlanQuotaWindow(
@@ -73,7 +86,7 @@ describe("CodingPlanQuotaFooter formatting", () => {
     const unavailable = snapshot("unavailable");
     unavailable.quota.reason = "Quota endpoint is not published";
     expect(formatCodingPlanQuotaSummary(unavailable, t, 0)).toBe(
-      "Quota endpoint is not published",
+      "Unavailable",
     );
   });
 
@@ -153,8 +166,13 @@ describe("CodingPlanQuotaFooter reasons", () => {
 
     const denied = await show("permission_denied", true, onEdit);
     expect(denied.container.textContent).toContain("密钥没有查询用量的权限 · 去修改");
-    expect(denied.container.querySelector("[title]")?.getAttribute("title")).toContain("internal english detail");
+    expect(denied.container.innerHTML).not.toContain("internal english detail");
     await denied.close();
+
+    const failed = await show("unreadable", false);
+    expect(failed.container.textContent).toContain("还没查到额度 · 返回的内容看不懂");
+    expect(failed.container.innerHTML).not.toContain("internal english detail");
+    await failed.close();
 
     const planKey = await show("key_rejected", false, onEdit);
     expect(planKey.container.textContent).toContain("密钥被拒绝，读不到用量");

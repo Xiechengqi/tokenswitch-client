@@ -1,3 +1,6 @@
+import { useSettingsQuery } from "@/lib/query/queries";
+import { getOauthQuotaRefreshIntervalMs } from "@/lib/query/oauthQuotaRefresh";
+import { QuotaIntervalContext } from "@/utils/providerQuotaUi";
 import { healthTarget, serviceTrouble } from "./serviceTrouble";
 import { OpenAiApiSummary } from "./OpenAiApiAccount";
 import { TenantPublishError } from "./TenantPublishError";
@@ -139,6 +142,20 @@ function BundleQuotaSummary({ resource, onEditUsageKey }: { resource?: ProviderR
   if (resource.profileId === "codex.openai_api_key" && resource.runtime && resource.credentialConfigured) {
     return <OpenAiApiSummary resource={resource} />;
   }
+  const footer = quotaFooter(resource, onEditUsageKey);
+  return footer && <QuotaSettings>{footer}</QuotaSettings>;
+}
+
+function QuotaSettings({ children }: { children: React.ReactNode }) {
+  const { data } = useSettingsQuery();
+  return (
+    <QuotaIntervalContext.Provider value={getOauthQuotaRefreshIntervalMs(data)}>
+      {children}
+    </QuotaIntervalContext.Provider>
+  );
+}
+
+function quotaFooter(resource: ProviderResource, onEditUsageKey?: () => void) {
   if (resource.runtime?.codingPlan) {
     return <CodingPlanQuotaFooter resource={resource} inline onEditUsageKey={onEditUsageKey} />;
   }

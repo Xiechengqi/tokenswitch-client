@@ -2086,7 +2086,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
             error = ?error,
             "background quota OAuth token refresh failed"
         );
-        defer_background_quota_after_managed_refresh_failure(state, &account, now).await;
+        defer_background_quota_after_managed_refresh_failure(state, &account, now, &error).await;
         return;
     }
     let Some(mut _refresh_guard) = state
@@ -2168,7 +2168,13 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                 error = ?error,
                 "background quota 401 OAuth recovery failed"
             );
-            defer_background_quota_after_managed_refresh_failure(state, &active_account, now).await;
+            defer_background_quota_after_managed_refresh_failure(
+                state,
+                &active_account,
+                now,
+                &error,
+            )
+            .await;
             return;
         }
         let Some(guard) = state
@@ -2238,7 +2244,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                     "background quota refresh could not persist account runtime metadata change"
                 );
             }
-            emit_oauth_quota_updated(state, &account, true);
+            emit_oauth_quota_updated(state, &account, account.quota_refresh_failure.is_none());
         }
         Ok(QuotaRefreshResult::SkippedCooldown { .. }) => {}
         Err(error) => {
@@ -2247,6 +2253,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                 .map(|update| *update)
                 .unwrap_or_default();
             update.quota_next_refresh_at = error.next_refresh_at;
+            update.quota_refresh_failure = Some(error.reason.observed());
             update.last_refresh_error = Some(error.message);
             if update.quota_next_refresh_at.is_none() {
                 update.quota_next_refresh_at = Some(
@@ -2291,6 +2298,7 @@ pub(super) async fn refresh_one_account_quota(state: &ServerState, account: Acco
                     "background quota refresh failure Share descriptor sync remains pending"
                 );
             }
+            emit_oauth_quota_updated(state, &account, false);
         }
     }
 }
@@ -2299,6 +2307,7 @@ async fn defer_background_quota_after_managed_refresh_failure(
     state: &ServerState,
     expected: &Account,
     now: i64,
+    error: &ManagedAccountRefreshError,
 ) {
     let Some(current) = state
         .find_account_by_id(&expected.id)
@@ -2316,6 +2325,13 @@ async fn defer_background_quota_after_managed_refresh_failure(
         .max(now.saturating_add(crate::clients::oauth::quota::QUOTA_FAILURE_COOLDOWN_MS));
     let update = AccountRefreshUpdate {
         quota_next_refresh_at: Some(next_refresh_at),
+        quota_refresh_failure: Some(match error {
+            ManagedAccountRefreshError::Refresh {
+                quota_failure: Some(failure),
+                ..
+            } => *failure,
+            _ => QuotaFailureReason::Other.observed(),
+        }),
         last_refresh_error: current.last_refresh_error.clone(),
         ..Default::default()
     };
@@ -2334,6 +2350,7 @@ async fn defer_background_quota_after_managed_refresh_failure(
                     "background OAuth refresh cooldown Share metadata sync remains pending"
                 );
             }
+            emit_oauth_quota_updated(state, &updated, false);
         }
         Ok(Err(_)) => {}
         Err(error) => tracing::error!(

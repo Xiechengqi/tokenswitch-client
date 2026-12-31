@@ -4180,6 +4180,7 @@ pub(in crate::api) fn map_account_managed_refresh_error(
             status_code,
             message,
             retry_after_ms,
+            ..
         } => {
             let public_message = if status_code == StatusCode::SERVICE_UNAVAILABLE.as_u16()
                 && message == "rotated credentials are live but durable persistence is degraded"
@@ -4366,15 +4367,27 @@ pub(in crate::api) async fn account_quota(
             next_refresh_at: None,
         }));
     }
-    state
+    if let Err(error) = state
         .refresh_active_account_if_needed_for_generation(
             existing.provider_type,
             &existing.id,
             existing.auth_identity_generation,
         )
         .await
-        .map_err(map_account_managed_refresh_error)
-        .map_err(|error| account_management_error(existing.provider_type, error))?;
+    {
+        state
+            .record_quota_credential_failure(
+                existing.provider_type,
+                &existing.id,
+                existing.auth_identity_generation,
+                &error,
+            )
+            .await;
+        return Err(account_management_error(
+            existing.provider_type,
+            map_account_managed_refresh_error(error),
+        ));
+    }
     let mut waited_for_in_flight = false;
     let mut quota_refresh_guard = match state
         .account_refresh_locks
@@ -4474,11 +4487,23 @@ pub(in crate::api) async fn account_quota(
     {
         let recovery_auth_identity_generation = active_account.auth_identity_generation;
         quota_refresh_guard.release();
-        state
+        if let Err(error) = state
             .recover_quota_credential(&active_account, quota_incarnation, true)
             .await
-            .map_err(map_account_managed_refresh_error)
-            .map_err(|error| account_management_error(existing.provider_type, error))?;
+        {
+            state
+                .record_quota_credential_failure(
+                    existing.provider_type,
+                    &existing.id,
+                    active_account.auth_identity_generation,
+                    &error,
+                )
+                .await;
+            return Err(account_management_error(
+                existing.provider_type,
+                map_account_managed_refresh_error(error),
+            ));
+        }
         quota_refresh_guard = state
             .account_refresh_locks
             .lock(existing.provider_type, &existing.id)
@@ -4515,7 +4540,7 @@ pub(in crate::api) async fn account_quota(
                 .refresh_account_runtime_metadata_if_changed(&account_before_refresh, &account)
                 .await
                 .map_err(ApiError::internal)?;
-            state.emit_oauth_quota_updated_event(&account, true);
+            state.emit_oauth_quota_updated_event(&account, account.quota_refresh_failure.is_none());
             Ok(Json(AccountQuotaResponse {
                 ok: true,
                 quota: account_quota_public_view(&account, account.quota.as_ref()),
@@ -4546,7 +4571,7 @@ pub(in crate::api) async fn account_quota(
             }))
         }
         Err(error) => {
-            let public_error = redact_account_public_diagnostic(&active_account, &error.message);
+            let public_error = "Quota refresh failed".to_string();
             let status = StatusCode::from_u16(error.status_code).unwrap_or(StatusCode::BAD_GATEWAY);
             let next_refresh_at = Some(error.next_refresh_at.unwrap_or_else(|| {
                 now.saturating_add(crate::clients::oauth::quota::QUOTA_FAILURE_COOLDOWN_MS)
@@ -4567,6 +4592,7 @@ pub(in crate::api) async fn account_quota(
             ));
             let mut update = error.partial_update.as_deref().cloned().unwrap_or_default();
             update.quota_next_refresh_at = next_refresh_at;
+            update.quota_refresh_failure = Some(error.reason.observed());
             update.last_refresh_error = Some(error.message.clone());
             let updated = state
                 .commit_quota_observation(
@@ -4582,6 +4608,7 @@ pub(in crate::api) async fn account_quota(
                 .refresh_account_runtime_metadata_if_changed(&account_before_refresh, &updated)
                 .await
                 .map_err(ApiError::internal)?;
+            state.emit_oauth_quota_updated_event(&updated, false);
             Err(account_management_error(
                 existing.provider_type,
                 ApiError::new(status, public_error),
@@ -6577,6 +6604,7 @@ mod tests {
             )
             .await
         };
+        let mut events = state.subscribe_events();
         let first = tokio::spawn(quota_request(state.clone()));
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while !state
@@ -6606,6 +6634,12 @@ mod tests {
         assert_eq!(second_error.message, first_error.message);
         let account = state.find_account_by_id(account_id).await.unwrap();
         assert!(account.quota_next_refresh_at.is_some());
+        assert_eq!(json!(account.quota_refresh_failure)["reason"], "service");
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| event.event_type == "oauth-quota-updated"
+                    && event.success == Some(false))
+        );
         assert!(account.quota_refreshed_at.is_none());
 
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);

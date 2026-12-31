@@ -727,6 +727,7 @@ mod tests {
             capacity_pool_limits: Default::default(),
             capability_observations: Default::default(),
             antigravity_access_generations: Default::default(),
+            quota_refresh_failure: None,
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }

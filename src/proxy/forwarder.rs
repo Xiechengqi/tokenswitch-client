@@ -34770,6 +34770,7 @@ pub(crate) fn managed_account_refresh_error_to_proxy_error(
             status_code,
             message: _,
             retry_after_ms,
+            ..
         } => {
             let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
             let message = match status_code {
@@ -53312,6 +53313,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             managed_account_refresh_error_to_proxy_error(ManagedAccountRefreshError::Refresh {
                 status_code: 429,
                 message: "rate limited; refresh_token=oauth-secret".to_string(),
+                quota_failure: None,
                 retry_after_ms: Some(5_000),
             });
 

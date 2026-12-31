@@ -4,6 +4,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::domain::accounts::store::QuotaFailureReason;
 use crate::domain::accounts::store::UpsertAccountInput;
 use crate::domain::providers::model::ProviderType;
 pub use crate::provider_identity::{
@@ -103,6 +104,7 @@ struct CopilotUserResponse {
 
 #[derive(Debug, Clone)]
 pub struct CopilotDeviceError {
+    pub(crate) reason: QuotaFailureReason,
     pub status: StatusCode,
     pub message: String,
     pub endpoint_validation: bool,
@@ -111,6 +113,7 @@ pub struct CopilotDeviceError {
 impl CopilotDeviceError {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Other,
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
             endpoint_validation: false,
@@ -119,14 +122,23 @@ impl CopilotDeviceError {
 
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Login,
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
             endpoint_validation: false,
         }
     }
 
+    fn unreadable(message: impl Into<String>) -> Self {
+        Self {
+            reason: QuotaFailureReason::Unreadable,
+            ..Self::bad_gateway(message)
+        }
+    }
+
     fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Network,
             status: StatusCode::BAD_GATEWAY,
             message: message.into(),
             endpoint_validation: false,
@@ -135,6 +147,7 @@ impl CopilotDeviceError {
 
     fn remote(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::from_status(status.as_u16()),
             status,
             message: message.into(),
             endpoint_validation: false,
@@ -143,6 +156,7 @@ impl CopilotDeviceError {
 
     fn invalid_endpoint(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Network,
             status: StatusCode::BAD_GATEWAY,
             message: message.into(),
             endpoint_validation: true,
@@ -511,7 +525,7 @@ async fn handle_json_response<T: for<'de> Deserialize<'de>>(
 ) -> Result<T, CopilotDeviceError> {
     if response.status().is_success() {
         return response.json::<T>().await.map_err(|error| {
-            CopilotDeviceError::bad_gateway(format!("parse copilot response failed: {error}"))
+            CopilotDeviceError::unreadable(format!("parse copilot response failed: {error}"))
         });
     }
     let status = response.status();

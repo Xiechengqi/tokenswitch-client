@@ -12,10 +12,14 @@ import { countdownStr, utilizationColor } from "@/components/SubscriptionQuotaFo
 import type { QuotaTier } from "@/types/subscription";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
+  QuotaIntervalContext,
+  quotaFailureText,
+  quotaFreshness,
+  quotaRefreshToast,
+  quotaTimeLabel,
   resolveQuotaQueriedAt,
 } from "@/utils/providerQuotaUi";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
-import { extractErrorMessage } from "@/utils/errorUtils";
 import {
   formatOauthQuotaRetryDelay,
   refreshOauthQuotaAndReload,
@@ -30,26 +34,12 @@ interface CopilotQuotaFooterProps {
   isCurrent?: boolean;
 }
 
-/** 格式化相对时间 */
-function formatRelativeTime(
-  timestamp: number,
-  now: number,
-  t: (key: string, options?: { count?: number }) => string,
-): string {
-  const diff = Math.floor((now - timestamp) / 1000);
-  if (diff < 60) return t("usage.justNow");
-  if (diff < 3600)
-    return t("usage.minutesAgo", { count: Math.floor(diff / 60) });
-  if (diff < 86400)
-    return t("usage.hoursAgo", { count: Math.floor(diff / 3600) });
-  return t("usage.daysAgo", { count: Math.floor(diff / 86400) });
-}
-
 const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
   meta,
   inline = false,
 }) => {
   const { t } = useTranslation();
+  const intervalMs = React.useContext(QuotaIntervalContext);
   const refreshTitle = t(PROVIDER_REFRESH_TITLE_KEY, {
     defaultValue: "供应商信息刷新",
   });
@@ -100,13 +90,13 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
   const effectiveLoading = loading || manualRefreshLoading;
   const reportRefreshError = React.useCallback(
     (error: unknown) =>
-      toast.error(extractErrorMessage(error) || t("subscription.queryFailed")),
+      toast.error(quotaRefreshToast(t, error)),
     [t],
   );
 
   const displayQueriedAt = resolveQuotaQueriedAt(
     quota?.refreshedAt ?? quota?.queriedAt,
-    lastManualRefreshAt,
+    quota?.refreshFailure ? null : lastManualRefreshAt,
   );
 
   const [now, setNow] = React.useState(Date.now());
@@ -118,12 +108,18 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
   }, [quota?.queriedAt, quota?.refreshedAt]);
 
   React.useEffect(() => {
-    if (!displayQueriedAt && !quota?.nextRefreshAt) return;
+    if (!displayQueriedAt && !quota?.tiers.some(tier => tier.resetsAt) && !quota?.nextRefreshAt) return;
     const interval = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(interval);
-  }, [displayQueriedAt, quota?.nextRefreshAt]);
+  }, [displayQueriedAt, quota?.tiers, quota?.nextRefreshAt]);
 
   if (!quota) return null;
+
+  const failure = quota.refreshFailure && quotaFailureText(t, quota.refreshFailure.reason);
+  const stale = quotaFreshness(now, displayQueriedAt, intervalMs, !!failure) === "stale";
+  const timeLabel = quotaTimeLabel(t, displayQueriedAt, now, stale, failure || undefined);
+  const isReset = (tier: QuotaTier) =>
+    quotaFreshness(now, displayQueriedAt, intervalMs, !!failure, tier.name, tier.resetsAt) === "reset";
 
   // API 调用失败
   if (!quota.success) {
@@ -131,11 +127,15 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
     const retryText = retryDelay
       ? t("subscription.retryAfter", { time: retryDelay })
       : null;
-    const statusText = [quota.error || t("subscription.queryFailed"), retryText]
+    const statusText = [failure ? timeLabel : t("subscription.queryFailed"), retryText]
       .filter(Boolean)
       .join(" · ");
     const refreshDisabled = effectiveLoading || Boolean(retryDelay);
     const failureRefreshTitle = retryText || refreshTitle;
+    if (failure) {
+      return <ProviderQuotaMetaRow timeLabel={statusText} failed loading={refreshDisabled}
+        refreshTitle={failureRefreshTitle} onRefresh={() => void handleRefresh().catch(reportRefreshError)} />;
+    }
     if (inline) {
       return (
         <div className="inline-flex items-center gap-2 text-xs rounded-lg border border-border-default bg-card px-3 py-2 shadow-sm">
@@ -182,7 +182,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
 
   const tiers = quota.tiers;
   const hints = quota.hints ?? [];
-  if (tiers.length === 0 && hints.length === 0) return null;
+  if (tiers.length === 0 && hints.length === 0 && !failure) return null;
   const hintText = hints.map((hint) => (
     <span key={hint.name} className="text-muted-foreground">
       {t(`subscription.copilotState.${hint.reason}`, { defaultValue: hint.label ?? hint.name })}
@@ -201,13 +201,10 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
 
   if (inline) {
     return (
-      <div className="flex flex-col items-end gap-1 text-xs whitespace-nowrap flex-shrink-0">
+      <div className="flex min-w-0 max-w-full flex-col items-end gap-1 text-xs [overflow-wrap:anywhere]">
         <ProviderQuotaMetaRow
-          timeLabel={
-            displayQueriedAt
-              ? formatRelativeTime(displayQueriedAt, now, t)
-              : t("provider.quotaNeverUpdated", { defaultValue: "从未更新" })
-          }
+          timeLabel={timeLabel}
+          failed={!!failure}
           loading={effectiveLoading}
           onRefresh={(event) => {
             event.stopPropagation();
@@ -223,10 +220,10 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
           }
         />
 
-        <div className="flex items-center gap-2">
+        <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
           {tiers.map((tier) => (
-            <span key={tier.name} className={utilizationColor(tier.utilization)}>
-              {premiumLabel(tier)} {usageText(tier)} {countdownStr(tier.resetsAt)}
+            <span key={tier.name} className={stale || isReset(tier) ? "text-muted-foreground" : utilizationColor(tier.utilization)}>
+              {premiumLabel(tier)} {isReset(tier) ? t("subscription.freshness.reset") : usageText(tier)} {countdownStr(tier.resetsAt, now)}
             </span>
           ))}
           {hintText}
@@ -243,10 +240,10 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
           {quota.plan || t("subscription.title")}
         </span>
         <div className="flex items-center gap-2">
-          {displayQueriedAt && (
+          {(displayQueriedAt || failure) && (
             <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
               <Clock size={10} />
-              {formatRelativeTime(displayQueriedAt, now, t)}
+              {timeLabel}
             </span>
           )}
           <button

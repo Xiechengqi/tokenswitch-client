@@ -3,7 +3,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
+import { QuotaIntervalContext, quotaFailureText, quotaFreshness, quotaTimeLabel } from "@/utils/providerQuotaUi";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
 import type {
   OllamaCloudModelUsage,
@@ -63,18 +63,20 @@ function accountLabel(snapshot: OllamaCloudSnapshot): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function firstSectionReason(snapshot: OllamaCloudSnapshot): string | null {
-  return (
-    snapshot.account.reason ||
-    snapshot.balance?.reason ||
-    snapshot.usage.reason ||
-    null
-  );
+function ollamaFailure(snapshot: OllamaCloudSnapshot, t: TFunction) {
+  const kind = snapshot.balance?.errorKind ?? snapshot.usage.errorKind ?? snapshot.account.errorKind;
+  if (kind === "authentication") return quotaFailureText(t, "login");
+  if (kind === "rate_limited") return quotaFailureText(t, kind);
+  if (kind === "invalid_response") return quotaFailureText(t, "unreadable");
+  if (kind === "transient" || snapshot.status === "error" || snapshot.status === "stale") {
+    return quotaFailureText(t, "other");
+  }
 }
 
 export function formatOllamaCloudSummary(
   snapshot: OllamaCloudSnapshot,
   t: TFunction,
+  now = Date.now(),
 ): string {
   const identity = accountLabel(snapshot);
   const history = snapshot.usage.data?.history;
@@ -94,6 +96,9 @@ export function formatOllamaCloudSummary(
       ? (["session", "weekly"] as const).map((kind) => {
           const window = included[kind];
           if (!window) return undefined;
+          if (quotaFreshness(now, snapshot.balance?.observedAtMs, 0, false, kind, window.resetsAt) === "reset") {
+            return t(`provider.ollama.${kind}`) + " " + t("subscription.freshness.reset");
+          }
           return t("provider.ollama.window", {
             name: t(`provider.ollama.${kind}`),
             value: compactNumber(window.remainingPercent),
@@ -102,14 +107,16 @@ export function formatOllamaCloudSummary(
         })
       : !balance
         ? (snapshot.usage.data?.limits.map((window) =>
-            usageWindowLabel(window, t),
+            quotaFreshness(now, snapshot.usage.observedAtMs, 0, false, window.kind) === "reset"
+              ? t(`provider.ollama.${window.kind}`) + " " + t("subscription.freshness.reset")
+              : usageWindowLabel(window, t),
           ) ?? [])
         : [];
   const cost = snapshot.usage.data?.activity?.cost;
   const usage = [
     ...windows,
     included?.kind === "credits"
-      ? t("provider.ollama.included", {
+      ? Date.parse(included.until) <= now ? t("subscription.freshness.reset") : t("provider.ollama.included", {
           balance: money(included.balanceUsd),
           allowance: money(included.allowanceUsd),
           reset: resetTime(included.until),
@@ -132,19 +139,7 @@ export function formatOllamaCloudSummary(
         ? t("provider.ollama.cost", { value: activityCost(cost) })
         : undefined,
   ].filter(Boolean);
-  const reason = firstSectionReason(snapshot);
-  return [
-    identity,
-    ...usage,
-    reason && (identity || usage.length > 0) ? reason : null,
-    !identity && usage.length === 0 && reason
-      ? reason
-      : !identity && usage.length === 0
-        ? t(`provider.ollama.${snapshot.status}`)
-        : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  return [identity, ...usage].filter(Boolean).join(" · ") || t(`provider.ollama.${snapshot.status}`);
 }
 
 function formatModelList(
@@ -170,6 +165,7 @@ function formatModelList(
 export function formatOllamaCloudModels(
   snapshot: OllamaCloudSnapshot,
   t: TFunction,
+  now = Date.now(),
 ): string {
   const groups = snapshot.usage.data?.history?.totals.groups;
   if (groups)
@@ -183,6 +179,7 @@ export function formatOllamaCloudModels(
     );
   return (
     snapshot.usage.data?.limits
+      .filter((window) => quotaFreshness(now, snapshot.usage.observedAtMs, 0, false, window.kind) !== "reset")
       .map((window) => {
         const models = formatModelList(
           window.models,
@@ -200,12 +197,7 @@ export function formatOllamaCloudModels(
 
 function observedAt(snapshot?: OllamaCloudSnapshot): number | undefined {
   if (!snapshot) return undefined;
-  const values = [
-    snapshot.account.observedAtMs,
-    snapshot.usage.observedAtMs,
-    snapshot.balance?.observedAtMs,
-  ].filter((value): value is number => typeof value === "number");
-  return values.length > 0 ? Math.max(...values) : undefined;
+  return snapshot.balance?.observedAtMs ?? snapshot.usage.observedAtMs ?? snapshot.account.observedAtMs;
 }
 
 function OllamaDeviceControls({ resource }: { resource: ProviderResource }) {
@@ -293,6 +285,7 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
   inline = false,
 }) => {
   const { t } = useTranslation();
+  const interval = React.useContext(QuotaIntervalContext);
   const query = useOllamaQuota(resource);
   const refresh = useRefreshOllamaQuota(resource);
   const [now, setNow] = React.useState(Date.now());
@@ -300,10 +293,10 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
   const timestamp = observedAt(snapshot);
 
   React.useEffect(() => {
-    if (!timestamp) return;
+    if (!timestamp && !snapshot?.balance?.data?.included) return;
     const interval = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(interval);
-  }, [timestamp]);
+  }, [timestamp, snapshot]);
 
   const status = query.isError ? "error" : (snapshot?.status ?? "unconfigured");
   const loading = query.isFetching || refresh.isPending;
@@ -315,31 +308,20 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
   const showStatusLabel =
     query.isPending || query.isError || status !== "complete";
   const summary = snapshot
-    ? formatOllamaCloudSummary(snapshot, t)
+    ? formatOllamaCloudSummary(snapshot, t, now)
     : query.isError
       ? t("provider.ollama.queryFailed")
       : t("provider.ollama.loading");
-  const models = snapshot ? formatOllamaCloudModels(snapshot, t) : "";
-  const timeLabel = timestamp
-    ? formatRelativeTime(timestamp, now, t)
-    : t("provider.quotaNeverUpdated", { defaultValue: "Never updated" });
-  const detail = snapshot
-    ? [
-        t(`provider.ollama.source.${snapshot.source}`),
-        snapshot.account.reason,
-        snapshot.usage.reason,
-        snapshot.balance?.reason,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : undefined;
-
+  const models = snapshot ? formatOllamaCloudModels(snapshot, t, now) : "";
+  const failure = query.isError || refresh.isError ? quotaFailureText(t, "other") : snapshot && ollamaFailure(snapshot, t);
+  const stale = quotaFreshness(now, timestamp, interval, !!failure) === "stale";
+  const timeLabel = quotaTimeLabel(t, timestamp, now, stale, failure);
   const handleRefresh = () => {
-    void refresh.mutateAsync().catch((error) => {
-      toast.error(
-        extractErrorMessage(error) || t("provider.ollama.queryFailed"),
-      );
-    });
+    const report = (reason: string) => toast.error(t("subscription.freshness.toast", { reason }));
+    void refresh.mutateAsync().then((next) => {
+      const reason = ollamaFailure(next, t);
+      if (reason) report(reason);
+    }, () => report(quotaFailureText(t, "other")));
   };
 
   return (
@@ -348,7 +330,6 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
         "flex min-w-0 flex-col items-end gap-1",
         inline ? "max-w-full text-xs" : "w-full border-t border-border pt-3",
       )}
-      title={detail || undefined}
       data-ollama-cloud-status={query.isPending ? "loading" : status}
     >
       {resource.profileId?.endsWith(".ollama_device") && (
@@ -356,6 +337,7 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
       )}
       <ProviderQuotaMetaRow
         timeLabel={timeLabel}
+        failed={!!failure}
         loading={loading}
         onRefresh={(event) => {
           event.stopPropagation();
@@ -363,7 +345,7 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
         }}
         refreshTitle={t("provider.ollama.refresh")}
         leading={
-          showStatusLabel ? (
+          showStatusLabel && !failure ? (
             <span
               className={cn(
                 "text-[10px] font-semibold",
@@ -375,7 +357,7 @@ const OllamaQuotaFooter: React.FC<OllamaQuotaFooterProps> = ({
           ) : undefined
         }
       />
-      <div className="min-w-0 max-w-full text-right text-[10px] font-medium text-foreground break-words">
+      <div className={cn("min-w-0 max-w-full text-right text-[10px] font-medium [overflow-wrap:anywhere]", stale ? "text-muted-foreground" : "text-foreground")}>
         {summary}
       </div>
       {models && (

@@ -10,16 +10,19 @@ import { PROVIDER_TYPES } from "@/config/constants";
 import type { AppId } from "@/lib/api";
 import {
   countdownStr,
-  formatRelativeTime,
   SubscriptionQuotaView,
   utilizationColor,
 } from "@/components/SubscriptionQuotaFooter";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
+  QuotaIntervalContext,
+  quotaFailureText,
+  quotaFreshness,
+  quotaRefreshToast,
+  quotaTimeLabel,
   resolveQuotaQueriedAt,
 } from "@/utils/providerQuotaUi";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
-import { extractErrorMessage } from "@/utils/errorUtils";
 import { refreshOauthQuotaAndReload } from "@/lib/query/oauthQuotaSnapshot";
 
 interface KiroOauthQuotaFooterProps {
@@ -35,6 +38,7 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
   inline = false,
 }) => {
   const { t, i18n } = useTranslation();
+  const intervalMs = React.useContext(QuotaIntervalContext);
   const refreshTitle = t(PROVIDER_REFRESH_TITLE_KEY, {
     defaultValue: "供应商信息刷新",
   });
@@ -82,13 +86,13 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
   const effectiveLoading = loading || manualRefreshLoading;
   const reportRefreshError = React.useCallback(
     (error: unknown) =>
-      toast.error(extractErrorMessage(error) || t("subscription.queryFailed")),
+      toast.error(quotaRefreshToast(t, error)),
     [t],
   );
 
   const displayQueriedAt = resolveQuotaQueriedAt(
-    quota?.queriedAt,
-    lastManualRefreshAt,
+    quota?.refreshedAt ?? quota?.queriedAt,
+    quota?.refreshFailure ? null : lastManualRefreshAt,
   );
 
   const [now, setNow] = React.useState(Date.now());
@@ -99,19 +103,21 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
   }, [quota?.queriedAt]);
 
   React.useEffect(() => {
-    if (!displayQueriedAt) return;
+    if (!displayQueriedAt && !quota?.tiers.some(tier => tier.resetsAt)) return;
     const interval = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(interval);
-  }, [displayQueriedAt]);
+  }, [displayQueriedAt, quota?.tiers]);
 
   const tier = quota?.tiers?.find(
     (item) => item.name === "kiro_agentic_requests",
   );
+  const status = quotaFreshness(now, displayQueriedAt, intervalMs, !!quota?.refreshFailure, tier?.name, tier?.resetsAt);
   const creditUsed = tier?.used;
   const creditLimit = tier?.limit;
 
   if (
     !quota?.success ||
+    status === "reset" ||
     !tier ||
     typeof creditUsed !== "number" ||
     typeof creditLimit !== "number"
@@ -128,10 +134,13 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
     );
   }
 
+  const failure = quota.refreshFailure && quotaFailureText(t, quota.refreshFailure.reason);
+  const stale = status === "stale";
+  const timeLabel = quotaTimeLabel(t, displayQueriedAt, now, stale, failure || undefined);
   const used = formatCredits(creditUsed, i18n.language);
   const limit = formatCredits(creditLimit, i18n.language);
   const utilization = Math.round(tier.utilization);
-  const resetCountdown = countdownStr(tier.resetsAt);
+  const resetCountdown = countdownStr(tier.resetsAt, now);
   const resetDate = formatResetDate(tier.resetsAt, i18n.language);
   const credentialMessage = quota.credentialMessage?.trim();
   const usageText = t("subscription.kiroCreditsUsage", {
@@ -145,13 +154,10 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
 
   if (inline) {
     return (
-      <div className="flex flex-col items-end gap-1 text-xs whitespace-nowrap flex-shrink-0">
+      <div className="flex min-w-0 max-w-full flex-col items-end gap-1 text-xs [overflow-wrap:anywhere]">
         <ProviderQuotaMetaRow
-          timeLabel={
-            displayQueriedAt
-              ? formatRelativeTime(displayQueriedAt, now, t)
-              : t("provider.quotaNeverUpdated", { defaultValue: "从未更新" })
-          }
+          timeLabel={timeLabel}
+          failed={!!failure}
           loading={effectiveLoading}
           onRefresh={(event) => {
             event.stopPropagation();
@@ -159,18 +165,18 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
           }}
           refreshTitle={refreshTitle}
         />
-        <div className="flex items-center gap-1.5">
+        <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5">
           {planTitle && (
             <KiroPlanBadge
               title={credentialMessage ?? planTitle}
               label={planTitle}
             />
           )}
-          <span className="font-medium tabular-nums text-foreground">
+          <span className={stale ? "font-medium tabular-nums text-muted-foreground" : "font-medium tabular-nums text-foreground"}>
             {used}/{limit}
           </span>
           <span
-            className={`font-semibold tabular-nums ${utilizationColor(tier.utilization)}`}
+            className={`font-semibold tabular-nums ${stale ? "text-muted-foreground" : utilizationColor(tier.utilization)}`}
           >
             {t("subscription.utilization", { value: utilization })}
           </span>
@@ -212,10 +218,10 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
           </div>
         </div>
         <div className="flex items-center gap-2">
-          {displayQueriedAt && (
+          {(displayQueriedAt || failure) && (
             <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
               <Clock size={10} />
-              {formatRelativeTime(displayQueriedAt, now, t)}
+              {timeLabel}
             </span>
           )}
           <button
@@ -254,7 +260,7 @@ const KiroOauthQuotaFooter: React.FC<KiroOauthQuotaFooterProps> = ({
           </div>
         </div>
         <span
-          className={`font-semibold tabular-nums flex-shrink-0 ${utilizationColor(tier.utilization)}`}
+          className={`font-semibold tabular-nums flex-shrink-0 ${stale ? "text-muted-foreground" : utilizationColor(tier.utilization)}`}
         >
           {t("subscription.utilization", { value: utilization })}
         </span>
