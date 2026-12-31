@@ -882,6 +882,14 @@ pub(crate) async fn refresh_share_usage_item(
         )
         .await
     {
+        state
+            .record_quota_credential_failure(
+                account_provider_type,
+                &account_id,
+                expected_generation,
+                &error,
+            )
+            .await;
         return ControlRefreshShareUsageItem {
             app: app.as_str().to_string(),
             provider_id: Some(provider_id),
@@ -984,6 +992,14 @@ pub(crate) async fn refresh_share_usage_item(
             .recover_quota_credential(&active_account, quota_incarnation, false)
             .await
         {
+            state
+                .record_quota_credential_failure(
+                    account_provider_type,
+                    &account_id,
+                    expected_generation,
+                    &error,
+                )
+                .await;
             return ControlRefreshShareUsageItem {
                 app: app.as_str().to_string(),
                 provider_id: Some(provider_id),
@@ -1064,7 +1080,10 @@ pub(crate) async fn refresh_share_usage_item(
                         "control quota refresh could not persist account runtime metadata change"
                     );
                 }
-                state.emit_oauth_quota_updated_event(account, true);
+                state.emit_oauth_quota_updated_event(
+                    account,
+                    account.quota_refresh_failure.is_none(),
+                );
             }
             ControlRefreshShareUsageItem {
                 app: app.as_str().to_string(),
@@ -1109,10 +1128,11 @@ pub(crate) async fn refresh_share_usage_item(
             }
         }
         Err(error) => {
-            let public_error = redact_account_public_diagnostic(&active_account, &error.message);
+            let public_error = "Quota refresh failed".to_string();
             let updated =
                 mark_quota_refresh_error(state, &active_account, &error, quota_incarnation).await;
             if let Some(updated) = updated {
+                state.emit_oauth_quota_updated_event(&updated, false);
                 if let Err(sync_error) = state
                     .refresh_account_runtime_metadata_if_changed(&account_before_refresh, &updated)
                     .await
@@ -1149,6 +1169,7 @@ pub(crate) async fn mark_quota_refresh_error(
     }));
     let mut update = error.partial_update.as_deref().cloned().unwrap_or_default();
     update.quota_next_refresh_at = next_refresh_at;
+    update.quota_refresh_failure = Some(error.reason.observed());
     update.last_refresh_error = Some(error.message.clone());
     commit_control_quota_update(state, expected, update, incarnation)
         .await

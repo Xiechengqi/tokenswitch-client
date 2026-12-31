@@ -27,6 +27,7 @@ use crate::domain::accounts::claude_subscription::{
 use crate::domain::accounts::grok_subscription::canonical_grok_subscription_level;
 use crate::domain::accounts::store::{
     quota_percent_from_tiers, Account, AccountQuota, AccountQuotaTier, AccountRefreshUpdate,
+    QuotaFailureReason,
 };
 use crate::domain::claude_cli::{
     claude_axios_user_agent, claude_cli_user_agent, claude_code_user_agent,
@@ -75,6 +76,7 @@ pub enum QuotaRefreshResult {
 
 #[derive(Debug, Clone)]
 pub struct QuotaRefreshFailure {
+    pub reason: QuotaFailureReason,
     pub status_code: u16,
     pub upstream_status: Option<u16>,
     pub can_refresh_credentials: bool,
@@ -87,6 +89,7 @@ pub struct QuotaRefreshFailure {
 impl QuotaRefreshFailure {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Other,
             status_code: 400,
             upstream_status: None,
             can_refresh_credentials: false,
@@ -117,6 +120,7 @@ impl QuotaRefreshFailure {
             .map(|delay| now_ms.saturating_add(delay))
             .or_else(|| retryable.then_some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)));
         Self {
+            reason: QuotaFailureReason::from_status(upstream_status.as_u16()),
             status_code,
             upstream_status: Some(upstream_status.as_u16()),
             can_refresh_credentials: upstream_status == reqwest::StatusCode::UNAUTHORIZED,
@@ -134,6 +138,7 @@ impl QuotaRefreshFailure {
 
     fn network(provider_type: ProviderType, error: reqwest::Error, now_ms: i64) -> Self {
         Self {
+            reason: QuotaFailureReason::Network,
             status_code: 502,
             upstream_status: None,
             can_refresh_credentials: false,
@@ -154,6 +159,7 @@ impl QuotaRefreshFailure {
                 Self::network(provider_type, error, now_ms)
             }
             error @ crate::infra::http::BoundedResponseBodyError::TooLarge { .. } => Self {
+                reason: QuotaFailureReason::Unreadable,
                 status_code: 502,
                 upstream_status: None,
                 can_refresh_credentials: false,
@@ -170,6 +176,7 @@ impl QuotaRefreshFailure {
 
     fn parse(provider_type: ProviderType, error: impl std::fmt::Display, now_ms: i64) -> Self {
         Self {
+            reason: QuotaFailureReason::Unreadable,
             status_code: 502,
             upstream_status: None,
             can_refresh_credentials: false,
@@ -181,6 +188,11 @@ impl QuotaRefreshFailure {
             next_refresh_at: Some(now_ms.saturating_add(QUOTA_FAILURE_COOLDOWN_MS)),
             partial_update: None,
         }
+    }
+
+    fn with_reason(mut self, reason: QuotaFailureReason) -> Self {
+        self.reason = reason;
+        self
     }
 
     fn with_partial_update(mut self, update: AccountRefreshUpdate) -> Self {
@@ -284,8 +296,13 @@ pub async fn refresh_account_quota(
                             "status deadline exceeded",
                             now_ms,
                         )
+                        .with_reason(QuotaFailureReason::Network)
                     })?
                     .map_err(|error| match error {
+                        DevinAuthError::Transport => {
+                            QuotaRefreshFailure::parse(account.provider_type, error, now_ms)
+                                .with_reason(QuotaFailureReason::Network)
+                        }
                         DevinAuthError::Status(status) => QuotaRefreshFailure::upstream(
                             account.provider_type,
                             status,
@@ -466,6 +483,26 @@ fn cached_codebuddy_official_usage(account: &Account, now_ms: i64) -> Option<Val
     (age >= 0 && age <= max_age).then(|| usage.clone())
 }
 
+// The adapter's local 502 wraps either transport or protocol failure.
+// A real upstream 502 always belongs to the service.
+fn adapter_quota_failure_reason(
+    upstream: Option<u16>,
+    status: reqwest::StatusCode,
+    protocol_error: bool,
+) -> QuotaFailureReason {
+    match upstream {
+        Some(status) => QuotaFailureReason::from_status(status),
+        None if status == reqwest::StatusCode::BAD_GATEWAY => {
+            if protocol_error {
+                QuotaFailureReason::Unreadable
+            } else {
+                QuotaFailureReason::Network
+            }
+        }
+        None => QuotaFailureReason::from_status(status.as_u16()),
+    }
+}
+
 fn codebuddy_quota_failure(
     error: crate::clients::oauth::codebuddy::CodeBuddyClientError,
     now_ms: i64,
@@ -473,6 +510,7 @@ fn codebuddy_quota_failure(
     let upstream_status = error.upstream_status.map(|status| status.as_u16());
     let retryable = error.is_transient();
     QuotaRefreshFailure {
+        reason: adapter_quota_failure_reason(upstream_status, error.status, error.terminal),
         status_code: error.management_status().as_u16(),
         upstream_status,
         can_refresh_credentials: error.can_refresh_credentials(),
@@ -1236,6 +1274,7 @@ fn trae_quota_failure(
     let upstream_status = error.upstream_status.map(|status| status.as_u16());
     let retryable = error.is_transient();
     QuotaRefreshFailure {
+        reason: adapter_quota_failure_reason(upstream_status, error.status, error.terminal),
         status_code: error.status.as_u16(),
         upstream_status,
         can_refresh_credentials: error.is_authentication_failure(),
@@ -1559,6 +1598,11 @@ fn qoder_quota_failure(
     let upstream_status = error.upstream_status.map(|status| status.as_u16());
     let retryable = upstream_status.is_none_or(|status| status == 429 || status >= 500);
     QuotaRefreshFailure {
+        reason: adapter_quota_failure_reason(
+            upstream_status,
+            error.status,
+            error.kind == crate::clients::oauth::qoder::QoderErrorKind::Protocol,
+        ),
         status_code: error.status.as_u16(),
         upstream_status,
         can_refresh_credentials: upstream_status == Some(401),
@@ -1999,6 +2043,7 @@ async fn refresh_kimi_quota(
         // quota fields keep the last interpretable reading and its timestamp.
         AccountRefreshUpdate {
             quota_next_refresh_at: Some(now_ms.saturating_add(success_cooldown_ms)),
+            quota_refresh_failure: Some(QuotaFailureReason::Unreadable.observed()),
             ..Default::default()
         }
     };
@@ -2728,6 +2773,7 @@ async fn refresh_grok_quota(
     .collect::<Vec<_>>();
     if !issues.is_empty() {
         if quota_unavailable {
+            update.quota_refresh_failure = Some(issues[0].reason.observed());
             update.last_refresh_error = Some(
                 issues
                     .iter()
@@ -2749,6 +2795,7 @@ async fn refresh_grok_quota(
 
 #[derive(Debug)]
 struct GrokProbeIssue {
+    reason: QuotaFailureReason,
     probe: &'static str,
     message: String,
     next_refresh_at: Option<i64>,
@@ -2800,6 +2847,7 @@ fn grok_optional_probe(
             GrokProbe {
                 body: None,
                 issue: Some(GrokProbeIssue {
+                    reason: error.reason,
                     probe,
                     message: error.message,
                     next_refresh_at: error.next_refresh_at,
@@ -3943,6 +3991,7 @@ async fn refresh_kiro_quota(
     )
     .await
     .map_err(|_| QuotaRefreshFailure {
+        reason: QuotaFailureReason::Network,
         status_code: 504,
         upstream_status: None,
         can_refresh_credentials: false,
@@ -3959,6 +4008,7 @@ async fn refresh_kiro_quota(
             None,
             now_ms,
         )
+        .with_reason(error.reason)
     })?;
     let subscription_level = string_at(
         &usage,
@@ -4008,7 +4058,8 @@ async fn refresh_amazon_q_quota(
         request_timeout,
     )
     .await
-    .map_err(|message| QuotaRefreshFailure {
+    .map_err(|(reason, message)| QuotaRefreshFailure {
+        reason,
         status_code: 502,
         upstream_status: None,
         can_refresh_credentials: false,
@@ -4794,8 +4845,10 @@ async fn refresh_copilot_quota(
                 None,
                 now_ms,
             )
+            .with_reason(error.reason)
         } else {
             QuotaRefreshFailure {
+                reason: error.reason,
                 status_code: 502,
                 upstream_status: None,
                 can_refresh_credentials: false,
@@ -4886,6 +4939,7 @@ fn parse_copilot_usage_quota(
             QuotaRefreshFailure::bad_request(
                 "github_copilot usage response is missing premium_interactions quota",
             )
+            .with_reason(QuotaFailureReason::Unreadable)
         })
 }
 
@@ -6420,6 +6474,7 @@ mod tests {
 
         assert_eq!(failure.status_code, 502);
         assert!(!failure.retryable);
+        assert_eq!(failure.reason, QuotaFailureReason::Unreadable);
         assert!(failure.message.contains("response body exceeds"));
         server.await.unwrap();
     }
@@ -6432,6 +6487,32 @@ mod tests {
 
         assert_eq!(status, ChatGptProbeStatus::ParseError);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn quota_failure_reason_uses_wire_status_before_management_mapping() {
+        use QuotaFailureReason::*;
+        let provider = ProviderType::CodexOAuth;
+        for (status, reason) in [
+            (401, Login),
+            (403, Login),
+            (429, RateLimited),
+            (503, Service),
+            (400, Other),
+        ] {
+            let failure = QuotaRefreshFailure::upstream(
+                provider,
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                String::new(),
+                None,
+                100,
+            );
+            assert_eq!(failure.reason, reason);
+        }
+        assert_eq!(
+            QuotaRefreshFailure::parse(provider, "429", 100).reason,
+            Unreadable
+        );
     }
 
     #[test]
@@ -9709,6 +9790,7 @@ mod tests {
         let forbidden = GrokProbe {
             body: None,
             issue: Some(GrokProbeIssue {
+                reason: QuotaFailureReason::Other,
                 probe: "weekly_billing",
                 message: "forbidden".to_string(),
                 next_refresh_at: None,
@@ -9963,6 +10045,7 @@ mod tests {
         GrokProbe {
             body: None,
             issue: Some(GrokProbeIssue {
+                reason: QuotaFailureReason::Other,
                 probe,
                 message: message.to_string(),
                 next_refresh_at: Some(120_000),
@@ -10136,6 +10219,7 @@ mod tests {
             capacity_pool_limits: Default::default(),
             capability_observations: Default::default(),
             antigravity_access_generations: Default::default(),
+            quota_refresh_failure: None,
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }

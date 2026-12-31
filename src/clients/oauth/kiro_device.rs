@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::domain::accounts::store::QuotaFailureReason;
 use crate::domain::accounts::store::{AccountQuota, AccountQuotaTier, UpsertAccountInput};
 use crate::domain::providers::model::ProviderType;
 
@@ -129,6 +130,7 @@ pub struct KiroDevicePollResult {
 
 #[derive(Debug, Clone)]
 pub struct KiroDeviceError {
+    pub(crate) reason: QuotaFailureReason,
     pub status: StatusCode,
     pub message: String,
 }
@@ -143,6 +145,7 @@ impl KiroDeviceError {
 
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Other,
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
@@ -150,13 +153,22 @@ impl KiroDeviceError {
 
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Login,
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
         }
     }
 
+    fn unreadable(message: impl Into<String>) -> Self {
+        Self {
+            reason: QuotaFailureReason::Unreadable,
+            ..Self::bad_gateway(message)
+        }
+    }
+
     fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::Network,
             status: StatusCode::BAD_GATEWAY,
             message: message.into(),
         }
@@ -164,6 +176,7 @@ impl KiroDeviceError {
 
     fn remote(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
+            reason: QuotaFailureReason::from_status(status.as_u16()),
             status,
             message: crate::logging::mask_kiro_api_keys(&message.into()),
         }
@@ -679,7 +692,7 @@ async fn poll_builder_id_token(
         .unwrap_or_else(|_| format!("HTTP {status}"));
     let token: BuilderIdTokenResponse = serde_json::from_str(&body).map_err(|error| {
         if status.is_success() {
-            KiroDeviceError::bad_gateway(format!("parse kiro token response failed: {error}"))
+            KiroDeviceError::unreadable(format!("parse kiro token response failed: {error}"))
         } else {
             KiroDeviceError::remote(status, body.clone())
         }
@@ -1088,11 +1101,17 @@ async fn handle_json_response<T: for<'de> Deserialize<'de>>(
     let bytes = crate::infra::http::read_response_body_limited(&mut response, 2 * 1024 * 1024)
         .await
         .map_err(|error| {
-            KiroDeviceError::bad_gateway(format!("read {context} response failed: {error}"))
+            let message = format!("read {context} response failed: {error}");
+            match error {
+                crate::infra::http::BoundedResponseBodyError::TooLarge { .. } => {
+                    KiroDeviceError::unreadable(message)
+                }
+                _ => KiroDeviceError::bad_gateway(message),
+            }
         })?;
     if status.is_success() {
         return serde_json::from_slice(&bytes).map_err(|error| {
-            KiroDeviceError::bad_gateway(format!("parse {context} response failed: {error}"))
+            KiroDeviceError::unreadable(format!("parse {context} response failed: {error}"))
         });
     }
     if crate::domain::providers::kiro::retired_ide_version(status.as_u16(), &bytes) {

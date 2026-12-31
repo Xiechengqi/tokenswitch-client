@@ -3,7 +3,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
+import { QuotaIntervalContext, quotaFailureText, quotaFreshness, quotaTimeLabel } from "@/utils/providerQuotaUi";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
 import type {
   CodingPlanQuotaReason,
@@ -17,7 +17,6 @@ import {
   useRefreshCodingPlanQuota,
 } from "@/lib/query/codingPlanQuota";
 import { cn } from "@/lib/utils";
-import { extractErrorMessage } from "@/utils/errorUtils";
 
 interface CodingPlanQuotaFooterProps {
   resource: ProviderResource;
@@ -87,10 +86,14 @@ export function formatCodingPlanQuotaWindow(
   window: CodingPlanQuotaWindow,
   t: TFunction,
   nowMs = Date.now(),
+  observedAtMs?: number,
 ): string {
   const baseLabel = t(WINDOW_LABEL_KEYS[window.kind]);
   const scope = window.scope?.trim().replace(/_/g, " ");
   const label = scope ? `${baseLabel} (${scope})` : baseLabel;
+  if (quotaFreshness(nowMs, observedAtMs, 0, false, window.kind, window.resetsAtMs) === "reset") {
+    return label + " " + t("subscription.freshness.reset");
+  }
   const amount =
     typeof window.used === "number" &&
     Number.isFinite(window.used) &&
@@ -122,10 +125,10 @@ export function formatCodingPlanQuotaSummary(
   const { quota } = snapshot;
   if (quota.state === "unknown" || quota.state === "unavailable") {
     const reasonKey = quota.reasonCode && REASON_KEYS[quota.reasonCode];
-    return reasonKey ? t(reasonKey) : quota.reason?.trim() || t(STATE_LABEL_KEYS[quota.state]);
+    return reasonKey ? t(reasonKey) : t(STATE_LABEL_KEYS[quota.state]);
   }
   const windows = quota.windows.map((window) =>
-    formatCodingPlanQuotaWindow(window, t, nowMs),
+    formatCodingPlanQuotaWindow(window, t, nowMs, quota.observedAtMs),
   );
   return [
     quota.plan?.trim(),
@@ -136,12 +139,18 @@ export function formatCodingPlanQuotaSummary(
     .join(" · ");
 }
 
+function refreshReason(t: TFunction, code?: CodingPlanQuotaReason) {
+  if (code === "unreadable") return quotaFailureText(t, code);
+  return code ? t(REASON_KEYS[code]) : quotaFailureText(t, "other");
+}
+
 export function CodingPlanQuotaFooter({
   resource,
   inline = false,
   onEditUsageKey,
 }: CodingPlanQuotaFooterProps) {
   const { t } = useTranslation();
+  const interval = React.useContext(QuotaIntervalContext);
   const hasContract = Boolean(resource.runtime?.codingPlan);
   const query = useCodingPlanQuota(resource, hasContract);
   const refresh = useRefreshCodingPlanQuota(resource);
@@ -168,30 +177,27 @@ export function CodingPlanQuotaFooter({
     : query.isError
       ? t("provider.codingPlanQuota.unknown")
       : t(STATE_LABEL_KEYS[state]);
-  const timeLabel = snapshot?.quota.observedAtMs
-    ? formatRelativeTime(snapshot.quota.observedAtMs, now, t)
-    : t("provider.quotaNeverUpdated", { defaultValue: "Never updated" });
+  const observed = snapshot?.quota.observedAtMs;
+  const reasonCode = snapshot?.quota.reasonCode;
+  const failed = state === "stale" || refresh.isError || query.isError ||
+    reasonCode === "service_busy" || reasonCode === "unreadable";
+  const stale = quotaFreshness(now, observed, interval, failed) === "stale";
+  const timeLabel = quotaTimeLabel(t, observed, now, stale,
+    failed ? refreshReason(t, reasonCode) : undefined);
   const summary = snapshot
     ? formatCodingPlanQuotaSummary(snapshot, t, now)
     : query.isError
       ? t("provider.codingPlanQuota.queryFailed")
       : t("provider.codingPlanQuota.loading");
-  const detail = [
-    t(`provider.codingPlanQuota.source.${snapshot?.source ?? "contract"}`),
-    snapshot?.quota.reason,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
   const handleRefresh = () => {
-    void refresh.mutateAsync().catch((error) => {
-      toast.error(
-        extractErrorMessage(error) || t("provider.codingPlanQuota.queryFailed"),
-      );
-    });
+    const report = (code?: CodingPlanQuotaReason) => toast.error(t("subscription.freshness.toast", {
+      reason: refreshReason(t, code),
+    }));
+    void refresh.mutateAsync().then(({ quota }) => {
+      if (quota.state !== "supported") report(quota.reasonCode);
+    }, () => report());
   };
 
-  const reasonCode = snapshot?.quota.reasonCode;
   const separateUsageKey = resource.runtime?.codingPlan?.quota.credentialSlots.some(
     ({ role }) => role !== "inference_credential",
   );
@@ -221,29 +227,32 @@ export function CodingPlanQuotaFooter({
         "flex min-w-0 flex-col items-end gap-1",
         inline ? "max-w-full text-xs" : "w-full border-t border-border pt-3",
       )}
-      title={detail || undefined}
       data-coding-plan-quota-state={state}
     >
       <ProviderQuotaMetaRow
         timeLabel={timeLabel}
+        failed={failed}
         loading={loading}
         onRefresh={(event) => {
           event.stopPropagation();
           handleRefresh();
         }}
         refreshTitle={t("provider.codingPlanQuota.refresh")}
-        leading={
+        leading={!stale && (
           <span
             className={cn("text-[10px] font-semibold", STATE_CLASSES[state])}
           >
             {stateLabel}
           </span>
-        }
+        )}
       />
-      <div className="min-w-0 max-w-full text-right text-[10px] font-medium text-foreground break-words">
-        {summary}
-        {editUsageKey && <> · {editUsageKey}</>}
-      </div>
+      {(!failed || snapshot?.quota.windows.length) ? (
+        <div className={cn("min-w-0 max-w-full text-right text-[10px] font-medium [overflow-wrap:anywhere]",
+          stale ? "text-muted-foreground" : "text-foreground")}>
+          {summary}
+          {editUsageKey && <> · {editUsageKey}</>}
+        </div>
+      ) : editUsageKey}
     </div>
   );
 }

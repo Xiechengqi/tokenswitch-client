@@ -44,7 +44,7 @@ async function fetchOauthQuotaWithFallback(
   const hasActiveCooldown = (cached?.nextRefreshAt ?? 0) > Date.now();
   if (
     cached?.quota &&
-    (cached.quota.credentialStatus !== "not_found" || hasActiveCooldown)
+    (cached.quota.credentialStatus !== "not_found" || cached.quota.refreshFailure || hasActiveCooldown)
   ) {
     return oauthQuotaSnapshotFromEnvelope(cached, expectedIdentity);
   }

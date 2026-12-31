@@ -1,5 +1,5 @@
 import type { CachedOauthQuota } from "@/lib/api/subscription";
-import type { SubscriptionQuota } from "@/types/subscription";
+import type { QuotaFailureReason, SubscriptionQuota } from "@/types/subscription";
 
 export interface OauthQuotaSnapshot extends SubscriptionQuota {
   authProvider: string;
@@ -58,6 +58,12 @@ export function formatOauthQuotaRetryDelay(
   return remainingMinutes > 0 ? `${hours}h${remainingMinutes}m` : `${hours}h`;
 }
 
+export class QuotaRefreshError extends Error {
+  constructor(readonly reason: QuotaFailureReason) {
+    super("Quota refresh failed");
+  }
+}
+
 export async function refreshOauthQuotaAndReload(
   refresh: () => Promise<unknown>,
   reload: () => Promise<unknown>,
@@ -74,6 +80,11 @@ export async function refreshOauthQuotaAndReload(
 
   try {
     const result = await reload();
+    // Read the safe classification from the same account snapshot the card received.
+    if (result && typeof result === "object" && "data" in result && !("isError" in result && result.isError)) {
+      const failure = (result.data as Pick<SubscriptionQuota, "refreshFailure"> | undefined)?.refreshFailure;
+      if (failure) refreshError = new QuotaRefreshError(failure.reason);
+    }
     if (
       result &&
       typeof result === "object" &&
@@ -89,5 +100,5 @@ export async function refreshOauthQuotaAndReload(
     if (!refreshFailed) throw error;
   }
 
-  if (refreshFailed) throw refreshError;
+  if (refreshFailed || refreshError instanceof QuotaRefreshError) throw refreshError;
 }

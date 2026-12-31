@@ -6578,6 +6578,7 @@ pub(in crate::api) fn map_managed_account_refresh_error(
             status_code,
             message: _,
             retry_after_ms,
+            ..
         } => ApiError::new(
             StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY),
             match status_code {
@@ -11441,6 +11442,7 @@ mod tests {
             managed_account_refresh_failure_outcome(&ManagedAccountRefreshError::Refresh {
                 status_code: 503,
                 message: "upstream unavailable".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             }),
             ProviderOperationOutcome::Upstream
@@ -11449,6 +11451,7 @@ mod tests {
             managed_account_refresh_failure_outcome(&ManagedAccountRefreshError::Refresh {
                 status_code: 504,
                 message: "upstream timeout".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             }),
             ProviderOperationOutcome::Timeout

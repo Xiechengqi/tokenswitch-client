@@ -21,10 +21,14 @@ import { heldResetGrants, resetDeadlines, resetStale } from "@/utils/claudeLimit
 import { buildBuddyQuotaSummary } from "@/utils/buddyQuotaSummary";
 import {
   PROVIDER_REFRESH_TITLE_KEY,
+  QuotaIntervalContext,
+  quotaFailureText,
+  quotaFreshness,
+  quotaRefreshToast,
+  quotaTimeLabel,
   resolveQuotaQueriedAt,
 } from "@/utils/providerQuotaUi";
 import { ProviderQuotaMetaRow } from "@/components/providers/ProviderQuotaMetaRow";
-import { extractErrorMessage } from "@/utils/errorUtils";
 import { formatOauthQuotaRetryDelay } from "@/lib/query/oauthQuotaSnapshot";
 
 interface SubscriptionQuotaFooterProps {
@@ -518,20 +522,7 @@ export function formatQuotaSummary(
   return segments.join(" · ");
 }
 
-/** 格式化相对时间（与 UsageFooter 一致） */
-export function formatRelativeTime(
-  timestamp: number,
-  now: number,
-  t: (key: string, options?: { count?: number }) => string,
-): string {
-  const diff = Math.floor((now - timestamp) / 1000);
-  if (diff < 60) return t("usage.justNow");
-  if (diff < 3600)
-    return t("usage.minutesAgo", { count: Math.floor(diff / 60) });
-  if (diff < 86400)
-    return t("usage.hoursAgo", { count: Math.floor(diff / 3600) });
-  return t("usage.daysAgo", { count: Math.floor(diff / 86400) });
-}
+export { formatRelativeTime } from "@/utils/providerQuotaUi";
 
 /**
  * 纯展示组件：渲染 SubscriptionQuota 的 5 种状态（not_found / parse_error /
@@ -551,6 +542,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   buddyUsageSummary,
 }) => {
   const { t } = useTranslation();
+  const intervalMs = React.useContext(QuotaIntervalContext);
   const refreshTitle = t(PROVIDER_REFRESH_TITLE_KEY, {
     defaultValue: "供应商信息刷新",
   });
@@ -567,7 +559,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       await refetch();
       setLastManualRefreshAt(Date.now());
     } catch (error) {
-      toast.error(extractErrorMessage(error) || t("subscription.queryFailed"));
+      toast.error(quotaRefreshToast(t, error));
     } finally {
       setManualRefreshLoading(false);
     }
@@ -582,7 +574,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
   const displayQueriedAt = resolveQuotaQueriedAt(
     quota?.refreshedAt ?? quota?.queriedAt,
-    lastManualRefreshAt,
+    quota?.refreshFailure ? null : lastManualRefreshAt,
   );
 
   // 定期更新相对时间显示
@@ -600,19 +592,19 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     }
     const tiers = quota?.tiers;
     const resetTimes = resetDeadlines(quota?.claudeLimitResets);
-    const monthly = tiers?.some((tier) => tier.buddyCreditBoundary) || resetTimes.length > 0;
+    const hasBoundary = tiers?.some((tier) => tier.buddyCreditBoundary || tier.resetsAt) || resetTimes.length > 0;
     let boundaryTimer: number | undefined;
     const tick = () => {
       const current = Date.now();
       setNow(current);
-      if (!monthly) return;
+      if (!hasBoundary) return;
       window.clearTimeout(boundaryTimer);
       let delay = Infinity;
       for (const at of resetTimes) {
         if (at > current) delay = Math.min(delay, at - current);
       }
       for (const tier of tiers ?? []) {
-        for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt]) {
+        for (const value of [tier.buddyCreditBoundary?.at, tier.expiresAt, tier.resetsAt]) {
           const left = value ? Date.parse(value) - current : NaN;
           if (left > 0 && left < delay) delay = left;
         }
@@ -620,7 +612,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       if (delay < 30_000) boundaryTimer = window.setTimeout(tick, delay);
     };
     const visible = () => { if (document.visibilityState === "visible") tick(); };
-    if (monthly) {
+    if (hasBoundary) {
       tick();
       document.addEventListener("visibilitychange", visible);
     }
@@ -628,7 +620,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     return () => {
       clearInterval(interval);
       window.clearTimeout(boundaryTimer);
-      if (monthly) document.removeEventListener("visibilitychange", visible);
+      if (hasBoundary) document.removeEventListener("visibilitychange", visible);
     };
   }, [
     displayQueriedAt,
@@ -645,12 +637,17 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     : null;
 
   if (!quota) return null;
-  if (quota.credentialStatus === "not_found" && !retryDelay) return null;
+  const failure = quota.refreshFailure && quotaFailureText(t, quota.refreshFailure.reason);
+  if (quota.credentialStatus === "not_found" && !retryDelay && !failure) return null;
+  const stale = quotaFreshness(now, displayQueriedAt, intervalMs, !!failure) === "stale";
+  const timeLabel = quotaTimeLabel(t, displayQueriedAt, now, stale, failure || undefined);
+  const isReset = (tier: QuotaTier) =>
+    quotaFreshness(now, displayQueriedAt, intervalMs, !!failure, tier.name, tier.resetsAt) === "reset";
   const buddy = appIdForExpiredHint === "workbuddy_oauth" || appIdForExpiredHint === "codebuddy_oauth";
 
   // 凭据过期
   if (quota.credentialStatus === "expired" && !quota.success) {
-    const expiredStatusText = [t("subscription.expired"), retryText]
+    const expiredStatusText = [t("subscription.expired"), failure, retryText]
       .filter(Boolean)
       .join(" · ");
     const expiredRefreshDisabled = effectiveLoading || Boolean(retryDelay);
@@ -711,14 +708,25 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
   // API 调用失败
   if (!quota.success) {
-    const packageAsError = buddy && quota.error && quota.tiers?.some((tier) => tier.label === quota.error);
-    const credentialError =
-      packageAsError ? t("subscription.workBuddyCreditsUnavailable") :
-      quota.credentialStatus === "parse_error"
-        ? quota.error || t("subscription.credentialParseFailed")
-        : quota.credentialStatus === "not_found"
-          ? quota.error || t("subscription.queryFailed")
-          : quota.error;
+    if (failure) {
+      return (
+        <ProviderQuotaMetaRow
+          timeLabel={[timeLabel, retryText].filter(Boolean).join(" · ")}
+          failed
+          loading={effectiveLoading || !!retryDelay}
+          refreshTitle={retryText || refreshTitle}
+          onRefresh={(event) => {
+            event.stopPropagation();
+            void handleRefresh();
+          }}
+        />
+      );
+    }
+    const credentialError = quota.credentialStatus === "parse_error"
+      ? t("subscription.credentialParseFailed")
+      : buddy && quota.error
+        ? t("subscription.workBuddyCreditsUnavailable")
+        : quota.error || quota.credentialStatus === "not_found" ? t("subscription.queryFailed") : null;
     // A legacy Buddy plan label can be the first package, possibly spent.
     const subscriptionSummary = !buddy && (quota.subscription || quota.claudeLimitResets?.grants.length)
       ? formatQuotaSummary(quota, [], t, now)
@@ -822,8 +830,9 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       || (quota.staleTierNames?.length ?? 0) > 0;
     const summary = buildBuddyQuotaSummary(tiers, t, now, partial);
     return (
-      <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
-        <span className="min-w-0 break-words" title={summary.details}>
+      <div className="flex min-w-0 max-w-full items-start justify-between gap-2 text-xs">
+        <span className={cn("min-w-0 break-words", stale && "text-muted-foreground")} title={summary.details}>
+          {stale && <span className={cn("block [overflow-wrap:anywhere]", failure && "text-amber-700 dark:text-amber-400")}>{timeLabel}</span>}
           {summary.text}
           {buddyUsageSummary ? <> · {buddyUsageSummary}</> : null}
         </span>
@@ -843,7 +852,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
     );
   }
 
-  const summaryText = formatQuotaSummary(quota, summaryTiers, t, now, summaryUnobservedTiers);
+  const summaryText = formatQuotaSummary(quota, summaryTiers.filter((tier) => !isReset(tier)), t, now, summaryUnobservedTiers);
   const fablePoolHelp =
     summaryTiers.some((tier) => tier.name === "seven_day_fable") ||
     summaryUnobservedTiers.some((tier) => tier.name === "seven_day_fable")
@@ -853,14 +862,15 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
   const planPeriodHelp = quota.tool === "devin_oauth" && periodStartAt && periodEndAt
     ? `${new Date(periodStartAt).toLocaleString()} – ${new Date(periodEndAt).toLocaleString()}`
     : undefined;
-  if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText)
+  if (tiers.length === 0 && unobservedTiers.length === 0 && !summaryText && !failure)
     return null;
 
   if (inline) {
     const bars = summaryTiers.filter((tier) => Number.isFinite(tier.utilization)).slice(0, 3);
+    const rows = summaryTiers.filter((tier) => bars.includes(tier) || isReset(tier));
     const heading = formatQuotaSummary(
       quota,
-      summaryTiers.filter((tier) => !bars.includes(tier)),
+      summaryTiers.filter((tier) => !rows.includes(tier)),
       t,
       now,
       summaryUnobservedTiers,
@@ -869,11 +879,8 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
       <div className="flex min-w-0 max-w-full flex-col items-end gap-1 text-xs">
         {/* 第一行：查询时间 + 刷新 */}
         <ProviderQuotaMetaRow
-          timeLabel={
-            displayQueriedAt
-              ? formatRelativeTime(displayQueriedAt, now, t)
-              : t("provider.quotaNeverUpdated", { defaultValue: "从未更新" })
-          }
+          timeLabel={timeLabel}
+          failed={!!failure}
           loading={effectiveLoading}
           onRefresh={(event) => {
             event.stopPropagation();
@@ -884,17 +891,26 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
 
         {heading && (
           <div
-            className="max-w-full break-words text-right font-medium"
+            className={cn("max-w-full break-words text-right font-medium", stale && "text-muted-foreground")}
             title={planPeriodHelp ?? fablePoolHelp}
           >
             {heading}
           </div>
         )}
-        {bars.map((tier) => {
+        {rows.map((tier) => {
           const label =
             quota.tool === "devin_oauth" && (tier.name === "daily" || tier.name === "weekly")
               ? t("bundleActions." + tier.name)
               : tier.label || (TIER_I18N_KEYS[tier.name] ? t(TIER_I18N_KEYS[tier.name]) : tier.name);
+          if (isReset(tier)) {
+            return (
+              <div key={tier.name} className="flex w-80 max-w-full flex-wrap items-center gap-2 text-muted-foreground">
+                <span className="min-w-12 max-w-full break-words">{label}</span>
+                <div className="h-1.5 min-w-10 flex-1 rounded-full bg-muted-foreground/20" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{t("subscription.freshness.reset")}</span>
+              </div>
+            );
+          }
           const reset = quotaCountdown(tier.resetsAt, now, t);
           const amount = tier.unit?.toLowerCase() === "percent" ? null : formatCompactTierAmount(tier);
           const value = Number(tier.utilization.toFixed(quota.tool === "kimi_code" ? 2 : 1));
@@ -911,11 +927,11 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={Math.max(0, Math.min(100, value))}
-                aria-valuetext={value + "%"}
+                aria-valuetext={stale ? value + "% · " + timeLabel : value + "%"}
               >
                 <div
                   className={
-                    value >= 90
+                    stale ? "h-full bg-muted-foreground/60" : value >= 90
                       ? "h-full bg-red-500"
                       : value >= 70
                         ? "h-full bg-amber-500"
@@ -924,7 +940,7 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
                   style={{ width: Math.max(0, Math.min(100, value)) + "%" }}
                 />
               </div>
-              <span className="font-medium">
+              <span className={cn("font-medium", stale && "text-muted-foreground")}>
                 {t("bundleActions.used")} {value}%
               </span>
               {reset && (
@@ -946,10 +962,10 @@ export const SubscriptionQuotaView: React.FC<SubscriptionQuotaViewProps> = ({
           {t("subscription.title", { defaultValue: "Subscription Quota" })}
         </span>
         <div className="flex items-center gap-2">
-          {displayQueriedAt && (
+          {(displayQueriedAt || failure) && (
             <span className="text-[10px] text-muted-foreground/70 flex items-center gap-1">
               <Clock size={10} />
-              {formatRelativeTime(displayQueriedAt, now, t)}
+              {timeLabel}
             </span>
           )}
           <button

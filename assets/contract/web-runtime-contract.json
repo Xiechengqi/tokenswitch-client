@@ -1577,7 +1577,7 @@
       "implemented": true,
       "feature": "accounts",
       "endpoint": "GET /api/accounts/:id/quota",
-      "notes": "Server-native Web compatibility command."
+      "notes": "quota.refreshFailure is optional and display-only. reason is network, rate_limited, login, service, unreadable or other. atMs is the failure time in Unix milliseconds, null for unclassified legacy errors. Cached success can coexist with a failure. refreshedAt remains the observation time. oauth-quota-updated invalidates this cache on success and failure."
     },
     {
       "name": "get_claude_code_config_path",

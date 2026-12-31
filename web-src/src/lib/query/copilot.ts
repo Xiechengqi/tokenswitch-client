@@ -1,10 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import type { QuotaTier, QuotaTierHint } from "@/types/subscription";
+import type { QuotaTier, QuotaTierHint, SubscriptionQuota } from "@/types/subscription";
 import { subscriptionApi } from "@/lib/api/subscription";
 import { oauthQuotaSnapshotFromEnvelope } from "@/lib/query/oauthQuotaSnapshot";
 import { oauthQuotaAccountKey } from "@/lib/query/oauthQuotaKeys";
 
 export interface CopilotQuota {
+  refreshFailure?: SubscriptionQuota["refreshFailure"];
   success: boolean;
   plan: string | null;
   resetDate: string | null;
@@ -50,6 +51,7 @@ export function useCopilotQuota(
       );
 
       return {
+        refreshFailure: quota?.refreshFailure,
         success: quota?.success ?? false,
         plan: quota?.credentialMessage ?? null,
         resetDate: quota?.tiers?.[0]?.resetsAt ?? null,

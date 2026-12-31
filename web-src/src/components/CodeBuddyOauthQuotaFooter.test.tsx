@@ -23,7 +23,7 @@ beforeEach(async () => {
     success: true, tiers: [{ name: "codebuddy_package_2", label: "CodeBuddy个人体验版",
       utilization: 0.1, used: 0.5, limit: 500, unit: "credits", resetsAt: "2026-11-24T12:00:00Z",
       expiresAt: "2026-11-24T12:00:00Z" }], extraUsage: null, error: null,
-    queriedAt: 1793706177823,
+    queriedAt: Date.now(),
     providerUsage: { status: "complete", scope: "account", source: "buddy_official_request_usage", timezone: "Asia/Shanghai",
       collectedAt: Date.now() - 1000, rangeStart: "2026-10-05", rangeEnd: "2026-11-04", requestCount: 132,
       usageToday: 0.45, usage7Days: 0.45, usageThisMonth: 0.45, usageTotal: 0.45 },
@@ -166,7 +166,7 @@ it("uses only the available WorkBuddy grants for a partial snapshot with unfamil
 });
 
 it.each([
-  ["Package refresh unavailable", "Package refresh unavailable"],
+  ["Package refresh unavailable", "Credit balance unavailable"],
   ["CodeBuddy个人体验版", "Credit balance unavailable"],
 ])("keeps a failed WorkBuddy snapshot from using the first package or billing cycle (%s)", async (error, message) => {
   mocks.quota!.success = false;

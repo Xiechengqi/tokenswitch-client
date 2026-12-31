@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::domain::accounts::store::Account;
+use crate::domain::accounts::store::{Account, QuotaFailureReason};
 pub(crate) use crate::domain::providers::amazon_q::{
     AMAZON_Q_LIST_MODELS_TARGET, AMAZON_Q_ORIGIN, AMAZON_Q_RUNTIME_REGIONS, AMAZON_Q_USAGE_TARGET,
 };
@@ -403,19 +403,28 @@ pub async fn usage_snapshot(
     account: &Account,
     endpoint_override: Option<&str>,
     request_timeout: Duration,
-) -> Result<Value, String> {
+) -> Result<Value, (QuotaFailureReason, String)> {
     if account.provider_type != ProviderType::AmazonQOAuth {
-        return Err("Amazon Q usage requires amazon_q_oauth account".to_string());
+        return Err((
+            QuotaFailureReason::Other,
+            "Amazon Q usage requires amazon_q_oauth account".to_string(),
+        ));
     }
     let access_token = account
         .access_token
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| "Amazon Q access token is unavailable".to_string())?;
-    let identity = runtime_identity(account).map_err(|error| error.to_string())?;
-    let endpoint =
-        runtime_endpoint(&identity.region, endpoint_override).map_err(|error| error.to_string())?;
+        .ok_or_else(|| {
+            (
+                QuotaFailureReason::Login,
+                "Amazon Q access token is unavailable".to_string(),
+            )
+        })?;
+    let identity = runtime_identity(account)
+        .map_err(|error| (QuotaFailureReason::Other, error.to_string()))?;
+    let endpoint = runtime_endpoint(&identity.region, endpoint_override)
+        .map_err(|error| (QuotaFailureReason::Other, error.to_string()))?;
     let mut body = json!({"origin": AMAZON_Q_ORIGIN, "isEmailRequired": true});
     if let Some(profile_arn) = identity.profile_arn.as_deref() {
         body["profileArn"] = json!(profile_arn);
@@ -429,15 +438,26 @@ pub async fn usage_snapshot(
         request_timeout,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| {
+        let reason = if error.kind == FailureKind::Transient {
+            QuotaFailureReason::Network
+        } else {
+            QuotaFailureReason::Unreadable
+        };
+        (reason, error.to_string())
+    })?;
     if !response.status.is_success() {
-        return Err(format!(
-            "Amazon Q GetUsageLimits returned {}",
-            response.status
+        return Err((
+            QuotaFailureReason::from_status(response.status.as_u16()),
+            format!("Amazon Q GetUsageLimits returned {}", response.status),
         ));
     }
-    serde_json::from_slice(&response.body)
-        .map_err(|error| format!("parse Amazon Q GetUsageLimits: {error}"))
+    serde_json::from_slice(&response.body).map_err(|error| {
+        (
+            QuotaFailureReason::Unreadable,
+            format!("parse Amazon Q GetUsageLimits: {error}"),
+        )
+    })
 }
 
 pub async fn clear_account(account_id: &str) {
@@ -997,6 +1017,7 @@ mod tests {
             capacity_pool_limits: Default::default(),
             capability_observations: Default::default(),
             antigravity_access_generations: Default::default(),
+            quota_refresh_failure: None,
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }

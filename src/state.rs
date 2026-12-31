@@ -80,8 +80,9 @@ use crate::domain::accounts::store::{
     active_account_quota_window_observation, active_account_usage_block,
     effective_codex_workspace_id, native_refresh_snapshot_matches, Account,
     AccountCapacityPoolLimit, AccountQuotaWindowObservationDraft, AccountRefreshUpdate,
-    AccountStore, ManualSubscriptionExpiryError, UpsertAccountInput, CLAUDE_FABLE_QUOTA_TIER,
-    CLAUDE_FIVE_HOUR_QUOTA_TIER, CLAUDE_SEVEN_DAY_QUOTA_TIER,
+    AccountStore, ManualSubscriptionExpiryError, QuotaFailureReason, QuotaRefreshDiagnostic,
+    UpsertAccountInput, CLAUDE_FABLE_QUOTA_TIER, CLAUDE_FIVE_HOUR_QUOTA_TIER,
+    CLAUDE_SEVEN_DAY_QUOTA_TIER,
 };
 use crate::domain::accounts::subscription_expiry::SubscriptionExpiryRuleDraft;
 use crate::domain::providers::bundle::{
@@ -1729,6 +1730,7 @@ pub enum ManagedAccountRefreshError {
     NotFound,
     CredentialPersistenceDegraded,
     Refresh {
+        quota_failure: Option<QuotaRefreshDiagnostic>,
         status_code: u16,
         message: String,
         retry_after_ms: Option<i64>,
@@ -1808,6 +1810,7 @@ fn ensure_buddy_refresh_allowed(account: &Account) -> Result<(), ManagedAccountR
         return Err(ManagedAccountRefreshError::Refresh {
             status_code: 401,
             message: "Buddy account requires reauthorization".into(),
+            quota_failure: None,
             retry_after_ms: None,
         });
     }
@@ -2081,6 +2084,7 @@ impl ManagedAccountRefreshFlight {
                 .map_err(|_| ManagedAccountRefreshError::Refresh {
                     status_code: 500,
                     message: "managed account refresh owner stopped unexpectedly".to_string(),
+                    quota_failure: None,
                     retry_after_ms: None,
                 })?;
         }
@@ -2106,6 +2110,7 @@ impl ManagedAccountRefreshCoordinator {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: 503,
                 message: "managed account refresh is unavailable during shutdown".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             });
         }
@@ -2115,6 +2120,7 @@ impl ManagedAccountRefreshCoordinator {
             .map_err(|_| ManagedAccountRefreshError::Refresh {
                 status_code: 500,
                 message: "managed account refresh coordinator lock is unavailable".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             })?;
         if self
@@ -2124,6 +2130,7 @@ impl ManagedAccountRefreshCoordinator {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: 503,
                 message: "managed account refresh is unavailable during shutdown".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             });
         }
@@ -2134,6 +2141,7 @@ impl ManagedAccountRefreshCoordinator {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: 503,
                 message: "managed account refresh coordinator is at capacity".to_string(),
+                quota_failure: None,
                 retry_after_ms: Some(1_000),
             });
         }
@@ -2261,6 +2269,7 @@ fn ensure_managed_account_refresh_access(
     Ok(())
 }
 
+// A display-only failure does not invalidate an in-flight quota or rewards observation.
 fn quota_refresh_snapshot_matches(current: &Account, expected: &Account) -> bool {
     native_refresh_snapshot_matches(current, expected)
         && current.email == expected.email
@@ -3971,6 +3980,7 @@ fn refresh_update_from_recovery_account(account: &Account) -> AccountRefreshUpda
         expires_at: account.expires_at,
         clear_rate_limited_until_if: None,
         rate_limited_until: account.rate_limited_until,
+        quota_refresh_failure: account.quota_refresh_failure,
         last_refresh_error: None,
         capability_observations: Vec::new(),
     }
@@ -7405,6 +7415,55 @@ impl ServerStateInner {
         Some((account.clone(), incarnation))
     }
 
+    /// A manual quota request can fail before the quota call itself. Preserve
+    /// the native refresh owner's credential state and all existing deadlines.
+    pub(crate) async fn record_quota_credential_failure(
+        self: &Arc<Self>,
+        provider: ProviderType,
+        id: &str,
+        generation: u64,
+        error: &ManagedAccountRefreshError,
+    ) {
+        let ManagedAccountRefreshError::Refresh {
+            quota_failure: Some(failure),
+            ..
+        } = error
+        else {
+            return;
+        };
+        let result = self
+            .try_mutate_accounts_immediate(|accounts| {
+                let current = accounts
+                    .accounts
+                    .iter_mut()
+                    .find(|a| {
+                        a.id == id
+                            && a.provider_type == provider
+                            && a.auth_identity_generation == generation
+                    })
+                    .ok_or(())?;
+                if current
+                    .quota_refreshed_at
+                    .is_some_and(|at| at >= failure.at_ms)
+                    || current
+                        .quota_refresh_failure
+                        .is_some_and(|old| old.at_ms >= failure.at_ms)
+                {
+                    return Err(());
+                }
+                current.quota_refresh_failure = Some(*failure);
+                Ok(current.clone())
+            })
+            .await;
+        match result {
+            Ok(Ok(account)) => self.emit_oauth_quota_updated_event(&account, false),
+            Ok(Err(())) => {}
+            Err(error) => {
+                tracing::warn!(account_id = %id, %error, "could not persist quota diagnostic")
+            }
+        }
+    }
+
     pub(crate) async fn recover_quota_credential(
         self: &Arc<Self>,
         expected: &Account,
@@ -7462,18 +7521,26 @@ impl ServerStateInner {
         if self.credential_persistence_degraded() {
             anyhow::bail!("managed account credentials are waiting for durable persistence");
         }
-        self.refresh_managed_account_if_needed_for_generation(
-            provider_type,
-            account_id,
-            auth_identity_generation,
-        )
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
+        if let Err(error) = self
+            .refresh_managed_account_if_needed_for_generation(
+                provider_type,
+                account_id,
+                auth_identity_generation,
+            )
+            .await
+        {
+            self.record_quota_credential_failure(
+                provider_type,
+                account_id,
+                auth_identity_generation,
+                &error,
+            )
+            .await;
+            anyhow::bail!(
                 "{} quota token refresh failed: {error:?}",
                 provider_type.as_str()
-            )
-        })?;
+            );
+        }
         let mut refresh_guard = self
             .account_refresh_locks
             .lock(provider_type, account_id)
@@ -7528,14 +7595,22 @@ impl ServerStateInner {
             && account_has_refresh_token(&active_account)
         {
             refresh_guard.release();
-            self.recover_quota_credential(&active_account, Some(quota_incarnation), false)
+            if let Err(error) = self
+                .recover_quota_credential(&active_account, Some(quota_incarnation), false)
                 .await
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "{} quota OAuth recovery failed: {error:?}",
-                        provider_type.as_str()
-                    )
-                })?;
+            {
+                self.record_quota_credential_failure(
+                    provider_type,
+                    account_id,
+                    auth_identity_generation,
+                    &error,
+                )
+                .await;
+                anyhow::bail!(
+                    "{} quota OAuth recovery failed: {error:?}",
+                    provider_type.as_str()
+                );
+            }
             refresh_guard = self
                 .account_refresh_locks
                 .lock(provider_type, account_id)
@@ -7589,7 +7664,7 @@ impl ServerStateInner {
                     })?;
                 self.refresh_account_runtime_metadata_if_changed(&account_before_refresh, &updated)
                     .await?;
-                emit_oauth_quota_updated(self, &updated, true);
+                emit_oauth_quota_updated(self, &updated, updated.quota_refresh_failure.is_none());
                 Ok(updated)
             }
             Ok(QuotaRefreshResult::SkippedCooldown { .. }) => {
@@ -7627,6 +7702,7 @@ impl ServerStateInner {
                     .map(|update| *update)
                     .unwrap_or_default();
                 update.quota_next_refresh_at = Some(next_refresh_at);
+                update.quota_refresh_failure = Some(error.reason.observed());
                 update.last_refresh_error = Some(diagnostic.clone());
                 let updated = self
                     .commit_quota_observation(
@@ -7674,18 +7750,28 @@ impl ServerStateInner {
         force: bool,
         expected_incarnation: Option<u64>,
     ) -> anyhow::Result<()> {
-        self.refresh_managed_account_inner(
-            ProviderType::CodexOAuth,
-            account_id,
-            Some(auth_identity_generation),
-            false,
-            expected_incarnation.map_or(
-                ManagedAccountRefreshAccess::BoundAccount,
-                ManagedAccountRefreshAccess::BoundIncarnation,
-            ),
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("Codex quota token refresh failed: {error:?}"))?;
+        if let Err(error) = self
+            .refresh_managed_account_inner(
+                ProviderType::CodexOAuth,
+                account_id,
+                Some(auth_identity_generation),
+                false,
+                expected_incarnation.map_or(
+                    ManagedAccountRefreshAccess::BoundAccount,
+                    ManagedAccountRefreshAccess::BoundIncarnation,
+                ),
+            )
+            .await
+        {
+            self.record_quota_credential_failure(
+                ProviderType::CodexOAuth,
+                account_id,
+                auth_identity_generation,
+                &error,
+            )
+            .await;
+            anyhow::bail!("Codex quota token refresh failed: {error:?}");
+        }
         let mut _refresh_guard = self
             .account_refresh_locks
             .lock(ProviderType::CodexOAuth, account_id)
@@ -7725,15 +7811,25 @@ impl ServerStateInner {
             && account_has_refresh_token(&active_account)
         {
             _refresh_guard.release();
-            self.refresh_managed_account_inner(
-                ProviderType::CodexOAuth,
-                account_id,
-                Some(auth_identity_generation),
-                true,
-                ManagedAccountRefreshAccess::BoundIncarnation(incarnation),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("Codex quota OAuth recovery failed: {error:?}"))?;
+            if let Err(error) = self
+                .refresh_managed_account_inner(
+                    ProviderType::CodexOAuth,
+                    account_id,
+                    Some(auth_identity_generation),
+                    true,
+                    ManagedAccountRefreshAccess::BoundIncarnation(incarnation),
+                )
+                .await
+            {
+                self.record_quota_credential_failure(
+                    ProviderType::CodexOAuth,
+                    account_id,
+                    auth_identity_generation,
+                    &error,
+                )
+                .await;
+                anyhow::bail!("Codex quota OAuth recovery failed: {error:?}");
+            }
             _refresh_guard = self
                 .account_refresh_locks
                 .lock(ProviderType::CodexOAuth, account_id)
@@ -7784,6 +7880,7 @@ impl ServerStateInner {
                     .map(|update| *update)
                     .unwrap_or_default();
                 update.quota_next_refresh_at = error.next_refresh_at;
+                update.quota_refresh_failure = Some(error.reason.observed());
                 update.last_refresh_error = Some(message.clone());
                 let updated = self
                     .commit_account_quota_refresh_with_incarnation(
@@ -15992,6 +16089,7 @@ impl ServerStateInner {
             ManagedAccountRefreshError::Refresh {
                 status_code: 400,
                 message: error.to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             }
         })?;
@@ -16016,6 +16114,7 @@ impl ServerStateInner {
                     "Muse subscription required"
                 }
                 .into(),
+                quota_failure: None,
                 retry_after_ms: None,
             });
         }
@@ -16098,6 +16197,7 @@ impl ServerStateInner {
                             Err(ManagedAccountRefreshError::Refresh {
                                 status_code: 500,
                                 message: "managed account refresh owner panicked".to_string(),
+                                quota_failure: None,
                                 retry_after_ms: None,
                             })
                         }
@@ -16269,6 +16369,10 @@ impl ServerStateInner {
                 message: failure.public_message.clone().unwrap_or_else(|| {
                     managed_account_refresh_public_message(failure.kind).to_string()
                 }),
+                quota_failure: Some(
+                    QuotaFailureReason::from_oauth(failure.kind, failure.upstream_status)
+                        .observed(),
+                ),
                 retry_after_ms: failure.retry_after_ms,
             });
         }
@@ -16290,6 +16394,7 @@ impl ServerStateInner {
             return Err(ManagedAccountRefreshError::Refresh {
                 status_code: 401,
                 message: "Claude OAuth account requires reauthorization".into(),
+                quota_failure: None,
                 retry_after_ms: None,
             });
         }
@@ -16303,6 +16408,7 @@ impl ServerStateInner {
                 return Err(ManagedAccountRefreshError::Refresh {
                     status_code: 409,
                     message: "rotating token has multiple managed owners; remove the duplicate account before refreshing".to_string(),
+                    quota_failure: None,
                     retry_after_ms: None,
                 });
             }
@@ -16411,6 +16517,10 @@ impl ServerStateInner {
                 return Err(ManagedAccountRefreshError::Refresh {
                     status_code: error.status_code,
                     message: managed_account_refresh_public_message(error.kind).to_string(),
+                    quota_failure: Some(
+                        QuotaFailureReason::from_oauth(error.kind, error.upstream_status)
+                            .observed(),
+                    ),
                     retry_after_ms: error.retry_after_ms,
                 });
             }
@@ -16424,6 +16534,7 @@ impl ServerStateInner {
                         status_code: 409,
                         message: "managed account credentials changed during OAuth refresh"
                             .to_string(),
+                        quota_failure: None,
                         retry_after_ms: None,
                     });
                 }
@@ -16467,6 +16578,7 @@ impl ServerStateInner {
                     return Err(ManagedAccountRefreshError::Refresh {
                         status_code,
                         message: public_message.to_string(),
+                        quota_failure: None,
                         retry_after_ms: None,
                     });
                 }
@@ -16491,6 +16603,7 @@ impl ServerStateInner {
                 return Err(ManagedAccountRefreshError::Refresh {
                     status_code,
                     message: public_message.to_string(),
+                    quota_failure: None,
                     retry_after_ms: None,
                 });
             }
@@ -29260,6 +29373,7 @@ mod tests {
             capacity_pool_limits: Default::default(),
             capability_observations: Default::default(),
             antigravity_access_generations: Default::default(),
+            quota_refresh_failure: None,
             quota_window_observations: Default::default(),
             codex_passive_quota: None,
         }
@@ -29952,6 +30066,7 @@ mod tests {
             !QoderRuntimeError::Refresh(ManagedAccountRefreshError::Refresh {
                 status_code: 403,
                 message: "permission denied".to_string(),
+                quota_failure: None,
                 retry_after_ms: None,
             })
             .is_authentication_failure()
@@ -37551,6 +37666,7 @@ mod tests {
         let config_dir = state.config_dir.clone();
         let now = 10_000_000;
 
+        let mut events = state.subscribe_events();
         refresh_one_account_quota(&state, account, now).await;
 
         assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
@@ -37573,6 +37689,12 @@ mod tests {
         let persisted = persisted
             .find_for_provider(ProviderType::ClaudeOAuth, Some(account_id))
             .unwrap();
+        assert_eq!(json!(persisted.quota_refresh_failure)["reason"], "login");
+        let event = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| event.event_type == "oauth-quota-updated")
+            .unwrap();
+        assert_eq!(event.success, Some(false));
+        assert_eq!(event.account_id.as_deref(), Some(account_id));
         assert_eq!(persisted.refresh_consecutive_failures, 20);
         assert!(persisted.needs_relogin);
         assert_eq!(
@@ -43282,6 +43404,14 @@ mod tests {
                 ["availableCount"],
             1
         );
+
+        let mut diagnostic_only = before.clone();
+        diagnostic_only.quota_refresh_failure =
+            Some(serde_json::from_value(json!({"reason":"network","atMs":123})).unwrap());
+        assert!(!state
+            .refresh_account_runtime_metadata_if_changed(&before, &diagnostic_only)
+            .await
+            .unwrap());
 
         let timestamp_only = account(1, 200);
         assert!(!state

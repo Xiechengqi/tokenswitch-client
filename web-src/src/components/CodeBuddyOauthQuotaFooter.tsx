@@ -97,13 +97,13 @@ const CodeBuddyOauthQuotaFooter: React.FC<CodeBuddyOauthQuotaFooterProps> = ({
       : usage?.status === "stalled" ? t("provider.codeBuddyUsageStalled")
       : usage ? t("provider.codeBuddyUsageUnavailable") : null;
   const usageSummary = usageText ? (
-    <span className="text-xs text-muted-foreground" title={usage?.error}>
+    <span className="text-xs text-muted-foreground">
       {usageText}
     </span>
   ) : null;
 
   return (
-    <div className="space-y-1">
+    <div className="min-w-0 max-w-full space-y-1">
       <SubscriptionQuotaView
         quota={quota}
         loading={loading}

@@ -175,6 +175,55 @@ pub struct CodexOAuthAccountSelection {
     pub active_account_id: Option<String>,
 }
 
+/// Display-only quota diagnostics. Never use these for routing, retries or Share metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaFailureReason {
+    Network,
+    RateLimited,
+    Login,
+    Service,
+    Unreadable,
+    Other,
+}
+
+impl QuotaFailureReason {
+    pub fn from_status(status: u16) -> Self {
+        match status {
+            401 | 403 => Self::Login,
+            408 => Self::Network,
+            429 => Self::RateLimited,
+            500..=599 => Self::Service,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn from_oauth(kind: super::oauth::OAuthErrorKind, upstream: Option<u16>) -> Self {
+        use super::oauth::OAuthErrorKind::*;
+        match kind {
+            Network => Self::Network,
+            Parse => Self::Unreadable,
+            RateLimited => Self::RateLimited,
+            InvalidGrant | ExpiredToken | AccessDenied | MissingCredential => Self::Login,
+            _ => upstream.map_or(Self::Other, Self::from_status),
+        }
+    }
+
+    pub fn observed(self) -> QuotaRefreshDiagnostic {
+        QuotaRefreshDiagnostic {
+            reason: self,
+            at_ms: crate::infra::time::now_ms() as i64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaRefreshDiagnostic {
+    pub reason: QuotaFailureReason,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
@@ -228,6 +277,8 @@ pub struct Account {
     pub rate_limited_until: Option<i64>,
     #[serde(default)]
     pub last_refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_refresh_failure: Option<QuotaRefreshDiagnostic>,
     #[serde(default)]
     pub refresh_consecutive_failures: u32,
     #[serde(default)]
@@ -721,6 +772,8 @@ pub struct AccountRefreshUpdate {
     pub clear_rate_limited_until_if: Option<i64>,
     pub rate_limited_until: Option<i64>,
     pub last_refresh_error: Option<String>,
+    #[serde(skip)]
+    pub quota_refresh_failure: Option<QuotaRefreshDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_observations: Vec<AccountCapabilityObservationDraft>,
 }
@@ -1154,6 +1207,7 @@ impl AccountStore {
             refresh_consecutive_failures: 0,
             needs_relogin: false,
             capacity_pool_limits: BTreeMap::new(),
+            quota_refresh_failure: None,
             quota_window_observations: BTreeMap::new(),
             codex_passive_quota: None,
             capability_observations: BTreeMap::new(),
@@ -1494,6 +1548,7 @@ impl AccountStore {
             account.quota = None;
             account.quota_refreshed_at = None;
             account.quota_next_refresh_at = None;
+            account.quota_refresh_failure = None;
             account.rate_limited_until = None;
             account.last_refresh_error = None;
             if let Some(raw) = account.raw.as_mut().and_then(Value::as_object_mut) {
@@ -1678,6 +1733,12 @@ impl AccountStore {
             && update.quota.as_ref().is_some_and(|q| q.success))
         .then_some(update.quota_refreshed_at)
         .flatten();
+        // Credential-only updates can clear last_refresh_error without querying quota.
+        if update.quota_refresh_failure.is_some()
+            || update.quota.as_ref().is_some_and(|q| q.success)
+        {
+            account.quota_refresh_failure = update.quota_refresh_failure;
+        }
         if let Some(value) = update.quota {
             account.quota = Some(value);
         }
@@ -2307,6 +2368,7 @@ fn advance_account_generations(
         current.capacity_pool_limits.clear();
         current.quota_window_observations.clear();
         current.codex_passive_quota = None;
+        current.quota_refresh_failure = None;
     }
     if previous_token != current_token {
         current.token_refresh_generation = current.token_refresh_generation.saturating_add(1);
@@ -3451,6 +3513,46 @@ mod tests {
             rate_limited_until: None,
             last_refresh_error: None,
         }
+    }
+
+    #[test]
+    fn quota_diagnostic_survives_token_only_refresh_and_clears_on_quota_success() {
+        let mut store = AccountStore::default();
+        let account = store.upsert(
+            serde_json::from_value(json!({"id":"quota","providerType":"codex_oauth"})).unwrap(),
+        );
+        let failed = store
+            .mark_refresh_success(
+                &account.id,
+                AccountRefreshUpdate {
+                    quota_refresh_failure: Some(
+                        serde_json::from_value(json!({"reason":"rate_limited","atMs":12})).unwrap(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let token_only = store
+            .mark_refresh_success(&account.id, AccountRefreshUpdate::default())
+            .unwrap();
+        assert_eq!(
+            failed.quota_refresh_failure,
+            token_only.quota_refresh_failure
+        );
+        let refreshed = store
+            .mark_refresh_success(
+                &account.id,
+                AccountRefreshUpdate {
+                    quota: Some(AccountQuota {
+                        success: true,
+                        ..Default::default()
+                    }),
+                    quota_refreshed_at: Some(13),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(refreshed.quota_refresh_failure.is_none());
     }
 
     #[test]

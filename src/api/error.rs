@@ -1637,6 +1637,7 @@ mod tests {
     #[test]
     fn device_error_mappers_redact_provider_diagnostics() {
         let copilot = map_copilot_device_error(CopilotDeviceError {
+            reason: crate::domain::accounts::store::QuotaFailureReason::Other,
             status: reqwest::StatusCode::BAD_GATEWAY,
             message: "request https://client:password@example.com/token?code=private failed"
                 .to_string(),
@@ -1647,6 +1648,7 @@ mod tests {
         assert!(!copilot.message.contains("private"));
 
         let kiro = map_kiro_device_error(KiroDeviceError {
+            reason: crate::domain::accounts::store::QuotaFailureReason::Other,
             status: reqwest::StatusCode::UNAUTHORIZED,
             message: "provider rejected ksk_abcdefghijklmnop".to_string(),
         });
