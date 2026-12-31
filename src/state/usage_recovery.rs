@@ -165,11 +165,15 @@ impl Problem {
     }
 
     /// The failed write carried no usage and the finished record carries none
-    /// either, so there is nothing left to account for.
+    /// either, so there is nothing left to account for. A refused request gets
+    /// a fresh record with its own start time and no attribution, so only the
+    /// request, Share and user have to agree.
     fn nothing_to_settle(&self, log: &UsageLog) -> bool {
         self.kind == Fault::Write
             && self.tokens == Some(0)
-            && self.same_request(log)
+            && self.request.as_ref() == Some(&log.request_id)
+            && self.share == log.share_id
+            && self.user == log.user_email.as_ref().map(|u| u.to_ascii_lowercase())
             && self.revision.is_some_and(|v| v <= log.usage_revision)
             && log.completed_at_ms > 0
             && log.usage_state != UsageState::Pending

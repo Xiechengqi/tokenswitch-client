@@ -351,7 +351,31 @@ async fn accounting_a_failed_write_without_any_usage_clears_by_itself() {
         .failed_usage(&first, &anyhow::anyhow!("database is locked"), "commit")
         .await;
     log.usage_revision += 1;
-    state.push_usage_log(log).await.unwrap();
+    state.push_usage_log(log.clone()).await.unwrap();
+    // As found in production: the refusal was stored as a fresh record of the
+    // same revision, started a moment earlier and without the account cycle.
+    let mut refused = first.clone();
+    refused.request_id = "refused-afresh".into();
+    refused.usage_revision = 1;
+    refused.quota_attribution = Some(crate::domain::usage::quota_ledger::QuotaAttribution {
+        source_ref: "source".into(),
+        source_epoch: 1,
+        bucket_id: "shared_weekly".into(),
+        started_at_ms: refused.started_at_ms as i64,
+    });
+    state
+        .failed_usage(&refused, &anyhow::anyhow!("injected fault"), "commit")
+        .await;
+    assert!(state.usage_recovery.has_issues("cap-share"));
+    let mut result = log.clone();
+    result.request_id = refused.request_id.clone();
+    result.usage_revision = 1;
+    result.started_at_ms = refused.started_at_ms - 1;
+    result.quota_attribution = None;
+    result.failure_kind = Some("QUOTA_LEDGER_UNAVAILABLE".into());
+    state.push_usage_log(result).await.unwrap();
+    state.recover_usage(Some("cap-share")).await;
+    assert!(!state.usage_recovery.has_issues("cap-share"));
     // A second request was lost entirely and is older than a day.
     let mut lost = first.clone();
     lost.request_id = "lost-long-ago".into();
