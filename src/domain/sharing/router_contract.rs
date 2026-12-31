@@ -1752,7 +1752,19 @@ fn static_descriptor_projection(
     descriptor: &ShareDescriptor,
     providers: &ProviderStore,
 ) -> anyhow::Result<Value> {
-    let mut projection = serde_json::to_value(descriptor)?;
+    // With preserve_order, Map::remove swaps in the last field. Omitting
+    // either sync field on the first projection can therefore reorder static
+    // fields on retry. Match the serialized shape of an already prepared
+    // descriptor so existing fingerprints stay valid. Both values are removed below.
+    let mut projection =
+        if descriptor.descriptor_generation == 0 || descriptor.descriptor_fingerprint.is_empty() {
+            let mut prepared = descriptor.clone();
+            prepared.descriptor_generation = 1;
+            prepared.descriptor_fingerprint = "placeholder".into();
+            serde_json::to_value(prepared)?
+        } else {
+            serde_json::to_value(descriptor)?
+        };
     let object = projection
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Share descriptor must serialize as an object"))?;
@@ -3054,6 +3066,26 @@ mod tests {
         assert!(!claude_provider.enabled);
         assert_eq!(claude_provider.supported_apps, ["claude", "codex"]);
         assert!(!claude_provider.is_current);
+    }
+
+    #[test]
+    fn preparing_first_descriptor_does_not_change_its_static_fingerprint() {
+        let providers = ProviderStore::default();
+        let mut descriptor = ShareDescriptor {
+            auto_start: true,
+            previous_response_cache_enabled: true,
+            config_revision: 1,
+            user_grants: BTreeMap::from([("owner@example.com".into(), ShareUserGrant::default())]),
+            supported_user_token_periods: supported_share_token_periods(),
+            ..Default::default()
+        };
+        let first = static_descriptor_fingerprint(&descriptor, &providers).unwrap();
+        descriptor.descriptor_generation = 1;
+        descriptor.descriptor_fingerprint = first.clone();
+        assert_eq!(
+            static_descriptor_fingerprint(&descriptor, &providers).unwrap(),
+            first
+        );
     }
 
     #[test]

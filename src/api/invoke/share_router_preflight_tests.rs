@@ -668,6 +668,12 @@ async fn share_read_reports_snapshot_sync_without_changing_export() {
     let retry = web_share_status_json(&registered, &share).unwrap();
     assert_eq!(retry["routerSync"]["status"], "pending");
     assert_eq!(retry["routerSync"]["message"], "retrying");
+    share.router_last_sync_error = Some("router_has_newer_share".into());
+    let rejected = web_share_status_json(&registered, &share).unwrap();
+    assert_eq!(
+        rejected["routerSync"],
+        json!({"status":"rejected","code":"router_has_newer_share"})
+    );
 }
 
 fn subdomain_conflict(code: &str) -> ApiError {

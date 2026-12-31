@@ -14,6 +14,7 @@ mod file_copy;
 mod restore;
 pub use restore::{recover_interrupted_restore, restore_pending, restore_replacement_not_started};
 
+pub(crate) const SHARE_SYNC_FENCE: &str = "share-sync-restore-fence.json";
 const BACKUPS_DIR_NAME: &str = "backups";
 const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
 const IMPORT_REASON: &str = "import";

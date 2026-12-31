@@ -253,6 +253,7 @@ async fn backup_transfer_makes_a_new_machine_the_original_installation() {
     assert_eq!(listed[0].kind(), crate::infra::backup::BackupKind::Import);
 
     assert!(!target.restart_in_place_required());
+    let restored_at = now_ms_i64() as u64;
     target.restart_into_backup(id).await.unwrap();
     assert!(target.restart_in_place_required());
     let target = start_again(target).await;
@@ -267,6 +268,9 @@ async fn backup_transfer_makes_a_new_machine_the_original_installation() {
     let shares = target.shares.read().await.clone();
     assert_eq!(shares.shares.len(), 1);
     let moved = shares.get(LIMITED_SHARE).unwrap();
+    assert!(moved.descriptor_generation >= restored_at);
+    assert!(moved.config_revision >= restored_at);
+    assert_eq!(moved.router_synced_revision, 0);
     assert_eq!(moved.tunnel_subdomain, share.tunnel_subdomain);
     assert_eq!(moved.owner_email, share.owner_email);
     assert_eq!(moved.enabled, share.enabled);
@@ -572,4 +576,61 @@ fn backup_transfer_reminds_after_a_finished_download_only() {
     let saved: Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(saved.as_object().unwrap().len(), 1);
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_restore_advances_shares_but_replaying_the_fence_does_not() {
+    // Complete the fixture's legacy permission migration before measuring revisions.
+    let state = start_again(capability_test_state().await).await;
+    state
+        .mutate_shares_immediate(|store| {
+            let share = &mut store.shares[0];
+            share.descriptor_generation = 5;
+            share.descriptor_fingerprint = Some("old".into());
+            share.router_synced_descriptor_generation = 5;
+            share.router_synced_revision = share.config_revision;
+            share.router_last_synced_at_ms = Some(123);
+        })
+        .await
+        .unwrap();
+    let backup = state.create_consistent_backup(None).await.unwrap();
+    let mut floor = now_ms_i64() as u64;
+    for _ in 0..2 {
+        state
+            .restore_backup_command(backup.id.clone())
+            .await
+            .unwrap();
+        let share = state.shares.read().await.shares[0].clone();
+        assert!(share.descriptor_generation >= floor && share.config_revision >= floor);
+        assert_eq!(share.router_synced_revision, 0);
+        assert_eq!(share.router_synced_descriptor_generation, 0);
+        assert!(share.descriptor_fingerprint.is_none() && share.router_last_synced_at_ms.is_none());
+        floor = share.descriptor_generation.max(share.config_revision) + 1;
+    }
+    let next = state.create_consistent_backup(None).await.unwrap();
+    state.restore_backup_command(next.id).await.unwrap();
+    let share = state.shares.read().await.shares[0].clone();
+    assert!(share.descriptor_generation >= floor && share.config_revision >= floor);
+    let state = start_again(state).await;
+    let restarted = &state.shares.read().await.shares[0];
+    assert_eq!(share.config_revision, restarted.config_revision);
+    assert_eq!(share.descriptor_generation, restarted.descriptor_generation);
+}
+
+#[test]
+fn legacy_share_fence_is_idempotent_after_a_crash_before_unlink() {
+    let dir = create_test_config_dir("share-sync-replay");
+    let mut store = ShareStore::default();
+    store
+        .upsert(router_sync_share_input("legacy", "legacy-provider"))
+        .unwrap();
+    let path = dir.join("share-sync-restore-fence.json");
+    for _ in 0..2 {
+        fs::write(&path, "1800000000123").unwrap();
+        backup_transfer::apply_share_sync_fence(&dir, &mut store).unwrap();
+        store = ShareStore::load_or_default(&dir).unwrap();
+        assert_eq!(store.shares[0].config_revision, 1800000000123);
+        assert_eq!(store.shares[0].descriptor_generation, 1800000000123);
+        assert!(!path.exists());
+    }
 }

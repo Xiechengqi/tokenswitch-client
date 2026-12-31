@@ -1,6 +1,6 @@
 import { SavedChecks } from "./SavedChecks";
 import type { CoreProviderApp } from "@/server/providerRegistry";
-import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose } from "@/components/ui/dialog";
+import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose,DialogFooter } from "@/components/ui/dialog";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
 import { canConnect } from "@/lib/shareConnection";
 import {
@@ -47,7 +47,7 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import type { ProviderBundleView } from "@/lib/api/providers";
 import { providersApi } from "@/lib/api/providers";
-import type { ShareRecord } from "@/lib/api/share";
+import { shareApi, shareRecoveryError, type ShareRecord } from "@/lib/api/share";
 import { reportTenantProvider } from "@/lib/embeddedAuth";
 import {
   shareKeys,
@@ -198,6 +198,36 @@ export function ProviderBundlesPage({
   >(null);
   const { role, leaseId, routerHome, commands } = useWorkspaceScope();
   const tenant = role === "tenant";
+  const recoveryButton = useRef<HTMLButtonElement>(null);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const [overwriting, setOverwriting] = useState(false);
+  const [overwriteError, setOverwriteError] = useState<string>();
+  const rejected = sharesQuery.data?.filter(share =>
+    share.routerSync?.status === "rejected" && shareRecoveryError(share.routerSync.code));
+  const showRecovery = !tenant && (!commands || commands.has("overwrite_rejected_shares")) &&
+    !!rejected?.length;
+  useEffect(() => {
+    if (!showRecovery && !overwriting) {
+      setConfirmOverwrite(false);
+      setOverwriteError(undefined);
+    }
+  }, [showRecovery, overwriting]);
+  const overwrite = async () => {
+    if (overwriting || !showRecovery) return;
+    setOverwriting(true);
+    try {
+      const result = await shareApi.overwriteRejected();
+      setOverwriteError(result.ok ? undefined : result.reason === "save_failed"
+        ? "shareRecovery.saveFailed" : "shareRecovery.failed");
+      await sharesQuery.refetch();
+    } catch {
+      setOverwriteError("shareRecovery.requestFailed");
+    } finally {
+      setOverwriting(false);
+      setConfirmOverwrite(false);
+    }
+  };
   const homeUsage = {
     range: { preset: "1d" as const },
     options: { refetchInterval: 60_000, refetchIntervalInBackground: false },
@@ -355,7 +385,8 @@ export function ProviderBundlesPage({
       await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
       if (!saved) throw new Error(t("connection.unavailable"));
       if (saved.routerSync?.status === "rejected") {
-        const detail = saved.routerSync.message || saved.routerSync.code || t("connection.unavailable");
+        const detail = shareRecoveryError(saved.routerSync.code) ? t("shareRecovery.unsynced")
+          : saved.routerSync.message || saved.routerSync.code || t("connection.unavailable");
         if (tenant) setPublishError({ id: bundle.id, detail });
         else toast.error(detail);
         return;
@@ -522,6 +553,7 @@ export function ProviderBundlesPage({
               size="icon"
               variant="outline"
               className="size-11 md:size-9"
+              ref={refreshButton}
               aria-label={t("common.refresh")}
               title={t("common.refresh")}
               disabled={bundlesQuery.isFetching}
@@ -608,6 +640,37 @@ export function ProviderBundlesPage({
           </div>
         </div>
       )}
+
+      {showRecovery && (
+        <div className="mb-3 flex min-w-0 flex-wrap items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+          <div role="alert" className="min-w-0 flex-auto [overflow-wrap:anywhere] sm:flex-1">
+            <p>{t("shareRecovery.warning")}</p>
+            {(overwriteError || rejected?.some(s => s.routerSync?.code === "router_share_overwrite_failed")) && (
+              <p className="mt-1 text-destructive">{t(overwriteError ?? "shareRecovery.failed")}</p>
+            )}
+          </div>
+          <Button ref={recoveryButton} type="button" variant="outline" className="h-auto min-h-9 max-w-full whitespace-normal"
+            onClick={() => setConfirmOverwrite(true)}>{t("shareRecovery.useLocal")}</Button>
+        </div>
+      )}
+      <Dialog open={confirmOverwrite && !tenant} onOpenChange={open => !overwriting && setConfirmOverwrite(open)}>
+        <DialogContent className="max-w-sm overflow-y-auto" onCloseAutoFocus={event => {
+          event.preventDefault();
+          (recoveryButton.current ?? refreshButton.current)?.focus();
+        }}>
+          <DialogHeader>
+            <DialogTitle>{t("shareRecovery.useLocal")}</DialogTitle>
+            <DialogDescription>{t("shareRecovery.confirm")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <DialogClose asChild><Button variant="outline" disabled={overwriting}>{t("common.cancel")}</Button></DialogClose>
+            <Button variant="destructive" disabled={overwriting || !showRecovery} onClick={() => void overwrite()}>
+              {overwriting && <LoaderCircle className="size-4 animate-spin" />}
+              {t("shareRecovery.overwrite")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {bundlesQuery.isLoading ? (
         <div className="flex flex-1 items-center justify-center py-20 text-muted-foreground">

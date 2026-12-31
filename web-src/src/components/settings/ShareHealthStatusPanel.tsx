@@ -16,6 +16,7 @@ import type {
   ShareHealthLevel,
   ShareHealthStatus,
 } from "@/lib/api/share";
+import { shareRecoveryError } from "@/lib/api/share";
 import type { useShareHealthQuery } from "@/lib/query";
 
 function healthLabel(level: ShareHealthLevel, t: TFunction): string {
@@ -127,7 +128,7 @@ function ShareConnection({ share, t }: { share: ShareHealthItem; t: TFunction })
         </div>
       )}
       {[...new Set([share.routerLastSyncError, share.tunnelError])].map(error => error && (
-        <p key={error} className="mt-1 text-xs text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">{error}</p>
+        <p key={error} className="mt-1 text-xs text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">{shareRecoveryError(error) ? t("shareRecovery.unsynced") : error}</p>
       ))}
     </div>
   );
@@ -361,7 +362,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
           level={data.router.status}
           detail={data.router.domain || undefined}
           meta={routerMeta}
-          error={data.router.lastError}
+          error={shareRecoveryError(data.router.lastError) ? t("shareRecovery.unsynced") : data.router.lastError}
           t={t}
         />
 

@@ -2812,11 +2812,48 @@ async fn push_share_descriptor_ops_request(
             return Err(missing.into());
         }
     }
+    if newer_share_conflict(status, &body) {
+        return Err(NewerShareConflict.into());
+    }
     let context = "router strict Share descriptor sync failed";
     if let Some(rejection) = RouterCodedRejection::from_response(context, status, &body) {
         return Err(rejection.into());
     }
     bail!("{context}: {status}: {body}");
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}", crate::domain::sharing::shares::ROUTER_HAS_NEWER_SHARE)]
+pub(crate) struct NewerShareConflict;
+
+// Router currently returns these two uncoded 409 messages. Do not infer
+// ownership or permission to overwrite from any other conflict.
+fn newer_share_conflict(status: reqwest::StatusCode, body: &str) -> bool {
+    if status != reqwest::StatusCode::CONFLICT {
+        return false;
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|v| v["message"].as_str())
+        .unwrap_or(body);
+    message.starts_with("Share descriptor generation regressed from ")
+        || message
+            .starts_with("Share descriptor fingerprint changed without a generation increment")
+}
+
+/// Older Clients copied a single 409 body to every Share in the batch.
+/// Discard that text and let normal reconciliation identify the affected ones.
+pub(crate) fn discard_old_batch_conflict(error: &mut Option<String>) -> bool {
+    if error
+        .as_deref()
+        .and_then(|e| e.strip_prefix("router strict Share descriptor sync failed: 409 Conflict: "))
+        .is_some_and(|body| newer_share_conflict(reqwest::StatusCode::CONFLICT, body))
+    {
+        *error = None;
+        return true;
+    }
+    false
 }
 
 /// A Router 4xx whose JSON body names a stable `code`: the Router decided, so
@@ -5203,6 +5240,36 @@ mod tests {
             .expect_err("sticky strict mode must not downgrade after a 404");
         assert!(error.to_string().contains("404 Not Found"));
         server.abort();
+    }
+
+    #[test]
+    fn only_known_descriptor_conflicts_trigger_share_recovery() {
+        for message in [
+            "Share descriptor generation regressed from 5 to 3",
+            "Share descriptor fingerprint changed without a generation increment",
+        ] {
+            let body = json!({"message":message}).to_string();
+            assert!(newer_share_conflict(reqwest::StatusCode::CONFLICT, &body));
+            assert!(!newer_share_conflict(
+                reqwest::StatusCode::BAD_REQUEST,
+                &body
+            ));
+        }
+        assert!(!newer_share_conflict(
+            reqwest::StatusCode::CONFLICT,
+            r#"{"message":"unrelated Share descriptor generation regressed from 5 to 3"}"#
+        ));
+    }
+
+    #[test]
+    fn old_batch_error_does_not_authorize_a_share_overwrite() {
+        let mut error = Some(r#"router strict Share descriptor sync failed: 409 Conflict: {"message":"Share descriptor generation regressed from 5 to 3"}"#.to_owned());
+        discard_old_batch_conflict(&mut error);
+        assert!(error.is_none());
+        let mut error =
+            Some("router strict Share descriptor sync failed: 409 Conflict: unrelated".to_owned());
+        discard_old_batch_conflict(&mut error);
+        assert!(error.is_some());
     }
 
     #[tokio::test]

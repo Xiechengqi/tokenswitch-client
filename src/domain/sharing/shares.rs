@@ -618,6 +618,9 @@ fn utc_calendar_month_start_ms(now_ms: i64) -> i64 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareStore {
+    /// Retry once after restart. Only the user-facing error survives on disk.
+    #[serde(skip)]
+    pub(crate) paused_router_sync: BTreeMap<String, (u64, u64)>,
     /// Incarnation fences and receipts are local accounting metadata. They
     /// never become part of the Router descriptor or a user policy.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -962,7 +965,16 @@ fn share_bound_apps(share: &Share) -> BTreeSet<AppKind> {
     share.bindings.iter().map(|binding| binding.app).collect()
 }
 
+pub(crate) const ROUTER_HAS_NEWER_SHARE: &str = "router_has_newer_share";
+pub(crate) const ROUTER_OVERWRITE_FAILED: &str = "router_share_overwrite_failed";
+
 impl Share {
+    pub(crate) fn router_recovery_code(&self) -> Option<&str> {
+        self.router_last_sync_error
+            .as_deref()
+            .filter(|code| matches!(*code, ROUTER_HAS_NEWER_SHARE | ROUTER_OVERWRITE_FAILED))
+    }
+
     /// A restored backup has no acknowledgement in this Client. Start the next
     /// sync above the last revision known by the Router.
     pub(crate) fn reset_router_sync_for_restore(
@@ -4311,6 +4323,12 @@ impl ShareStore {
         ))
     }
 
+    pub(crate) fn router_sync_paused(&self, share: &Share) -> bool {
+        share.router_last_sync_error.as_deref() == Some(ROUTER_HAS_NEWER_SHARE)
+            && self.paused_router_sync.get(&share.id)
+                == Some(&(share.config_revision, share.descriptor_generation))
+    }
+
     pub fn mark_router_descriptor_sync(
         &mut self,
         share_id: &str,
@@ -4327,6 +4345,7 @@ impl ShareStore {
             && share.descriptor_fingerprint.as_deref() == Some(fingerprint);
         match result {
             Ok(now) if is_current => {
+                self.paused_router_sync.remove(share_id);
                 share.router_synced_descriptor_generation = generation;
                 share.router_synced_descriptor_fingerprint = Some(fingerprint.to_string());
                 share.router_synced_revision = share.router_synced_revision.max(config_revision);
@@ -4336,8 +4355,16 @@ impl ShareStore {
                 true
             }
             Ok(_) => false,
-            Err(error) if is_current => {
-                share.router_last_sync_error = Some(error);
+            Err(error) if is_current && config_revision == share.config_revision => {
+                if error == ROUTER_HAS_NEWER_SHARE {
+                    self.paused_router_sync
+                        .insert(share_id.to_owned(), (config_revision, generation));
+                }
+                if error == ROUTER_HAS_NEWER_SHARE
+                    || share.router_last_sync_error.as_deref() != Some(ROUTER_OVERWRITE_FAILED)
+                {
+                    share.router_last_sync_error = Some(error);
+                }
                 false
             }
             Err(_) => false,

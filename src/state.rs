@@ -143,6 +143,7 @@ use crate::domain::sharing::router_contract::{
 use crate::domain::sharing::shares::{
     RouterDescriptorSyncMode, Share, ShareBinding, ShareConcurrencyLimit, ShareDeleteTombstone,
     ShareInvocation, ShareInvocationRejection, SharePatchError, ShareRejectReason, ShareStore,
+    ROUTER_HAS_NEWER_SHARE, ROUTER_OVERWRITE_FAILED,
 };
 use crate::domain::usage::store::{
     PreparedUsageAppend, TokenUsage, UsageLog, UsageLogContext, UsageModelMetadata, UsageOutcome,
@@ -7919,6 +7920,8 @@ impl ServerStateInner {
                 legacy_share_load.store
             }
         };
+        discard_old_batch_conflicts(&mut shares);
+        backup_transfer::apply_share_sync_fence(&config_dir, &mut shares)?;
         antigravity_retirement::migrate(
             &config_dir,
             &config,
@@ -9662,6 +9665,10 @@ impl ServerStateInner {
                 legacy_share_load.store
             }
         };
+        discard_old_batch_conflicts(&mut shares);
+        blocking_store_operation(|| {
+            backup_transfer::apply_share_sync_fence(&self.config_dir, &mut shares)
+        })?;
         antigravity_retirement::migrate(
             &self.config_dir,
             &config,
@@ -9815,6 +9822,7 @@ impl ServerStateInner {
         self.usage_finalizers.drain().await;
         let _references = self.reference_mutations.lock().await;
         let _lifecycle = self.share_lifecycle.lock().await;
+        let _sync = self.lock_router_share_sync().await;
         let _provider_commit = self.provider_commits.lock().await;
         let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
         let _quota = self.share_quota_mutations.lock().await;
@@ -9877,7 +9885,10 @@ impl ServerStateInner {
                             if checked.is_err() {
                                 rejected.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
-                            checked
+                            checked?;
+                            backup_transfer::stage_share_sync_fence(
+                                stage_dir, manifest, &existing, shares,
+                            )
                         },
                     )?;
                     crate::repository::server_sqlite::value_quota::write_restore_fence(
@@ -9931,6 +9942,9 @@ impl ServerStateInner {
         if resume_wal {
             self.runtime_wal.retain(&self.config_dir);
         }
+        self.recovered_share_tunnels_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.router_share_sync_wakeup.notify_one();
         Ok(result)
     }
 
@@ -25818,7 +25832,7 @@ async fn router_share_runtime_refresh_target(
     share_id: &str,
 ) -> Option<String> {
     state.shares.read().await.get(share_id).and_then(|share| {
-        should_restore_share_tunnel(share)
+        (should_restore_share_tunnel(share) && share.router_recovery_code().is_none())
             .then_some(share.tunnel_subdomain.as_deref())
             .flatten()
             .map(str::trim)
@@ -25843,11 +25857,25 @@ async fn record_router_share_runtime_refresh_failure(
         .mutate_shares_immediate(|store| {
             store.last_router_error = Some(message.clone());
             if let Some(share) = store.shares.iter_mut().find(|share| share.id == share_id) {
-                share.router_last_sync_error = Some(message.clone());
+                if share.router_recovery_code().is_none() {
+                    share.router_last_sync_error = Some(message.clone());
+                }
             }
         })
         .await
         .context("persist Router Share runtime refresh failure")
+}
+
+fn discard_old_batch_conflicts(store: &mut ShareStore) {
+    client::discard_old_batch_conflict(&mut store.last_router_error);
+    for share in &mut store.shares {
+        if client::discard_old_batch_conflict(&mut share.router_last_sync_error) {
+            // Keep it pending without minting a new generation for an old error.
+            share.router_synced_revision = 0;
+            share.router_synced_descriptor_generation = 0;
+            share.router_synced_descriptor_fingerprint = None;
+        }
+    }
 }
 
 async fn push_router_share_operations(
@@ -26130,24 +26158,90 @@ async fn sync_shares_to_router_with_policy(
             .collect::<BTreeSet<_>>()
     };
     let operations = build_router_share_upsert_ops_with_policy(state, &active_ids, force).await?;
-    if operations.is_empty() {
-        return Ok(());
-    }
+    push_share_upsert_batches(state, &config, &operations).await
+}
 
-    let http_client = state.http_client().await;
+/// A strict batch is transactional. Only individual responses can identify
+/// which Shares were rejected. Keep ACKs for successes even after a failure.
+async fn push_share_upsert_batches(
+    state: &ServerState,
+    config: &ServerConfig,
+    operations: &[ShareSyncOperation],
+) -> anyhow::Result<()> {
+    let http = state.http_client().await;
+    let mut first_error = None;
     for chunk in operations.chunks(ROUTER_SHARE_SYNC_BATCH_SIZE) {
-        let chunk = chunk.to_vec();
-        match push_router_share_operations(state, &http_client, &config, chunk.clone()).await {
-            Ok(outcome) => {
-                mark_router_share_upserts_synced_with_outcome(state, &config, &chunk, outcome).await
-            }
-            Err(error) => {
-                mark_router_share_upserts_failed(state, &config, &chunk, error.to_string()).await;
-                return Err(error);
+        let mut pending = vec![chunk];
+        while let Some(batch) = pending.pop() {
+            match push_router_share_operations(state, &http, config, batch.to_vec()).await {
+                Ok(outcome) => {
+                    mark_router_share_upserts_synced_with_outcome(state, config, batch, outcome)
+                        .await;
+                }
+                Err(error) if batch.len() > 1 && error.is::<client::NewerShareConflict>() => {
+                    pending.extend(batch.rchunks(1));
+                }
+                Err(error) => {
+                    mark_router_share_upserts_failed(state, config, batch, error.to_string()).await;
+                    first_error.get_or_insert(error);
+                }
             }
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+/// The owner explicitly chose this installation. Never take Share IDs or
+/// revision numbers from the browser, and persist the decision before sending.
+pub(crate) async fn overwrite_rejected_shares(state: &ServerState) -> anyhow::Result<bool> {
+    let _sync = state.lock_router_share_sync().await;
+    let config = state.config_snapshot().await;
+    anyhow::ensure!(
+        config.has_registered_router_identity(),
+        "router installation is not registered"
+    );
+    let floor = now_ms_i64() as u64;
+    let targets = state
+        .mutate_shares_immediate(|store| {
+            let mut targets = BTreeMap::new();
+            for share in &mut store.shares {
+                if share.router_recovery_code().is_some() {
+                    share.reset_router_sync_for_restore(floor, floor);
+                    targets.insert(share.id.clone(), share.config_revision);
+                }
+            }
+            targets
+        })
+        .await?;
+    if targets.is_empty() {
+        return Ok(true);
+    }
+    let ids = targets.keys().cloned().collect();
+    let result = build_router_share_upsert_ops_with_policy(state, &ids, true).await;
+    let result = match result {
+        Ok(ops) => push_share_upsert_batches(state, &config, &ops).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "explicit Router Share overwrite incomplete");
+    }
+    let incomplete = |s: &Share| {
+        targets.get(&s.id) == Some(&s.config_revision)
+            && (s.router_synced_revision < s.config_revision || s.router_last_sync_error.is_some())
+    };
+    if !state.shares.read().await.shares.iter().any(incomplete) {
+        return Ok(true);
+    }
+    state
+        .mutate_shares_immediate(|store| {
+            for share in store.shares.iter_mut().filter(|s| incomplete(s)) {
+                if share.router_last_sync_error.as_deref() != Some(ROUTER_HAS_NEWER_SHARE) {
+                    share.router_last_sync_error = Some(ROUTER_OVERWRITE_FAILED.into());
+                }
+            }
+        })
+        .await?;
+    Ok(false)
 }
 
 pub(crate) fn spawn_router_share_delete_retry(state: ServerState, tombstone: ShareDeleteTombstone) {
@@ -26576,7 +26670,9 @@ fn build_router_share_upsert_ops_with_policy<'a>(
                 .is_some_and(|share| {
                     share.descriptor_generation == 0
                         || share.descriptor_fingerprint.as_deref() != Some(fingerprint.as_str())
-                        || share.router_synced_revision < share.config_revision
+                        || (share.router_synced_revision < share.config_revision
+                            && share.descriptor_generation
+                                == share.router_synced_descriptor_generation)
                 })
         });
         if needs_prepare {
@@ -26598,6 +26694,11 @@ fn build_router_share_upsert_ops_with_policy<'a>(
             .into_iter()
             .filter_map(|(share_id, mut descriptor, _)| {
                 let share = projection_state.get(&share_id)?;
+                // Check after projecting, so a changed fingerprint can resume even
+                // when the edit did not touch the Share's own configuration.
+                if projection_state.router_sync_paused(share) {
+                    return None;
+                }
                 let account_reset = descriptor.user_grants.values().any(|grant|
                     grant.policy.token_period == crate::domain::sharing::router_contract::ShareTokenPeriod::AccountReset);
                 if account_reset && !account_reset_supported { return None; }
@@ -26741,9 +26842,10 @@ async fn mark_router_share_upserts_failed(
             "remote_sync",
             &message,
         ));
-        event.retry_decision = Some("retry".to_string());
+        let retryable = message != ROUTER_HAS_NEWER_SHARE;
+        event.retry_decision = Some(if retryable { "retry" } else { "pause" }.to_string());
         event.outcome = Some("degraded".to_string());
-        event.retryable = Some(true);
+        event.retryable = Some(retryable);
         state.emit_audit_event_best_effort(event);
     }
 }
@@ -26805,22 +26907,17 @@ pub async fn reconcile_all_shares_to_router(state: ServerState) -> anyhow::Resul
         .collect::<BTreeSet<_>>();
     let ops = build_router_share_upsert_ops_with_policy(&state, &share_ids, true).await?;
 
-    let http_client = state.http_client().await;
-    for chunk in ops.chunks(ROUTER_SHARE_SYNC_BATCH_SIZE) {
-        let chunk = chunk.to_vec();
-        match push_router_share_operations(&state, &http_client, &config, chunk.clone()).await {
-            Ok(outcome) => {
-                mark_router_share_upserts_synced_with_outcome(&state, &config, &chunk, outcome)
-                    .await;
-            }
-            Err(error) => {
-                mark_router_share_upserts_failed(&state, &config, &chunk, error.to_string()).await;
-                return Err(error);
-            }
+    push_share_upsert_batches(&state, &config, &ops).await?;
+    // An omitted, previously rejected operation is still an incomplete snapshot.
+    {
+        let store = state.shares.read().await;
+        if store.shares.iter().any(|s| store.router_sync_paused(s)) {
+            return Err(client::NewerShareConflict.into());
         }
     }
 
     if !prune_already_applied {
+        let http_client = state.http_client().await;
         match client::prune_shares(
             &http_client,
             &config,
@@ -32230,6 +32327,101 @@ mod tests {
 
         first_server.abort();
         second_server.abort();
+    }
+
+    #[tokio::test]
+    async fn newer_router_share_is_isolated_until_changed_or_explicitly_overwritten() {
+        let rejected = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = rejected.clone();
+        let sent = requests.clone();
+        let sync = move |Json(body): Json<Value>| {
+            let calls = calls.clone();
+            sent.fetch_add(1, AtomicOrdering::SeqCst);
+            async move {
+                let mut acks = Vec::new();
+                for op in body["ops"].as_array().unwrap() {
+                    let s = &op["share"];
+                    if s["shareId"] == "newer0" && s["descriptorGeneration"].as_u64().unwrap() < 100
+                    {
+                        calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        let error = json!({"message": "Share descriptor generation regressed from 100 to 1"});
+                        return (StatusCode::CONFLICT, Json(error));
+                    }
+                    acks.push(json!({
+                        "shareId": s["shareId"],
+                        "descriptorGeneration": s["descriptorGeneration"],
+                        "descriptorFingerprint": s["descriptorFingerprint"],
+                    }));
+                }
+                (StatusCode::OK, Json(json!({"ok":true, "acks":acks})))
+            }
+        };
+        let app = Router::new().route("/v1/shares/descriptor-batch-sync", post(sync));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = test_state();
+        configure_registered_test_router(&state, &url, "inst-newer").await;
+        create_router_shares(&state, "newer", ROUTER_SHARE_SYNC_BATCH_SIZE + 1).await;
+        assert!(reconcile_all_shares_to_router(state.clone()).await.is_err());
+        let before = state.shares.read().await.clone();
+        assert_eq!(
+            before
+                .get("newer0")
+                .unwrap()
+                .router_last_sync_error
+                .as_deref(),
+            Some("router_has_newer_share")
+        );
+        assert!(before
+            .shares
+            .iter()
+            .filter(|s| s.id != "newer0")
+            .all(
+                |s| s.router_last_sync_error.is_none() && !before.descriptor_projection_pending(s)
+            ));
+        assert_eq!(rejected.load(AtomicOrdering::SeqCst), 2);
+        let sent = requests.load(AtomicOrdering::SeqCst);
+        for _ in 0..2 {
+            run_periodic_share_sync_retry_once(&state).await;
+            assert_eq!(rejected.load(AtomicOrdering::SeqCst), 2);
+            assert_eq!(requests.load(AtomicOrdering::SeqCst), sent);
+        }
+        assert!(reconcile_all_shares_to_router(state.clone()).await.is_err());
+        assert_eq!(rejected.load(AtomicOrdering::SeqCst), 2);
+        assert!(state
+            .shares
+            .read()
+            .await
+            .router_share_prune_marker
+            .is_none());
+        state
+            .mutate_shares_immediate(|store| {
+                store
+                    .shares
+                    .iter_mut()
+                    .find(|s| s.id == "newer0")
+                    .unwrap()
+                    .config_revision += 1;
+            })
+            .await
+            .unwrap();
+        assert!(sync_shares_to_router(&state, &["newer0".into()])
+            .await
+            .is_err());
+        assert_eq!(rejected.load(AtomicOrdering::SeqCst), 3);
+        assert!(overwrite_rejected_shares(&state).await.unwrap());
+        let after = state.shares.read().await;
+        assert!(after
+            .shares
+            .iter()
+            .all(|s| !after.descriptor_projection_pending(s)));
+        assert_eq!(
+            before.get("newer1").unwrap().config_revision,
+            after.get("newer1").unwrap().config_revision
+        );
+        server.abort();
     }
 
     #[tokio::test]

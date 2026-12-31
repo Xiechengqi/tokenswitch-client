@@ -311,3 +311,25 @@ fn restore_refuses_dangling_markers_and_symlinked_input_files() {
     assert!(restore_replacement_not_started(&error));
     f.assert_active(false);
 }
+
+#[test]
+fn share_sync_fence_commits_and_rolls_back_with_the_database() {
+    // As above, plus moving the previous fence away and installing the new one.
+    for at in 1..=11 {
+        let f = Fixture::new();
+        let name = "share-sync-restore-fence.json";
+        fs::write(f.dir.join(name), "42").unwrap();
+        interrupt(at, || {
+            restore_backup_with_validator(&f.dir, &f.id, |incoming, _| {
+                write_json_pretty(&incoming.join(name), &73u64)
+            })
+            .unwrap();
+        });
+        recover_interrupted_restore(&f.dir).unwrap();
+        f.assert_active(at == 11);
+        assert_eq!(
+            fs::read_to_string(f.dir.join(name)).unwrap().trim(),
+            if at == 11 { "73" } else { "42" }
+        );
+    }
+}

@@ -143,6 +143,10 @@ fn prepare(
             ensure_sqlite_quiescent(&source)?;
             ensure_sqlite_quiescent(config_dir)?;
         }
+        ensure!(
+            file.file_name != SHARE_SYNC_FENCE,
+            "backup cannot supply a Share sync fence"
+        );
         stage_file(&source, &incoming, file)
             .map_err(|error| anyhow::anyhow!("stage backup file {}: {error:#}", file.file_name))?;
     }
@@ -165,6 +169,15 @@ fn prepare(
     }
 
     validate(&incoming, &manifest)?;
+    // The validator may stage a local fence alongside the verified files.
+    // Journal it for rollback, but never put it in either backup manifest.
+    if present(&incoming.join(SHARE_SYNC_FENCE))? {
+        replacements.push(Replacement {
+            name: SHARE_SYNC_FENCE.into(),
+            existed: present(&config_dir.join(SHARE_SYNC_FENCE))?,
+            removed: false,
+        });
+    }
     // Only an empty data directory has nothing to go back to.
     let before = if expand_backup_sources(&targets)?.is_empty() {
         None

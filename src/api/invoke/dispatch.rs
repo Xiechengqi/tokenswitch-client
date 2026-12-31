@@ -810,6 +810,20 @@ async fn web_invoke_dispatch(
                     .0;
             Ok(json!(response))
         }
+        "overwrite_rejected_shares" => {
+            let principal = require_web_admin_session(state, headers).await?;
+            if principal.source == crate::api::session::WebPrincipalSource::LeaseTenant {
+                return Err(ApiError::forbidden("Client owner required"));
+            }
+            match Box::pin(crate::state::overwrite_rejected_shares(state)).await {
+                Ok(true) => Ok(json!({"ok": true})),
+                Ok(false) => Ok(json!({"ok": false, "reason": "sync_failed"})),
+                Err(error) => {
+                    tracing::warn!(%error, "could not save Router Share overwrite");
+                    Ok(json!({"ok": false, "reason": "save_failed"}))
+                }
+            }
+        }
         "preview_share_counter_repair" | "apply_share_counter_repair" => {
             let principal = require_web_admin_session(state, headers).await?;
             if principal.source == crate::api::session::WebPrincipalSource::LeaseTenant {

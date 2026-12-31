@@ -113,6 +113,16 @@
     "toolsTitle": "工具往返",
     "toolsDesc": "驗證工具呼叫及結果回傳，最多傳送兩次模型請求。可能消耗額度。"
   },
+  "shareRecovery": {
+    "warning": "Router 上的分享設定比這台機器新，這台的修改沒有生效。",
+    "useLocal": "用這台的設定",
+    "confirm": "這台機器的分享設定會覆蓋 Router 上的設定。如果還有另一台機器在用同一個身分，請先把它停掉。",
+    "overwrite": "覆蓋",
+    "failed": "部分分享尚未收到 Router 的確認。請檢查連線後重試。",
+    "saveFailed": "這台機器無法儲存設定。請檢查儲存空間後重試。",
+    "requestFailed": "請求未完成。請檢查連線後重試。",
+    "unsynced": "未同步"
+  },
   "connection": {
     "visibilityPublic": "公開",
     "visibilityPrivate": "私有",

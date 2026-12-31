@@ -113,6 +113,16 @@
     "toolsTitle": "Tool round trip",
     "toolsDesc": "Checks a tool call and its returned result, sending at most two model requests. May use quota."
   },
+  "shareRecovery": {
+    "warning": "Router has newer sharing settings. Changes on this machine haven’t taken effect.",
+    "useLocal": "Use this machine’s settings",
+    "confirm": "This machine’s sharing settings will overwrite those on Router. If another machine is using the same identity, stop it first.",
+    "overwrite": "Overwrite",
+    "failed": "Router hasn’t confirmed all changes. Check the connection and try again.",
+    "saveFailed": "This machine couldn’t save the settings. Check free disk space and try again.",
+    "requestFailed": "The request didn’t complete. Check the connection and try again.",
+    "unsynced": "Not synced"
+  },
   "connection": {
     "visibilityPublic": "Public",
     "visibilityPrivate": "Private",

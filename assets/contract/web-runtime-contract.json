@@ -2063,7 +2063,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "GET /api/shares",
-      "notes": "Server-native Web compatibility command."
+      "notes": "routerSync reports rejected with code router_has_newer_share for newer Router settings or router_share_overwrite_failed after an unsuccessful overwrite. No Router message for these codes."
     },
     {
       "name": "preview_share_capabilities",
@@ -2257,13 +2257,22 @@
       "notes": "Returns entries with filename, createdAt (milliseconds as text), sizeBytes, kind and displayName. With includeStatus=true returns {backups, status} including lastAutomaticAtMs, nextAutomaticAtMs and lastFailure ({atMs, reason} or null). kind is automatic, manual, preRestore, import or other. Entries made by another installation add otherInstallation {url, ownerEmail}. status also has lastDownloadAtMs and, after a restore at startup left the data unchanged, lastRestoreFailure ({atMs, reason, code}; code only for a known BACKUP_* reason)."
     },
     {
+      "name": "overwrite_rejected_shares",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/overwrite_rejected_shares",
+      "notes": "Owner confirmation only. No arguments. Republish local settings for Shares rejected as newer on the Router. Returns {ok} with reason sync_failed or save_failed on failure."
+    },
+    {
       "name": "list_shares",
       "workspaceAccess": "tenant",
       "support": "native",
       "implemented": true,
       "feature": "shares",
       "endpoint": "GET /api/shares",
-      "notes": "Server-native Web compatibility command."
+      "notes": "routerSync reports rejected with code router_has_newer_share for newer Router settings or router_share_overwrite_failed after an unsuccessful overwrite. No Router message for these codes."
     },
     {
       "name": "list_share_reuse_candidates",

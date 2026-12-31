@@ -33,6 +33,7 @@
 | `server-store-check.json` | 后台全库检查断点、时间和结果，详见[启动恢复与历史用量](startup-recovery.md) |
 | `server-store-activation-request.json` | Web 管理端提交的一次性 authority 切换请求（`pending`／`failed`），下次启动消费 | 否 |
 | `account-reset-restore-fence.json` | 恢复前独立持久化的quota stream/用券安全栅栏，不进入备份且禁止manifest覆盖 | 否 |
+| `share-sync-restore-fence.json` | 本次恢复的分享同步下限，随文件替换一起回退，写入分享后移除，不进备份 | 否 |
 | `share-value-quota-restore-fence.json` | USD 等值恢复安全边界；独立于备份，旧窗口不按零放行 | 含额度身份 |
 | `share-value-quota-degraded.json` | shadow 金额覆盖持久化故障标记，仅阻止 USD，不阻止 Token；禁止备份覆盖 | 否 |
 | `migration-backups/server-store-*/` | 权威切换时生成的一次性只读 legacy 回滚集 | 是 |
@@ -119,6 +120,8 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
   pre-restore 安全备份并发修改同一目录
 - 创建备份和恢复暂存共用同一套复制与长度校验。Linux 按可用内存和资源上限选择大文件的处理间隔，每复制 1 至 8 MiB 就提示内核释放已读页，目标文件完整同步后再提示释放。内核可以忽略提示，校验、权限、文件与目录同步仍然有效。
 - 恢复先按块复制到私有暂存目录并整组验证。替换前必须完成安全备份，保存回退文件和替换清单。数据目录下的 `backups/.restore-pending` 标记一旦存在，下次启动须先在独占锁内恢复原文件组。保留该目录和恢复栅栏供故障恢复，禁止手工删除。
+- 本机、租客工作区、换机和命令行恢复分享时，先找出备份和当前数据中最大的分享配置、同步及回执计数。用该数加一和恢复时刻的毫秒数中较大的一个作为下限。这个下限单独写入替换清单管理的文件，备份原件和已校验的文件保持不变。启动或热加载先将分享计数提高到下限，清除旧回执，写回 SQLite 或 `shares.json` 后移除标记。断电后重复应用同一下限，普通重启和升级无需执行这一步。
+- Router 因设置较新拒收整批时，逐条重发并继续处理后续批次。有失败或仍有此类拒收时跳过远端清理。同一份设置在本次运行中暂停重发，内容或计数变化、重启后可再试。直接拷回数据目录不会自动覆盖。站长确认「用这台的设置」后，只重新发布受影响的分享。该操作不合并权限，也不新增远端删除操作。
 - quota恢复在覆盖前独立写restore fence，恢复后换同步stream、提高coverage并暂停新用券；缺失历史不计零。当前没有用券reconcile解锁接口，不能删fence绕过。backup/reload已统一reference/provider/workspace/quota→各persistence gate顺序，见账号周期文档。
 - 目录 `0700`、文件 `0600`
 

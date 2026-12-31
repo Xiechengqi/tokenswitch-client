@@ -11,7 +11,7 @@ use super::*;
 use crate::infra::backup::archive::{
     ArchiveError, Export, Header, Import, Key, PreparedExport, Staged, HEADER_BYTES,
 };
-use crate::infra::backup::{BackupManifest, BackupRestoreResult};
+use crate::infra::backup::{BackupManifest, BackupRestoreResult, SHARE_SYNC_FENCE};
 use crate::infra::storage::write_json_pretty;
 use crate::repository::server_sqlite;
 
@@ -258,6 +258,63 @@ fn installation_files(config_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Freeze a single floor before cutover, including both sides of a repeated
+/// restore even if the local clock has moved backwards. The incoming database
+/// and JSON files remain byte-for-byte copies of the backup.
+pub(super) fn stage_share_sync_fence(
+    stage: &Path,
+    manifest: &BackupManifest,
+    current: &ShareStore,
+    restored: &ShareStore,
+) -> anyhow::Result<()> {
+    if !manifest.files.iter().any(|f| {
+        matches!(
+            f.file_name.as_str(),
+            "shares.json" | server_sqlite::DATABASE_FILE_NAME
+        )
+    }) {
+        return Ok(());
+    }
+    let floor = current
+        .shares
+        .iter()
+        .chain(&restored.shares)
+        .map(|s| {
+            s.config_revision
+                .max(s.descriptor_generation)
+                .max(s.router_synced_revision)
+                .max(s.router_synced_descriptor_generation)
+                .saturating_add(1)
+        })
+        .fold(now_ms_i64() as u64, u64::max);
+    anyhow::ensure!(
+        floor < (1 << 53) - 1,
+        "Share restore revision exceeds the Web integer range"
+    );
+    write_json_pretty(&stage.join(SHARE_SYNC_FENCE), &floor)
+}
+
+/// A crash between the durable Share commit and unlink replays the same floor.
+pub(super) fn apply_share_sync_fence(dir: &Path, store: &mut ShareStore) -> anyhow::Result<()> {
+    let path = dir.join(SHARE_SYNC_FENCE);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let floor: u64 = serde_json::from_slice(&std::fs::read(&path)?)?;
+    anyhow::ensure!(
+        (1..(1 << 53) - 1).contains(&floor),
+        "invalid Share restore floor"
+    );
+    for share in &mut store.shares {
+        if share.config_revision < floor || share.descriptor_generation < floor {
+            share.reset_router_sync_for_restore(floor - 1, floor);
+        }
+    }
+    store.save_snapshot(dir)?;
+    std::fs::remove_file(path)?;
+    crate::infra::storage::sync_directory(dir)
+}
+
 /// Restore while nothing else uses the data directory. The caller holds its
 /// lock and has recovered any interrupted restore.
 pub(crate) fn restore_offline(
@@ -272,13 +329,9 @@ pub(crate) fn restore_offline(
     if committed {
         server_sqlite::checkpoint_authority(config_dir)?;
     }
+    let current_shares = ShareStore::load_snapshot(config_dir)?;
     if other {
-        let shares = if committed {
-            server_sqlite::read_shares(config_dir)?
-        } else {
-            ShareStore::load_or_default(config_dir)?
-        };
-        ensure_no_share_rentals(&shares)?;
+        ensure_no_share_rentals(&current_shares)?;
     }
     let replaces = if other {
         installation_files(config_dir)
@@ -299,16 +352,12 @@ pub(crate) fn restore_offline(
         backup_id,
         &replaces,
         |stage, manifest| {
-            if other {
-                check_whole_backup(stage, manifest)?;
-            } else {
-                validate_restore_stage_with_model_policy(
-                    config_dir,
-                    stage,
-                    manifest,
-                    |_, _, _| Ok(()),
-                )?;
-            }
+            validate_restore_stage_with_model_policy(
+                if other { stage } else { config_dir },
+                stage,
+                manifest,
+                |_, _, shares| stage_share_sync_fence(stage, manifest, &current_shares, shares),
+            )?;
             server_sqlite::value_quota::write_restore_fence(config_dir)?;
             server_sqlite::value_quota::write_restore_fence_for(config_dir, stage)?;
             account_reset::write_restore_quota_fence(config_dir)

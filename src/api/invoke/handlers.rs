@@ -1143,6 +1143,13 @@ fn share_sync_snapshot(config: &ServerConfig, share: Option<&Share>) -> RouterSy
     let Some(share) = share else {
         return RouterSyncReport::new(RouterSyncReport::PENDING);
     };
+    if let Some(code) = share.router_recovery_code() {
+        return RouterSyncReport {
+            status: RouterSyncReport::REJECTED,
+            code: Some(code.to_owned()),
+            message: None,
+        };
+    }
     if share.router_last_sync_error.is_none()
         && share.router_synced_revision >= share.config_revision
     {
@@ -3574,7 +3581,7 @@ pub(in crate::api) fn web_share_with_grant_permissions(share: &Share) -> Result<
 
 /// Read the sync state from the same snapshot as the share, without a
 /// per-row lookup. Export payloads and immediate save receipts retain their
-/// existing formats. Only a live save can report a coded rejection.
+/// existing formats. A newer Router setting also survives in the stored report.
 pub(in crate::api) fn web_share_status_json(
     config: &ServerConfig,
     share: &Share,

@@ -305,6 +305,10 @@ export interface ShareRouterSync {
   message?: string;
 }
 
+export function shareRecoveryError(code?: string | null) {
+  return code === "router_has_newer_share" || code === "router_share_overwrite_failed";
+}
+
 export interface GrokMediaPolicy {
   imageGenerationEnabled: boolean;
   imageEditEnabled: boolean;
@@ -878,6 +882,9 @@ function validToolCharge(row: RequestMeteringEvidence): boolean {
 }
 
 export const shareApi = {
+  overwriteRejected: () => invokeCommand<{ ok: boolean; reason?: "save_failed" | "sync_failed" }>(
+    "overwrite_rejected_shares",
+  ),
   requestMetering: async (shareId: string, requestId: string, signal?: AbortSignal) => {
     const token = readToken();
     const router = readRouterAccessToken();

@@ -7,7 +7,7 @@ import { GripVertical, Link, Pencil, Share2, Stethoscope, Ellipsis } from "lucid
 import { useState } from "react";
 import { toast } from "sonner";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { getShareConnectInfo } from "@/lib/api/share";
+import { getShareConnectInfo, shareRecoveryError } from "@/lib/api/share";
 import { shareLink } from "@/lib/shareConnection";
 import { copyText } from "@/lib/clipboard";
 import { AgentMark } from "@/components/AgentClientName";
@@ -401,7 +401,7 @@ export function ProviderBundleCard({
               <button type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]"
                 onClick={blocked.open}>{blocked.text}</button>
             ) : <p className="text-sm font-medium text-amber-700 dark:text-amber-400 [overflow-wrap:anywhere]">{blocked.text}</p>)}
-            {!limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
+            {shareRecoveryError(share?.routerSync?.code) ? null : !limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
               <TenantPublishError detail={publishError || share?.routerSync?.message || share?.routerSync?.code}
                 disabled={disabled} retry={onPrepareAccess} />
             ) : !tenant && share?.routerSync?.status === "rejected" && (

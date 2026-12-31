@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import type { ShareRecord } from "@/lib/api";
+import { shareRecoveryError, type ShareRecord } from "@/lib/api/share";
 import { cn } from "@/lib/utils";
 import {
   getProviderCardShareDisplayStatus,
@@ -38,7 +38,8 @@ export function ProviderShareStatusTag({ share }: ProviderShareStatusTagProps) {
         COMPACT_STATUS_STYLES[status],
       )}
     >
-      {status === "sharing" ? t("bundleActions.connected") : t(`share.displayStatuses.${status}`, {
+      {status === "connection_error" && shareRecoveryError(share.routerSync?.code) ? t("shareRecovery.unsynced")
+        : status === "sharing" ? t("bundleActions.connected") : t(`share.displayStatuses.${status}`, {
         defaultValue: status.replace(/_/g, " "),
       })}
     </span>

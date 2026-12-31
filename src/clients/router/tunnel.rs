@@ -277,13 +277,28 @@ impl TunnelSupervisor {
     }
 
     pub async fn reload_statuses(&self) -> anyhow::Result<()> {
-        let statuses = if self.store_path.exists() {
+        let mut statuses = if self.store_path.exists() {
             let content = fs::read_to_string(&self.store_path)?;
             serde_json::from_str::<TunnelRuntimeStore>(&content)?.statuses
         } else {
             BTreeMap::new()
         };
-        *self.statuses.write().await = statuses;
+        // A restored snapshot may predate a running actor. Its live generation
+        // fences status writes and must still match the task in the slot.
+        let keys = self.slots.lock().await.keys().cloned().collect::<Vec<_>>();
+        let mut live = Vec::new();
+        for key in keys {
+            if self.has_live_actor(&key).await {
+                live.push(key);
+            }
+        }
+        let mut current = self.statuses.write().await;
+        for key in live {
+            if let Some(status) = current.remove(&key) {
+                statuses.insert(key, status);
+            }
+        }
+        *current = statuses;
         Ok(())
     }
 
@@ -2196,6 +2211,18 @@ mod tests {
 
         assert_eq!(status.status, "connected");
         assert_eq!(status.tunnel_url.as_deref(), Some("https://example.test"));
+    }
+
+    #[tokio::test]
+    async fn restore_does_not_replace_live_tunnel_state_with_a_stale_snapshot() {
+        let dir = temp_config_dir("tunnel-restore");
+        let supervisor = TunnelSupervisor::load_or_default(&dir).unwrap();
+        supervisor.mock_active_client_tunnel("live".into()).await;
+        supervisor.reload_statuses().await.unwrap();
+        let status = supervisor.status(&client_tunnel_key()).await.unwrap();
+        assert_eq!(status.spec_id.as_deref(), Some("live"));
+        assert_eq!(status.transport_state.as_deref(), Some("active"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

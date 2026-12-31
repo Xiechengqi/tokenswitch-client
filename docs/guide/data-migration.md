@@ -41,6 +41,10 @@ Clients, it replaces the target.
    machine. USD-equivalent quotas wait for an owner review after any restore, see
    [value quotas](../share/value-quotas.md).
 
+Once connected, the Client automatically sends the sharing settings from the
+backup to Router. Check access and limits on the original URLs. A share created
+after the backup may still appear on Router. Review those entries separately.
+
 Until the final replacement starts, a wrong password, a damaged file, a full disk
 or any other refusal leaves the target unchanged. If the replacement fails, the
 Client starts with its previous data and the Backup page shows the reason. The
@@ -63,6 +67,12 @@ new processes are stopped.
 The default directory is `$HOME/.tokenswitch-client`. A deployment using
 `--config-dir` or `TOKENSWITCH_CLIENT_CONFIG_DIR` must migrate that resolved path
 instead.
+
+If Router has newer sharing settings after a directory copy or a snapshot
+rollback, the home page warns you. Check that the settings on this machine are
+the ones you want and stop any other copy using the same identity. As the owner,
+choose **Use this machine’s settings** and then **Overwrite**. This replaces
+the affected settings on Router. Cancel to leave them alone.
 
 ## Preconditions
 

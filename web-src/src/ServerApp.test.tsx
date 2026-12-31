@@ -65,6 +65,12 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
       case "/web-api/invoke/get_provider_bundles": return Response.json(bundles);
       case "/web-api/invoke/get_provider_health_check_config": return Response.json({ testModels: {} });
       case "/web-api/invoke/get_provider_bundle_share_preflight": return Response.json({ canShare: true });
+      case "/web-api/invoke/overwrite_rejected_shares":
+        if (requests.filter(path => path.endsWith("/overwrite_rejected_shares")).length === 1) {
+          return Response.json({ ok: false, reason: "sync_failed" });
+        }
+        shares = [share];
+        return Response.json({ ok: true });
       case "/web-api/invoke/list_shares":
         return shares === null ? Response.json({ message: "Busy" }, { status: 429 }) : Response.json(shares);
       case "/web-api/invoke/get_settings": return Response.json({ ...SERVER_DEFAULT_SETTINGS, language: "en" });
@@ -273,6 +279,51 @@ describe("Client console role parity", () => {
     await act(async () => third.click());
     await act(async () => all.click());
     expect(cards()).toHaveLength(4);
+  });
+
+  it("lets only the owner confirm a single warning for newer Router settings and retry in place", async () => {
+    const rejected = { ...share, routerSync: { status: "rejected", code: "router_has_newer_share" } };
+    const records = [rejected, { ...rejected, id: "other" }];
+    const triggers = () => Array.from(container.querySelectorAll("button"))
+      .filter(button => button.textContent === i18n.t("shareRecovery.useLocal"));
+    await mount("tenant", [bundle], records);
+    expect(triggers()).toHaveLength(0);
+    expect(pageContent().text).not.toContain(rejected.routerSync.code);
+    await mount("owner", [bundle], records);
+    expect(triggers()).toHaveLength(1);
+    expect(pageContent().text).toContain(i18n.t("shareRecovery.warning"));
+    expect(pageContent().text).not.toContain(rejected.routerSync.code);
+    expect(pageContent().buttons).not.toContain(i18n.t("bundleActions.sync"));
+    const open = async () => {
+      triggers()[0].focus();
+      await act(async () => triggers()[0].click());
+      expect(dialog().textContent).toContain(i18n.t("shareRecovery.confirm"));
+    };
+    const choose = async (label: string) => {
+      const button = Array.from(dialog().querySelectorAll("button")).find(b => b.textContent === label)!;
+      await act(async () => button.click());
+      await settle();
+    };
+    await open();
+    await choose(i18n.t("common.cancel"));
+    expect(document.activeElement).toBe(triggers()[0]);
+    expect(requests).not.toContain("/web-api/invoke/overwrite_rejected_shares");
+    await open();
+    await choose(i18n.t("shareRecovery.overwrite"));
+    expect(pageContent().text).toContain(i18n.t("shareRecovery.failed"));
+    expect(document.activeElement).toBe(triggers()[0]);
+    await open();
+    await choose(i18n.t("shareRecovery.overwrite"));
+    expect(triggers()).toHaveLength(0);
+    expect(dialog()).toBeNull();
+  });
+
+  it("has recovery instructions in every console language", () => {
+    for (const lng of ["zh", "zh-TW", "ja", "en"]) {
+      for (const key of ["warning", "useLocal", "confirm", "overwrite", "failed", "unsynced"]) {
+        expect(i18n.getResource(lng, "translation", `shareRecovery.${key}`)).toBeTruthy();
+      }
+    }
   });
 
   it("keeps destructive actions off the card and offers diagnostics before sync", async () => {

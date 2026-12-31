@@ -1576,6 +1576,11 @@ pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
         state.retry_pending_setup_completion_notification().await;
         match reconciliation {
             Ok(_) => state.router_share_sync_wakeup.notify_one(),
+            Err(error) if error.is::<client::NewerShareConflict>() => {
+                // Leave successful Shares alone. Pending writes can still
+                // progress while the owner resolves the rejected settings.
+                state.flush_router_model_health_refreshes(false).await;
+            }
             Err(error) => {
                 state
                     .router_registration_reconcile_pending
@@ -1586,6 +1591,9 @@ pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
         }
         return;
     }
+    // A live backup restore may bring back enabled Shares whose actors
+    // no longer exist. Rebind them without requesting a new prune.
+    rebind_recovered_share_tunnels(state).await;
     // Startup/reader capability upgrades must backfill already-acknowledged Shares too.
     // The descriptor ACK outbox handles failed sends without touching configRevision.
     if state
@@ -1608,7 +1616,14 @@ pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
         }
     }
     retry_pending_router_share_deletes(state.clone()).await;
-    if state.router_share_prune_retry_requested() {
+    let retry_prune = state.router_share_prune_retry_requested() && {
+        let store = state.shares.read().await;
+        !store
+            .shares
+            .iter()
+            .any(|share| store.router_sync_paused(share))
+    };
+    if retry_prune {
         if let Err(error) = reconcile_all_shares_to_router(state.clone()).await {
             tracing::warn!(error = %error, "periodic router share prune snapshot retry failed");
             state.flush_router_model_health_refreshes(true).await;
