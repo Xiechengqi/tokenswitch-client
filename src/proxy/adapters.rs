@@ -1293,6 +1293,266 @@ pub(super) enum UpstreamFormat {
     GeminiNative,
 }
 
+pub(crate) use crate::domain::usage::store::ResponseFailure;
+
+/// Observe only the first declared cause, and stop classifying after a real
+/// answer starts. These observations never drive routing or wire errors.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ResponseEvidence {
+    pub started: bool,
+    pub failure: ResponseFailure,
+}
+
+impl ResponseEvidence {
+    pub(super) fn observe(&mut self, value: &Value, declared: Option<&str>) {
+        if !self.started {
+            self.started = UpstreamFormat::answer_format(value, declared).is_some();
+            if !self.started && self.failure == ResponseFailure::Invalid {
+                if let Some(failure) = ResponseFailure::declared_failure(value, declared) {
+                    self.failure = failure;
+                }
+            }
+        }
+    }
+}
+
+impl ResponseFailure {
+    // Caller-facing errors can include upstream text. Usage records (including
+    // the Router projection) only need the fixed explanation of the cause.
+    pub(super) fn usage_message(self) -> &'static str {
+        match self {
+            Self::Invalid => "Unrecognized upstream response",
+            Self::Auth => "Upstream authentication failed",
+            Self::Quota => "Upstream quota exhausted",
+            Self::RateLimit => "Upstream rate limit exceeded",
+            Self::Upstream => "Upstream service reported an error",
+        }
+    }
+
+    // Read explicit error fields only. The semantic parser's synthesized
+    // default "upstream_error" and free-form messages are not evidence.
+    pub(crate) fn declared_failure(value: &Value, declared: Option<&str>) -> Option<Self> {
+        use super::response_semantics::nested_non_null_error;
+        let response = value.get("response").unwrap_or(value);
+        let error = nested_non_null_error(response)
+            .or_else(|| nested_non_null_error(value))
+            .or_else(|| value.get("errors")?.as_array()?.first())
+            .or_else(|| {
+                matches!(
+                    value["type"].as_str().or(declared),
+                    Some("error" | "response.failed")
+                )
+                .then_some(response)
+            })?;
+        ["code", "type", "status"]
+            .into_iter()
+            .filter_map(|key| error[key].as_str())
+            .find_map(Self::known_code)
+            .or_else(|| {
+                match error["code"]
+                    .as_u64()
+                    .or_else(|| error["code"].as_str()?.parse().ok())?
+                {
+                    401 | 403 => Some(Self::Auth),
+                    402 => Some(Self::Quota),
+                    429 => Some(Self::RateLimit),
+                    500..=599 => Some(Self::Upstream),
+                    _ => None,
+                }
+            })
+    }
+
+    fn known_code(code: &str) -> Option<Self> {
+        use crate::domain::usage::traffic::{failure_reason_for_code, FailureReason};
+        match failure_reason_for_code(Some(code)) {
+            Some(FailureReason::Auth) => return Some(Self::Auth),
+            Some(FailureReason::Quota) => return Some(Self::Quota),
+            Some(FailureReason::RateLimit) => return Some(Self::RateLimit),
+            Some(FailureReason::Upstream) => return Some(Self::Upstream),
+            _ => {}
+        }
+        let code = super::response_semantics::normalize_failure_token(code);
+        match code.as_str() {
+            "unauthenticated" | "permission_error" | "permission_denied" => Some(Self::Auth),
+            _ if super::response_semantics::auth_error_code(&code) => Some(Self::Auth),
+            "quota_exceeded" => Some(Self::Quota),
+            "rate_limit"
+            | "rate_limit_error"
+            | "rate_limit_exceeded"
+            | "resource_exhausted"
+            | "slow_down" => Some(Self::RateLimit),
+            "overloaded_error"
+            | "api_error"
+            | "internal_server_error"
+            | "internal"
+            | "unavailable" => Some(Self::Upstream),
+            _ if super::response_semantics::server_error_code(&code) => Some(Self::Upstream),
+            _ if super::providers::codex::transient_capacity_code(&code).is_some() => {
+                Some(Self::RateLimit)
+            }
+            _ => None,
+        }
+    }
+
+    // A custom service can return an unfamiliar object or another protocol.
+    // Reject only definite errors and documents consisting solely of metadata.
+    pub(super) fn document(value: &Value) -> Option<Self> {
+        let Some(fields) = value.as_object() else {
+            return Some(Self::Invalid);
+        };
+        if let Some(failure) = Self::declared_failure(value, None) {
+            return Some(failure);
+        }
+        if Self::error(value) {
+            return Some(Self::Invalid);
+        }
+        if matches!(
+            value["status"].as_str(),
+            Some("queued" | "in_progress" | "cancelled" | "incomplete")
+        ) {
+            return None;
+        }
+        fields
+            .iter()
+            .all(|(key, field)| match key.as_str() {
+                "code" | "msg" | "status" | "error" | "errors" | "error_message"
+                | "errorMessage" | "usage" | "usageMetadata" | "usage_metadata" | "request_id"
+                | "requestId" => true,
+                "message" => !field.is_object(),
+                _ => false,
+            })
+            .then_some(Self::Invalid)
+    }
+
+    fn error(value: &Value) -> bool {
+        looks_like_error_response(value)
+            || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+            || matches!(value["status"].as_str(), Some("failed" | "error"))
+    }
+
+    pub(crate) fn path(status: u16, body: &[u8]) -> Option<Self> {
+        (matches!(status, 404 | 405) && serde_json::from_slice::<Value>(body).is_err())
+            .then_some(Self::Invalid)
+    }
+}
+
+impl UpstreamFormat {
+    const ALL: [Self; 4] = [
+        Self::AnthropicMessages,
+        Self::OpenAiResponses,
+        Self::OpenAiChat,
+        Self::GeminiNative,
+    ];
+
+    // Only positive protocol evidence protects a stream from being classified
+    // as invalid. This observation never selects a transform or a wire protocol.
+    pub(super) fn answer_format(value: &Value, declared: Option<&str>) -> Option<Self> {
+        if ResponseFailure::error(value) || declared == Some("error") {
+            return None;
+        }
+        Self::ALL
+            .into_iter()
+            .find(|format| format.starts_response(value, declared))
+    }
+
+    pub(super) fn recognizes_document(self, value: &Value) -> bool {
+        match self {
+            Self::AnthropicMessages => value["type"] == "message" && value["content"].is_array(),
+            Self::OpenAiResponses => {
+                let response = value.get("response").unwrap_or(value);
+                response["output"].is_array()
+                    || response["output_text"].is_string()
+                    || matches!(
+                        response["status"].as_str(),
+                        Some("queued" | "in_progress" | "cancelled" | "incomplete")
+                    )
+            }
+            Self::OpenAiChat => value["choices"].as_array().is_some_and(|choices| {
+                choices
+                    .iter()
+                    .any(|choice| choice["message"].is_object() || choice["text"].is_string())
+            }),
+            Self::GeminiNative => {
+                let response = value.get("response").unwrap_or(value);
+                response["candidates"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["content"]["parts"].is_array()
+                            || super::gemini_semantics::finish_reason(row).is_some()
+                    })
+                }) || response["promptFeedback"]["blockReason"].is_string()
+                    || response["prompt_feedback"]["block_reason"].is_string()
+            }
+        }
+    }
+
+    fn starts_response(self, value: &Value, declared: Option<&str>) -> bool {
+        match self {
+            Self::AnthropicMessages => match value["type"].as_str().or(declared) {
+                Some("message_start") => value["message"].is_object(),
+                Some("content_block_start") => value["content_block"].is_object(),
+                Some("content_block_delta") => value["delta"].is_object(),
+                _ => self.recognizes_document(value),
+            },
+            Self::OpenAiResponses => super::response_semantics::starts_response(value, declared),
+            Self::OpenAiChat => value["choices"].as_array().is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    choice["delta"].is_object()
+                        || choice["message"].is_object()
+                        || choice["text"].is_string()
+                })
+            }),
+            Self::GeminiNative => self.recognizes_document(value),
+        }
+    }
+}
+
+/// Inspect the actual upstream protocol, which may differ from the app being tested.
+pub(crate) fn probe_response_complete(
+    stored: &StoredProvider,
+    route: ProxyRoute,
+    request: &[u8],
+    body: &[u8],
+    stream: bool,
+) -> Result<bool, ResponseFailure> {
+    let format = upstream_format_for_route(stored, Some(route), request)
+        .unwrap_or_else(|| downstream_format_for_route(route));
+    format.probe_complete(body, stream)
+}
+
+impl UpstreamFormat {
+    fn probe_complete(self, body: &[u8], stream: bool) -> Result<bool, ResponseFailure> {
+        use super::terminal_detector::{UpstreamTerminal, UpstreamTerminalDetector};
+        if !stream {
+            let value =
+                serde_json::from_slice::<Value>(body).map_err(|_| ResponseFailure::Invalid)?;
+            return ResponseFailure::document(&value).map_or(Ok(true), Err);
+        }
+        let mut evidence = ResponseEvidence::default();
+        // Probes may receive a different protocol's terminal event. Try the
+        // configured protocol first and keep the existing completion rules.
+        for format in std::iter::once(self).chain(Self::ALL.into_iter().filter(|f| *f != self)) {
+            let mut detector = UpstreamTerminalDetector::new(format);
+            let decoded = detector.push(body).is_ok() && detector.finish().is_ok();
+            let observation = detector.response_evidence();
+            if observation.failure != ResponseFailure::Invalid {
+                evidence.failure = observation.failure;
+            }
+            if observation.started {
+                evidence.started = true;
+                if decoded
+                    && matches!(
+                        detector.terminal(),
+                        Some(UpstreamTerminal::Completed | UpstreamTerminal::Incomplete)
+                    )
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        evidence.started.then_some(false).ok_or(evidence.failure)
+    }
+}
+
 enum ExplicitUpstreamFormat {
     Passthrough,
     Transform(UpstreamFormat),
@@ -4836,6 +5096,209 @@ fn stream_include_usage_requested(body: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structured_response_causes_match_for_probes_and_records() {
+        use crate::domain::usage::traffic::{failure_reason_for_code, FailureReason::*};
+        use UpstreamFormat::*;
+        for (payload, expected) in [
+            (
+                r#"{"type":"error","error":{"type":"overloaded_error"}}"#,
+                Upstream,
+            ),
+            (r#"{"error":{"type":"rate_limit_error"}}"#, RateLimit),
+            (
+                r#"{"error":{"code":"rate_limit_exceeded","type":"server_error"}}"#,
+                RateLimit,
+            ),
+            (
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","code":429}}"#,
+                RateLimit,
+            ),
+            (r#"{"error":{"code":"invalid_api_key"}}"#, Auth),
+            (r#"{"error":{"type":"authentication_error"}}"#, Auth),
+            (
+                r#"{"error":{"code":"insufficient_quota","type":"rate_limit_error"}}"#,
+                Quota,
+            ),
+            (
+                r#"{"type":"response.failed","response":{"error":{"code":"server_error"}}}"#,
+                Upstream,
+            ),
+            (
+                r#"{"error":{"type":"new_api_error","message":"rate_limit_error"}}"#,
+                Response,
+            ),
+            (r#"{"error":{"message":"insufficient_quota"}}"#, Response),
+        ] {
+            for format in [AnthropicMessages, OpenAiResponses, OpenAiChat, GeminiNative] {
+                let event = format!("event: error\ndata: {payload}\n\n");
+                for (body, stream) in [(payload, false), (payload, true), (event.as_str(), true)] {
+                    let failure = format.probe_complete(body.as_bytes(), stream).unwrap_err();
+                    assert_eq!(
+                        failure_reason_for_code(Some(failure.code())),
+                        Some(expected),
+                        "{format:?} {body}"
+                    );
+                    assert_eq!(
+                        crate::domain::health::probe_failure_reason(
+                            Some(failure.code()),
+                            Some(200)
+                        ),
+                        crate::domain::health::ProbeFailureReason::Service(expected)
+                    );
+                }
+                let partial=format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\nevent: error\ndata: {payload}\n\n");
+                assert_eq!(format.probe_complete(partial.as_bytes(), true), Ok(false));
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_401_requires_an_explicit_error_for_auth() {
+        use crate::domain::{health, usage::traffic::FailureReason};
+        let payload = r#"{"code":401,"msg":"overloaded_error"}"#;
+        let data = format!("data: {payload}\n\n");
+        let event = format!("event: error\n{data}");
+        for format in UpstreamFormat::ALL {
+            for (body, stream, expected) in [
+                (payload, false, ResponseFailure::Invalid),
+                (payload, true, ResponseFailure::Invalid),
+                (data.as_str(), true, ResponseFailure::Invalid),
+                (event.as_str(), true, ResponseFailure::Auth),
+            ] {
+                let failure = format.probe_complete(body.as_bytes(), stream).unwrap_err();
+                assert_eq!(failure, expected, "{format:?} {body}");
+                let reason = if expected == ResponseFailure::Auth {
+                    FailureReason::Auth
+                } else {
+                    FailureReason::Response
+                };
+                assert_eq!(
+                    health::probe_failure_reason(Some(failure.code()), Some(200)),
+                    health::ProbeFailureReason::Service(reason)
+                );
+            }
+            let partial =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"hi\"}}}}]}}\n\n{event}");
+            assert_eq!(format.probe_complete(partial.as_bytes(), true), Ok(false));
+        }
+    }
+
+    #[test]
+    fn probes_preserve_other_protocols_and_unfamiliar_documents() {
+        use UpstreamFormat::*;
+        for format in [AnthropicMessages, OpenAiChat, OpenAiResponses, GeminiNative] {
+            for body in [
+                r#"{"choices":[{"message":{"content":"hi"}}],"usage":{"total_tokens":3}}"#,
+                r#"{"type":"message","content":[{"text":"hi"}]}"#,
+                r#"{"output":[{"type":"message"}]}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+                r#"{"vendor_result":{"answer":"hi"}}"#,
+                r#"{"status":"queued","id":"resp_async"}"#,
+                r#"{"data":[{"b64_json":"image"}]}"#,
+            ] {
+                assert_eq!(
+                    format.probe_complete(body.as_bytes(), false),
+                    Ok(true),
+                    "{format:?}"
+                );
+            }
+            for body in [
+                r#"{}"#,
+                r#"{"code":401,"msg":"wrong","usage":{"total_tokens":3}}"#,
+                r#"{"error":{"message":"private"},"choices":[]}"#,
+            ] {
+                assert_eq!(
+                    format.probe_complete(body.as_bytes(), false),
+                    Err(ResponseFailure::Invalid)
+                );
+            }
+            for (event, terminal) in [
+                (r#"{"choices":[{"delta":{"content":"hi"}}]}"#, "[DONE]"),
+                (
+                    r#"{"type":"message_start","message":{}}"#,
+                    r#"{"type":"message_stop"}"#,
+                ),
+                (
+                    r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+                    r#"{"type":"response.completed"}"#,
+                ),
+                (
+                    r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+                    r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+                ),
+            ] {
+                let first = format!("data: {event}\n\n");
+                assert_eq!(format.probe_complete(first.as_bytes(), true), Ok(false));
+                let complete = format!("{first}data: {terminal}\n\n");
+                assert_eq!(
+                    format.probe_complete(complete.as_bytes(), true),
+                    Ok(true),
+                    "{format:?} {event}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn probes_distinguish_bad_responses_from_interrupted_answers() {
+        use UpstreamFormat::*;
+        for (format, start, end) in [
+            (
+                AnthropicMessages,
+                r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+                r#"{"type":"message_stop"}"#,
+            ),
+            (
+                OpenAiResponses,
+                r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+                r#"{"type":"response.completed","response":{"status":"completed","output":[]}}"#,
+            ),
+            (
+                OpenAiChat,
+                r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                "[DONE]",
+            ),
+            (
+                GeminiNative,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+                r#"{"candidates":[{"finishReason":"STOP"}]}"#,
+            ),
+        ] {
+            for junk in [
+                "",
+                "<html>",
+                r#"{"error":{"message":"private"}}"#,
+                r#"{"code":401,"msg":"private"}"#,
+            ] {
+                for stream in [false, true] {
+                    assert_eq!(
+                        format.probe_complete(junk.as_bytes(), stream),
+                        Err(ResponseFailure::Invalid)
+                    );
+                }
+            }
+            let first = format!("data: {start}\n\n");
+            assert_eq!(format.probe_complete(first.as_bytes(), true), Ok(false));
+            assert_eq!(
+                format.probe_complete(format!("{first}data: junk\n\n").as_bytes(), true),
+                Ok(false)
+            );
+            assert_eq!(
+                format.probe_complete(format!("{first}data: {end}\n\n").as_bytes(), true),
+                Ok(true)
+            );
+        }
+        for code in [404, 405] {
+            assert_eq!(
+                ResponseFailure::path(code, b"<html>"),
+                Some(ResponseFailure::Invalid)
+            );
+            assert_eq!(ResponseFailure::path(code, br#"{"error":"model"}"#), None);
+        }
+        assert_eq!(ResponseFailure::path(400, b"<html>"), None);
+    }
 
     #[test]
     fn response_error_detection_ignores_empty_placeholders() {

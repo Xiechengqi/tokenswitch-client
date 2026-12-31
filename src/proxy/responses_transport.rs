@@ -104,6 +104,7 @@ enum ResponsesTransportMode {
 /// keepalive.
 #[derive(Debug)]
 pub(crate) struct ResponsesTransportDecoder {
+    pub(super) evidence: super::adapters::ResponseEvidence,
     mode: ResponsesTransportMode,
     undecided: Vec<u8>,
     sse: SseEventDecoder,
@@ -127,6 +128,7 @@ impl ResponsesTransportDecoder {
             .max(max_pending_bytes)
             .min(crate::infra::resources::limits().event_bytes);
         Self {
+            evidence: Default::default(),
             mode: ResponsesTransportMode::Unknown,
             undecided: Vec::new(),
             sse: SseEventDecoder::with_limits(max_pending_bytes, max_event_bytes),
@@ -197,7 +199,7 @@ impl ResponsesTransportDecoder {
         match self.mode {
             ResponsesTransportMode::Sse => {
                 let events = self.sse.push(bytes)?;
-                classify_sse_events(events)
+                classify_sse_events(events, &mut self.evidence)
             }
             ResponsesTransportMode::Json => {
                 self.json.extend_from_slice(bytes);
@@ -209,7 +211,9 @@ impl ResponsesTransportDecoder {
 
     fn finish_decided(&mut self) -> Result<Vec<ResponsesTransportItem>, ResponsesTransportError> {
         match self.mode {
-            ResponsesTransportMode::Sse => classify_sse_events(self.sse.finish()?),
+            ResponsesTransportMode::Sse => {
+                classify_sse_events(self.sse.finish()?, &mut self.evidence)
+            }
             ResponsesTransportMode::Json => self.drain_json(true),
             ResponsesTransportMode::Unknown => Ok(Vec::new()),
         }
@@ -274,6 +278,7 @@ impl ResponsesTransportDecoder {
                     if let Some(kind) = liveness {
                         items.push(ResponsesTransportItem::Liveness(kind));
                     } else {
+                        self.evidence.observe(&value, None);
                         items.push(ResponsesTransportItem::Json {
                             declared_event: None,
                             value,
@@ -323,8 +328,23 @@ impl ResponsesTransportDecoder {
 
 fn classify_sse_events(
     events: Vec<SseEvent>,
+    evidence: &mut super::adapters::ResponseEvidence,
 ) -> Result<Vec<ResponsesTransportItem>, ResponsesTransportError> {
-    events.into_iter().map(classify_sse_event).collect()
+    // Observe each event before collecting the batch. A bad trailing event
+    // returns an error for the entire read, including earlier valid output.
+    events
+        .into_iter()
+        .map(classify_sse_event)
+        .inspect(|item| {
+            if let Ok(ResponsesTransportItem::Json {
+                declared_event,
+                value,
+            }) = item
+            {
+                evidence.observe(value, declared_event.as_deref());
+            }
+        })
+        .collect()
 }
 
 fn classify_sse_event(event: SseEvent) -> Result<ResponsesTransportItem, ResponsesTransportError> {

@@ -324,18 +324,10 @@ impl SemanticFailure {
             return false;
         }
         let code = normalize_failure_token(&self.code);
-        matches!(
-            code.as_str(),
-            "server_is_overloaded"
-                | "slow_down"
-                | "server_error"
-                | "service_unavailable"
-                | "service_unavailable_error"
-                | "upstream_error"
-                | "authentication_error"
-                | "unauthorized"
-                | "invalid_api_key"
-        ) || code.contains("rate_limit")
+        server_error_code(&code)
+            || auth_error_code(&code)
+            || code == "slow_down"
+            || code.contains("rate_limit")
             || code.contains("usage_limit")
     }
 }
@@ -1041,7 +1033,25 @@ fn classify_failure_origin(code: &str) -> FailureOrigin {
     }
 }
 
-fn normalize_failure_token(value: &str) -> String {
+pub(super) fn server_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "server_is_overloaded"
+            | "server_error"
+            | "service_unavailable"
+            | "service_unavailable_error"
+            | "upstream_error"
+    )
+}
+
+pub(super) fn auth_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "authentication_error" | "unauthorized" | "invalid_api_key"
+    )
+}
+
+pub(super) fn normalize_failure_token(value: &str) -> String {
     value.trim().to_ascii_lowercase().replace(['-', '.'], "_")
 }
 
@@ -1240,6 +1250,12 @@ impl ResponsesSseInspector {
             }
         }
         Ok(batch)
+    }
+
+    // The retry guard conservatively counts unknown frames as business.
+    // The usage explanation requires an event from the actual protocol.
+    pub(super) fn response_evidence(&self) -> super::adapters::ResponseEvidence {
+        self.transport.evidence
     }
 
     pub(super) fn saw_business(&self) -> bool {
@@ -1516,6 +1532,14 @@ fn responses_event_is_visible(visibility: ResponsesEventVisibility, name: &str) 
             && name == "codex.response.metadata";
     }
     public_responses_stream_event(name)
+}
+
+pub(super) fn starts_response(value: &Value, declared: Option<&str>) -> bool {
+    match value["type"].as_str().or(declared) {
+        Some("error" | "response.failed" | "response.cancelled" | "response.canceled") => false,
+        Some(name) if public_responses_stream_event(name) => true,
+        _ => super::adapters::UpstreamFormat::OpenAiResponses.recognizes_document(value),
+    }
 }
 
 /// Closed public event set from the official Responses streaming reference.

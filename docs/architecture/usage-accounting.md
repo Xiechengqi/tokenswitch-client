@@ -78,13 +78,35 @@ Cursor 已于 2026-12-03 退役（`0141d00`），其 semantic retry 估算 usage
 
 | `failure` | 计数 | 依据 |
 | --- | --- | --- |
-| `service` | `serviceFailureCount` | 与首页连续故障判断共用 `traffic::classify` 的 Failure。也可直接筛选 `auth`、`quota`、`rate_limit`、`timeout`、`network`、`upstream`、`local` |
-| `stopped` | `stoppedCount` | 送达失败、499、取消或中断标记，排除重启写入的中断 |
+| `service` | `serviceFailureCount` | 与首页连续故障判断共用 `traffic::classify` 的 Failure。也可直接筛选 `auth`、`quota`、`rate_limit`、`timeout`、`network`、`upstream`、`response`、`local` |
+| `stopped` | `stoppedCount` | 没有明确响应错误证据的送达失败、499、取消或中断标记，排除重启写入的中断 |
 | `blocked` | `blockedCount` | 明确的分享限制，也可用具体原因筛选 |
 | `rejected` | `rejectedCount` | 其余请求类 4xx、内容检查、账号并发、额度准入或内存保护等 |
 | `unknown` | `unknownFailureCount` | 其余失败。仅凭未选定服务、通用转发错误或尝试次数无法确定原因 |
 
 `failure` 的允许值见 `assets/contract/web-runtime-contract.json`，非法值返回 400。五项之和等于 `failureCount`。`outcome=failed` 仍选全部失败。接口的 `successRate` 和 `usageCoverage` 保持原计算方式。页面成功率为成功数除以成功、服务问题和未查明三项之和，分母为零显示短横线。
+
+生成请求没有有效回答时，即使调用方收到原样透传的 HTTP 200，本机也记为失败。真实请求、诊断、定时检测和添加服务检测优先使用错误对象或错误事件中明确的 `code`、`type`、`status`，不从错误文字推断原因。错误原因只记录固定标记和安全说明，不保存对方返回的原文，不改变调用方响应、路由或重试，不回填历史记录。
+
+| 200 响应里的错误示例 | 本机标记 | 页面分类 |
+| --- | --- | --- |
+| `overloaded_error`、`server_error` | `upstream_response_error` | `upstream` 对方服务出错 |
+| `rate_limit_error`、`rate_limit_exceeded` | `upstream_response_rate_limit` | `rate_limit` 被限流 |
+| `authentication_error`、`invalid_api_key` | `upstream_response_auth` | `auth` 密钥或登录被拒绝 |
+| `insufficient_quota`、`credit_balance_exhausted` | `upstream_response_quota` | `quota` 额度已用完 |
+| `new_api_error`、只有顶层 `code` 和 `msg`、空白或网页 | `upstream_response_invalid` | `response` 对方返回的内容无法识别 |
+
+例如，单独的 `{"code":401,"msg":"…"}` 没有错误对象，仍归为 `response`。同样的数据若由 SSE 的 `event: error` 明确声明为错误，探测和请求记录都按数字 401 归为 `auth`，不根据 `msg` 的文字判断。
+
+调用方收到错误后关闭连接时，记录可以同时包含上述五种标记之一和 `deliveryFailure`。首页连败、通知、使用统计和请求详情按响应错误归为服务问题，保留送达失败字段。流终态为 `client_cancelled`、`cancelled`、`canceled` 等主动取消时仍归为调用方停止。调用方在首段前或流尚未结束时断开，不据此判定上游返回了空响应。
+
+已由协议处理为明确 HTTP 拒绝的响应沿用原分类，包括 Claude 非流式的 529 和 429。上述五种标记沿用同一套预占释放规则。
+
+- 非流式请求和检测只判定非 JSON、空响应、明确的错误内容或仅含 `code`、`msg` 等元数据的响应。其他非空 JSON 对象从宽处理。404 / 405 只在正文不是 JSON 时使用此原因。
+- 流式请求和检测识别 Anthropic Messages、OpenAI Responses、Chat Completions 和 Gemini 四种格式。任一格式已经开始回答，后续中断沿用原分类。向量、计数、compact 和独立图片、视频接口不参加生成响应检查。后台请求沿用原任务状态。
+- 额度结算读取转发器的标记和用量证据，独立于页面失败分类。Token 按实际用量累计。美元额度在该次请求终态没有用量、资源或输出证据时立即释放空预占，保留以后补记真实用量的能力。已有用量沿用原结算规则，释放预占不代表可安全重试。
+
+首页和服务通知按接口统计连续失败。已选定服务的终态 5xx 若归为 `unknown`，也计入三次门槛，显示「原因不明」并链接到「未查明」筛选。重启中断、调用方停止、分享限制、拒绝和内存保护不计入。成功请求或有效的成功模型检测清零。连续失败不会把「未查明」改计为「服务问题」。
 
 `overview.serviceFailures` 按 `bundleId` 和原因合并，使用最近完成时的名称和时间，按次数、最近时间降序取前 50 组。`omittedServiceFailureCount` 是其余请求次数。此处累计整个查询范围内的服务问题，首页连续故障另有重置条件和三次门槛。
 

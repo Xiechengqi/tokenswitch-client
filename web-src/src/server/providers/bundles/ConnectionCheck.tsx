@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { AlertTriangle, CheckCircle2, CircleHelp, LoaderCircle, Plug, XCircle } from "lucide-react";
 
+import { serviceAdvice } from "@/components/providers/healthExplanation";
 import { Button } from "@/components/ui/button";
 import type { ProviderDraftProbe, ProviderDraftSurfaceCheck } from "@/lib/api/providers";
 import { cn } from "@/lib/utils";
@@ -48,6 +49,7 @@ export function CheckButton({
 }
 
 function describe(result: ProviderDraftSurfaceCheck, probe: ProviderDraftProbe, t: TFunction): string {
+  if (result.failureReason) return t(`usage.serviceFailure.${result.failureReason}`);
   const verdict = checkVerdict(result, probe);
   if (verdict === "ok")
     return probe === "request"
@@ -96,7 +98,9 @@ export function CheckLine({
             </Button>
           </div>
         )}
-        {verdict === "failed" && result.message && (
+        {result.failureReason ? (
+          <span className="mt-0.5 block text-muted-foreground">{serviceAdvice(result.failureReason, result, t)}</span>
+        ) : verdict === "failed" && result.message && (
           <span className="mt-0.5 block text-muted-foreground">{result.message}</span>
         )}
       </div>
@@ -110,6 +114,8 @@ function grouped(results: ProviderDraftSurfaceCheck[], probe: ProviderDraftProbe
   for (const result of results) {
     const key = JSON.stringify([
       checkVerdict(result, probe),
+      result.failureReason,
+      result.failureReason && result.profileId,
       result.outcome,
       result.statusCode,
       result.message,

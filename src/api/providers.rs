@@ -1471,6 +1471,7 @@ pub(in crate::api) async fn test_provider_inner(
                 network_checked: false,
                 network_status_code: None,
                 network_latency_ms: None,
+                invalid_response: None,
                 network_stream_completed: None,
                 network_error: Some(error.message.clone()),
                 retry_after_seconds: None,
@@ -1519,6 +1520,7 @@ pub(in crate::api) async fn test_provider_inner(
             network_checked: false,
             network_status_code: None,
             network_latency_ms: None,
+            invalid_response: None,
             network_stream_completed: None,
             network_error: Some(message.clone()),
             retry_after_seconds: None,
@@ -1584,6 +1586,7 @@ pub(in crate::api) async fn test_provider_inner(
                 network_checked: false,
                 network_status_code: None,
                 network_latency_ms: None,
+                invalid_response: None,
                 network_stream_completed: None,
                 network_error: blocking.then(|| snapshot.credential_reason.clone()),
                 retry_after_seconds: None,
@@ -1701,6 +1704,7 @@ pub(in crate::api) async fn test_provider_inner(
                     network_checked: false,
                     network_status_code: None,
                     network_latency_ms: None,
+                    invalid_response: None,
                     network_stream_completed: None,
                     network_error: Some(message.clone()),
                     retry_after_seconds: None,
@@ -1845,6 +1849,7 @@ pub(in crate::api) async fn test_provider_inner(
     let mut network_status_code = None;
     let mut network_latency_ms = None;
     let mut network_error = None;
+    let mut invalid_response = None;
     let mut network_stream_completed = None;
     let mut grok_model_rejected = false;
     if query.network.unwrap_or(false) {
@@ -1934,6 +1939,8 @@ pub(in crate::api) async fn test_provider_inner(
                             };
                             grok_model_rejected = class.message().is_none()
                                 && grok_probe_model_rejected(status, body.as_ref());
+                            invalid_response =
+                                proxy::adapters::ResponseFailure::path(status, &body);
                             network_error = Some(if execution.driver_is("oauth.grok_responses") {
                                 if grok_model_rejected {
                                     "Grok inference model unavailable".to_owned()
@@ -1957,6 +1964,7 @@ pub(in crate::api) async fn test_provider_inner(
                                 .and_then(crate::domain::claude_models::claude_model_capability)
                                 .map(|cap| cap.id)
                                 .ok_or_else(|| "Claude OAuth probe did not resolve a model".to_string())?;
+                            invalid_response = proxy::adapters::probe_response_complete(stored, route, &adapter_request.body, &body, stream).err();
                             if strict_text_probe_for_model(stored.app, &body, stream, Some(expected)) {
                                 Ok(())
                             } else {
@@ -1986,19 +1994,26 @@ pub(in crate::api) async fn test_provider_inner(
                             &[],
                         );
                     }
-                } else if stream {
-                    match read_provider_control_response_body(
+                } else {
+                    match crate::infra::http::read_response_body_limited(
                         &mut response,
                         PROVIDER_TEST_RESPONSE_BODY_LIMIT_BYTES,
                     )
                     .await
                     {
                         Ok(body) => {
-                            let completed = provider_test_stream_completed(
-                                stored.app,
-                                &String::from_utf8_lossy(&body),
-                            );
-                            if completed {
+                            let completed = proxy::adapters::probe_response_complete(
+                                stored,
+                                route,
+                                &adapter_request.body,
+                                &body,
+                                stream,
+                            )
+                            .unwrap_or_else(|issue| {
+                                invalid_response = Some(issue);
+                                false
+                            });
+                            if completed && stream {
                                 state.observe_openai_api(
                                     &execution.plan,
                                     None,
@@ -2007,7 +2022,7 @@ pub(in crate::api) async fn test_provider_inner(
                                     &[],
                                 );
                             }
-                            network_stream_completed = Some(completed);
+                            network_stream_completed = stream.then_some(completed);
                             if !completed {
                                 network_error = Some(
                                     "stream probe did not observe a provider completion marker"
@@ -2015,9 +2030,13 @@ pub(in crate::api) async fn test_provider_inner(
                                 );
                             }
                         }
+                        // Non-stream probes previously accepted 2xx by status.
+                        // The inspection limit is not evidence of a bad answer.
+                        Err(crate::infra::http::BoundedResponseBodyError::TooLarge { .. })
+                            if !stream => {}
                         Err(error) => {
-                            network_stream_completed = Some(false);
-                            network_error = Some(error);
+                            network_stream_completed = stream.then_some(false);
+                            network_error = Some(redact_provider_test_error(&error.to_string()));
                         }
                     }
                 }
@@ -2028,6 +2047,15 @@ pub(in crate::api) async fn test_provider_inner(
         }
     }
 
+    if let Some(failure) = invalid_response {
+        network_error = Some(
+            match failure {
+                proxy::adapters::ResponseFailure::Invalid => "Unrecognized upstream response",
+                _ => failure.code(),
+            }
+            .into(),
+        );
+    }
     let outcome = provider_test_outcome(
         query.network.unwrap_or(false),
         network_status_code,
@@ -2083,6 +2111,7 @@ pub(in crate::api) async fn test_provider_inner(
         network_checked: query.network.unwrap_or(false),
         network_status_code,
         network_latency_ms,
+        invalid_response,
         network_stream_completed,
         network_error,
         retry_after_seconds: None,
@@ -2215,6 +2244,7 @@ async fn test_forwarded_provider_inner(
         network_checked: false,
         network_status_code: None,
         network_latency_ms: None,
+        invalid_response: None,
         network_stream_completed: None,
         network_error: None,
         retry_after_seconds: None,
@@ -2377,6 +2407,7 @@ async fn test_codebuddy_provider_inner(
         network_checked,
         network_status_code: status,
         network_latency_ms: latency,
+        invalid_response: None,
         network_stream_completed: stream_completed,
         network_error: network_error.map(|message| message.replace("CodeBuddy", product)),
         retry_after_seconds: None,
@@ -2678,6 +2709,7 @@ async fn test_trae_provider_inner(
         network_checked,
         network_status_code: status,
         network_latency_ms: latency,
+        invalid_response: None,
         network_stream_completed: stream_completed,
         network_error,
         retry_after_seconds: None,
@@ -3397,6 +3429,7 @@ fn deepseek_provider_test_response(
         network_checked,
         network_status_code,
         network_latency_ms,
+        invalid_response: None,
         network_stream_completed,
         network_error,
         retry_after_seconds: None,
@@ -3838,6 +3871,7 @@ pub(in crate::api) enum CatalogAudience {
     // into a recoverable account error. Signed callers keep their wire status.
     Management,
     Provider,
+    Draft,
     CodexShare,
 }
 

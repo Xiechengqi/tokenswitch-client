@@ -276,6 +276,14 @@ async fn signed_fixed_gemini_model_controls_all_native_actions_and_ledger() {
         })
         .await
         .expect("the completed Gemini request should publish its own usage record");
+        if matches!(action, "embedContent" | "batchEmbedContents") {
+            assert_eq!(
+                log.outcome,
+                crate::domain::usage::store::UsageOutcome::Success,
+                "{action}"
+            );
+            assert_eq!(log.failure_kind, None);
+        }
         assert_eq!(log.share_id.as_deref(), Some("native-share"));
         assert_eq!(log.requested_model.as_deref(), Some("green"));
         assert_eq!(log.actual_model.as_deref(), Some("blue+1"));

@@ -328,6 +328,9 @@ fn provider_test_error_category(response: &TestProviderResponse) -> Option<Strin
             return Some("upstream".into());
         }
     }
+    if let Some(failure) = response.invalid_response {
+        return Some(failure.code().into());
+    }
     if response.network_stream_completed == Some(false)
         && response
             .network_status_code
@@ -3727,7 +3730,7 @@ pub(in crate::api) fn web_runtime_auth_required_payload(
         "auth": {
             "authenticated": false,
             "setupRequired": false,
-            "ownerEmail": config.owner.email,
+            "ownerEmail": null,
             "methods": web_runtime_auth_methods(config)
         },
         "features": {

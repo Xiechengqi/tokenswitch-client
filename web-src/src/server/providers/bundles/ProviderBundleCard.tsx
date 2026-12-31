@@ -30,7 +30,7 @@ import OllamaQuotaFooter from "@/components/OllamaQuotaFooter";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import CodingPlanQuotaFooter from "@/components/providers/CodingPlanQuotaFooter";
 import { useModelTest } from "@/hooks/useModelTest";
-import { healthAdvice, healthReason } from "@/components/providers/healthExplanation";
+import { healthAdvice, healthReason, serviceAdvice } from "@/components/providers/healthExplanation";
 import type { ProviderHealth } from "@/types/proxy";
 import { supportsModelTest } from "./bundleChecks";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
@@ -441,11 +441,18 @@ export function ProviderBundleCard({
             {failing.map(({ app, failing: streak }) => streak && (
               <p key={app} role="status" className="break-words text-sm font-semibold text-destructive">
                 {bundle.enabledApps.length > 1 && `${t(`usage.appFilter.${app}`)} · `}
-                {t("usage.traffic.streak", { total: count(streak.count), reason: t(`usage.serviceFailure.${streak.reason}`) })}
+                {t("usage.traffic.streak", { total: count(streak.count), reason: streak.reason === "unknown" ? t("usage.traffic.unknown") : t(`usage.serviceFailure.${streak.reason}`) })}
                 {" · "}{formatRelativeTime(streak.lastAtMs, Date.now(), t)}{" · "}
-                <button type="button" onClick={openUsage} className="underline underline-offset-2">
+                <button type="button" onClick={() => onOpenUsage?.({
+                  bundleId: bundle.id, app, outcome: "failed",
+                  failure: streak.reason === "unknown" || streak.reason === "response" ? streak.reason : undefined,
+                })} className="underline underline-offset-2">
                   {t("usage.traffic.view")}
                 </button>
+                <span className="block text-xs font-normal leading-relaxed text-muted-foreground">
+                  {streak.reason === "unknown" ? t("usage.requestAdvice.unknown")
+                    : serviceAdvice(streak.reason, bundle.surfaces[app] ?? {}, t)}
+                </span>
               </p>
             ))}
             {!expired && !failing.length && resource && health?.probe_support === "supported" &&

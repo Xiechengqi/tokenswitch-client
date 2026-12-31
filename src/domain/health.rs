@@ -47,6 +47,7 @@ pub enum ProviderHealthStatus {
 }
 
 /// Web explanation only. Never used to decide availability or schedule a probe.
+#[cfg_attr(test, derive(Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProbeFailureReason {
@@ -628,6 +629,7 @@ mod tests {
             ("network", "network network_error transport_error connect_error upstream_stream_transport_error upstream_connect_error"),
             ("upstream", "upstream empty_incomplete_response upstream_error_no_output KIRO_UPSTREAM_STREAM_ERROR provider_failed upstream_stream_error tokenswitch_forward_failed tokenswitch_internal_error tokenswitch_proxy_error"),
             ("model", "modelNotFound tokenswitch_not_found tokenswitch_devin_model_access_denied"),
+            ("response", "upstream_response_invalid"),
             ("incomplete", "streamIncomplete"),
             ("rejected", "protocol invalidConfig invalidRequest unsupported unsupported_feature provider_requested_model_filtered tokenswitch_invalid_request tokenswitch_conflict tokenswitch_transform_error tokenswitch_protocol_incompatible tokenswitch_devin_content_policy_blocked tokenswitch_devin_tool_configuration_rejected"),
             ("unknown", "tokenswitch_no_available_provider zenRequestGate zenLocalCooldown zenFuture"),

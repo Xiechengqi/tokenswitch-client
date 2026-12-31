@@ -1147,6 +1147,8 @@
     "details": "View details",
     "lastCheck": "Last check",
     "advice": {
+      "response": "Run the check again later. If this continues, contact the service’s support team.",
+      "responseAddress": "Check the API address and type. You may have entered a web page address.",
       "account": "Sign in to the account again.",
       "key": "Check that the key is valid.",
       "address": "Check the address and network connection.",
@@ -1747,13 +1749,17 @@
       "ownerEmail": "Owner email",
       "resendIn": "Resend in {{seconds}}s",
       "routerUnreachableForSubdomain": "Router is unreachable, so a subdomain cannot be generated",
-      "setupSubtitle": "Configure the owner email, Router and permanent Client subdomain. Verify your email on the Router after startup.",
+      "setupSubtitle": "Enter your email, choose a Router and set the Client subdomain. Open the Client URL after setup to sign in.",
       "setupTitle": "Initialize server",
       "subdomainUnchecked": "Availability could not be verified; setup may still conflict",
       "connectionStopped": "The public connection is stopped, so this address is unavailable. Run this command on this machine to reconnect.",
       "connectionFailed": "Not connected yet. The Client will retry automatically.",
       "connecting": "Connecting",
       "copyAddress": "Copy Client address",
+      "invalidOwnerEmail": "Enter a valid email address.",
+      "setupDestination": "The code will go to {{email}}. Only this email can sign in.",
+      "pendingOwner": "Only {{email}} can sign in. If you entered the wrong email, run this command on this machine.",
+      "copyOwnerCommand": "Copy email check command",
       "copyResume": "Copy recovery command"
     },
     "common": {
@@ -3201,6 +3207,7 @@
     },
     "allFailed": "All failures",
     "traffic": {
+      "unknown": "Unknown cause",
       "requests": "{{total}} requests in 24 hours",
       "success": "All succeeded",
       "failures": "{{total}} failed",
@@ -3210,6 +3217,7 @@
       "view": "View failures"
     },
     "serviceFailure": {
+      "response": "Unrecognized response from the service",
       "auth": "Key or sign-in rejected",
       "quota": "Quota used up",
       "rate_limit": "Rate limit reached",

@@ -53,6 +53,9 @@ enum DraftProbeName {
 #[serde(rename_all = "camelCase")]
 struct DraftSurfaceCheck {
     app: AppKind,
+    profile_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<crate::domain::health::ProbeFailureReason>,
     outcome: ProviderOperationOutcome,
     /// False when no upstream answered, e.g. a directory built into this
     /// Client. Such a result says nothing about the address or the Key.
@@ -132,6 +135,8 @@ async fn check_surface(
 ) -> DraftSurfaceCheck {
     let mut result = DraftSurfaceCheck {
         app: execution.stored.app,
+        profile_id: execution.plan.profile_id.to_string(),
+        failure_reason: None,
         outcome: ProviderOperationOutcome::Unsupported,
         upstream_checked: false,
         status_code: None,
@@ -183,7 +188,7 @@ async fn check_models(
             state,
             execution,
             None,
-            CatalogAudience::Provider,
+            CatalogAudience::Draft,
         )),
     )
     .await;
@@ -192,6 +197,14 @@ async fn check_models(
             result.outcome = ProviderOperationOutcome::Timeout;
         }
         Ok(Err(error)) => {
+            if crate::domain::usage::store::ResponseFailure::from_code(error.code).is_some() {
+                result.outcome = ProviderOperationOutcome::Protocol;
+                result.upstream_checked = true;
+                result.failure_reason = Some(crate::domain::health::probe_failure_reason(
+                    error.code, None,
+                ));
+                return;
+            }
             let failure = http_catalog::classify(&error);
             result.outcome = failure.outcome;
             result.status_code = failure.status;
@@ -233,6 +246,16 @@ async fn check_request(
     };
     match Box::pin(test_provider_inner(state, execution, &query)).await {
         Ok(tested) => {
+            if let Some(failure) = tested.invalid_response {
+                result.failure_reason = Some(crate::domain::health::probe_failure_reason(
+                    Some(failure.code()),
+                    tested.network_status_code,
+                ));
+            } else if tested.network_stream_completed == Some(false)
+                && matches!(tested.network_status_code, Some(200..=299))
+            {
+                result.failure_reason = Some(crate::domain::health::ProbeFailureReason::Incomplete);
+            }
             result.outcome = tested.outcome;
             result.upstream_checked = tested.network_status_code.is_some();
             result.status_code = tested.network_status_code;

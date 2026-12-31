@@ -112,7 +112,9 @@ fn agrees_with_the_home_page_on_shared_cases() {
                 .unwrap()
                 .iter()
                 .map(|item| Trouble {
-                    reason: serde_json::from_value(item["reason"].clone()).unwrap(),
+                    reason: serde_json::from_value::<StreakReason>(item["reason"].clone())
+                        .unwrap()
+                        .into(),
                     app: serde_json::from_value(item["app"].clone()).unwrap(),
                     since_ms: read(&item["sinceMs"]),
                 })
@@ -122,8 +124,12 @@ fn agrees_with_the_home_page_on_shared_cases() {
                 status: serde_json::from_value(health["status"].clone()).unwrap(),
                 support: serde_json::from_value(health["probe_support"].clone()).unwrap(),
                 confirmation_pending: health["confirmation_pending"].as_bool().unwrap(),
-                reason: serde_json::from_value(health["failure_reason"].clone())
-                    .unwrap_or(TroubleReason::Probe),
+                reason: serde_json::from_value::<Option<ProbeFailureReason>>(
+                    health["failure_reason"].clone(),
+                )
+                .unwrap()
+                .unwrap_or(ProbeFailureReason::Unknown)
+                .into(),
                 checked_at_ms: read(&health["checkedAtMs"]),
             }),
             last_good_ms: BTreeMap::new(),
@@ -140,6 +146,92 @@ fn agrees_with_the_home_page_on_shared_cases() {
         if let Some(since) = expected["sinceMs"].as_u64() {
             assert_eq!(first.unwrap().since_ms, since.into(), "{case}");
         }
+    }
+}
+
+#[test]
+fn response_and_unknown_outages_keep_legacy_reasons_and_recover_once() {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyReason {
+        Login,
+        Auth,
+        Quota,
+        RateLimit,
+        Timeout,
+        Network,
+        Upstream,
+        Local,
+        Probe,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacyTrouble {
+        reason: LegacyReason,
+        app: Option<AppKind>,
+        since_ms: u128,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyOutage {
+        trouble: LegacyTrouble,
+        phase: Phase,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyStore {
+        channel: Option<AlertChannel>,
+        outages: BTreeMap<String, LegacyOutage>,
+    }
+    for (reason, legacy) in [
+        (TroubleReason::from(FailureReason::Response), "upstream"),
+        (TroubleReason::Unknown, "probe"),
+    ] {
+        let broken = failing("a", reason, START);
+        let mut store = enabled(true);
+        let (event, services) = store.observe(from_ref(&broken), START).remove(0);
+        let message = AlertMessage::new(event, services, "zh", None, START);
+        assert_eq!(event, AlertEvent::Down);
+        if reason == TroubleReason::Unknown {
+            assert!(message.body.contains("原因不明"));
+        }
+        let channel = store.channel().unwrap().clone();
+        store.record(&channel, &message, Ok(()), START);
+        let mut file = serde_json::to_value(&store).unwrap();
+        let trouble = &mut file["outages"]["a"]["trouble"];
+        assert_eq!(trouble["reason"], legacy);
+        let old: LegacyStore = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(old.channel, store.channel);
+        let outage = &old.outages["a"];
+        assert_eq!(outage.phase, Phase::Notified);
+        assert_eq!(outage.trouble.app, Some(AppKind::Codex));
+        assert_eq!(outage.trouble.since_ms, START);
+        assert!(matches!(
+            (&outage.trouble.reason, legacy),
+            (LegacyReason::Upstream, "upstream") | (LegacyReason::Probe, "probe")
+        ));
+
+        let mut restored: ServiceAlertStore = serde_json::from_value(file.clone()).unwrap();
+        assert_eq!(store, restored);
+        file["outages"]["a"]["trouble"]
+            .as_object_mut()
+            .unwrap()
+            .remove("unknownRequest");
+        let legacy_store: ServiceAlertStore = serde_json::from_value(file).unwrap();
+        assert!(legacy_store.channel().is_some());
+        assert_eq!(
+            legacy_store.outages["a"].trouble.reason,
+            if reason == TroubleReason::Unknown {
+                TroubleReason::Probe
+            } else {
+                reason
+            }
+        );
+        assert!(check(&mut restored, &[broken], START + MINUTE, Ok(())).is_empty());
+        let good = worked_at("a", START + 2 * MINUTE);
+        assert_eq!(
+            check(&mut restored, from_ref(&good), START + 3 * MINUTE, Ok(())),
+            back("a")
+        );
+        assert!(check(&mut restored, &[good], START + 4 * MINUTE, Ok(())).is_empty());
     }
 }
 

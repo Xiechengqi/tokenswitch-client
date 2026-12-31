@@ -53,7 +53,7 @@ export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [range, setRange] = useState<UsageRangeSelection>({ preset: initial ? "1d" : "today" });
-  const [app, setApp] = useState<UsageAppFilter>("all");
+  const [app, setApp] = useState<UsageAppFilter>(initial?.app ?? "all");
   const [bundleId, setBundleId] = useState(initial?.bundleId);
   const [shareId, setShareId] = useState(initial?.shareId);
   const [userEmail, setUserEmail] = useState<string>();

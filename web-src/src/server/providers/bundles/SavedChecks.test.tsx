@@ -6,6 +6,8 @@ import type { ProviderBundleView } from "@/lib/api/providers";
 import i18n from "@/i18n";
 import { providerHealthKeys } from "@/lib/query/providerHealth";
 import { WorkspaceScope, OWNER_SCOPE } from "@/lib/workspaceScope";
+import { CheckLine } from "./ConnectionCheck";
+import type { DraftCheckControl } from "./useDraftCheck";
 import { SavedChecks } from "./SavedChecks";
 
 const mocks = vi.hoisted(() => ({
@@ -45,7 +47,7 @@ const bundle = {
   enabledApps: ["claude", "codex", "gemini"],
   surfaces: {
     claude: { app: "claude", provider: { id: "p-claude" } },
-    codex: { app: "codex", provider: { id: "p-codex" }, runtime: { modelPolicy: { mode: "passthrough" }, testModel: "gpt-test" } },
+    codex: { app: "codex", profileId: "codex.custom_http", provider: { id: "p-codex" }, runtime: { modelPolicy: { mode: "passthrough" }, testModel: "gpt-test" } },
     gemini: { app: "gemini", provider: { id: "p-gemini" } },
   },
 } as unknown as ProviderBundleView;
@@ -84,6 +86,33 @@ async function render(app?: "claude" | "codex" | "gemini", scope = OWNER_SCOPE) 
 function runButtons() {
   return Array.from(container.querySelectorAll("button")).filter((b) => b.textContent === i18n.t("upstreamChecks.run"));
 }
+
+it.each([
+  ["upstream_response_error", "对方服务出错"],
+  ["upstream_response_rate_limit", "被限流"],
+  ["upstream_response_auth", "密钥或登录被拒绝"],
+  ["upstream_response_quota", "额度已用完"],
+])("shows the declared model error for %s without address advice", async (errorCategory, reason) => {
+  await i18n.changeLanguage("zh");
+  mocks.test.mockResolvedValue({ success: false, httpStatus: 200, errorCategory, message: "private" });
+  await render("codex");
+  await act(async () => runButtons()[1].click());
+  expect(container.textContent).toContain(reason);
+  expect(container.textContent).not.toMatch(/private|检查接口地址|无法识别/);
+});
+
+it("explains an unreadable model response as an endpoint issue", async () => {
+  await i18n.changeLanguage("zh");
+  client.setQueryData(providerHealthKeys.app("codex"), {
+    "p-codex": { status: "unhealthy", checked_at: "1710000000000", failure_reason: "response", last_error: "private" },
+  });
+  mocks.test.mockResolvedValue({ success: false, httpStatus: 200, errorCategory: "upstream_response_invalid", message: "private" });
+  await render("codex");
+  await act(async () => runButtons()[1].click());
+  expect(container.textContent).toContain("对方返回的内容无法识别");
+  expect(container.textContent).toContain("检查接口地址和接口类型，可能填成了网页地址。");
+  expect(container.textContent).not.toMatch(/private|回答没有正常结束/);
+});
 
 it("scopes every check to the App shown by the connection dialog", async () => {
   await render("claude");
@@ -163,4 +192,14 @@ it("keeps historical errors and unauthorized actions out of tenant diagnostics",
   expect(container.textContent).toContain(i18n.t("usage.serviceFailure.quota"));
   expect(container.innerHTML).not.toContain("private detail");
   expect(runButtons()).toHaveLength(0);
+});
+
+it("uses endpoint advice for invalid draft test responses", async () => {
+  await i18n.changeLanguage("zh");
+  await act(async () => root.render(<CheckLine check={{ warnings: [] } as unknown as DraftCheckControl}
+    probe="request" result={{ app: "codex", outcome: "upstream", models: [], latencyMs: 1,
+      upstreamChecked: true, failureReason: "response", profileId: "codex.custom_http", message: "private" }} />));
+  expect(container.textContent).toContain("对方返回的内容无法识别");
+  expect(container.textContent).toContain("检查接口地址和接口类型，可能填成了网页地址。");
+  expect(container.textContent).not.toContain("private");
 });

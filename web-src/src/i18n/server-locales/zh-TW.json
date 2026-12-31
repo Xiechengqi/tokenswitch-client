@@ -1146,6 +1146,8 @@
     "details": "查看詳情",
     "lastCheck": "上次檢測",
     "advice": {
+      "response": "稍後重新檢測。如果一直這樣，請聯絡對方客服。",
+      "responseAddress": "檢查 API 位址和介面類型，可能填成了網頁位址。",
       "account": "請重新登入帳號。",
       "key": "請檢查金鑰是否有效。",
       "address": "檢查位址和網路連線。",
@@ -1741,16 +1743,20 @@
       "methodApiToken": "API Token",
       "methodEmail": "信箱驗證碼",
       "methodPassword": "密碼",
-      "ownerEmail": "Owner 信箱",
+      "ownerEmail": "擁有者信箱",
       "resendIn": "{{seconds}} 秒後可重發",
       "routerUnreachableForSubdomain": "Router 不可達，無法隨機生成子網域",
-      "setupSubtitle": "設定 Owner 信箱、Router 和 Client 子網域。子網域初始化後不可修改。啟動後請在 Router 驗證信箱。",
+      "setupSubtitle": "填寫自己的信箱，選擇 Router 和 Client 子網域。安裝後請開啟 Client 網址登入。",
       "setupTitle": "初始化 Server",
       "subdomainUnchecked": "未能驗證子網域是否可用，提交時可能衝突",
       "connectionStopped": "對外連線已停止，暫時無法開啟這個網址。請在這台機器上執行下列指令來恢復連線：",
       "connectionFailed": "尚未連上，Client 會自動重試",
       "connecting": "正在連線",
       "copyAddress": "複製 Client 網址",
+      "invalidOwnerEmail": "請輸入有效的電子郵件地址。",
+      "setupDestination": "驗證碼會寄到 {{email}}，以後只有這個信箱能登入。",
+      "pendingOwner": "只有擁有者信箱 {{email}} 能登入。填錯了請在這台機器上執行：",
+      "copyOwnerCommand": "複製信箱檢查指令",
       "copyResume": "複製恢復指令"
     },
     "common": {
@@ -3186,6 +3192,7 @@
     },
     "allFailed": "所有失敗",
     "traffic": {
+      "unknown": "原因不明",
       "requests": "近 24 小時 {{total}} 次請求",
       "success": "全部成功",
       "failures": "{{total}} 次失敗",
@@ -3195,6 +3202,7 @@
       "view": "查看失敗記錄"
     },
     "serviceFailure": {
+      "response": "無法識別對方傳回的內容",
       "auth": "金鑰或登入遭拒",
       "quota": "額度已用完",
       "rate_limit": "請求過於頻繁",

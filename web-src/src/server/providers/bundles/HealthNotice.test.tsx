@@ -15,6 +15,7 @@ import { BundleHealth, ProviderBundleCard } from "./ProviderBundleCard";
 vi.mock("@/lib/runtime", async (original) => ({ ...await original<object>(), invokeCommand: vi.fn() }));
 const invoke = vi.mocked(invokeCommand);
 const diagnose = vi.fn();
+const openUsage = vi.fn();
 const noop = () => {};
 const key = providerHealthKeys.app("codex");
 let root: Root;
@@ -40,7 +41,7 @@ const failure = {
 } as ProviderHealth;
 
 async function render(health: Partial<ProviderHealth> = {}, opts: {
-  expired?: boolean; streak?: boolean; tenant?: boolean; overview?: boolean; custom?: boolean;
+  expired?: boolean; streak?: boolean | "unknown" | "response"; tenant?: boolean; overview?: boolean; custom?: boolean;
 } = {}) {
   const authBinding = opts.expired ? { accountId: "a", authIdentityGeneration: 1 } : undefined;
   const bundle = {
@@ -52,7 +53,7 @@ async function render(health: Partial<ProviderHealth> = {}, opts: {
   } as unknown as ProviderBundleView;
   const accounts = [{ id: "a", provider: "codex_oauth", authIdentityGeneration: 1, requiresReauthorization: true }] as ManagedAuthAccount[];
   const usage = opts.streak ? { surfaces: [{
-    app: "codex", failing: { count: 5, reason: "quota", lastAtMs: Date.now() },
+    app: "codex", failing: { count: 5, reason: opts.streak === true ? "quota" : opts.streak, lastAtMs: Date.now() },
   }] } as ProviderBundleUsage : undefined;
   const scope = opts.tenant ? { role: "tenant" as const, commands: new Set(["get_provider_health"]) } : OWNER_SCOPE;
   await act(async () => {
@@ -60,7 +61,7 @@ async function render(health: Partial<ProviderHealth> = {}, opts: {
     root.render(<QueryClientProvider client={client}>
       <WorkspaceScope.Provider value={scope}>
         {opts.overview ? <BundleHealth bundle={bundle} /> :
-          <ProviderBundleCard bundle={bundle} accounts={accounts} usage={usage} onDiagnose={diagnose}
+          <ProviderBundleCard bundle={bundle} accounts={accounts} usage={usage} onDiagnose={diagnose} onOpenUsage={openUsage}
             onClients={noop} onDelete={noop} onDuplicate={noop} onPrepareAccess={noop} />}
       </WorkspaceScope.Provider>
     </QueryClientProvider>);
@@ -68,6 +69,19 @@ async function render(health: Partial<ProviderHealth> = {}, opts: {
 }
 const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent === label);
 const notice = () => host.querySelector('[role="status"]');
+
+it("links failed requests to the exact reason and distinguishes them from checks", async () => {
+  for (const streak of ["unknown", "response"] as const) {
+    await render({ status: "healthy" }, { custom: true, streak });
+    expect(notice()?.textContent).toContain(streak === "unknown" ? "原因不明" : "对方返回的内容无法识别");
+    expect(notice()?.textContent).toContain(streak === "unknown" ? "先到诊断里再测一次" : "检查接口地址和接口类型，可能填成了网页地址。");
+    expect(host.textContent).not.toContain("检测没通过");
+    button("查看失败记录")!.click();
+    expect(openUsage).toHaveBeenLastCalledWith({ bundleId: "b", app: "codex", outcome: "failed", failure: streak });
+  }
+  await render({ failure_reason: "response" });
+  expect(notice()?.textContent).toContain("稍后重新检测。如果一直这样，请联系对方客服。");
+});
 
 it("explains every probe failure with a next step and relative time", async () => {
   for (const reason of ["auth", "quota", "rate_limit", "timeout", "network", "upstream", "local", "model", "incomplete", "rejected", "unknown"] as const) {

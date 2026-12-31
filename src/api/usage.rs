@@ -816,6 +816,7 @@ mod tests {
             "timeout",
             "network",
             "upstream",
+            "response",
             "local",
         ] {
             let url = format!("/?failure={value}");

@@ -1146,6 +1146,8 @@
     "details": "詳細を見る",
     "lastCheck": "前回の検査",
     "advice": {
+      "response": "後でもう一度チェックしてください。解決しない場合は接続先のサポートにお問い合わせください。",
+      "responseAddress": "API のアドレスと種類を確認してください。ウェブページのアドレスを入力した可能性があります。",
       "account": "アカウントに再度ログインしてください。",
       "key": "キーが有効か確認してください。",
       "address": "アドレスとネットワーク接続を確認してください。",
@@ -1741,16 +1743,20 @@
       "methodApiToken": "API Token",
       "methodEmail": "メールコード",
       "methodPassword": "パスワード",
-      "ownerEmail": "Owner メール",
+      "ownerEmail": "所有者のメールアドレス",
       "resendIn": "{{seconds}} 秒後に再送できます",
       "routerUnreachableForSubdomain": "Router に到達できないためサブドメインを生成できません",
-      "setupSubtitle": "Owner メール、Router、変更不可の Client サブドメインを設定します。起動後に Router でメールを確認してください。",
+      "setupSubtitle": "ご自身のメールアドレス、Router、Client のサブドメインを設定してください。インストール後に Client の URL からログインします。",
       "setupTitle": "Server を初期化",
       "subdomainUnchecked": "利用可否を確認できませんでした。初期化時に競合する可能性があります",
       "connectionStopped": "外部接続が停止しているため、このアドレスは現在開けません。このマシンで次のコマンドを実行して接続を再開してください。",
       "connectionFailed": "まだ接続できていません。Client が自動的に再試行します。",
       "connecting": "接続中",
       "copyAddress": "Client のアドレスをコピー",
+      "invalidOwnerEmail": "正しいメールアドレスを入力してください。",
+      "setupDestination": "確認コードは {{email}} に届きます。今後はこのアドレスでのみログインできます。",
+      "pendingOwner": "ログインできるのは {{email}} だけです。入力を間違えた場合は、このマシンで次のコマンドを実行してください。",
+      "copyOwnerCommand": "メールアドレスの確認コマンドをコピー",
       "copyResume": "復旧コマンドをコピー"
     },
     "common": {
@@ -3186,6 +3192,7 @@
     },
     "allFailed": "すべての失敗",
     "traffic": {
+      "unknown": "原因不明",
       "requests": "過去24時間に{{total}}件のリクエスト",
       "success": "すべて成功",
       "failures": "{{total}}件失敗",
@@ -3195,6 +3202,7 @@
       "view": "失敗の記録を見る"
     },
     "serviceFailure": {
+      "response": "接続先からの応答を認識できません",
       "auth": "キーまたはログインが拒否されました",
       "quota": "利用枠を使い切りました",
       "rate_limit": "回数制限に達しました",

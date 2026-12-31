@@ -65,17 +65,21 @@ fn owned_file(name: &str) -> bool {
             | ".codex-workspace-rebind-transaction.json"
             | "shutdown-latch.json"
             | super::shutdown::RESUME_FILE
-    ) || [
-        "server-store.sqlite3",
-        "router-control.sqlite",
-        "muse-media.sqlite",
-        "claude-thread-profiles.sqlite3",
-    ]
-    .iter()
-    .any(|db| {
-        name.strip_prefix(db)
-            .is_some_and(|s| matches!(s, "" | "-shm" | "-wal" | "-journal"))
-    })
+    ) || name
+        .strip_prefix("server.before-owner-")
+        .and_then(|s| s.strip_suffix(".json"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        || [
+            "server-store.sqlite3",
+            "router-control.sqlite",
+            "muse-media.sqlite",
+            "claude-thread-profiles.sqlite3",
+        ]
+        .iter()
+        .any(|db| {
+            name.strip_prefix(db)
+                .is_some_and(|s| matches!(s, "" | "-shm" | "-wal" | "-journal"))
+        })
 }
 fn owned_dir(name: &str) -> bool {
     matches!(

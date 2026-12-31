@@ -62,6 +62,8 @@
 
 网页地址和所有分享都依赖对外连接。临时断线时，在「设置 → 分享 → Client」点「重新连接」即可。新连接就绪后才会断开旧连接。若重试失败，卡片内外都会显示最近一次失败的原因。若页面提示需要恢复身份，请核实身份和域名后点「重新检查」。
 
+未登录时，`/web-api/auth/methods`、`/web-api/context`、`/api/setup/status` 和初始化响应的归属邮箱字段为空。仅在直连且 Router 签名查询确认未激活时，`/web-api/context` 才提供 `auth.maskedOwnerEmail`。公开地址和分享地址不提供该提示。激活前填错邮箱可在主机上执行 `tokenswitch-client owner-email` 核对，按[部署说明](deployment.md#激活前改正归属邮箱)停机改正。更正命令会再次查询旧身份，子域名被占时改用新子域名。旧登记仍由 Router 保存。
+
 已初始化的本机页面会显示可打开、可复制的 Client 地址。打开这个地址，用 TokenSwitch 账号登录。连接停止时，请在 Client 所在机器上以服务账号运行 `tokenswitch-client resume`。进程正在运行时会自动处理，无需重启。进程未运行时会在下次启动时处理。网页地址和原先开启的分享一起恢复，暂停项、名单和额度不变。需要关闭整台 Client 时，用「设置 → 通用 → 关闭 Client」。
 
 使用 API Token 的管理员脚本可直连停止接口。挂售时须先下架，出租或结算期间不能停止。经 Router 验签的公开地址调用停止接口或通过 `update_client_tunnel` 写入 `stopped` 会收到 HTTP 409 和 `client_tunnel_stop_needs_local`。停止后调用重新连接会收到 HTTP 409 和 `client_tunnel_stopped`。租客不能操作对外连接。

@@ -60,6 +60,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Backup { command } => tokenswitch_client::admin::run_backup_command(&cli, command),
         Command::Version { json } => print_version(json),
         Command::Init(args) => tokenswitch_client::setup::run_cli_init(&cli, args).await,
+        Command::OwnerEmail { set } => {
+            tokenswitch_client::setup::run_owner_email(&cli, set.as_deref()).await
+        }
         Command::Resume { no_start } => tokenswitch_client::self_update::shutdown::run_resume(
             &cli.resolved_config_dir()?,
             cli.config_dir.is_some(),

@@ -4,7 +4,7 @@ import zh from "@/i18n/server-locales/zh.json";
 import tw from "@/i18n/server-locales/zh-TW.json";
 import en from "@/i18n/server-locales/en.json";
 import ja from "@/i18n/server-locales/ja.json";
-import { BLOCK_REASONS, type UsageMetrics, type UsageRequest } from "@/types/usage";
+import { SERVICE_FAILURE_REASONS, BLOCK_REASONS, type UsageMetrics, type UsageRequest } from "@/types/usage";
 import { outcomeLabelKey, successRate, usageModel, usageService } from "./format";
 
 it.each([
@@ -112,4 +112,15 @@ it.each([
   expect.soft(usage.resultWithLimit).toBe("{{reason}}" + colon + "{{limit}}");
   expect.soft(usage.requestAdvice.blockAction).toBe("{{action}}" + period);
   expect.soft(share.latestFailure).toContain("{{time}}");
+});
+
+it("shows the same response failure even on a 404 or an incomplete stream", () => {
+  expect(SERVICE_FAILURE_REASONS).toContain("response");
+  for (const locale of [zh, tw, en, ja]) {
+    expect(locale.usage.serviceFailure.response).toBeTruthy();
+    expect(locale.health.advice.responseAddress).toBeTruthy();
+    expect(locale.health.advice.response).toBeTruthy();
+  }
+  expect(outcomeLabelKey({ outcome: "client_error", statusCode: 404, failureClass: "service",
+    serviceFailureReason: "response", streamStatus: "incomplete" } as UsageRequest)).toBe("usage.serviceFailure.response");
 });

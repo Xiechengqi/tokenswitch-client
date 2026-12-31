@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -118,4 +119,77 @@ it("has no password form in the security settings", async () => {
   expect(container.textContent).toContain(i18n.t("settings.serverSecurity.routerSignInDescription"));
   expect(container.querySelector('input[type="password"]')).toBeNull();
   expect(send).not.toHaveBeenCalled();
+});
+
+it("validates the owner as typed and shows the destination before setup", async () => {
+  await i18n.changeLanguage("zh");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ reachable: true })));
+  await act(async () => root.render(
+    <LoginPanel context={{ mode: "client-login", status: "setup-required" }}
+      onAuthenticated={onAuthenticated} />,
+  ));
+  const email = container.querySelector<HTMLInputElement>('input[autocomplete="email"]')!;
+  const submit = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const typeEmail = async (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(email, value);
+    email.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  for (const invalid of ["seller", "a@@test.com", "a@example", "a@.test", "a@b..test", "a b@example.test"]) {
+    await typeEmail(invalid);
+    expect(email.getAttribute("aria-invalid")).toBe("true");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("邮箱");
+    expect(submit.disabled).toBe(true);
+  }
+  await typeEmail("seller@example.test");
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(submit.disabled).toBe(false);
+  expect(container.textContent).toContain("验证码会发到 seller@example.test");
+});
+
+it.each(["zh", "zh-TW", "ja", "en"])("shows a copyable local command only for pending activation in %s", async language => {
+  await i18n.changeLanguage(language);
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const render = (maskedOwnerEmail?: string) => act(async () => root.render(
+    <LoginPanel context={{ mode: "client-login", status: "auth-required",
+      auth: { maskedOwnerEmail, ownerEmail: "legacy@example.test" } }} onAuthenticated={onAuthenticated} />,
+  ));
+  await render("se•••@example.test");
+  expect(container.textContent).toContain("se•••@example.test");
+  expect(container.textContent).not.toContain("legacy@example.test");
+  expect(container.querySelector("code")?.textContent).toBe("tokenswitch-client owner-email");
+  await act(async () => container.querySelector<HTMLButtonElement>("section button")!.click());
+  expect(writeText).toHaveBeenCalledWith("tokenswitch-client owner-email");
+  await render();
+  expect(container.querySelector("code")).toBeNull();
+  expect(container.textContent).not.toContain("@example.test");
+  for (const key of ["invalidOwnerEmail", "setupDestination", "pendingOwner", "copyOwnerCommand"]) {
+    expect(i18n.getResource(language, "translation", "server.auth." + key), key).toBeTruthy();
+  }
+});
+
+it.each(["zh", "zh-TW", "ja", "en"])("keeps a named subdomain generator beside the setup input in %s", async language => {
+  await i18n.changeLanguage(language);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ reachable: true })));
+  await act(async () => root.render(
+    <LoginPanel context={{ mode: "client-login", status: "setup-required" }} onAuthenticated={onAuthenticated} />,
+  ));
+  const field = container.querySelector(".subdomain-field")!;
+  const input = field.querySelector("input")!;
+  const button = field.querySelector("button")!;
+  expect(input.nextElementSibling).toBe(button);
+  expect(button.getAttribute("aria-label")).toBe(i18n.t("server.auth.generateSubdomain"));
+  const sheet = document.createElement("style");
+  sheet.textContent = readFileSync(import.meta.dirname + "/../styles.css", "utf8");
+  document.head.appendChild(sheet);
+  try {
+    const layout = getComputedStyle(field);
+    expect(layout.display).toBe("grid");
+    expect(layout.gridTemplateColumns).toBe("minmax(0, 1fr) auto");
+  } finally {
+    sheet.remove();
+  }
+  expect(button.textContent).toBe(i18n.t("server.auth.generateSubdomain"));
+  expect(button.closest("label")).toBeNull();
+  expect(input.labels?.[0]?.textContent).toContain(i18n.t("server.auth.clientSubdomainAuto"));
 });

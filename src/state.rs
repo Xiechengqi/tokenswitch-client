@@ -1322,6 +1322,7 @@ pub struct ServerStateInner {
     backup_started_at_ms: u128,
     periodic_backup_status: Mutex<BackupStatus>,
     setup_completion_notification_flight: AsyncMutex<()>,
+    owner_hint: AsyncMutex<Option<(String, Instant, bool)>>,
     router_share_prune_retry_pending: std::sync::atomic::AtomicBool,
     router_registration_reconcile_pending: std::sync::atomic::AtomicBool,
     recovered_share_tunnels_pending: std::sync::atomic::AtomicBool,
@@ -8463,6 +8464,7 @@ impl ServerStateInner {
             backup_started_at_ms: crate::infra::time::now_ms(),
             periodic_backup_status: Mutex::default(),
             setup_completion_notification_flight: AsyncMutex::new(()),
+            owner_hint: AsyncMutex::new(None),
             router_share_prune_retry_pending: std::sync::atomic::AtomicBool::new(false),
             router_registration_reconcile_pending: std::sync::atomic::AtomicBool::new(false),
             recovered_share_tunnels_pending: std::sync::atomic::AtomicBool::new(false),
@@ -9238,6 +9240,35 @@ impl ServerStateInner {
 
     pub(crate) async fn lock_setup(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.setup_flight.lock().await
+    }
+
+    /// A direct login page polls every ten seconds. Coalesce anonymous probes,
+    /// including failures. This short-lived display hint never authorizes a change.
+    pub(crate) async fn owner_activation_pending(&self, config: &ServerConfig) -> bool {
+        let Some(identity) = config.registered_router_identity() else {
+            return false;
+        };
+        if config.workspace.is_some() || self.market_workspace.management_locked() {
+            return false;
+        }
+        let mut hint = self.owner_hint.lock().await;
+        if let Some((id, checked, pending)) = hint.as_ref() {
+            if *id == identity.installation_id && checked.elapsed() < Duration::from_secs(5) {
+                return *pending;
+            }
+        }
+        let http = self.http_client().await;
+        let pending = tokio::time::timeout(
+            Duration::from_secs(2),
+            client::get_installation_owner_email_status(&http, config),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|status| status.activation_for(config).ok())
+            == Some(false);
+        *hint = Some((identity.installation_id.clone(), Instant::now(), pending));
+        pending
     }
 
     pub(crate) async fn retry_pending_setup_completion_notification(&self) {
@@ -15785,8 +15816,23 @@ impl ServerStateInner {
                     return;
                 }
                 log.status_code = status_code;
-                log.outcome = outcome;
-                log.failure_kind = update_failure_kind;
+                // HTTP finalization has only a generic status code. Keep the
+                // response validator's evidence, including passthrough HTTP 200.
+                if !interrupted
+                    && crate::domain::usage::store::ResponseFailure::from_code(
+                        log.failure_kind.as_deref(),
+                    )
+                    .is_some()
+                {
+                    log.outcome = if outcome == UsageOutcome::Success {
+                        UsageOutcome::UpstreamError
+                    } else {
+                        outcome
+                    };
+                } else {
+                    log.outcome = outcome;
+                    log.failure_kind = update_failure_kind;
+                }
                 log.share_block = share_block;
                 log.completed_at_ms = completed_at_ms;
                 log.end_to_end_duration_ms = duration_ms;
@@ -23576,7 +23622,7 @@ fn new_process_instance_id() -> String {
     hex::encode(bytes)
 }
 
-fn ensure_complete_router_registration_response(
+pub(crate) fn ensure_complete_router_registration_response(
     response: &client::RegisterInstallationResponse,
 ) -> anyhow::Result<()> {
     let installation_id = response.installation_id.trim();

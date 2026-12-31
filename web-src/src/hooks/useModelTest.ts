@@ -1,3 +1,4 @@
+import { checkReason } from "@/components/providers/healthExplanation";
 import { useQueryClient } from "@tanstack/react-query";
 import { providerHealthKeys } from "@/lib/query/providerHealth";
 import { useState, useCallback, useRef } from "react";
@@ -71,6 +72,8 @@ export function useModelTest(appId: AppId) {
             }),
             { description: testedModel },
           );
+        } else if (result.errorCategory?.startsWith("upstream_response_")) {
+          toast.error(t(`usage.serviceFailure.${checkReason(result.errorCategory)}`), { description: providerName, closeButton: true });
         } else if (result.errorCategory === "modelNotFound") {
           toast.error(
             t("streamCheck.modelNotFound", {

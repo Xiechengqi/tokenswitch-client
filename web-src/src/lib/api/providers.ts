@@ -650,6 +650,8 @@ export interface ProviderDraftCheckModel {
   displayName?: string;
 }
 export interface ProviderDraftSurfaceCheck {
+  failureReason?: "response" | "incomplete" | "auth" | "quota" | "rate_limit" | "upstream";
+  profileId?: string;
   app: CoreProviderApp;
   outcome: ProviderCheckOutcome;
   /** False when nothing upstream answered, e.g. a directory built into the Client. */

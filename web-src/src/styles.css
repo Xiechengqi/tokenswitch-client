@@ -204,10 +204,22 @@ to{
   outline: 2px solid hsl(var(--primary) / 0.18);
   outline-offset: 0;
 }.subdomain-field{
-  position: relative;
   display: grid;
-}.subdomain-field-input{
-  padding-right: 36px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}.subdomain-field-action{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 6px;
+  background: hsl(var(--panel));
+  color: hsl(var(--foreground));
+  font-size: 0.8rem;
+  white-space: nowrap;
+}.subdomain-field-action:hover:not(:disabled){
+  background: hsl(var(--subtle));
 }.auth-panel-footer{
   display: flex;
   justify-content: flex-end;

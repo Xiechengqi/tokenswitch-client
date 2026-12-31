@@ -75,6 +75,12 @@ pub enum Command {
     },
     /// Initialize server.json for first-time setup without starting HTTP.
     Init(InitArgs),
+    /// Inspect the owner, or correct a typo on an empty Client before activation.
+    OwnerEmail {
+        /// Stop the Client first. Register a new installation with this email.
+        #[arg(long, value_name = "EMAIL")]
+        set: Option<String>,
+    },
     /// Resume a stopped public connection and restart a shut-down Client.
     Resume {
         /// Queue connection recovery and clear the shutdown latch without starting a process.

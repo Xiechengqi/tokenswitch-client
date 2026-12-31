@@ -1725,6 +1725,72 @@ mod tests {
     }
 
     #[test]
+    fn unknown_5xx_only_affect_streaks_and_response_failures_are_filterable() {
+        for (code, status, reason, class) in [
+            (
+                "tokenswitch_forward_failed",
+                502,
+                "unknown",
+                FailureClass::Unknown,
+            ),
+            (
+                "upstream_response_invalid",
+                404,
+                "response",
+                FailureClass::Service,
+            ),
+        ] {
+            let mut store = UsageStore::default();
+            let streak = |store: &UsageStore| {
+                store
+                    .query_provider_bundles(&UsageQuery::default(), &Default::default())
+                    .unwrap()
+                    .remove(0)
+                    .surfaces
+                    .remove(0)
+                    .failing
+            };
+            for at in 1..=2 {
+                store.logs.push(failed(&at.to_string(), at, status, code));
+            }
+            for (i, (s, k)) in [
+                (502, "server_restarted"),
+                (502, "client_cancelled"),
+                (503, "memory_capacity"),
+                (404, "tokenswitch_not_found"),
+                (403, "tokenswitch_user_concurrency_limit_exceeded"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                store.logs.push(failed(k, 3 + i as u128, s, k));
+            }
+            assert!(streak(&store).is_none());
+            store.logs.push(failed("third", 10, status, code));
+            let failing = streak(&store).unwrap();
+            assert_eq!(failing.count, 3);
+            assert_eq!(serde_json::to_value(failing.reason).unwrap(), reason);
+            let filter: FailureFilter = serde_json::from_value(serde_json::json!(reason)).unwrap();
+            assert!(filter.matches(&store.logs[0]));
+            assert_eq!(failure_class(&store.logs[0]), Some(class));
+            let m = store
+                .query_overview(&UsageQuery::default())
+                .unwrap()
+                .metrics;
+            assert_eq!(
+                m.failure_count,
+                m.service_failure_count
+                    + m.stopped_count
+                    + m.rejected_count
+                    + m.unknown_failure_count
+                    + m.blocked_count
+            );
+            store.logs.push(usage_log(AppKind::Claude, "ok", 20));
+            assert!(streak(&store).is_none());
+        }
+    }
+
+    #[test]
     fn failure_counts_preserve_legacy_metrics_and_only_flag_missing_successes() {
         let mut logs = vec![
             failed("service", 10, 502, "upstream_connect_error"),

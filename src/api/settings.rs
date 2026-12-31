@@ -96,9 +96,21 @@ pub(in crate::api) async fn setup_check_subdomain(
 
 pub(in crate::api) async fn setup_status(
     State(state): State<ServerState>,
-) -> Json<SetupStatusResponse> {
+    headers: HeaderMap,
+) -> Result<Json<SetupStatusResponse>, ApiError> {
+    let owner = owner_session(&state, &headers).await?;
     let config = state.config.read().await;
-    Json(SetupStatusResponse::from_config(&config))
+    let mut status = SetupStatusResponse::from_config(&config);
+    if !owner {
+        status.owner_email = None;
+    }
+    Ok(Json(status))
+}
+
+async fn owner_session(state: &ServerState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    Ok(resolve_web_admin_principal(state, headers)
+        .await?
+        .is_some_and(|principal| principal.source != session::WebPrincipalSource::LeaseTenant))
 }
 
 async fn run_setup(
@@ -194,9 +206,15 @@ pub(in crate::api) async fn local_sign_in_removed() -> Result<Json<Value>, ApiEr
 
 pub(in crate::api) async fn web_auth_methods(
     State(state): State<ServerState>,
+    headers: HeaderMap,
 ) -> Result<Json<crate::domain::web_auth::AuthMethods>, ApiError> {
+    let owner = owner_session(&state, &headers).await?;
     let config = state.config.read().await;
-    Ok(Json(crate::domain::web_auth::auth_methods(&config)))
+    let mut methods = crate::domain::web_auth::auth_methods(&config);
+    if !owner {
+        methods.owner_email = None;
+    }
+    Ok(Json(methods))
 }
 
 pub(in crate::api) async fn ensure_email_router_config(

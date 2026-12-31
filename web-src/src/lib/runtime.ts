@@ -81,6 +81,7 @@ export interface WebRuntimeContext {
     authenticated?: boolean;
     setupRequired?: boolean;
     ownerEmail?: string | null;
+    maskedOwnerEmail?: string;
     publicConnection?: {
       url: string;
       status: "connected" | "connecting" | "stopped" | "failed";
