@@ -1173,6 +1173,8 @@ pub(crate) struct BackupStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     database_integrity_warning: Option<&'static str>,
     last_automatic_at_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_space_limit: Option<usize>,
     next_automatic_at_ms: Option<u128>,
     last_failure: Option<BackupFailure>,
     last_download_at_ms: Option<u128>,
@@ -7013,7 +7015,7 @@ impl ServerStateInner {
                 },
             )?;
         }
-        crate::infra::backup::create_backup(
+        let (backup, limited_to) = crate::infra::backup::create_backup_with_status(
             &self.config_dir,
             &backup_targets(&self.config_dir)
                 .into_iter()
@@ -7027,8 +7029,14 @@ impl ServerStateInner {
                 .collect::<Vec<_>>(),
             reason,
             retain_count,
-        )
-        .map(Some)
+        )?;
+        if backup.kind() == crate::infra::backup::BackupKind::Automatic {
+            self.periodic_backup_status
+                .lock()
+                .unwrap()
+                .automatic_space_limit = limited_to;
+        }
+        Ok(Some(backup))
     }
 
     pub(crate) async fn configured_backup_policy(&self) -> ui_settings::BackupPolicy {

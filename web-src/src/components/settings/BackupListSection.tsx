@@ -288,6 +288,11 @@ export function BackupListSection({
                   last: formatDate(status.lastAutomaticAtMs),
                   next: formatDate(status.nextAutomaticAtMs),
                 })}
+          {status.automaticSpaceLimit != null && (
+            <p className="text-amber-700 dark:text-amber-300">
+              {t("settings.backupManager.lowSpace", { count: status.automaticSpaceLimit })}
+            </p>
+          )}
           {status.nextAutomaticAtMs != null && status.lastFailure && (
             <p className="text-destructive">
               {t("settings.backupManager.failed", {

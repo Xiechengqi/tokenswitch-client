@@ -229,6 +229,7 @@ pub(crate) fn review(
             model: r.get(4)?, tariff: r.get(5)?, raw: r.get(6)?, hash: r.get(7)?,
         }))
         .context("no unique conservative owner settlement")?;
+    let tariff = value_quota::resolve_frozen_tariff(&tx, id, "1", tariff)?;
     ensure!(sha256_hex(raw.as_bytes()) == hash, "metering fact damaged");
     let fact: Value = serde_json::from_str(&raw)?;
     let owner: value_quota::Scope = serde_json::from_str(&scope)?;

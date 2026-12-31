@@ -187,7 +187,6 @@ fn prepare(
                 config_dir,
                 &targets,
                 Some(format!("pre-restore {}", manifest.id)),
-                None,
             )
             .context("create mandatory pre-restore backup")?,
         )

@@ -1958,6 +1958,7 @@
       "first": "還沒有自動備份過，下次：{{next}}",
       "disabled": "自動備份已關閉",
       "failed": "自動備份失敗：{{reason}} · {{time}}，稍後會重試",
+      "lowSpace": "硬碟空間不足，自動備份只保留最新 {{count}} 份",
       "listFailed": "無法讀取備份清單。",
       "retainHint": "手動備份和改過名稱的備份不會自動刪除。",
       "import": "從檔案還原",

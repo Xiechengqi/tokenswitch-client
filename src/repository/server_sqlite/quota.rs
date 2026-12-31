@@ -6,6 +6,7 @@ use crate::domain::usage::quota_ledger::{QuotaUsageEntry, QuotaUsageLedger};
 use crate::domain::usage::quota_ledger::capacity::Storage;
 mod maintenance;
 mod reader;
+pub(super) use maintenance::hot_days;
 pub(crate) use maintenance::{maintain, Cursor, Pins};
 pub(super) use reader::{latest, Reader};
 

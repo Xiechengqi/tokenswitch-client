@@ -130,6 +130,13 @@ describe("BackupListSection", () => {
     expect(container.textContent).toContain("手动备份和改过名的备份不会自动删除。");
   });
 
+  it("shows the actual retention count after a low-space cleanup", async () => {
+    list.status.automaticSpaceLimit = 2;
+    await render();
+    expect(container.querySelector('[role="status"]')?.textContent)
+      .toContain("硬盘空间不足，自动备份只保留最新 2 份");
+  });
+
   it("shows the localized integrity warning even when automatic backups are off", async () => {
     list.status.nextAutomaticAtMs = null;
     list.status.databaseIntegrityWarning = "SQLite verification failed";

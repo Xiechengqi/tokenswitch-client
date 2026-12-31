@@ -383,6 +383,7 @@ fn metering_attempts(
         let absorbed=match (&gross,&amount){(Some(g),Some(a))=>{let loss=crate::domain::usage::value_pricing::unsigned_decimal(g)?-crate::domain::usage::value_pricing::unsigned_decimal(a)?; ensure!(loss>=0,"tool debit exceeds usage");Some(loss.to_string())},_=>None};
         let scope:Value=serde_json::from_str(&scope)?;
         let observation:Option<Value>=observation.as_deref().map(serde_json::from_str).transpose()?;
+        let tariff = tariff.map(|raw| value_quota::resolve_frozen_tariff(&conn, &request, &attempt.to_string(), raw)).transpose()?;
         let tariff:Option<Value>=tariff.as_deref().map(serde_json::from_str).transpose()?;
         // Token/owner/unlimited calls still have native resource facts, but no
         // USD attempt. Read their own matching attempt; never reprice current

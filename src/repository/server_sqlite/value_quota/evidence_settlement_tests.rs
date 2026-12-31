@@ -122,6 +122,36 @@ fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_cre
     settle_log_in_tx(&tx, &log, false).unwrap();
     tx.commit().unwrap();
     let preview = legacy_credit::review(&dir, &scope, &w, "epoch", "owner", None).unwrap();
+    let details = || {
+        capability_context::request_metering(
+            &dir,
+            &scope.router_url,
+            &scope.installation_id,
+            &scope.share_id,
+            "legacy",
+        )
+        .unwrap()
+    };
+    let row = read_attempt_row(&conn, "legacy", "1").unwrap();
+    let before_details = details();
+    assert_eq!(before_details.len(), 1);
+    let barrier = std::sync::Barrier::new(2);
+    let maintain = || {
+        barrier.wait();
+        retention::maintain(&dir, 3 * DAY_MS)
+            .unwrap()
+            .shared_tariffs
+    };
+    std::thread::scope(|s| {
+        let other = s.spawn(maintain);
+        assert_eq!(maintain() + other.join().unwrap(), 1);
+    });
+    assert_eq!(read_attempt_row(&conn, "legacy", "1").unwrap(), row);
+    assert_eq!(details(), before_details);
+    assert_eq!(
+        legacy_credit::review(&dir, &scope, &w, "epoch", "owner", None).unwrap(),
+        preview
+    );
     assert_eq!(preview["rows"][0]["beforePicos"], "13000000");
     assert_eq!(preview["rows"][0]["afterPicos"], "0");
     let before = breakdown::read(&dir, &scope, &w).unwrap();

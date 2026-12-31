@@ -1959,6 +1959,7 @@
       "schedule": "上次自动备份：{{last}} · 下次：{{next}}",
       "first": "还没有自动备份过，下次：{{next}}",
       "disabled": "自动备份已关闭",
+      "lowSpace": "硬盘空间不足，自动备份只保留最新 {{count}} 份",
       "failed": "自动备份失败：{{reason}} · {{time}}，稍后会重试",
       "listFailed": "无法读取备份列表。",
       "retainHint": "手动备份和改过名的备份不会自动删除。",

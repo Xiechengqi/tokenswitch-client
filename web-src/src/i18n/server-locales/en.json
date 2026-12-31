@@ -1961,6 +1961,7 @@
       "schedule": "Last automatic backup: {{last}} · Next: {{next}}",
       "first": "No automatic backups yet. Next: {{next}}",
       "disabled": "Automatic backups are off",
+      "lowSpace": "Disk space is low. The number of automatic backups was reduced to {{count}}.",
       "failed": "Automatic backup failed: {{reason}} · {{time}}. Will retry later.",
       "listFailed": "Could not load backups.",
       "retainHint": "Manual and renamed backups are never deleted automatically.",

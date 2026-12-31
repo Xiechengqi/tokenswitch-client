@@ -113,6 +113,15 @@ pub fn create_backup(
     reason: Option<String>,
     retain_count: usize,
 ) -> anyhow::Result<BackupManifest> {
+    create_backup_with_status(config_dir, targets, reason, retain_count).map(|(backup, _)| backup)
+}
+
+pub(crate) fn create_backup_with_status(
+    config_dir: &Path,
+    targets: &[PathBuf],
+    reason: Option<String>,
+    retain_count: usize,
+) -> anyhow::Result<(BackupManifest, Option<usize>)> {
     anyhow::ensure!(
         retain_count > 0,
         "backup retention must keep at least one backup"
@@ -121,14 +130,24 @@ pub fn create_backup(
         !restore_pending(config_dir),
         "backup restore requires startup recovery"
     );
-    create_backup_inner(config_dir, targets, reason, Some(retain_count))
+    let manifest = create_backup_inner(config_dir, targets, reason)?;
+    // Only a fully synced new backup may trigger space-based removal.
+    let limited_to = if manifest.kind() == BackupKind::Automatic {
+        prune_automatic(config_dir, &manifest.id, retain_count, |dir| {
+            let stats = fs2::statvfs(dir)?;
+            Ok((stats.available_space(), stats.total_space()))
+        })?
+    } else {
+        prune_backups(config_dir, retain_count)?;
+        None
+    };
+    Ok((manifest, limited_to))
 }
 
 fn create_backup_inner(
     config_dir: &Path,
     targets: &[PathBuf],
     reason: Option<String>,
-    retain_count: Option<usize>,
 ) -> anyhow::Result<BackupManifest> {
     let backups_dir = backups_dir(config_dir);
     fs::create_dir_all(&backups_dir)
@@ -223,9 +242,6 @@ fn create_backup_inner(
         return Err(error);
     }
     crate::infra::storage::sync_directory(&backups_dir)?;
-    if let Some(retain_count) = retain_count {
-        prune_backups(config_dir, retain_count)?;
-    }
     Ok(manifest)
 }
 
@@ -430,6 +446,52 @@ fn prune_incomplete_backup_dirs(config_dir: &Path) -> anyhow::Result<usize> {
         }
     }
     Ok(pruned)
+}
+
+fn prune_automatic(
+    config_dir: &Path,
+    newest: &str,
+    keep: usize,
+    mut space: impl FnMut(&Path) -> std::io::Result<(u64, u64)>,
+) -> anyhow::Result<Option<usize>> {
+    prune_incomplete_backup_dirs(config_dir)?;
+    let backups = list_backups(config_dir)?;
+    let older = backups
+        .iter()
+        .filter(|b| b.id != newest && b.kind() == BackupKind::Automatic && b.name().is_none())
+        .collect::<Vec<_>>();
+    let mut remaining = older.len() + 1;
+    let mut limited = false;
+    let dir = backups_dir(config_dir);
+    // Pin the just-created ID even on a clock rollback or tied timestamps.
+    for (index, backup) in older.into_iter().enumerate().rev() {
+        let path = backup_dir(config_dir, &backup.id)?;
+        if Pin::holds(&path) {
+            continue;
+        }
+        if index + 1 < keep {
+            let (available, total) = match space(&dir) {
+                Ok(stats) => stats,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot check backup space; keeping remaining backups");
+                    break;
+                }
+            };
+            if available >= (2 * 1024 * 1024 * 1024).max(total.div_ceil(10)) {
+                break;
+            }
+            limited = true;
+        }
+        delete_backup(config_dir, &backup.id)?;
+        remaining -= 1;
+    }
+    if limited {
+        tracing::warn!(
+            remaining,
+            "low disk space reduced automatic backup retention"
+        );
+    }
+    Ok(limited.then_some(remaining))
 }
 
 pub fn prune_backups(config_dir: &Path, keep: usize) -> anyhow::Result<usize> {
@@ -747,6 +809,70 @@ mod tests {
         assert_eq!(list_backups(&dir).unwrap().len(), 3);
         assert!(create_backup(&dir, std::slice::from_ref(&source), None, 0).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn low_space_prunes_oldest_automatic_backups_only_after_success() -> anyhow::Result<()> {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(generate_backup_id());
+        fs::create_dir_all(&dir)?;
+        let source = dir.join("custom.json");
+        fs::write(&source, b"{}")?;
+        let create =
+            |why: &str| create_backup_inner(&dir, std::slice::from_ref(&source), Some(why.into()));
+        let manual = create("manual")?;
+        let restore = create("pre-restore test")?;
+        let named = create("periodic")?;
+        rename_backup(&dir, &named.id, "keep")?;
+        let download = create("periodic")?;
+        let pin = Pin::new(&dir, &download.id);
+        for _ in 0..3 {
+            create("periodic")?;
+        }
+        let old = list_backups(&dir)?;
+        let invalid = dir.join("unsupported.txt");
+        fs::write(&invalid, b"invalid")?;
+        assert!(create_backup(&dir, &[invalid], Some("periodic".into()), 1).is_err());
+        assert_eq!(list_backups(&dir)?.len(), old.len());
+
+        let new = create("periodic")?;
+        let oldest = old
+            .iter()
+            .rev()
+            .find(|b| {
+                b.kind() == BackupKind::Automatic && b.name().is_none() && b.id != download.id
+            })
+            .unwrap();
+        assert_eq!(
+            prune_automatic(&dir, &new.id, 5, |_| Ok((2 * GIB, 10 * GIB)))?,
+            None
+        );
+        assert_eq!(list_backups(&dir)?.len(), old.len() + 1);
+        let mut checks = 0;
+        let limit = prune_automatic(&dir, &new.id, 5, |_| {
+            assert!(read_manifest(&dir, &new.id).is_ok());
+            assert_eq!(read_manifest(&dir, &oldest.id).is_ok(), checks == 0);
+            checks += 1;
+            Ok((if checks == 1 { 3 * GIB } else { 4 * GIB }, 40 * GIB))
+        })?;
+        assert_eq!(limit, Some(4));
+        assert_eq!(checks, 2);
+        assert_eq!(
+            prune_automatic(&dir, &new.id, 5, |_| Ok((GIB, 10 * GIB)))?,
+            Some(2)
+        );
+        assert!(read_manifest(&dir, &download.id).is_ok());
+        drop(pin);
+        assert_eq!(
+            prune_automatic(&dir, &new.id, 5, |_| Ok((0, 10 * GIB)))?,
+            Some(1)
+        );
+        for backup in [manual, restore, named, new] {
+            assert!(read_manifest(&dir, &backup.id).is_ok());
+        }
+        assert_eq!(list_backups(&dir)?.len(), 4);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

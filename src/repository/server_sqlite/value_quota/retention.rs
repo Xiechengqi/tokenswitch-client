@@ -6,6 +6,12 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::BTreeSet;
 use std::io::Read;
 
+mod terminal;
+pub(crate) use terminal::compact_terminal_history;
+pub(in crate::repository::server_sqlite) use terminal::resolve_frozen_tariff;
+#[cfg(test)]
+pub(super) use terminal::{share_tariffs, Work};
+
 pub(crate) const RETENTION_DAYS: i64 = 90;
 const DAY_MS: i64 = super::DAY_MS;
 const ALIAS_TRIM_CURSOR_KEY: &str = "value_alias_trim_cursor";
@@ -17,6 +23,7 @@ const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RetentionReport {
+    pub shared_tariffs: usize,
     pub archived_attempts: usize,
     pub deleted_snapshots: usize,
     pub trimmed_alias_rows: usize,
@@ -26,6 +33,7 @@ pub(crate) struct RetentionReport {
 pub(crate) fn maintain(dir: &Path, now: i64) -> anyhow::Result<RetentionReport> {
     assert_committed(dir)?;
     let mut conn = open_database(&database_path(dir), false)?;
+    let shared_tariffs = terminal::share_tariffs(&mut conn, now)?;
     let trimmed_alias_rows = trim_alias_page(&mut conn)?;
     let cutoff = now.saturating_sub(RETENTION_DAYS * DAY_MS);
     let archived_attempts = archive_meta_page(&mut conn, cutoff)?;
@@ -51,6 +59,7 @@ pub(crate) fn maintain(dir: &Path, now: i64) -> anyhow::Result<RetentionReport> 
         0
     };
     Ok(RetentionReport {
+        shared_tariffs,
         archived_attempts,
         deleted_snapshots,
         trimmed_alias_rows,
@@ -146,6 +155,18 @@ fn metadata_page<K>(
     })
 }
 
+type AttemptCursor = (i64, String, String);
+
+fn read_cursor(conn: &Connection, key: &str) -> anyhow::Result<AttemptCursor> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(raw
+        .map(|v| serde_json::from_str(&v))
+        .transpose()?
+        .unwrap_or((-1, String::new(), String::new())))
+}
+
 pub(super) fn archive_meta_page(conn: &mut Connection, cutoff: i64) -> anyhow::Result<usize> {
     archive_with_budget(conn, cutoff, crate::infra::resources::history_cache_bytes())
 }
@@ -161,13 +182,7 @@ pub(super) fn archive_with_budget(
     let mut archived = 0;
     for status in ["observed", "conservative"] {
         let key = format!("value_archive_cursor:{status}");
-        let cursor: Option<String> = tx
-            .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
-            .optional()?;
-        let cursor: (i64, String, String) = cursor
-            .map(|v| serde_json::from_str(&v))
-            .transpose()?
-            .unwrap_or((-1, String::new(), String::new()));
+        let cursor = read_cursor(&tx, &key)?;
         // Visit a bounded page even when every row is already archived. Filtering
         // on metadata content would rescan all archived history every heartbeat.
         let page = {

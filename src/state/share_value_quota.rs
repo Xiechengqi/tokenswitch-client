@@ -3786,6 +3786,7 @@ impl ServerStateInner {
         match result {
             Ok(Ok(report)) if report != Default::default() => {
                 tracing::info!(
+                    shared_tariffs = report.shared_tariffs,
                     archived_attempts = report.archived_attempts,
                     deleted_snapshots = report.deleted_snapshots,
                     trimmed_alias_rows = report.trimmed_alias_rows,

@@ -28,6 +28,8 @@ mod tariff;
 mod tool_charges;
 pub(crate) use reprice::{reprice_due, reprice_page};
 pub(crate) use resource_tasks::attach_task;
+pub(crate) use retention::compact_terminal_history;
+pub(super) use retention::resolve_frozen_tariff;
 pub(crate) use tariff::{activate_due_tariff, model_coverage, schedule_tariff};
 
 /// Diagnostics only. Reading a report must never activate a pending tariff.
@@ -656,9 +658,9 @@ fn read_attempt_meta(
     request_id: &str,
     attempt_id: &str,
 ) -> anyhow::Result<Option<AttemptMeta>> {
-    let row: Option<(i64,Option<String>)> = conn.query_row(
+    let row: Option<(i64,Option<String>)> = conn.prepare_cached(
         "SELECT a.settlement_version,m.value FROM value_quota_attempts a LEFT JOIN meta m ON m.key=?3
-         WHERE a.request_id=?1 AND a.attempt_id=?2",params![request_id,attempt_id,attempt_meta_key(request_id,attempt_id)?],
+         WHERE a.request_id=?1 AND a.attempt_id=?2")?.query_row(params![request_id,attempt_id,attempt_meta_key(request_id,attempt_id)?],
         |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((version, raw)) = row else {
         return Ok(None);
@@ -939,7 +941,7 @@ impl Checkpoint {
     }
 }
 fn read_checkpoint(conn: &Connection, key: &str, day: i64) -> anyhow::Result<Checkpoint> {
-    let row:Option<(String,String)>=conn.query_row("SELECT payload_json,payload_sha256 FROM value_quota_checkpoints WHERE scope=?1 AND day_start_ms=?2",params![key,day],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let row:Option<(String,String)>=conn.prepare_cached("SELECT payload_json,payload_sha256 FROM value_quota_checkpoints WHERE scope=?1 AND day_start_ms=?2")?.query_row(params![key,day],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
     match row {
         None => Ok(Checkpoint::empty()),
         Some((json, hash)) => {
@@ -3189,7 +3191,7 @@ fn read_attempt_row(
     request_id: &str,
     attempt_id: &str,
 ) -> anyhow::Result<Option<AttemptStateRow>> {
-    Ok(tx
+    let row: Option<AttemptStateRow> = tx
         .query_row(
             "SELECT scope,effective_model,effective_tier,frozen_tariff_json,usage_revision,usage_picos,observation_sha256,
              pending_risk_picos,metering_status,started_at_ms,compacted_at_ms,pricing_revision
@@ -3212,7 +3214,12 @@ fn read_attempt_row(
                 ))
             },
         )
-        .optional()?)
+        .optional()?;
+    row.map(|mut row| {
+        row.3 = resolve_frozen_tariff(tx, request_id, attempt_id, row.3)?;
+        Ok(row)
+    })
+    .transpose()
 }
 #[allow(clippy::too_many_arguments)]
 fn write_settlement(
@@ -3257,9 +3264,9 @@ fn write_settlement(
         params![request_id,attempt_id,revision,digest,amount,state,watermark,observation_json])?;
     tx.execute(
         "UPDATE value_quota_attempts SET usage_revision=?3,usage_picos=?4,metering_status=?5,watermark=?6,
-         observation_sha256=?7,pending_risk_picos=?8,unpriced_reason=?9
+         observation_sha256=?7,pending_risk_picos=?8,unpriced_reason=?9,frozen_tariff_json=?10
          WHERE request_id=?1 AND attempt_id=?2",
-        params![request_id, attempt_id, revision, amount, state, watermark, digest, risk, unpriced],
+        params![request_id, attempt_id, revision, amount, state, watermark, digest, risk, unpriced, old.3],
     )?;
     update_checkpoint(
         tx,
@@ -4447,63 +4454,6 @@ pub(crate) fn sweep_stale_attempts(
     }
     Ok(report)
 }
-/// Bounded maintenance never deletes attempt identities, pending risk, frozen
-/// snapshot references, highest revisions, or the latest observation digest.
-/// Older revisions are redundant once their exact replacement is committed.
-pub(crate) fn compact_terminal_history(dir: &Path, now: i64) -> anyhow::Result<usize> {
-    assert_committed(dir)?;
-    let mut conn = open_database(&database_path(dir), false)?;
-    let recent = |conn: &Connection| -> anyhow::Result<bool> {
-        let last: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key='value_compaction_at'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(last
-            .and_then(|s| s.parse::<i64>().ok())
-            .is_some_and(|at| now.saturating_sub(at) < 60_000))
-    };
-    // Not due yet: do not queue for the write lock.
-    if recent(&conn)? {
-        return Ok(0);
-    }
-    let _lock = retention::WriteLockTimer::start("terminal compaction");
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if recent(&tx)? {
-        return Ok(0);
-    }
-    let count = compact_in_tx(&tx, now.saturating_sub(30 * DAY_MS), now)?;
-    tx.execute("INSERT INTO meta VALUES('value_compaction_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[now.to_string()])?;
-    tx.commit()?;
-    Ok(count)
-}
-fn compact_in_tx(tx: &Transaction<'_>, cutoff: i64, now: i64) -> anyhow::Result<usize> {
-    let rows = {
-        let mut q=tx.prepare("SELECT request_id,attempt_id,scope,started_at_ms FROM value_quota_attempts
-        WHERE started_at_ms<?1 AND metering_status IN ('observed','conservative') AND compacted_at_ms IS NULL ORDER BY started_at_ms,request_id,attempt_id LIMIT 100")?;
-        let rows = q.query_map([cutoff], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (request, attempt, key, at) in &rows {
-        let checkpoint = read_checkpoint(tx, key, at.div_euclid(DAY_MS) * DAY_MS)?;
-        ensure!(checkpoint.count()? > 0, "VALUE_QUOTA_CHECKPOINT_CORRUPT");
-        tx.execute("DELETE FROM value_quota_revisions WHERE request_id=?1 AND attempt_id=?2 AND usage_revision<
-            (SELECT usage_revision FROM value_quota_attempts WHERE request_id=?1 AND attempt_id=?2)",params![request,attempt])?;
-        // Amount revisions may be compacted; pricing, aliases, resource plans
-        // and bounds are the durable minimum needed by late observations.
-        tx.execute("UPDATE value_quota_attempts SET compacted_at_ms=?3 WHERE request_id=?1 AND attempt_id=?2",params![request,attempt,now])?;
-    }
-    Ok(rows.len())
-}
 /// Diagnostics scan the share's rows via json_extract (unindexed); this is an
 /// admin-only read and intentionally not on the request path.
 pub(crate) fn diagnostics(dir: &Path, share_id: &str) -> anyhow::Result<serde_json::Value> {
@@ -4533,7 +4483,7 @@ pub(crate) fn diagnostics(dir: &Path, share_id: &str) -> anyhow::Result<serde_js
         serde_json::json!({"attempts":counts.0,"pendingAttempts":counts.1,"unavailableAttempts":counts.2,
         "coverageGaps":gaps,"oldestUnresolvedAtMs":counts.3,"dailyCheckpoints":checkpoints,"blockedWindows":blocked,
         "databaseBytes":pages.saturating_mul(page_size),"capacityWarning":counts.0>=1_000_000 || pages.saturating_mul(page_size)>=4*1024*1024*1024i64,
-        "retention":"attempt identities and latest revisions are never deleted; terminal duplicate tariffs and superseded revisions compact after 30 days"}),
+        "retention":format!("Attempt identities and latest revisions are permanent. Settled tariffs are shared after 2 days. Superseded revisions compact after {} days, with at least 30 days for unresolved evidence.", quota::hot_days())}),
     )
 }
 /// Read-only diagnostics; activation remains owned by normal tariff scheduling.
@@ -4842,6 +4792,7 @@ mod tests {
     include!("value_quota/conversion_tests.rs");
     include!("value_quota/unpriced_tests.rs");
     include!("value_quota/retention_tests.rs");
+    include!("value_quota/terminal_tests.rs");
     include!("value_quota/reservation_tests.rs");
     include!("value_quota/evidence_settlement_tests.rs");
     use crate::domain::usage::value_pricing::*;

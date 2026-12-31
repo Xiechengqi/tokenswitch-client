@@ -49,7 +49,7 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
         let tier: String = r.get(3)?;
         let revision: i64 = r.get(4)?;
         let before: String = r.get(6)?;
-        let frozen: String = r.get(7)?;
+        let frozen = resolve_frozen_tariff(tx, &request, &attempt, r.get(7)?)?;
         let log = archive::request(tx, &request)?.context("missing legacy credit evidence")?;
         if log.request_id != request
             || log.share_id.as_deref() != Some(&scope.share_id)
@@ -71,11 +71,17 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
         let Some(mut meta) = read_attempt_meta(tx, &request, &attempt)? else {
             continue;
         };
+        let Some(hash) = &meta.frozen_tariff_sha256 else {
+            continue;
+        };
+        ensure!(
+            *hash == sha256_hex(frozen.as_bytes()),
+            "VALUE_QUOTA_FROZEN_TARIFF_CORRUPT"
+        );
         if meta
             .resource_plan
             .as_ref()
             .is_some_and(|p| !p.text_tokens || !p.quantities.is_empty())
-            || meta.frozen_tariff_sha256.as_ref() != Some(&sha256_hex(frozen.as_bytes()))
         {
             continue;
         }

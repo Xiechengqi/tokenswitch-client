@@ -93,6 +93,7 @@ export interface BackupList {
   status: {
     databaseIntegrityWarning?: string;
     lastAutomaticAtMs: number | null;
+    automaticSpaceLimit?: number;
     nextAutomaticAtMs: number | null;
     lastFailure: { atMs: number; reason: string } | null;
     lastDownloadAtMs?: number | null;

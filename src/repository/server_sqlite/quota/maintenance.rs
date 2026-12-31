@@ -86,6 +86,14 @@ fn settled(c: &Connection, ledger: &QuotaUsageLedger, id: &str) -> anyhow::Resul
     Ok(true)
 }
 
+pub(in crate::repository::server_sqlite) fn hot_days() -> i64 {
+    std::env::var("TOKENSWITCH_QUOTA_LEDGER_HOT_DAYS")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|d| (1..=365).contains(d))
+        .unwrap_or(7)
+}
+
 pub(crate) fn maintain(dir: &Path, pins: &Pins, cursor: &mut Cursor) -> anyhow::Result<Report> {
     if !is_committed(dir)?
         || crate::infra::resources::constrained()
@@ -96,12 +104,7 @@ pub(crate) fn maintain(dir: &Path, pins: &Pins, cursor: &mut Cursor) -> anyhow::
     assert_committed(dir)?;
     let mut c = open_database(&database_path(dir), false)?;
     c.busy_timeout(Duration::from_millis(25))?;
-    let days = std::env::var("TOKENSWITCH_QUOTA_LEDGER_HOT_DAYS")
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|d| (1..=365).contains(d))
-        .unwrap_or(7);
-    let cutoff = now_ms().saturating_sub(days * 86_400_000);
+    let cutoff = now_ms().saturating_sub(hot_days() * 86_400_000);
     let report = page(&mut c, pins, cursor, cutoff)?;
     if report.archived > 0 {
         if let Err(error) = wal::checkpoint_after_share(c, dir) {
