@@ -179,6 +179,14 @@ Run the checks manually at:
 - Rent out the Client: the owner's page is locked and the tenant sees only the workspace backup. Sign in with an API token on an unlisted Client: download and import explain that only the signed-in owner may do this.
 - At 1360 and 390 pixels in all four languages, open the download, import and restore dialogs. Nothing overflows sideways, and every step, including the file picker and the checkbox, works with the keyboard alone.
 - Server Web has no standalone Routing tab; Settings → Advanced starts with the API Routing card, which is collapsed by default and retains the same status/actions when expanded.
+- [ ] 公开地址「设置 → 分享 → Client」只提供「重新连接」或身份恢复时的「重新检查」，没有启停按钮及停止说明。核对「归属邮箱」和「换绑归属邮箱」用词一致。重连不中断分享。模拟 Router 无法签发租约，卡片内外显示失败原因，恢复后显示「运行中」。
+- [ ] 经公开地址调用停止接口和旧版更新命令写入 `stopped` 均返回 409 `client_tunnel_stop_needs_local`。挂售、出租或待结算时直连停止也应被拒绝。租客不能重连。
+- [ ] 初始化后刷新本机未登录页面，核对地址可打开、可复制。连接中和失败时显示简短提示，成功后提示消失。经 Router 的未登录请求没有 `auth.publicConnection`，直连时该字段只含地址和简化状态。
+- [ ] 用 API Token 直连停止，确认网页和所有分享一起断开。另用旧版停止数据启动，核对本机页面显示已停止，恢复命令可复制。用脚本核对连接状态只计 1 项。普通断线时分享等候提示显示「等待对外连接恢复」。
+- [ ] 在主机运行 `tokenswitch-client resume`，Router 可用时 15 秒内地址和原先开启的分享恢复，暂停项、名单、额度不变。本机页面无需手动刷新。分别模拟停用通知未送达、已停用但应答超过 2 秒。再次停止后新建和修改分享，等 3 分钟再重启，确认旧请求不会使连接恢复。
+- [ ] 离线时执行 `resume` 后再启动，确认会恢复。关闭标记和停止状态同时存在时，一次命令处理两者。带 `--no-start` 不启动进程。两者都没有时不改动数据。损坏或过期的请求不能导致启动失败或恢复新的停止。
+- [ ] 本机网页、换机网页和命令行恢复均保留目标机停止选择。运行中恢复停止时的备份，重启仍能访问。已停止时恢复运行时的备份，重启仍停止。另测仅有旧版停止记录的目标机器和全新机器，前者保留停止，后者默认尝试连接。请求文件不随备份迁移。
+- [ ] 在简中、繁中、英语和日语下检查 1360、390、320 像素宽度和深色模式。长地址和命令可换行，状态与按钮不溢出，按钮高度至少 32px。
 - Client Tunnel Owner is read-only; saving tunnel settings changes only tunnel fields and cannot bypass verified Client Owner change.
 - Settings → Share → Payout Information persists one EVM address, explicit USDC/USDT selection, and one or more BSC/Base/Arbitrum One networks; warnings prohibit secrets and identify the address as public/self-declared.
 - Payout clear requires confirmation; Router outage leaves the local save active and visibly reports pending/failed sync.

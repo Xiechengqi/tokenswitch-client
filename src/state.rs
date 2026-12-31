@@ -1298,6 +1298,9 @@ pub struct ServerStateInner {
     router_ingress_replays: Mutex<crate::clients::router::ingress::IngressReplayCache>,
     router_registration_flight: AsyncMutex<Option<Arc<RouterRegistrationFlight>>>,
     client_tunnel_claim: AsyncMutex<()>,
+    tunnel_stopped: Notify,
+    // Fence concurrent actor creation while draining all public connections.
+    tunnel_lifecycle: RwLock<()>,
     client_subdomain_adoption_schedulers: Mutex<BTreeSet<String>>,
     setup_flight: AsyncMutex<()>,
     router_share_sync: AsyncMutex<()>,
@@ -4419,6 +4422,10 @@ fn validate_restore_stage_with_model_policy(
     preflight: impl FnOnce(&ProviderStore, &AccountStore, &ShareStore) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let includes = |name: &str| manifest.files.iter().any(|file| file.file_name == name);
+    anyhow::ensure!(
+        !includes(crate::self_update::shutdown::RESUME_FILE),
+        "backup must not supply a public connection resume request"
+    );
     anyhow::ensure!(
         !includes("account-reset-restore-fence.json")
             && !includes("share-value-quota-restore-fence.json")
@@ -8428,6 +8435,8 @@ impl ServerStateInner {
             ),
             router_registration_flight: AsyncMutex::new(None),
             client_tunnel_claim: AsyncMutex::new(()),
+            tunnel_stopped: Notify::new(),
+            tunnel_lifecycle: RwLock::new(()),
             client_subdomain_adoption_schedulers: Mutex::new(BTreeSet::new()),
             setup_flight: AsyncMutex::new(()),
             router_share_sync: AsyncMutex::new(()),
@@ -8719,6 +8728,17 @@ impl ServerStateInner {
         preserve_setup_completion_from_stale_snapshot(&current, &mut config);
         preserve_client_tunnel_claim_from_stale_snapshot(&current, &mut config);
         preserve_client_subdomain_adoption_from_stale_snapshot(&current, &mut config);
+        // A stale settings snapshot must neither resume nor re-stop the installation.
+        config
+            .client
+            .tunnel_stop_id
+            .clone_from(&current.client.tunnel_stop_id);
+        if current.client_tunnel_stopped() || config.client_tunnel_stopped() {
+            config
+                .client
+                .tunnel_status
+                .clone_from(&current.client.tunnel_status);
+        }
         if current.client.delisted && current.router.identity == config.router.identity {
             config.client.delisted = true;
             config.client.tunnel_status = Some("delisted".into());
@@ -9005,7 +9025,9 @@ impl ServerStateInner {
         committed.committed_at_ms = Some(now_ms_i64());
         let mut next = current;
         next.client.tunnel_subdomain = Some(committed.to_subdomain.clone());
-        next.client.tunnel_status = Some("claimed_remote".to_string());
+        if !next.client_tunnel_stopped() {
+            next.client.tunnel_status = Some("claimed_remote".to_string());
+        }
         next.client.claim_pending = None;
         next.client.subdomain_adoption = Some(committed.clone());
         persist_state_snapshot(&self.config_dir, next.clone()).await?;
@@ -9041,6 +9063,20 @@ impl ServerStateInner {
             }
             config.client.subdomain_adoption = None;
             Ok(true)
+        })
+        .await
+    }
+
+    pub(crate) async fn set_client_tunnel_stopped(
+        &self,
+        stopped: bool,
+    ) -> anyhow::Result<ServerConfig> {
+        self.mutate_config_immediate(|config| {
+            anyhow::ensure!(!config.client.delisted, "Client is delisted");
+            config.client.tunnel_status = Some(if stopped { "stopped" } else { "claimed" }.into());
+            config.client.tunnel_stop_id =
+                stopped.then(|| format!("{:032x}", rand::random::<u128>()));
+            Ok(config.clone())
         })
         .await
     }
@@ -9128,6 +9164,9 @@ impl ServerStateInner {
     pub(crate) async fn mark_client_tunnel_claim_skipped(&self) -> anyhow::Result<ServerConfig> {
         let _claim = self.client_tunnel_claim.lock().await;
         self.mutate_config_immediate(|config| {
+            if config.client_tunnel_stopped() {
+                return Ok(config.clone());
+            }
             if config.client.claim_pending.is_none()
                 && matches!(
                     config.client.tunnel_status.as_deref(),
@@ -9151,6 +9190,10 @@ impl ServerStateInner {
             if !intent.matches_config(config) {
                 anyhow::bail!("client tunnel configuration changed before lease commit");
             }
+            anyhow::ensure!(
+                !config.client_tunnel_stopped(),
+                "Public connection is stopped"
+            );
             // A lease is permission to connect; the actor reports actual
             // connectivity only after SSH forwarding and Router activation.
             config.client.tunnel_status = Some("claimed_remote".to_string());
@@ -9600,7 +9643,9 @@ impl ServerStateInner {
             let identity = {
                 if current.installation_id != installation_id {
                     config.client.claim_pending = None;
-                    config.client.tunnel_status = Some("claimed".into());
+                    if !config.client_tunnel_stopped() {
+                        config.client.tunnel_status = Some("claimed".into());
+                    }
                 }
                 let identity = config
                     .router
@@ -9955,6 +10000,13 @@ impl ServerStateInner {
         let state = self.clone();
         let before = self.providers.read().await.clone();
         let existing = self.shares.read().await.clone();
+        let client = self.tunnels.status(&tunnel::client_tunnel_key()).await;
+        let stop_id = self
+            .config
+            .read()
+            .await
+            .client_stop_id(client.as_ref().map(|s| s.status.as_str()))
+            .map(str::to_owned);
         let runtime = tokio::runtime::Handle::current();
         let preflight_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let rejected = preflight_rejected.clone();
@@ -9995,6 +10047,7 @@ impl ServerStateInner {
                             )
                         },
                     )?;
+                    backup_transfer::stage_client_tunnel_choice(stage_dir, stop_id.as_deref())?;
                     crate::repository::server_sqlite::value_quota::write_restore_fence(
                         &config_dir,
                     )?;
@@ -23884,8 +23937,33 @@ pub fn enable_fresh_install_sqlite_authority() {
 }
 
 pub async fn restore_tunnels(state: ServerState) {
-    if state.config.read().await.client.delisted {
-        return;
+    {
+        let _claim = state.lock_client_tunnel_claim().await;
+        let config = state.config_snapshot().await;
+        if config.client.delisted {
+            return;
+        }
+        // Legacy installations may have saved the stop only in tunnels.json.
+        // Preserve their pre-start request by keeping the legacy stop identity.
+        let runtime = state.tunnels.status(&tunnel::client_tunnel_key()).await;
+        if config.client_tunnel_stopped_with_runtime(runtime.as_ref().map(|s| s.status.as_str())) {
+            if !config.client_tunnel_stopped() {
+                if let Err(error) = state
+                    .mutate_config_immediate(|config| {
+                        config.client.tunnel_status = Some("stopped".into());
+                        Ok(())
+                    })
+                    .await
+                {
+                    tracing::error!(%error, "failed to persist legacy public connection stop");
+                    return;
+                }
+            }
+            drop(_claim);
+            process_tunnel_resume(&state).await;
+            return;
+        }
+        discard_tunnel_resume(&state);
     }
     if let Err(error) = resume_client_subdomain_adoption(state.clone()).await {
         tracing::error!(%error, "resume Client subdomain adoption failed");
@@ -23904,9 +23982,13 @@ pub async fn restore_tunnels(state: ServerState) {
         ensure_client_tunnel_running(state.clone(), "startup_restore").await;
     }
     state.installation_heartbeat_wakeup.notify_one();
+    restore_enabled_share_tunnels(&state, "startup_restore").await;
+}
+
+async fn restore_enabled_share_tunnels(state: &ServerState, reason: &str) {
     let auto_start_share_ids = share_tunnel_restore_ids(&state.shares.read().await.shares);
     for share_id in auto_start_share_ids {
-        ensure_share_tunnel_running_for(state.clone(), &share_id, "startup_restore").await;
+        ensure_share_tunnel_running_for(state.clone(), &share_id, reason).await;
         state.queue_router_model_health_refresh(&share_id).await;
     }
     state
@@ -23926,6 +24008,9 @@ pub(super) async fn client_control_tunnel_ready(state: &ServerState) -> bool {
         return false;
     }
     let config = state.config_snapshot().await;
+    if config.client_tunnel_stopped() {
+        return false;
+    }
     let Some(identity) = config.registered_router_identity() else {
         return false;
     };
@@ -24160,7 +24245,7 @@ fn should_restore_client_tunnel(
 ) -> bool {
     !config.client.delisted
         && config.is_local_setup_complete()
-        && status.is_none_or(|status| status.status != "stopped")
+        && !config.client_tunnel_stopped_with_runtime(status.map(|status| status.status.as_str()))
 }
 
 pub(crate) fn should_restore_share_tunnel(share: &crate::domain::sharing::shares::Share) -> bool {
@@ -24211,14 +24296,18 @@ pub async fn ensure_share_tunnel_running(
     ensure_share_tunnel_running_for(state, share_id, "share_state_ensure").await
 }
 
+async fn tunnel_start_guard(state: &ServerState) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+    let guard = state.tunnel_lifecycle.read().await;
+    let config = state.config.read().await;
+    (!config.client.delisted && !config.client_tunnel_stopped()).then_some(guard)
+}
+
 pub async fn ensure_share_tunnel_running_for(
     state: ServerState,
     share_id: &str,
     reason: &str,
 ) -> Option<tunnel::TunnelStartOutcome> {
-    if state.config.read().await.client.delisted {
-        return None;
-    }
+    let _guard = tunnel_start_guard(&state).await?;
     let (share, binding_error) = {
         let providers = state.providers.read().await;
         let accounts = state.accounts.read().await;
@@ -24252,7 +24341,7 @@ pub async fn ensure_share_tunnel_running_for(
     if !should_restore_share_tunnel(&share) {
         return None;
     }
-    Some(ensure_share_tunnel_actor(state, share.id, reason).await)
+    Some(ensure_share_tunnel_actor(state.clone(), share.id, reason).await)
 }
 
 pub async fn start_client_tunnel(state: ServerState) {
@@ -24260,9 +24349,9 @@ pub async fn start_client_tunnel(state: ServerState) {
 }
 
 pub async fn ensure_client_tunnel_running(state: ServerState, reason: &str) {
-    if state.config.read().await.client.delisted {
+    let Some(_guard) = tunnel_start_guard(&state).await else {
         return;
-    }
+    };
     let local_addr = tunnel::local_forward_addr(state.bind_addr);
     let spec_id = client_tunnel_spec_id(&state, &local_addr).await;
     let (lease_fn, activate_tunnel_fn, tunnel_state_fn, renew_lease_fn) =
@@ -24292,9 +24381,9 @@ async fn replace_client_tunnel(
     reason: &str,
     mode: tunnel::TunnelReplacementMode,
 ) {
-    if state.config.read().await.client.delisted {
+    let Some(_guard) = tunnel_start_guard(&state).await else {
         return;
-    }
+    };
     let local_addr = tunnel::local_forward_addr(state.bind_addr);
     let spec_id = client_tunnel_spec_id(&state, &local_addr).await;
     let (lease_fn, activate_tunnel_fn, tunnel_state_fn, renew_lease_fn) =
@@ -24316,11 +24405,93 @@ async fn replace_client_tunnel(
         .await;
 }
 
+fn discard_tunnel_resume(state: &ServerState) {
+    let path = crate::self_update::shutdown::resume_path(&state.config_dir);
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "could not remove public connection resume request");
+        }
+    }
+}
+
+/// Run beside startup restoration. When connected, wait for a stop notification
+/// without polling the filesystem.
+pub(crate) async fn watch_tunnel_resume(state: ServerState) {
+    let mut shutdown = state.subscribe_shutdown();
+    while !state.lifecycle_stopping() {
+        if state.config.read().await.client_tunnel_stopped() {
+            tokio::select! {
+                _ = sleep(Duration::from_secs(2)) => process_tunnel_resume(&state).await,
+                _ = shutdown.changed() => break,
+            }
+        } else {
+            tokio::select! {
+                _ = state.tunnel_stopped.notified() => {},
+                _ = shutdown.changed() => break,
+            }
+        }
+    }
+}
+
+async fn process_tunnel_resume(state: &ServerState) {
+    use crate::self_update::shutdown::{resume_path, ConnectionResume};
+    let _claim = state.lock_client_tunnel_claim().await;
+    let path = resume_path(&state.config_dir);
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(%error, "could not check public connection resume request");
+            return;
+        }
+    };
+    if state.lifecycle_stopping() {
+        return;
+    }
+    let request = if metadata.is_file() && metadata.len() <= 256 {
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<ConnectionResume>(&bytes).ok(),
+            Err(error) => {
+                tracing::warn!(%error, "could not read public connection resume request");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let config = state.config_snapshot().await;
+    if request.is_some_and(|r| config.client_stop_id(None) == Some(r.stop_id.as_str())) {
+        if let Err(error) = resume_client_tunnel_locked(state).await {
+            tracing::warn!(%error, "public connection resume deferred");
+            return;
+        }
+    }
+    discard_tunnel_resume(state);
+}
+
+pub(crate) async fn resume_client_tunnel(state: &ServerState) -> anyhow::Result<()> {
+    let _claim = state.lock_client_tunnel_claim().await;
+    resume_client_tunnel_locked(state).await
+}
+
+async fn resume_client_tunnel_locked(state: &ServerState) -> anyhow::Result<()> {
+    if state.config.read().await.client_tunnel_stopped() {
+        state.set_client_tunnel_stopped(false).await?;
+    }
+    ensure_client_tunnel_running(state.clone(), "client_tunnel_api_start").await;
+    restore_enabled_share_tunnels(state, "client_tunnel_api_start").await;
+    state.installation_heartbeat_wakeup.notify_one();
+    Ok(())
+}
+
 pub async fn stop_client_tunnel(state: &ServerState) {
+    let _guard = state.tunnel_lifecycle.write().await;
+    state.tunnels.stop_all_share_tunnels().await;
     state
         .tunnels
         .stop(&tunnel::client_tunnel_key(), "stopped")
         .await;
+    state.tunnel_stopped.notify_one();
 }
 
 pub async fn start_share_tunnel(state: ServerState, share_id: String) {
@@ -24369,6 +24540,9 @@ async fn replace_share_tunnel(
     reason: &str,
     mode: tunnel::TunnelReplacementMode,
 ) {
+    let Some(_guard) = tunnel_start_guard(&state).await else {
+        return;
+    };
     let share = {
         let shares = state.shares.read().await;
         shares.get(&share_id).cloned()
@@ -25564,7 +25738,7 @@ async fn apply_and_ack_share_edit(
     }
 }
 
-fn share_market_deletion_blocked(share: &crate::domain::sharing::shares::Share) -> bool {
+pub(crate) fn share_market_deletion_blocked(share: &crate::domain::sharing::shares::Share) -> bool {
     !share.pending_market_termination_acks.is_empty()
         || share.market_entitlements.values().any(|e| e.active)
         || share.user_grants.values().any(|g| {
@@ -28788,6 +28962,139 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_stop_fences_share_restarts_until_explicit_start() {
+        let state = test_state();
+        create_recovery_shares(&state, "manual", false).await;
+        let url = "http://127.0.0.1:9";
+        configure_registered_test_router(&state, url, "temporary").await;
+        state
+            .mutate_config_immediate(|config| {
+                config.owner.email = Some("owner@example.com".into());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let active = tunnel::share_tunnel_key("manual0");
+        let paused = tunnel::share_tunnel_key("manual1");
+        let control = tunnel::client_tunnel_key();
+        state
+            .tunnels
+            .mock_active_tunnel(active.clone(), "share-http", "original".into())
+            .await;
+        let stale = state.config_snapshot().await;
+        state.set_client_tunnel_stopped(true).await.unwrap();
+        stop_client_tunnel(&state).await;
+        assert!(!state.tunnels.has_live_actor(&active).await);
+        assert!(!state.tunnels.has_live_actor(&control).await);
+        state.replace_config(stale).await.unwrap();
+        state
+            .mutate_shares_immediate(|store| {
+                store.shares[0].display_name = Some("edited".into());
+            })
+            .await
+            .unwrap();
+        force_reconnect_share_tunnel(state.clone(), "manual0".into(), "edit").await;
+        assert!(ensure_share_tunnel_running(state.clone(), "manual0")
+            .await
+            .is_none());
+        run_periodic_share_sync_retry_once(&state).await;
+        assert!(!state.tunnels.has_live_actor(&active).await);
+        let dir = state.config_dir.clone();
+        drop(state);
+        let state = test_state_at(dir);
+        let key = state
+            .config_snapshot()
+            .await
+            .router
+            .identity
+            .unwrap()
+            .public_key;
+        state
+            .merge_router_registration_response(
+                url,
+                &key,
+                client::RegisterInstallationResponse {
+                    installation_id: "canonical".into(),
+                    control_secret: "fixture".into(),
+                    previous_installation_ids: vec!["temporary".into()],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        state.mark_client_tunnel_claim_skipped().await.unwrap();
+        state
+            .complete_router_registration_control_plane("test")
+            .await
+            .unwrap();
+        restore_tunnels(state.clone()).await;
+        assert!(state.config_snapshot().await.client_tunnel_stopped());
+        assert!(!state.tunnels.has_live_actor(&control).await);
+        assert!(!state.tunnels.has_live_actor(&active).await);
+        let before = serde_json::to_value(&state.shares.read().await.shares).unwrap();
+        let request = crate::self_update::shutdown::resume_path(&state.config_dir);
+        crate::self_update::shutdown::run_resume(&state.config_dir, true, false).unwrap();
+        assert!(ServerConfig::load_or_default(&state.config_dir)
+            .unwrap()
+            .client_tunnel_stopped());
+        let old_request = fs::read(&request).unwrap();
+        tokio::select! {
+            _ = watch_tunnel_resume(state.clone()) => panic!("resume watcher exited early"),
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("resume request timed out"),
+            _ = async {
+                while request.exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+        assert!(!request.exists());
+        assert!(!state.config_snapshot().await.client_tunnel_stopped());
+        assert!(state.tunnels.has_live_actor(&control).await);
+        assert!(state.tunnels.has_live_actor(&active).await);
+        assert!(!state.tunnels.has_live_actor(&paused).await);
+        assert_eq!(
+            serde_json::to_value(&state.shares.read().await.shares).unwrap(),
+            before
+        );
+        state.set_client_tunnel_stopped(true).await.unwrap();
+        stop_client_tunnel(&state).await;
+        fs::write(&request, old_request).unwrap();
+        process_tunnel_resume(&state).await;
+        assert!(state.config_snapshot().await.client_tunnel_stopped());
+        assert!(!request.exists());
+        let state = start_again(state).await;
+        restore_tunnels(state.clone()).await;
+        assert!(!state.tunnels.has_live_actor(&control).await);
+    }
+
+    #[tokio::test]
+    async fn resume_before_start_handles_a_legacy_stop_and_ignores_bad_requests() {
+        let state = test_state();
+        configure_transfer_identity(&state, "resume-install", "resumehome").await;
+        stop_client_tunnel(&state).await;
+        let dir = state.config_dir.clone();
+        let request = crate::self_update::shutdown::resume_path(&dir);
+        fs::write(&request, b"not a request").unwrap();
+        restore_tunnels(state.clone()).await;
+        assert!(state.config_snapshot().await.client_tunnel_stopped());
+        assert!(!request.exists());
+        drop(state);
+        crate::self_update::shutdown::run_resume(&dir, true, true).unwrap();
+        assert!(!backup_targets(&dir).contains(&request));
+        let state = test_state_at(dir);
+        restore_tunnels(state.clone()).await;
+        assert!(!request.exists());
+        assert!(!state.config_snapshot().await.client_tunnel_stopped());
+        assert!(
+            state
+                .tunnels
+                .has_live_actor(&tunnel::client_tunnel_key())
+                .await
+        );
+        stop_client_tunnel(&state).await;
     }
 
     #[tokio::test]
@@ -38401,6 +38708,11 @@ mod tests {
         fs::create_dir_all(&stage_dir).unwrap();
 
         for (file_name, content, expected_error) in [
+            (
+                crate::self_update::shutdown::RESUME_FILE,
+                br#"{"stop_id":"legacy"}"#.as_slice(),
+                "backup must not supply a public connection resume request",
+            ),
             (
                 "providers.json",
                 br#"{"providers":"bad"}"#.as_slice(),

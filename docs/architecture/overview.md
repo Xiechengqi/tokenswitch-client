@@ -124,7 +124,7 @@ Router 通过签名的 [`GET /_share-router/supplier-models`](router-contract.md
 
 未启用密码时，运行时的密码哈希为空。保存到安装配置时写入不可验证的 `!` 标记，防止回滚到旧二进制文件后重新开放匿名设密。密码登录会话文件在启动时按凭据可用性和出租状态检查。支持 Router 登录时，安装完成回执 v3 签署版本号、`setupId` 和登录方式 `loginMethods`。仅旧 Router 明确返回字段不兼容的 422 时依次回退至 v2 和固定全掩码的 v1。回执不含密码。安装脚本从 `init --install-summary` 获取公网地址和登录配置，从 `config installation-status` 读取通知提交状态。
 
-直接打开安装摘要或邮件中的 Client URL，跳转到 Router 登录。供应商启用分享并同步后，使用「连接」查看应用地址、复制配置、查询模型或发起真实测试。Router 通过同源接口按需返回 Key，查看、复制、刷新模型和测试均复用当前会话。使用 Client 窗口会话时，Router 通过隧道核验当前会话并返回仅可直连当前 Share 的专用 Key。重置个人 API Key 会使已复制的专用 Key 失效。分享链接仅定位卡片。租户及本地访问通过链接前往 Router，以自己的身份连接。
+已初始化的本机页面可查看和复制 Client URL，打开后跳转到 Router 登录。仅直连未登录请求的 `/web-api/context` 返回 `auth.publicConnection`，只含公开网址和 `connected / connecting / stopped / failed` 状态。经 Router 验签的请求没有该字段。供应商启用分享并同步后，使用「连接」查看应用地址、复制配置、查询模型或发起真实测试。Router 通过同源接口按需返回 Key，查看、复制、刷新模型和测试均复用当前会话。使用 Client 窗口会话时，Router 通过隧道核验当前会话并返回仅可直连当前 Share 的专用 Key。重置个人 API Key 会使已复制的专用 Key 失效。分享链接仅定位卡片。租户及本地访问通过链接前往 Router，以自己的身份连接。
 
 #### 关闭、卸载与平台下架
 
@@ -132,7 +132,8 @@ Client Web「设置」按 `/web-api/context` 返回的 `canManageProcess` 显示
 
 执行前检查未结束的 Client 或 Share 租约、待结算事项、备份恢复、升级和并发操作。关闭前先停止挂售。卸载前可通过 `POST /web-api/owner/backup` 下载可迁移的工作区 ZIP，压缩前文件总量上限为 128 MiB。备份可能含供应商凭据和 `accounts.key`，请单独妥善保存。导出排除 `server.json`、安装私钥、隧道配置及登录会话。
 
-- **关闭** 会先写入 `shutdown-latch.json`，停止接收新请求、结束终端会话并退出。Client 仅对实际托管当前进程的 systemd 或 OpenRC 服务尝试禁用自启。停用标记存在时，服务再次启动会直接退出。数据和子域名保留。在主机运行 `tokenswitch-client resume` 可恢复，`resume --no-start` 仅清除关闭标记。
+- **关闭** 会先写入 `shutdown-latch.json`，停止接收新请求、结束终端会话并退出。Client 仅对实际托管当前进程的 systemd 或 OpenRC 服务尝试禁用自启。停用标记存在时，服务再次启动会直接退出。数据和子域名保留。在主机运行 `tokenswitch-client resume` 可恢复。若同时停止了对外连接，该命令也会登记连接恢复请求。`resume --no-start` 清除关闭标记并登记所需的恢复请求，不启动进程。
+- **对外连接** 由直连管理员 API 停止。停止时写入本次停止标识并断开网页和所有分享连接。主机命令 `tokenswitch-client resume` 原子写入仅限本次停止的 `public-connection-resume.json`。启动时检查一次，运行期间只在已停止时每 2 秒检查。进程在申领锁内核对标识，复用连接管理流程恢复网页和所有仍开启的分享，然后删除请求。备份不包含请求文件，恢复时保留目标机的停止选择和本地标识。
 - **卸载** 需要输入当前子域名确认。Client 在响应前持久化 `.tokenswitch-uninstall.json`，停止服务请求并等待数据库和后台写入任务退出，清理完成后回报结果并退出进程。卸载把主机还原到未安装状态：先清理应用持有的本地配置、密钥、业务数据、日志和备份，回报结果后删除 `/usr/local/bin` 下的程序（含回滚和暂存副本）、systemd／OpenRC 服务定义，最后删除数据目录本身。从其他路径启动的程序不删除。服务定义删除失败或运行在容器中时，保留空的 `.tokenswitch-client.lock` 和不含身份信息的 `.tokenswitch-uninstalled`，防止被重新拉起；此时成功执行新的 `init` 后才能重新启用，`resume` 不能恢复已卸载的数据。
 - **下架** 可在卸载时勾选，也可单独从 Router 发起。默认卸载保留 Router 的身份记录和子域名。本人在线下架会请求本机清理。离线下架或 Router 所有者下架他人 Client 时，Router 释放域名并隔离旧公钥，本机保留数据。旧身份收到 `403 client_delisted` 后停止隧道和自动注册，保留本机设置，只有工作区无租约和待交接事项时才解除挂售锁。
 

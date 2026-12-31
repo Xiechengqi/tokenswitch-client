@@ -162,3 +162,199 @@ async fn identity_recovery_diagnostics_distinguish_registration_and_claim() {
     assert_eq!(diagnostic.connectivity.phase, "identity_recovery_required");
     assert!(diagnostic.connectivity.local_ready);
 }
+
+#[tokio::test]
+async fn public_connection_stop_requires_direct_access_and_no_rentals() {
+    let state = catalog_test_state("public-connection");
+    configure_test_router(&state).await;
+    let mut config = state.config_snapshot().await;
+    let owner = "owner@example.com";
+    config.owner.email = Some(owner.into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.router.api_base = None;
+    config.client.tunnel_subdomain = Some("seller-client".into());
+    state.replace_config(config).await.unwrap();
+    let app = app_router(state.clone());
+    for (path, body) in [
+        ("/web-api/invoke/stop_client_tunnel", "{}"),
+        (
+            "/web-api/invoke/update_client_tunnel",
+            r#"{"params":{"status":" stopped "}}"#,
+        ),
+        ("/api/router/client-tunnel", r#"{"tunnelStatus":"stopped"}"#),
+        ("/api/router/client-tunnel/stop", "{}"),
+    ] {
+        let (status, response) =
+            signed_backup_request(&app, "POST", path, body, owner, "seller-client").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap()["code"],
+            "client_tunnel_stop_needs_local"
+        );
+        assert!(!state.config_snapshot().await.client_tunnel_stopped());
+    }
+
+    let session = issue_login_response(&state).await;
+    let local = |path: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", format!("Bearer {}", session.token))
+            .header("x-tokenswitch-client-tunnel-host", "forged.router.test")
+            .header("x-forwarded-host", "forged.router.test")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    configure_test_share(&state, "rented", AppKind::Codex).await;
+    let settlement = |pending: bool| {
+        state.mutate_shares_immediate(move |store| {
+            store.shares[0].pending_market_termination_acks = pending
+                .then(|| ("op".into(), "entitlement".into()))
+                .into_iter()
+                .collect();
+        })
+    };
+    settlement(true).await.unwrap();
+    let stop = "/web-api/invoke/stop_client_tunnel";
+    assert_eq!(
+        request_json(&state, local(stop), StatusCode::CONFLICT).await["code"],
+        "client_rental_active"
+    );
+    settlement(false).await.unwrap();
+    request_json(&state, local(stop), StatusCode::OK).await;
+    assert!(state.config_snapshot().await.client_tunnel_stopped());
+    request_json(
+        &state,
+        local("/web-api/invoke/reconnect_client_tunnel"),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let health = web_share_health_status(&state).await;
+    assert_eq!(health["issueCount"], 1);
+    assert_eq!(health["shareIssueCount"], 0);
+    assert_eq!(health["clientTunnel"]["connectivityStatus"], "stopped");
+}
+
+#[tokio::test]
+async fn only_direct_anonymous_context_gets_the_public_address_and_coarse_status() {
+    let state = catalog_test_state("direct-address");
+    configure_test_router(&state).await;
+    let mut config = state.config_snapshot().await;
+    config.owner.email = Some("owner@example.com".into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.client.tunnel_subdomain = Some("my-client".into());
+    state.replace_config(config.clone()).await.unwrap();
+    let request = || {
+        Request::builder()
+            .uri("/web-api/context")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let address = "https://my-client.router.test";
+    for status in ["connecting", "failed", "connected", "stopped"] {
+        match status {
+            "failed" => {
+                config.router.last_register_error = Some("private failure details".into());
+                state.replace_config(config.clone()).await.unwrap();
+            }
+            "connected" => {
+                let spec = crate::state::client_tunnel_spec_id(
+                    &state,
+                    &crate::clients::router::tunnel::local_forward_addr(state.bind_addr),
+                )
+                .await;
+                state.tunnels.mock_active_client_tunnel(spec).await;
+            }
+            "stopped" => {
+                state.set_client_tunnel_stopped(true).await.unwrap();
+                crate::state::stop_client_tunnel(&state).await;
+            }
+            _ => {}
+        }
+        let local = request_json(&state, request(), StatusCode::OK).await;
+        assert_eq!(
+            local["auth"]["publicConnection"],
+            json!({"url":address, "status":status})
+        );
+        assert!(!local.to_string().contains("private failure details"));
+    }
+    let signed = signed_catalog_request(
+        request(),
+        "anonymous-context",
+        None,
+        crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+        "my-client.router.test",
+        "",
+    )
+    .await;
+    let remote = request_json(&state, signed, StatusCode::OK).await;
+    assert_eq!(remote["status"], "auth-required");
+    assert!(remote["auth"].get("publicConnection").is_none());
+    assert!(!remote.to_string().contains(address));
+}
+
+#[tokio::test]
+async fn local_sign_in_and_settings_use_the_same_published_client_url() {
+    use crate::clients::router::tunnel::{local_forward_addr, tunnels_path};
+
+    let state = catalog_test_state("published-client-url");
+    configure_test_router(&state).await;
+    let mut config = state.config_snapshot().await;
+    config.owner.email = Some("owner@example.com".into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.client.tunnel_subdomain = Some("my-client".into());
+    state.replace_config(config).await.unwrap();
+    let spec =
+        crate::state::client_tunnel_spec_id(&state, &local_forward_addr(state.bind_addr)).await;
+    let spec = spec.as_str();
+    let published = "https://my-client.public.test:8443";
+    let expected = "https://my-client.router.test";
+    for (phase, spec_id, recorded, url, status) in [
+        ("connecting", spec, published, published, "connecting"),
+        ("retrying", spec, published, published, "failed"),
+        ("stopped", spec, published, published, "stopped"),
+        (
+            "retrying",
+            "previous-installation",
+            published,
+            expected,
+            "failed",
+        ),
+        ("retrying", spec, "", expected, "failed"),
+        (
+            "retrying",
+            spec,
+            "https://my-client.public.test/?private",
+            expected,
+            "failed",
+        ),
+    ] {
+        crate::infra::storage::write_json_pretty(
+            &tunnels_path(&state.config_dir),
+            &json!({"statuses":{"client-web":{
+                "key":"client-web", "kind":"client-web", "status":phase, "specId":spec_id,
+                "tunnelUrl":recorded, "leaseId":"private-lease", "updatedAtMs":1
+            }}}),
+        )
+        .unwrap();
+        state.tunnels.reload_statuses().await.unwrap();
+        let settings = web_client_tunnel_state(&state).await;
+        let local = request_json(
+            &state,
+            Request::builder()
+                .uri("/web-api/context")
+                .body(Body::empty())
+                .unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(settings["config"]["expectedUrl"], expected);
+        assert_eq!(settings["config"]["tunnelUrl"], url);
+        assert_eq!(
+            local["auth"]["publicConnection"],
+            json!({"url":url, "status":status})
+        );
+    }
+}

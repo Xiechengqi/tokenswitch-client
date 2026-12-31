@@ -225,6 +225,9 @@ pub struct ClientConfig {
     pub tunnel_subdomain: Option<String>,
     #[serde(default)]
     pub tunnel_status: Option<String>,
+    /// A host resume request applies to exactly one manual stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_stop_id: Option<String>,
     /// The Router retired this installation key. A tunnel status update or
     /// reboot must never provision another identity on its behalf.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -680,6 +683,24 @@ impl ServerConfig {
                 .is_some_and(|value| !value.is_empty())
     }
 
+    pub fn client_tunnel_stopped(&self) -> bool {
+        self.client_tunnel_stopped_with_runtime(None)
+    }
+
+    pub fn client_tunnel_stopped_with_runtime(&self, runtime: Option<&str>) -> bool {
+        Self::is_client_tunnel_stop(self.client.tunnel_status.as_deref())
+            || Self::is_client_tunnel_stop(runtime)
+    }
+
+    pub(crate) fn client_stop_id(&self, runtime: Option<&str>) -> Option<&str> {
+        self.client_tunnel_stopped_with_runtime(runtime)
+            .then_some(self.client.tunnel_stop_id.as_deref().unwrap_or("legacy"))
+    }
+
+    pub(crate) fn is_client_tunnel_stop(status: Option<&str>) -> bool {
+        status == Some("stopped")
+    }
+
     pub fn is_router_client_ready(&self) -> bool {
         if self.client.delisted {
             return false;
@@ -832,6 +853,7 @@ impl ServerConfig {
             client: ClientConfig {
                 tunnel_subdomain: Some(tunnel_subdomain),
                 tunnel_status: Some("claimed".to_string()),
+                tunnel_stop_id: None,
                 delisted: false,
                 last_heartbeat_ms: None,
                 claim_pending: None,

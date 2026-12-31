@@ -64,6 +64,7 @@ fn owned_file(name: &str) -> bool {
             | "share-value-quota-degraded.json"
             | ".codex-workspace-rebind-transaction.json"
             | "shutdown-latch.json"
+            | super::shutdown::RESUME_FILE
     ) || [
         "server-store.sqlite3",
         "router-control.sqlite",

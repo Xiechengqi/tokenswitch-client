@@ -311,8 +311,20 @@ pub(crate) fn remove_path(path: &Path) -> anyhow::Result<()> {
     result.with_context(|| format!("remove {}", path.display()))
 }
 
-/// `tokenswitch-client resume`: clear the latch and start the Client again
-/// the way it was running before the shutdown.
+pub(crate) const RESUME_FILE: &str = "public-connection-resume.json";
+
+pub(crate) fn resume_path(dir: &Path) -> PathBuf {
+    dir.join(RESUME_FILE)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectionResume {
+    pub stop_id: String,
+}
+
+/// Never write the server's configuration from the CLI. The live process (or
+/// the next start) checks this request against its own current stop.
 pub fn run_resume(config_dir: &Path, explicit_dir: bool, no_start: bool) -> anyhow::Result<()> {
     let mut searched = vec![config_dir.to_path_buf()];
     if !explicit_dir {
@@ -323,33 +335,98 @@ pub fn run_resume(config_dir: &Path, explicit_dir: bool, no_start: bool) -> anyh
             }
         }
     }
-    let Some((dir, state)) = searched.iter().find_map(|dir| match read_latch(dir) {
+    resume_from_dirs(&searched, no_start)
+}
+
+struct ResumeCandidate {
+    latch: Option<ShutdownLatch>,
+    connection: Option<ConnectionResume>,
+}
+
+fn read_resume_candidate(dir: &Path) -> anyhow::Result<Option<ResumeCandidate>> {
+    use crate::domain::settings::config::{config_path, ServerConfig};
+
+    let latch = match read_latch(dir) {
         LatchState::Absent => None,
-        state => Some((dir.clone(), state)),
-    }) else {
-        let places = searched
-            .iter()
-            .map(|dir| dir.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("No shutdown latch found in {places}; nothing to resume.");
-        println!("If the Client keeps its data elsewhere, pass --config-dir <DIR>.");
-        return Ok(());
+        LatchState::Present(latch) => Some(latch),
+        LatchState::Unreadable(error) => anyhow::bail!(error),
     };
-    let path = latch_path(&dir);
+    let path = config_path(dir);
+    if !path
+        .try_exists()
+        .with_context(|| format!("check {}", path.display()))?
+        && latch.is_none()
+    {
+        return Ok(None);
+    }
+    let config = ServerConfig::load_or_default(dir)?;
+    let runtime = crate::clients::router::tunnel::stored_client_tunnel_status(dir)?;
+    let connection = config
+        .client_stop_id(runtime.as_deref())
+        .map(|stop_id| ConnectionResume {
+            stop_id: stop_id.to_owned(),
+        });
+    Ok(Some(ResumeCandidate { latch, connection }))
+}
+
+fn resume_from_dirs(searched: &[PathBuf], no_start: bool) -> anyhow::Result<()> {
+    let mut running = Vec::new();
+    let mut errors = Vec::new();
+    for dir in searched {
+        let candidate = match read_resume_candidate(dir) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => continue,
+            Err(error) => {
+                errors.push(format!("Could not inspect {}: {error:#}", dir.display()));
+                continue;
+            }
+        };
+        if candidate.connection.is_none() && candidate.latch.is_none() {
+            running.push(dir.display().to_string());
+            continue;
+        }
+        if let Some(request) = candidate.connection {
+            crate::admin::ensure_data_directory_owner(dir)?;
+            crate::infra::storage::write_json_pretty(&resume_path(dir), &request).with_context(
+                || format!("queue public connection recovery in {}", dir.display()),
+            )?;
+            println!("Requested public connection recovery in {}. A running Client will pick it up within seconds, otherwise on its next start.", dir.display());
+            println!("Check the Client address and connection status on the local sign-in page.");
+        }
+        if let Some(latch) = candidate.latch {
+            return resume_shutdown(dir, latch, no_start);
+        }
+        return Ok(());
+    }
+
+    if !running.is_empty() {
+        for error in errors {
+            eprintln!("Warning: {error}");
+        }
+        println!(
+            "Nothing to resume in {}. No shutdown latch or stopped public connection found.",
+            running.join(", ")
+        );
+        return Ok(());
+    }
+    if !errors.is_empty() {
+        anyhow::bail!("{}", errors.join("\n"));
+    }
+    let places = searched
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!(
+        "No Client data found in {places}. Pass --config-dir <DIR> with the Client data directory."
+    )
+}
+
+fn resume_shutdown(dir: &Path, latch: ShutdownLatch, no_start: bool) -> anyhow::Result<()> {
+    let path = latch_path(dir);
     std::fs::remove_file(&path)
         .map_err(|error| anyhow::anyhow!("remove {}: {error}", path.display()))?;
     println!("Cleared shutdown latch {}", path.display());
-    let latch = match state {
-        LatchState::Present(latch) => latch,
-        LatchState::Unreadable(error) => {
-            println!(
-                "The latch was unreadable ({error}). Start the Client the way you normally do."
-            );
-            return Ok(());
-        }
-        LatchState::Absent => unreachable!("absent latches are skipped"),
-    };
     if no_start {
         println!("--no-start given: start the Client yourself when ready.");
         return Ok(());
@@ -388,10 +465,10 @@ pub fn run_resume(config_dir: &Path, explicit_dir: bool, no_start: bool) -> anyh
                 println!("Stopped the parked process {pid}; whatever relaunched it starts the Client again. If nothing does, start it the way you normally do.");
             }
             None => {
-                let pid = spawn_standalone(&dir, &latch)?;
+                let pid = spawn_standalone(dir, &latch)?;
                 println!(
                     "Started tokenswitch-client (pid {pid}). Logs: {}",
-                    crate::logging::process_log_path(&dir).display()
+                    crate::logging::process_log_path(dir).display()
                 );
             }
         },
@@ -521,6 +598,69 @@ mod tests {
         write_latch(dir.path(), request()).unwrap();
         run_resume(dir.path(), true, true).unwrap();
         assert!(matches!(read_latch(dir.path()), LatchState::Absent));
+    }
+
+    #[test]
+    fn resume_searches_past_running_and_unreadable_installations() {
+        use crate::domain::settings::config::{config_path, ServerConfig};
+        let first = TempDir::new();
+        let service = TempDir::new();
+        let dirs = [first.path().to_owned(), service.path().to_owned()];
+        let mut config = ServerConfig::empty();
+        config.save(first.path()).unwrap();
+
+        write_latch(service.path(), request()).unwrap();
+        resume_from_dirs(&dirs, true).unwrap();
+        assert!(matches!(read_latch(service.path()), LatchState::Absent));
+
+        config.client.tunnel_status = Some("stopped".into());
+        config.save(service.path()).unwrap();
+        resume_from_dirs(&dirs, true).unwrap();
+        assert!(resume_path(service.path()).is_file());
+        assert!(!resume_path(first.path()).exists());
+
+        std::fs::remove_file(resume_path(service.path())).unwrap();
+        std::fs::write(config_path(first.path()), b"not json").unwrap();
+        resume_from_dirs(&dirs, true).unwrap();
+        assert!(resume_path(service.path()).is_file());
+        let error = resume_from_dirs(&dirs[..1], true).unwrap_err();
+        assert!(error.to_string().contains("server.json"));
+
+        ServerConfig::empty().save(service.path()).unwrap();
+        resume_from_dirs(&dirs, true).unwrap();
+    }
+
+    #[test]
+    fn resume_queues_only_a_stopped_connection_and_can_clear_both_markers() {
+        use crate::domain::settings::config::ServerConfig;
+        let dir = TempDir::new();
+        let dir = dir.path();
+        assert!(run_resume(dir, true, true).is_err());
+        let mut config = ServerConfig::empty();
+        config.save(dir).unwrap();
+        run_resume(dir, true, false).unwrap();
+        assert!(!resume_path(dir).exists());
+        config.client.tunnel_status = Some("stopped".into());
+        config.save(dir).unwrap();
+        write_latch(dir, request()).unwrap();
+        run_resume(dir, true, true).unwrap();
+        assert!(matches!(read_latch(dir), LatchState::Absent));
+        assert!(resume_path(dir).is_file());
+        assert!(ServerConfig::load_or_default(dir)
+            .unwrap()
+            .client_tunnel_stopped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(resume_path(dir))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

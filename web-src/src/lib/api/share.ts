@@ -844,8 +844,8 @@ async function startClientTunnel(): Promise<TunnelInfo> {
   return invokeCommand<TunnelInfo>("start_client_tunnel");
 }
 
-async function stopClientTunnel(): Promise<void> {
-  return invokeCommand("stop_client_tunnel");
+async function reconnectClientTunnel(): Promise<void> {
+  return invokeCommand("reconnect_client_tunnel");
 }
 
 async function getClientTunnelStatus(): Promise<ShareTunnelStatus> {
@@ -967,7 +967,7 @@ export const shareApi = {
   suggestShareSlug,
   updateClientTunnel,
   startClientTunnel,
-  stopClientTunnel,
+  reconnectClientTunnel,
   getClientTunnelStatus,
   getShareHealthStatus,
 };

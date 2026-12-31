@@ -1735,8 +1735,7 @@
       "generateSubdomain": "サブドメインを生成",
       "generateSubdomainFailed": "サブドメインの生成に失敗しました",
       "localPasswordOff": "Router でサインインしてください",
-      "openRouterConsole": "インストールメールまたはターミナルの Client URL を開き、Router で TokenSwitch アカウントにサインインしてください。",
-      "localRecovery": "Client にはローカルパスワードがありません。Router のサインインページでメールコードまたは Router パスワードを使えます。",
+      "openRouterConsole": "以下のアドレスを開き、TokenSwitch アカウントでサインインしてください。",
       "loginSubtitlePasswordOnly": "Web パスワードでログインします。",
       "loginTitle": "管理コンソールにログイン",
       "methodApiToken": "API Token",
@@ -1745,10 +1744,14 @@
       "ownerEmail": "Owner メール",
       "resendIn": "{{seconds}} 秒後に再送できます",
       "routerUnreachableForSubdomain": "Router に到達できないためサブドメインを生成できません",
-      "setupClaimPending": "Router client の登録状態：{{status}}。Router 接続を確認して再試行してください。",
       "setupSubtitle": "Owner メール、Router、変更不可の Client サブドメインを設定します。起動後に Router でメールを確認してください。",
       "setupTitle": "Server を初期化",
-      "subdomainUnchecked": "利用可否を確認できませんでした。初期化時に競合する可能性があります"
+      "subdomainUnchecked": "利用可否を確認できませんでした。初期化時に競合する可能性があります",
+      "connectionStopped": "外部接続が停止しているため、このアドレスは現在開けません。このマシンで次のコマンドを実行して接続を再開してください。",
+      "connectionFailed": "まだ接続できていません。Client が自動的に再試行します。",
+      "connecting": "接続中",
+      "copyAddress": "Client のアドレスをコピー",
+      "copyResume": "復旧コマンドをコピー"
     },
     "common": {
       "login": "ログイン",
@@ -2078,16 +2081,22 @@
     },
     "share": {
       "clientTunnel": {
-        "description": "Client サブドメインは初期設定時に確定し、その後は読み取り専用で変更できません。",
+        "description": "公開URLとすべての共有に使う接続です。",
         "failed": "失敗: {{error}}",
-        "ownerEmail": "Owner メール",
+        "ownerEmail": "所有者のメールアドレス",
         "running": "稼働中",
-        "start": "開始",
-        "stop": "停止",
         "stopped": "停止中",
         "subdomain": "Client サブドメイン",
-        "title": "Client Tunnel",
-        "url": "アクセス URL"
+        "title": "外部接続",
+        "url": "公開URL",
+        "reconnect": "再接続",
+        "waiting": "外部接続の復旧待ち",
+        "waitingStart": "外部接続の開始待ち",
+        "connecting": "接続中",
+        "errorDetails": "エラーの詳細",
+        "recheckRecovery": "再確認",
+        "recoveryRequired": "Client の識別情報またはドメインの復旧が必要です",
+        "recoveryHint": "Router 管理者に元の Client とドメインの確認を依頼し、修復後に「再確認」を押してください。初期化やデータの削除は不要です。"
       },
       "defaultRouter": {
         "description": "新規 share はこのルーターをデフォルトで使用します。既存の share は作成時のルーターに紐づいたままです。"
@@ -2097,10 +2106,10 @@
         "clientTunnel": {
           "claimFailed": "Router への登録に失敗しました",
           "conflict": "サブドメインが競合しているため Router に未登録です",
-          "connecting": "登録済み、接続中",
-          "running": "トンネル接続済み",
+          "connecting": "接続中",
+          "running": "接続済み",
           "stopped": "設定済み、未接続",
-          "title": "クライアントトンネル",
+          "title": "外部接続",
           "unclaimed": "設定済みですが Router に未登録です"
         },
         "justNow": "たった今",
@@ -2139,7 +2148,7 @@
           "starting": "起動中",
           "leasing": "接続を申請中",
           "connecting": "接続中",
-          "waiting_client": "クライアントの接続待ち",
+          "waiting_client": "外部接続の復旧待ち",
           "blocked": "接続がブロックされました",
           "retrying": "再試行中",
           "renewing": "更新中",
@@ -2153,7 +2162,7 @@
       },
       "sections": {
         "client": {
-          "description": "変更不可の Client Tunnel Owner、サブドメイン、稼働状態を表示します。現在：{{status}}",
+          "description": "所有者のメールアドレス、公開URL、外部接続。現在：{{status}}",
           "title": "Client"
         },
         "health": {
@@ -2353,10 +2362,10 @@
     "clientTunnel": {
       "saveError": "Client Tunnel 設定の保存に失敗しました",
       "saveSuccess": "Client Tunnel 設定を保存しました",
-      "startError": "Client Tunnel の開始に失敗しました",
-      "startSuccess": "Client Tunnel を開始しました",
-      "stopError": "Client Tunnel の停止に失敗しました",
-      "stopSuccess": "Client Tunnel を停止しました"
+      "reconnectSuccess": "外部接続に再接続しています",
+      "reconnectError": "外部接続に再接続できませんでした。{{error}}",
+      "recheckSuccess": "外部接続を再確認しています",
+      "recheckError": "外部接続を再確認できませんでした。{{error}}"
     },
     "confirmDeleteMessage": "「{{name}}」を削除しますか？ 実行中の tunnel があれば先に停止します。",
     "confirmDeleteTitle": "Share を削除",
@@ -2404,7 +2413,7 @@
     "listCount": "共有中のサービス {{count}} 件",
     "openShareSettings": "共有設定を開く",
     "ownerChange": {
-      "action": "Owner メールを変更",
+      "action": "所有者のメールアドレスを変更",
       "confirmMessage": "以下のメールに server owner を変更しますか？ローカル share は新しい owner に再バインドされます。",
       "currentOwner": "現在の owner",
       "description": "ルーターを選択して新しい所有者のメールを確認してください。",

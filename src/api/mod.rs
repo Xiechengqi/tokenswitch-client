@@ -65,6 +65,7 @@ pub(crate) use error::{
     InferenceApiError, InferenceSurface,
 };
 pub(in crate::api) use events::*;
+#[cfg(test)]
 pub(in crate::api) use invoke::dispatch::web_invoke_compat;
 pub(in crate::api) use invoke::handlers::*;
 pub(in crate::api) use logs::*;
@@ -190,7 +191,8 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
     state.spawn_store_check();
     let restoring = state.clone();
     tokio::spawn(async move {
-        crate::state::restore_tunnels(restoring).await;
+        crate::state::restore_tunnels(restoring.clone()).await;
+        crate::state::watch_tunnel_resume(restoring).await;
     });
     provider_health_scheduler::spawn_share_model_health_scheduler(state.clone());
     supplier_models::spawn(state.clone());
@@ -726,6 +728,7 @@ pub fn app_router(state: ServerState) -> Router {
             "/api/router/client-tunnel/lease",
             post(issue_client_tunnel_lease),
         )
+        .route("/api/router/client-tunnel/reconnect", post(reconnect_client_tunnel))
         .route("/api/router/client-tunnel/stop", post(stop_client_tunnel))
         .route(
             "/web-api/router/client-tunnel/subdomain-check",
@@ -4170,8 +4173,8 @@ mod grok_catalog_provider_tests {
             public_host: host.to_owned(),
             share_id: share_id.map(str::to_string),
             request_id: request_id.to_string(),
-            user_email: Some(email.to_owned()),
-            user_role: share_id.is_none().then(|| "owner".to_string()),
+            user_email: (!email.is_empty()).then(|| email.to_owned()),
+            user_role: (share_id.is_none() && !email.is_empty()).then(|| "owner".to_string()),
             user_country: Some("JP".to_string()),
             is_health_check: false,
             method,
@@ -8132,8 +8135,12 @@ mod grok_catalog_provider_tests {
     include!("client_recovery_tests.rs");
 }
 
+// Only verify_router_ingress installs this extension after verifying the signed request.
+type RouterIngress = Option<axum::Extension<crate::clients::router::ingress::IngressContext>>;
+
 async fn web_invoke_http(
     state: State<ServerState>,
+    ingress: RouterIngress,
     headers: HeaderMap,
     command: Path<String>,
     body: Bytes,
@@ -8149,9 +8156,10 @@ async fn web_invoke_http(
             | "list_claude_limit_reset_operations"
             | "recheck_claude_limit_reset_operation"
     );
-    let mut response = web_invoke_compat(state, headers, command, body)
-        .await
-        .into_response();
+    let mut response =
+        invoke::dispatch::web_invoke_with_ingress(state, ingress, headers, command, body)
+            .await
+            .into_response();
     if no_store {
         response
             .headers_mut()
@@ -8162,6 +8170,7 @@ async fn web_invoke_http(
 
 async fn web_runtime_context(
     State(state): State<ServerState>,
+    ingress: RouterIngress,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let config = state.config.read().await.clone();
@@ -8194,7 +8203,13 @@ async fn web_runtime_context(
     }
 
     let Some(principal) = resolve_web_admin_principal(&state, &headers).await? else {
-        return Ok(Json(web_runtime_auth_required_payload(&config, contract)));
+        let mut payload = web_runtime_auth_required_payload(&config, contract);
+        if ingress.is_none() {
+            if let Some(connection) = local_public_connection(&state, &config).await {
+                payload["auth"]["publicConnection"] = connection;
+            }
+        }
+        return Ok(Json(payload));
     };
     let (listed_owner, grant, _) = state.market_workspace.access();
     let tenant = principal.source == session::WebPrincipalSource::LeaseTenant;

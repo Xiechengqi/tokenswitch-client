@@ -111,6 +111,15 @@
   max-width: none;
   margin: 0;
   padding-top: 22px;
+}.auth-local .auth-language-switch button{
+  min-height: 32px;
+}.auth-local .auth-panel-brand{
+  padding-right: 84px;
+}@media (max-width: 480px){
+  .auth-local .auth-panel-brand{
+    padding-top: 32px;
+    padding-right: 0;
+  }
 }.auth-panel-header{
   display: grid;
   gap: 8px;

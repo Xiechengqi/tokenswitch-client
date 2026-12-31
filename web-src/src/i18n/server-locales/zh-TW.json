@@ -1735,8 +1735,7 @@
       "generateSubdomain": "隨機生成子網域",
       "generateSubdomainFailed": "隨機生成子網域失敗",
       "localPasswordOff": "請透過 Router 登入",
-      "openRouterConsole": "開啟安裝郵件或終端機中的 Client URL，然後在 Router 用 TokenSwitch 帳號登入。",
-      "localRecovery": "Client 沒有本機密碼。在 Router 登入頁可用信箱驗證碼或 Router 密碼登入。",
+      "openRouterConsole": "開啟下方的網址，用 TokenSwitch 帳號登入。",
       "loginSubtitlePasswordOnly": "使用 Web 密碼登入。",
       "loginTitle": "登入管理控制台",
       "methodApiToken": "API Token",
@@ -1745,10 +1744,14 @@
       "ownerEmail": "Owner 信箱",
       "resendIn": "{{seconds}} 秒後可重發",
       "routerUnreachableForSubdomain": "Router 不可達，無法隨機生成子網域",
-      "setupClaimPending": "Router client 註冊狀態：{{status}}。請檢查 Router 連線後重試。",
       "setupSubtitle": "設定 Owner 信箱、Router 和 Client 子網域。子網域初始化後不可修改。啟動後請在 Router 驗證信箱。",
       "setupTitle": "初始化 Server",
-      "subdomainUnchecked": "未能驗證子網域是否可用，提交時可能衝突"
+      "subdomainUnchecked": "未能驗證子網域是否可用，提交時可能衝突",
+      "connectionStopped": "對外連線已停止，暫時無法開啟這個網址。請在這台機器上執行下列指令來恢復連線：",
+      "connectionFailed": "尚未連上，Client 會自動重試",
+      "connecting": "正在連線",
+      "copyAddress": "複製 Client 網址",
+      "copyResume": "複製恢復指令"
     },
     "common": {
       "login": "登入",
@@ -2078,16 +2081,22 @@
     },
     "share": {
       "clientTunnel": {
-        "description": "The Client subdomain is selected during setup and is read-only afterward.",
-        "failed": "Failed: {{error}}",
-        "ownerEmail": "Owner email",
-        "running": "Running",
-        "start": "Start",
-        "stop": "Stop",
-        "stopped": "Stopped",
-        "subdomain": "Subdomain",
-        "title": "Client Tunnel",
-        "url": "URL"
+        "description": "網頁網址和所有分享都需要對外連線。",
+        "failed": "連線失敗：{{error}}",
+        "ownerEmail": "擁有者信箱",
+        "running": "運行中",
+        "stopped": "已停止",
+        "subdomain": "子網域",
+        "title": "對外連線",
+        "url": "網頁網址",
+        "reconnect": "重新連線",
+        "waiting": "等待對外連線恢復",
+        "waitingStart": "等待對外連線啟動",
+        "connecting": "正在連線",
+        "errorDetails": "錯誤詳情",
+        "recheckRecovery": "重新檢查",
+        "recoveryRequired": "需要恢復 Client 身分或網域",
+        "recoveryHint": "請聯絡 Router 管理員核對原本的 Client 身分和網域。修復後按「重新檢查」，無須重新設定或清除資料。"
       },
       "defaultRouter": {
         "description": "新建 share 時預設使用此路由節點。已建立的 share 仍綁定建立時的節點。"
@@ -2097,10 +2106,10 @@
         "clientTunnel": {
           "claimFailed": "Router 註冊失敗",
           "conflict": "子網域衝突，未向 Router 註冊",
-          "connecting": "已註冊，通道連線中",
-          "running": "通道已連線",
+          "connecting": "正在連線",
+          "running": "已連線",
           "stopped": "已設定但未連線",
-          "title": "用戶端通道",
+          "title": "對外連線",
           "unclaimed": "已設定，但未向 Router 註冊"
         },
         "justNow": "剛剛",
@@ -2139,7 +2148,7 @@
           "starting": "啟動中",
           "leasing": "申請連線中",
           "connecting": "連線中",
-          "waiting_client": "等待用戶端連線",
+          "waiting_client": "等待對外連線恢復",
           "blocked": "連線受阻",
           "retrying": "重試中",
           "renewing": "續期中",
@@ -2153,7 +2162,7 @@
       },
       "sections": {
         "client": {
-          "description": "View the immutable Client Tunnel owner, subdomain, and runtime status. Current: {{status}}",
+          "description": "擁有者信箱、網頁網址和對外連線。目前：{{status}}",
           "title": "Client"
         },
         "health": {
@@ -2353,10 +2362,10 @@
     "clientTunnel": {
       "saveError": "儲存 Client Tunnel 設定失敗",
       "saveSuccess": "Client Tunnel 設定已儲存",
-      "startError": "啟動 Client Tunnel 失敗",
-      "startSuccess": "Client Tunnel 已啟動",
-      "stopError": "停止 Client Tunnel 失敗",
-      "stopSuccess": "Client Tunnel 已停止"
+      "reconnectSuccess": "正在重新建立對外連線",
+      "reconnectError": "重新建立對外連線失敗：{{error}}",
+      "recheckSuccess": "正在重新檢查對外連線",
+      "recheckError": "重新檢查對外連線失敗：{{error}}"
     },
     "confirmDeleteMessage": "確認刪除 Share「{{name}}」嗎？若有執行中的 tunnel，會先停止再刪除。",
     "confirmDeleteTitle": "刪除 Share",
@@ -2404,7 +2413,7 @@
     "listCount": "{{count}} 個服務分享中",
     "openShareSettings": "前往分享設定",
     "ownerChange": {
-      "action": "換綁 Owner 信箱",
+      "action": "換綁擁有者信箱",
       "confirmMessage": "確認將 server owner 換綁為以下信箱？本機 share 將同步綁定到新 owner。",
       "currentOwner": "目前 owner",
       "description": "請選擇路由節點並使用新信箱驗證碼確認變更。",

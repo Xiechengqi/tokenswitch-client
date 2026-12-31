@@ -63,51 +63,56 @@ pub(in crate::api) async fn client_tunnel_status(
 
 pub(in crate::api) async fn update_client_tunnel(
     State(state): State<ServerState>,
+    ingress: RouterIngress,
     headers: HeaderMap,
     Json(input): Json<UpdateClientTunnelInput>,
 ) -> Result<Json<ClientTunnelResponse>, ApiError> {
     require_session(&state, &headers).await?;
-    let _claim = state.lock_client_tunnel_claim().await;
-    let mut config = state.config.read().await.clone();
-    let previous_subdomain = config.client.tunnel_subdomain.clone();
-    let previous_runtime = state
-        .tunnels
-        .status(&crate::clients::router::tunnel::client_tunnel_key())
-        .await;
+    let claim = state.lock_client_tunnel_claim().await;
+    let mut config = state.config_snapshot().await;
+    let stopped = config.client_tunnel_stopped();
     config
         .update_client_tunnel(input)
         .map_err(ApiError::bad_request)?;
+    if config.client_tunnel_stopped() {
+        drop(claim);
+        return stop_client_tunnel(State(state), ingress, headers).await;
+    }
+    if stopped {
+        return Err(connection_stopped());
+    }
+    // The subdomain is immutable after setup.
     state
         .replace_config(config.clone())
         .await
         .map_err(ApiError::internal)?;
-    drop(_claim);
-    if config.client.tunnel_status.as_deref() == Some("stopped") {
-        crate::state::stop_client_tunnel(&state).await;
-    } else if previous_subdomain != config.client.tunnel_subdomain
-        && previous_runtime
-            .as_ref()
-            .is_some_and(|status| status.status != "stopped")
-    {
-        crate::state::force_reconnect_client_tunnel(
-            state.clone(),
-            "client_tunnel_subdomain_changed",
-        )
-        .await;
+    Ok(Json(
+        client_tunnel_response(&state, &config, None, None).await,
+    ))
+}
+
+fn connection_stopped() -> ApiError {
+    ApiError::conflict_code("client_tunnel_stopped", "Start the public connection first")
+}
+
+pub(in crate::api) async fn reconnect_client_tunnel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<ClientTunnelResponse>, ApiError> {
+    require_session(&state, &headers).await?;
+    let _claim = state.lock_client_tunnel_claim().await;
+    let config = state.config_snapshot().await;
+    if config.client_tunnel_stopped() {
+        return Err(connection_stopped());
     }
-    let response = ClientTunnelResponse {
-        ok: true,
-        tunnel_subdomain: config.client.tunnel_subdomain.clone(),
-        tunnel_status: config.client.tunnel_status.clone(),
-        last_heartbeat_ms: config.client.last_heartbeat_ms,
-        runtime_status: state
-            .tunnels
-            .status(&crate::clients::router::tunnel::client_tunnel_key())
-            .await,
-        remote_tunnel: None,
-        remote_error: None,
-    };
-    Ok(Json(response))
+    if config.client.delisted {
+        return Err(ApiError::conflict("Client is delisted"));
+    }
+    crate::state::force_reconnect_client_tunnel(state.clone(), "client_tunnel_api_reconnect").await;
+    emit_tunnel_event(&state, "tunnel.changed", "client", "reconnecting");
+    Ok(Json(
+        client_tunnel_response(&state, &config, None, None).await,
+    ))
 }
 
 pub(in crate::api) async fn claim_client_tunnel(
@@ -198,7 +203,9 @@ pub(in crate::api) async fn issue_client_tunnel_lease(
             .await
             .map_err(ApiError::internal)?;
     }
-    crate::state::ensure_client_tunnel_running(state.clone(), "client_tunnel_api_start").await;
+    crate::state::resume_client_tunnel(&state)
+        .await
+        .map_err(ApiError::internal)?;
     emit_tunnel_event(&state, "tunnel.changed", "client", "started");
     Ok(Json(ClientTunnelLeaseResponse {
         ok: true,
@@ -210,37 +217,71 @@ pub(in crate::api) async fn issue_client_tunnel_lease(
     }))
 }
 
+fn stop_blocked_reason(
+    state: &ServerState,
+    shares: &[crate::domain::sharing::shares::Share],
+) -> Option<&'static str> {
+    if state.market_workspace.management_locked()
+        || shares
+            .iter()
+            .any(crate::state::share_market_deletion_blocked)
+    {
+        Some("client_rental_active")
+    } else if state.market_workspace.access().0.is_some() {
+        Some("unlist_first")
+    } else {
+        None
+    }
+}
+
 pub(in crate::api) async fn stop_client_tunnel(
     State(state): State<ServerState>,
+    ingress: RouterIngress,
     headers: HeaderMap,
 ) -> Result<Json<ClientTunnelResponse>, ApiError> {
     require_session(&state, &headers).await?;
+    if ingress.is_some() {
+        return Err(ApiError::conflict_code(
+            "client_tunnel_stop_needs_local",
+            "Stopping the public connection requires direct API access",
+        ));
+    }
+    // Finish draining all actors even if the caller disconnects during the save.
+    tokio::spawn(stop_public_connection(state))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn stop_public_connection(
+    state: ServerState,
+) -> Result<Json<ClientTunnelResponse>, ApiError> {
+    let command = state.market_workspace.commands.lock().await;
     let _claim = state.lock_client_tunnel_claim().await;
-    crate::state::stop_client_tunnel(&state).await;
-    let mut config = state.config.read().await.clone();
-    config.client.tunnel_status = Some("stopped".to_string());
-    let release_config = config.clone();
-    state
-        .replace_config(config)
+    if let Some(code) = stop_blocked_reason(&state, &state.shares.read().await.shares) {
+        return Err(ApiError::conflict_code(code, code));
+    }
+    let release_config = state
+        .set_client_tunnel_stopped(true)
         .await
         .map_err(ApiError::internal)?;
+    crate::state::stop_client_tunnel(&state).await;
+    drop(command);
     if release_config.has_registered_router_identity()
         && release_config.owner.email.is_some()
         && release_config.client.tunnel_subdomain.is_some()
     {
         let http_client = state.http_client().await;
-        if let Err(error) =
-            crate::clients::router::client::release_client_tunnel(&http_client, &release_config)
-                .await
+        // Local stop is already committed. A stalled or unavailable Router must
+        // not leave the local controls pending or turn it into a failed stop.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            crate::clients::router::client::release_client_tunnel(&http_client, &release_config),
+        )
+        .await
         {
-            let message = error.to_string();
-            tracing::warn!(error = %message, "router client tunnel release failed");
-            state
-                .mutate_shares_immediate(|shares| {
-                    shares.last_router_error = Some(message);
-                })
-                .await
-                .map_err(ApiError::internal)?;
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "router client tunnel release failed"),
+            Err(_) => tracing::warn!("router client tunnel release timed out"),
         }
     }
     emit_tunnel_event(&state, "tunnel.changed", "client", "stopped");
@@ -453,8 +494,8 @@ async fn router_connectivity(state: &ServerState) -> RouterConnectivityView {
         .filter(|status| status.spec_id.as_deref() == Some(spec.as_str()));
     let tunnel_online = crate::state::client_control_tunnel_ready(state).await;
     let registered = config.has_registered_router_identity();
-    let stopped = config.client.tunnel_status.as_deref() == Some("stopped")
-        || current.is_some_and(|status| status.status == "stopped");
+    let stopped =
+        config.client_tunnel_stopped_with_runtime(current.map(|status| status.status.as_str()));
     let reason_code = current
         .and_then(|status| status.blocked_reason_code.clone())
         .or_else(|| {

@@ -81,6 +81,10 @@ export interface WebRuntimeContext {
     authenticated?: boolean;
     setupRequired?: boolean;
     ownerEmail?: string | null;
+    publicConnection?: {
+      url: string;
+      status: "connected" | "connecting" | "stopped" | "failed";
+    };
     methods?: string[];
   };
   router?: {
@@ -212,6 +216,7 @@ export async function getWebRuntimeContext(allowAutoLogin = true): Promise<WebRu
     return getRemoteWebRuntimeContext(allowAutoLogin);
   }
   const response = await apiFetch("/web-api/context", {
+    cache: "no-store",
     headers: { accept: "application/json" },
   });
   if (response.status === 401) {

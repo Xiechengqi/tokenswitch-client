@@ -2,8 +2,19 @@ use super::super::*;
 use crate::domain::sharing::retired_fields::find_retired_share_field;
 use crate::domain::sharing::router_contract::ShareSettingsPatch;
 
+#[cfg(test)]
 pub(in crate::api) async fn web_invoke_compat(
+    state: State<ServerState>,
+    headers: HeaderMap,
+    command: Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    web_invoke_with_ingress(state, None, headers, command, body).await
+}
+
+pub(in crate::api) async fn web_invoke_with_ingress(
     State(state): State<ServerState>,
+    ingress: RouterIngress,
     headers: HeaderMap,
     Path(command): Path<String>,
     body: Bytes,
@@ -39,9 +50,11 @@ pub(in crate::api) async fn web_invoke_compat(
         )));
     }
 
-    let result = Box::pin(web_invoke_dispatch(&state, &headers, &command, args))
-        .await
-        .map(Json);
+    let result = Box::pin(web_invoke_dispatch(
+        &state, ingress, &headers, &command, args,
+    ))
+    .await
+    .map(Json);
     match command.as_str() {
         "auth_poll_for_account" | "auth_submit_oauth_code" | "auth_cancel_login" => {
             result.map_err(|mut error| {
@@ -93,6 +106,7 @@ async fn share_usage_operator(state: &ServerState, headers: &HeaderMap) -> Optio
 
 async fn web_invoke_dispatch(
     state: &ServerState,
+    ingress: RouterIngress,
     headers: &HeaderMap,
     command: &str,
     args: Value,
@@ -1301,7 +1315,8 @@ async fn web_invoke_dispatch(
         "update_client_tunnel" => {
             let input = web_client_tunnel_input(&args)?;
             let _ =
-                update_client_tunnel(State(state.clone()), headers.clone(), Json(input)).await?;
+                update_client_tunnel(State(state.clone()), ingress, headers.clone(), Json(input))
+                    .await?;
             Ok(web_client_tunnel_state(state).await)
         }
         "start_client_tunnel" => {
@@ -1310,8 +1325,14 @@ async fn web_invoke_dispatch(
                 .0;
             Ok(json!(response))
         }
+        "reconnect_client_tunnel" => {
+            let response = reconnect_client_tunnel(State(state.clone()), headers.clone())
+                .await?
+                .0;
+            Ok(json!(response))
+        }
         "stop_client_tunnel" => {
-            let response = stop_client_tunnel(State(state.clone()), headers.clone())
+            let response = stop_client_tunnel(State(state.clone()), ingress, headers.clone())
                 .await?
                 .0;
             Ok(json!(response))

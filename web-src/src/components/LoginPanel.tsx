@@ -1,7 +1,10 @@
 import { FormEvent, useEffect, useState } from "react";
-import { KeyRound, Loader2 } from "lucide-react";
+import { Copy, KeyRound, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/clipboard";
+import { toast } from "sonner";
 import { AuthLanguageSwitcher } from "@/components/AuthLanguageSwitcher";
 import { ShareRouterSelector } from "@/components/share/ShareRouterSelector";
 import { SubdomainGeneratorButton } from "@/components/SubdomainGeneratorButton";
@@ -38,41 +41,40 @@ async function saveSetupConfig(input: {
   ownerEmail: string;
   routerDomain: string;
   clientTunnelSubdomain?: string;
-}): Promise<{
-  clientUrl?: string;
-  claimStatus?: string;
-  warnings: string[];
-}> {
-  const routerUrl = shareRouterUrlFromDomain(input.routerDomain);
+}): Promise<void> {
   try {
-    const outcome = await completeServerSetup({
+    await completeServerSetup({
       password: "",
       ownerEmail: input.ownerEmail,
-      routerUrl,
+      routerUrl: shareRouterUrlFromDomain(input.routerDomain),
       clientTunnelSubdomain: input.clientTunnelSubdomain,
     });
-    return {
-      clientUrl:
-        outcome.clientTunnelClaimStatus === "claimed" &&
-        /^[a-z0-9-]{1,63}$/.test(outcome.clientTunnelSubdomain ?? "")
-          ? routerUrl.replace("://", `://${outcome.clientTunnelSubdomain}.`)
-          : undefined,
-      claimStatus: outcome.clientTunnelClaimStatus,
-      warnings: outcome.warnings ?? [],
-    };
   } catch (error) {
-    if (!isSetupAlreadyCompleteError(error)) {
-      throw error;
-    }
-    return { warnings: [] };
+    if (!isSetupAlreadyCompleteError(error)) throw error;
   }
 }
 
-/**
- * Direct local access (loopback or LAN). It only runs first-time setup.
- * Clients have no local password: an initialized Client is opened through
- * its Client URL, which sends the owner to the Router to sign in.
- */
+function CopyValue({ value, label }: { value: string; label: string }) {
+  const { t } = useTranslation();
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className="min-h-8 shrink-0"
+      aria-label={label}
+      title={label}
+      onClick={() => void copyText(value)
+        .then(() => toast.success(t("common.copied")))
+        .catch(() => toast.error(t("common.error")))}
+    >
+      <Copy className="size-4" aria-hidden="true" />
+    </Button>
+  );
+}
+
+const resumeCommand = "tokenswitch-client resume";
+
 export function LoginPanel({
   context,
   onAuthenticated,
@@ -94,8 +96,6 @@ export function LoginPanel({
   const [routerReachable, setRouterReachable] = useState<boolean | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [clientUrl, setClientUrl] = useState<string>();
-  const [setupNotice, setSetupNotice] = useState<string | null>(null);
 
   useEffect(() => {
     if (!setupRequired) return;
@@ -174,7 +174,6 @@ export function LoginPanel({
   async function submitSetup(event?: FormEvent) {
     event?.preventDefault();
     setError(null);
-    setSetupNotice(null);
     setRouterDomainError(null);
     if (subdomainStatus === "unavailable") {
       setError(t("server.auth.clientSubdomainTaken"));
@@ -190,25 +189,11 @@ export function LoginPanel({
         setRouterDomainError(t(key, { defaultValue: "Router 域名无效" }));
         return;
       }
-      const setupOutcome = await saveSetupConfig({
+      await saveSetupConfig({
         ownerEmail,
         routerDomain: normalizedRouterDomain,
         clientTunnelSubdomain: clientTunnelSubdomain.trim() || undefined,
       });
-      setClientUrl(setupOutcome.clientUrl);
-      const notices = [...setupOutcome.warnings];
-      if (setupOutcome.claimStatus && setupOutcome.claimStatus !== "claimed") {
-        notices.push(
-          t("server.auth.setupClaimPending", {
-            defaultValue:
-              "Router client 注册状态：{{status}}。请检查 Router 连接或稍后重试。",
-            status: setupOutcome.claimStatus,
-          }),
-        );
-      }
-      if (notices.length > 0) {
-        setSetupNotice(notices.join("\n"));
-      }
       await onAuthenticated();
     } catch (reason) {
       setError(formatSetupError(reason));
@@ -218,25 +203,40 @@ export function LoginPanel({
   }
 
   if (!setupRequired) {
+    const connection = context.auth?.publicConnection;
     return (
       <div className="auth-shell">
-        <div className="auth-shell-card">
+        <div className="auth-shell-card auth-local min-w-0">
           <AuthLanguageSwitcher />
-          <section className="auth-panel">
-            <div className="auth-panel-header">
-              <div className="auth-panel-brand">
-                <img src="./favicon.png" alt="" className="auth-panel-logo" width={40} height={40} />
-                <strong>{t("server.auth.localPasswordOff")}</strong>
-              </div>
-              <p className="auth-panel-subtitle">{t("server.auth.openRouterConsole")}</p>
+          <section className="auth-panel grid-cols-1 [overflow-wrap:anywhere]">
+            <div className="auth-panel-brand">
+              <img src="./favicon.png" alt="" className="auth-panel-logo" width={40} height={40} />
+              <strong>{t("server.auth.localPasswordOff")}</strong>
             </div>
-            {clientUrl && (
-              <a className="break-all text-sm underline" href={clientUrl} rel="noreferrer">
-                {clientUrl}
-              </a>
+            <p className="auth-panel-subtitle">{t("server.auth.openRouterConsole")}</p>
+            {connection && (
+              <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/50 p-2">
+                <a className="min-w-0 flex-1 text-sm underline underline-offset-4" href={connection.url} rel="noreferrer">
+                  {connection.url}
+                </a>
+                <CopyValue value={connection.url} label={t("server.auth.copyAddress")} />
+              </div>
             )}
-            {setupNotice && <p role="status">{setupNotice}</p>}
-            <p className="text-sm text-muted-foreground">{t("server.auth.localRecovery")}</p>
+            {connection && connection.status !== "connected" && (
+              <div role="status" className="min-w-0 space-y-2 text-sm text-muted-foreground">
+                {connection.status === "stopped" ? (
+                  <>
+                    <p>{t("server.auth.connectionStopped")}</p>
+                    <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/50 p-2 text-foreground">
+                      <code className="min-w-0 flex-1 select-all" dir="ltr">{resumeCommand}</code>
+                      <CopyValue value={resumeCommand} label={t("server.auth.copyResume")} />
+                    </div>
+                  </>
+                ) : connection.status === "failed"
+                  ? t("server.auth.connectionFailed")
+                  : t("server.auth.connecting")}
+              </div>
+            )}
           </section>
         </div>
       </div>
@@ -353,11 +353,6 @@ export function LoginPanel({
             </div>
           ) : null}
 
-          {setupNotice ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100 whitespace-pre-wrap">
-              {setupNotice}
-            </div>
-          ) : null}
           {error ? <div className="form-error">{error}</div> : null}
 
           <div className="auth-panel-footer">

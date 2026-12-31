@@ -366,6 +366,12 @@ pub(crate) async fn claim_with_retry(
 ) -> Result<ServerConfig, ApiError> {
     let _claim = state.lock_client_tunnel_claim().await;
     let mut config = state.config_snapshot().await;
+    if config.client_tunnel_stopped() {
+        return Err(ApiError::conflict_code(
+            "client_tunnel_stopped",
+            "Public connection is stopped",
+        ));
+    }
     if !config.has_registered_router_identity() {
         state
             .register_router_installation()

@@ -258,9 +258,55 @@ fn installation_files(config_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Manual stop belongs to the destination. Patch only the verified incoming
+/// copies, leaving the archive and the pre-restore rollback files untouched.
+pub(super) fn stage_client_tunnel_choice(
+    stage: &Path,
+    stop_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let stopped = stop_id.is_some();
+    let config = crate::domain::settings::config::config_path(stage);
+    if config.try_exists()? {
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+        let stop_changed =
+            ServerConfig::is_client_tunnel_stop(value["client"]["tunnelStatus"].as_str())
+                != stopped;
+        let local_id = stop_id.filter(|id| *id != "legacy");
+        let id_changed = value["client"]["tunnelStopId"].as_str() != local_id;
+        if stop_changed {
+            // "claimed" makes the next lease re-enable the restored address.
+            value["client"]["tunnelStatus"] = if stopped { "stopped" } else { "claimed" }.into();
+        }
+        if id_changed {
+            if let Some(id) = local_id {
+                value["client"]["tunnelStopId"] = id.into();
+            } else if let Some(client) = value["client"].as_object_mut() {
+                client.remove("tunnelStopId");
+            }
+        }
+        if stop_changed || id_changed {
+            write_json_pretty(&config, &value)?;
+        }
+    }
+    // A legacy runtime-only stop would be migrated back into server.json at
+    // startup. Keep the generation counters for the next lease.
+    let runtime = tunnel::tunnels_path(stage);
+    if runtime.try_exists()? {
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&runtime)?)?;
+        let key = tunnel::client_tunnel_key();
+        if let Some(client) = value["statuses"].get_mut(&key) {
+            if ServerConfig::is_client_tunnel_stop(client["status"].as_str()) != stopped {
+                client["status"] = if stopped { "stopped" } else { "offline" }.into();
+                write_json_pretty(&runtime, &value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Freeze a single floor before cutover, including both sides of a repeated
-/// restore even if the local clock has moved backwards. The incoming database
-/// and JSON files remain byte-for-byte copies of the backup.
+/// restore even if the local clock has moved backwards. The incoming Share
+/// data remains a byte-for-byte copy of the backup.
 pub(super) fn stage_share_sync_fence(
     stage: &Path,
     manifest: &BackupManifest,
@@ -358,6 +404,8 @@ pub(crate) fn restore_offline(
                 manifest,
                 |_, _, shares| stage_share_sync_fence(stage, manifest, &current_shares, shares),
             )?;
+            let runtime = tunnel::stored_client_tunnel_status(config_dir)?;
+            stage_client_tunnel_choice(stage, current.client_stop_id(runtime.as_deref()))?;
             server_sqlite::value_quota::write_restore_fence(config_dir)?;
             server_sqlite::value_quota::write_restore_fence_for(config_dir, stage)?;
             account_reset::write_restore_quota_fence(config_dir)

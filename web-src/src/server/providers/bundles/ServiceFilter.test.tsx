@@ -26,11 +26,14 @@ const health = {
   ],
 };
 const usage = { isLoading: false };
+const connection = vi.hoisted(() => ({ query: {}, recheck: vi.fn(), reconnect: vi.fn() }));
 vi.mock("@/lib/query/providerBundles", () => ({ useProviderBundlesQuery: () => ({ data: bundles }) }));
-vi.mock("@/lib/query/usage", () => ({ useProviderBundles: () => usage, useUsageOverview: () => ({}) }));
+vi.mock("@/lib/query/usage", () => ({ useProviderBundles: () => usage, useUsageOverview: () => ({}), useUsageRequests: () => ({}) }));
 vi.mock("@/lib/query", async original => ({
   ...await original<object>(), useManagedAccountsQuery: () => ({ data: [] }), useSharesQuery: () => ({}),
-  useSettingsQuery: () => ({}), useClientTunnelQuery: () => ({}),
+  useSettingsQuery: () => ({}), useClientTunnelQuery: () => connection.query,
+  useRecheckClientTunnelMutation: () => ({ mutate: connection.recheck }),
+  useReconnectClientTunnelMutation: () => ({ mutate: connection.reconnect }),
   useShareHealthQuery: () => ({ data: health }),
 }));
 vi.mock("@/hooks/useSettings", () => ({ useSettings: () => ({ resetSettings: vi.fn() }) }));
@@ -233,4 +236,103 @@ it.each(["zh", "zh-TW", "en", "ja"])("has connection and filter copy in %s witho
   const states = i18n.getResource("zh", "translation", "settings.share.health.states");
   for (const state of Object.keys(states ?? {})) keys.push("settings.share.health.states." + state);
   for (const key of keys) expect(i18n.getResource(lang, "translation", key), key).toBeTruthy();
+});
+
+const publicConnection = (status: string) => ({
+  data: {
+    config: { tunnelUrl: "https://my-client.example.org", ownerEmail: "owner@example.org", subdomain: "my-client" },
+    status: { tunnelStatus: status, info: { healthy: status === "connected" } },
+  },
+});
+async function openConnection() {
+  await openSettings();
+  const trigger = document.querySelector<HTMLButtonElement>('[role="tabpanel"] button:has(svg.lucide-laptop)')!;
+  await click(trigger);
+  return trigger;
+}
+
+afterEach(() => {
+  connection.query = {};
+  vi.clearAllMocks();
+});
+
+it("offers only graceful reconnect on the public page", async () => {
+  connection.query = publicConnection("connected");
+  await mount();
+  await openConnection();
+  expect(button("停止")).toBeUndefined();
+  expect(button("启动")).toBeUndefined();
+  expect(document.body.textContent).not.toContain("你正通过这个地址打开页面");
+  await click(button("重新连接"));
+  expect(connection.reconnect).toHaveBeenCalledOnce();
+});
+
+it.each(["retrying", "leasing"])("shows a delayed reconnect error inside and outside while %s", async status => {
+  const query = publicConnection(status);
+  Object.assign(query.data.status, { lastError: "lease request timed out" });
+  connection.query = query;
+  await mount();
+  const trigger = await openConnection();
+  const failure = "连接失败：lease request timed out";
+  expect(trigger.textContent).toContain(failure);
+  expect(document.querySelector('[role="tabpanel"] [role="status"]')?.textContent).toBe(failure);
+  expect(button("重新连接")?.disabled).toBe(false);
+});
+
+it.each([
+  ["zh", "换绑归属邮箱"],
+  ["zh-TW", "換綁擁有者信箱"],
+  ["en", "Change owner email"],
+  ["ja", "所有者のメールアドレスを変更"],
+])("uses the owner email label for the change button in %s", (language, action) => {
+  expect(i18n.getResource(language, "translation", "share.ownerChange.action")).toBe(action);
+});
+
+it("keeps stopped status consistent without local start or stop actions", async () => {
+  connection.query = publicConnection("stopped");
+  await mount();
+  expect(button("启动")).toBeUndefined();
+  const trigger = await openConnection();
+  expect(trigger.textContent).toContain("当前：已停止");
+  expect(document.querySelector('[role="tabpanel"] [role="status"]')?.textContent).toBe("已停止");
+});
+
+it.each(["stopped", "connecting"])("explains shares waiting for a %s connection", async state => {
+  const prev = { ...health };
+  Object.assign(health, { overall: "warning", issueCount: 1, shareIssueCount: 0,
+    clientTunnel: { status: "warning", connectivityStatus: state },
+    shares: [{ ...health.shares[0], status: "warning", tunnelStatus: "waiting_client",
+      tunnelError: "waiting for the Client control tunnel before restoring Shares" }] });
+  try {
+    await mount();
+    await click(await openSettings());
+    const text = document.querySelector('[role="tabpanel"][data-state="active"]')!.textContent;
+    expect(text).toContain("1 项需要处理");
+    expect(text).toContain(state === "stopped" ? "等对外连接启动" : "等待对外连接恢复");
+    expect(text).not.toContain("Client control");
+  } finally {
+    Object.assign(health, prev);
+  }
+});
+
+it.each(["zh", "zh-TW", "en", "ja"])("has public connection copy in %s without fallback", language => {
+  for (const key of ["reconnect", "waiting", "waitingStart", "stopped", "recheckRecovery"]) {
+    expect(i18n.getResource(language, "translation", "settings.share.clientTunnel." + key)).toBeTruthy();
+  }
+  for (const key of ["recheckError", "reconnectError"]) {
+    expect(i18n.getResource(language, "translation", "share.clientTunnel." + key)).toContain("{{error}}");
+  }
+});
+
+it("keeps recheck for identity recovery without stop controls", async () => {
+  const query = publicConnection("blocked");
+  Object.assign(query.data.status, { recoveryRequired: true });
+  connection.query = query;
+  await mount();
+  await openConnection();
+  expect(button("停止")).toBeUndefined();
+  expect(button("启动")).toBeUndefined();
+  expect(button("重新连接")).toBeUndefined();
+  await click(button("重新检查"));
+  expect(connection.recheck).toHaveBeenCalledOnce();
 });

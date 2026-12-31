@@ -1,3 +1,4 @@
+import { publicConnectionLabel } from "@/utils/publicConnection";
 import { Button } from "@/components/ui/button";
 import {
   useCallback,
@@ -79,7 +80,7 @@ function ShareSettingsAccordionItem({
           </div>
           <div className="min-w-0 space-y-1 text-left">
             <h3 className="text-sm font-medium leading-none">{title}</h3>
-            <p className="text-xs font-normal text-muted-foreground">
+            <p className="text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">
               {description}
             </p>
           </div>
@@ -126,14 +127,7 @@ export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTr
     troubleCount > 0 && t("settings.share.health.serviceCount", { count: troubleCount }),
   ].filter(Boolean).join(" · ");
 
-  const clientStatusLabel = clientTunnel?.status?.info
-    ? t("settings.share.clientTunnel.running", { defaultValue: "运行中" })
-    : clientTunnel?.status?.lastError
-      ? t("settings.share.clientTunnel.failed", {
-          defaultValue: "失败: {{error}}",
-          error: clientTunnel.status.lastError,
-        })
-      : t("settings.share.clientTunnel.stopped", { defaultValue: "未运行" });
+  const clientStatusLabel = publicConnectionLabel(clientTunnel?.status, t);
 
   const handleSaveRouter = useCallback(async () => {
     const normalized = normalizeShareRouterDomain(routerDomain);
@@ -198,8 +192,6 @@ export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTr
             tenant
               ? t(HOST_LOCKED_KEY)
               : t("settings.share.sections.client.description", {
-                  defaultValue:
-                    "配置 Client Tunnel 的 Owner 邮箱、子域名与启停状态。当前：{{status}}",
                   status: clientStatusLabel,
                 })
           }

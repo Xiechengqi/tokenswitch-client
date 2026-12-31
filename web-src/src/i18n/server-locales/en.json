@@ -1738,8 +1738,7 @@
       "generateSubdomain": "Generate subdomain",
       "generateSubdomainFailed": "Failed to generate a subdomain",
       "localPasswordOff": "Sign in through the Router",
-      "openRouterConsole": "Open the Client URL from the installation email or terminal, then sign in on the Router with your TokenSwitch account.",
-      "localRecovery": "Clients have no local password. Your email code or Router password works on the Router sign-in page.",
+      "openRouterConsole": "Open the address below and sign in with your TokenSwitch account.",
       "loginSubtitlePasswordOnly": "Sign in with your Web password.",
       "loginTitle": "Sign in to admin console",
       "methodApiToken": "API Token",
@@ -1748,10 +1747,14 @@
       "ownerEmail": "Owner email",
       "resendIn": "Resend in {{seconds}}s",
       "routerUnreachableForSubdomain": "Router is unreachable, so a subdomain cannot be generated",
-      "setupClaimPending": "Router client registration status: {{status}}. Check Router connectivity and retry.",
       "setupSubtitle": "Configure the owner email, Router and permanent Client subdomain. Verify your email on the Router after startup.",
       "setupTitle": "Initialize server",
-      "subdomainUnchecked": "Availability could not be verified; setup may still conflict"
+      "subdomainUnchecked": "Availability could not be verified; setup may still conflict",
+      "connectionStopped": "The public connection is stopped, so this address is unavailable. Run this command on this machine to reconnect.",
+      "connectionFailed": "Not connected yet. The Client will retry automatically.",
+      "connecting": "Connecting",
+      "copyAddress": "Copy Client address",
+      "copyResume": "Copy recovery command"
     },
     "common": {
       "login": "Sign in",
@@ -2084,7 +2087,7 @@
     "share": {
       "clientTunnel": {
         "connecting": "Connecting to Router",
-        "description": "The Client subdomain is selected during setup and is read-only afterward.",
+        "description": "The web address and all shares use this connection.",
         "errorDetails": "Error details",
         "failed": "Failed: {{error}}",
         "ownerEmail": "Owner email",
@@ -2092,12 +2095,15 @@
         "recoveryRequired": "Client identity or subdomain recovery required",
         "recoveryHint": "Your configuration and Provider accounts are preserved. Ask the Router administrator to verify the original Client identity and subdomain, then select Recheck after recovery. You do not need to run setup again or clear local data.",
         "recheckRecovery": "Recheck",
-        "start": "Start",
-        "stop": "Stop",
         "stopped": "Stopped",
         "subdomain": "Subdomain",
-        "title": "Client Tunnel",
-        "url": "URL"
+        "title": "Public connection",
+        "url": "Web address",
+        "reconnect": "Reconnect",
+        "waiting": "Waiting for the public connection to recover",
+        "waitingStart": "Waiting for the public connection to start",
+        "stopShares_one": "One share will stop working immediately.",
+        "stoppedNotice_one": "Public connection stopped. The web address and one share are unavailable."
       },
       "defaultRouter": {
         "description": "New shares use this router by default. Existing shares stay bound to the router used at creation."
@@ -2107,10 +2113,10 @@
         "clientTunnel": {
           "claimFailed": "Router registration failed",
           "conflict": "Subdomain already in use",
-          "connecting": "Registered and connecting",
-          "running": "Tunnel connected",
+          "connecting": "Connecting",
+          "running": "Connected",
           "stopped": "Configured but not connected",
-          "title": "Client Tunnel",
+          "title": "Public connection",
           "unclaimed": "Configured but not registered with Router"
         },
         "justNow": "Just now",
@@ -2150,7 +2156,7 @@
           "starting": "Starting",
           "leasing": "Requesting connection",
           "connecting": "Connecting",
-          "waiting_client": "Waiting for client",
+          "waiting_client": "Waiting for the public connection to recover",
           "blocked": "Blocked",
           "retrying": "Retrying",
           "renewing": "Renewing",
@@ -2165,7 +2171,7 @@
       },
       "sections": {
         "client": {
-          "description": "View the immutable Client Tunnel owner, subdomain, and runtime status. Current: {{status}}",
+          "description": "Owner email, web address and public connection. Currently {{status}}.",
           "title": "Client"
         },
         "health": {
@@ -2369,10 +2375,10 @@
     "clientTunnel": {
       "saveError": "Failed to save Client Tunnel settings",
       "saveSuccess": "Client Tunnel settings saved",
-      "startError": "Failed to start Client Tunnel",
-      "startSuccess": "Client Tunnel started",
-      "stopError": "Failed to stop Client Tunnel",
-      "stopSuccess": "Client Tunnel stopped"
+      "reconnectSuccess": "Reconnecting the public connection",
+      "reconnectError": "Could not reconnect the public connection. {{error}}",
+      "recheckSuccess": "Rechecking the public connection",
+      "recheckError": "Could not recheck the public connection. {{error}}"
     },
     "confirmDeleteMessage": "Delete share \"{{name}}\"? Any running tunnel will be stopped first.",
     "confirmDeleteTitle": "Delete Share",
@@ -2421,7 +2427,7 @@
     "listCount": "Services being shared · {{count}}",
     "openShareSettings": "Open share settings",
     "ownerChange": {
-      "action": "Change Owner Email",
+      "action": "Change owner email",
       "confirmMessage": "Change the server owner to the email below? Local shares will rebind to the new owner.",
       "currentOwner": "Current owner",
       "description": "Choose a Router and verify the new owner email before transferring this Client.",

@@ -48,13 +48,25 @@
 | `GET /api/router/diagnostics` | 诊断快照 |
 | `GET /api/router/tunnels` | 隧道列表 |
 | `POST /api/router/client-tunnel/claim` | 申领客户端隧道子域 |
-| `POST /api/router/client-tunnel/stop` | 停止客户端隧道 |
+| `POST /api/router/client-tunnel/lease` | 启动对外连接，恢复已开启的分享 |
+| `POST /api/router/client-tunnel/reconnect` | 平滑重新连接，保留现有分享连接 |
+| `POST /api/router/client-tunnel/stop` | 仅限直连的管理员脚本，停止网页地址和所有分享的连接 |
 | `POST /api/router/share-edits/pull` | 手动拉取 pending share edit |
 | `POST /api/shares/:id/tunnel/start` | 启动 Share 隧道 |
 | `POST /api/shares/:id/tunnel/stop` | 停止 Share 隧道 |
 | `POST /api/shares/tunnels/restore` | 恢复全部 Share 隧道 |
 
 完整接口以 `src/api/mod.rs` 的 `app_router()` 定义为准。
+
+### 对外连接
+
+网页地址和所有分享都依赖对外连接。临时断线时，在「设置 → 分享 → Client」点「重新连接」即可。新连接就绪后才会断开旧连接。若重试失败，卡片内外都会显示最近一次失败的原因。若页面提示需要恢复身份，请核实身份和域名后点「重新检查」。
+
+已初始化的本机页面会显示可打开、可复制的 Client 地址。打开这个地址，用 TokenSwitch 账号登录。连接停止时，请在 Client 所在机器上以服务账号运行 `tokenswitch-client resume`。进程正在运行时会自动处理，无需重启。进程未运行时会在下次启动时处理。网页地址和原先开启的分享一起恢复，暂停项、名单和额度不变。需要关闭整台 Client 时，用「设置 → 通用 → 关闭 Client」。
+
+使用 API Token 的管理员脚本可直连停止接口。挂售时须先下架，出租或结算期间不能停止。经 Router 验签的公开地址调用停止接口或通过 `update_client_tunnel` 写入 `stopped` 会收到 HTTP 409 和 `client_tunnel_stop_needs_local`。停止后调用重新连接会收到 HTTP 409 和 `client_tunnel_stopped`。租客不能操作对外连接。
+
+手动停止写入 `server.json`，重启、升级、新建或修改分享均不会恢复连接。本机恢复、换机恢复和命令行导入都保留目标机器原来的启停选择。新机器默认尝试连接。恢复请求不随备份迁移。
 
 ## 4. 排障
 

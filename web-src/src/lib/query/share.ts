@@ -1,3 +1,4 @@
+import { connectionError } from "@/utils/publicConnection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -119,7 +120,10 @@ export function useClientTunnelQuery(enabled = true) {
     queryKey: shareKeys.clientTunnel(),
     queryFn: shareApi.getClientTunnel,
     enabled,
-    refetchInterval: enabled ? TUNNEL_POLL_INTERVAL_MS : false,
+    refetchInterval: enabled
+      ? query => ["starting", "leasing", "connecting", "reconnecting", "retrying"].includes(query.state.data?.status?.tunnelStatus ?? "")
+        ? 2000 : TUNNEL_POLL_INTERVAL_MS
+      : false,
     refetchIntervalInBackground: true,
   });
 }
@@ -180,74 +184,38 @@ export function useUpdateClientTunnelMutation() {
   return useClientTunnelWriteMutation(shareApi.updateClientTunnel);
 }
 
-export function useStartClientTunnelMutation() {
+function useConnectionMutation(action: "recheck" | "reconnect") {
   const queryClient = useQueryClient();
-  const buildMessages = useShareMutationMessages();
-
+  const { t } = useTranslation();
   return useMutation({
-    mutationFn: shareApi.startClientTunnel,
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({
-        queryKey: shareKeys.clientTunnel(),
-      });
-      toast.success(
-        buildMessages({
-          successKey: "share.clientTunnel.startSuccess",
-          successDefault: "Client tunnel 已启动",
-          errorKey: "",
-          errorDefault: "",
-        }).success,
-      );
+    mutationFn: async () => {
+      if (action === "recheck") await shareApi.startClientTunnel();
+      else await shareApi.reconnectClientTunnel();
     },
-    onError: (error: Error) => {
-      toast.error(
-        buildMessages(
-          {
-            successKey: "",
-            successDefault: "",
-            errorKey: "share.clientTunnel.startError",
-            errorDefault: "启动 Client tunnel 失败: {{error}}",
-          },
-          extractErrorMessage(error),
-        ).error,
-      );
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: shareKeys.clientTunnel() });
+      void queryClient.invalidateQueries({ queryKey: shareKeys.health() });
+      if (action === "recheck") {
+        void queryClient.invalidateQueries({ queryKey: [...shareKeys.all, "tunnel-status"] });
+      }
+      toast.success(t(`share.clientTunnel.${action}Success`));
+    },
+    onError: (error: Error & { code?: string }) => {
+      const reason = error.code === "client_tunnel_stopped"
+        ? t("settings.share.clientTunnel.stopped")
+        : connectionError(extractErrorMessage(error) || t("common.unknown"), t);
+      void queryClient.invalidateQueries({ queryKey: shareKeys.clientTunnel() });
+      toast.error(t(`share.clientTunnel.${action}Error`, { error: reason }));
     },
   });
 }
 
-export function useStopClientTunnelMutation() {
-  const queryClient = useQueryClient();
-  const buildMessages = useShareMutationMessages();
+export function useRecheckClientTunnelMutation() {
+  return useConnectionMutation("recheck");
+}
 
-  return useMutation({
-    mutationFn: shareApi.stopClientTunnel,
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({
-        queryKey: shareKeys.clientTunnel(),
-      });
-      toast.success(
-        buildMessages({
-          successKey: "share.clientTunnel.stopSuccess",
-          successDefault: "Client tunnel 已停止",
-          errorKey: "",
-          errorDefault: "",
-        }).success,
-      );
-    },
-    onError: (error: Error) => {
-      toast.error(
-        buildMessages(
-          {
-            successKey: "",
-            successDefault: "",
-            errorKey: "share.clientTunnel.stopError",
-            errorDefault: "停止 Client tunnel 失败: {{error}}",
-          },
-          extractErrorMessage(error),
-        ).error,
-      );
-    },
-  });
+export function useReconnectClientTunnelMutation() {
+  return useConnectionMutation("reconnect");
 }
 
 function invalidateShareDetail(

@@ -150,7 +150,7 @@ fn import_backup(
 
 /// Files written by root would be unreadable for a Client that runs as
 /// another user.
-fn ensure_data_directory_owner(config_dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_data_directory_owner(config_dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     if let Ok(metadata) = fs::metadata(config_dir) {
         use std::os::unix::fs::MetadataExt;
@@ -1180,10 +1180,9 @@ mod tests {
         assert!(output.contains("\"controlSecretConfigured\": true"));
     }
 
-    #[test]
-    fn backup_import_waits_until_the_client_stops_and_then_moves_in() {
+    fn backup_import_fixture(stopped: bool) -> (PathBuf, PathBuf) {
         use crate::infra::backup::archive::Export;
-        use crate::infra::backup::{create_backup, list_backups, BackupKind};
+        use crate::infra::backup::create_backup;
 
         let source = temp_config_dir("backup-import-source");
         fs::create_dir_all(&source).unwrap();
@@ -1198,6 +1197,9 @@ mod tests {
             control_secret: None,
         });
         config.client.tunnel_subdomain = Some("ownerabcde".into());
+        if stopped {
+            config.client.tunnel_status = Some("stopped".into());
+        }
         config.save(&source).unwrap();
         let names = ["accounts.key", "server.json"].map(str::to_owned);
         let targets = names.clone().map(|name| source.join(name));
@@ -1211,7 +1213,39 @@ mod tests {
         }
         let file = source.join("moved.tsbackup");
         fs::write(&file, bytes).unwrap();
+        (source, file)
+    }
 
+    #[test]
+    fn backup_import_preserves_local_stop_and_defaults_to_running_on_a_new_machine() {
+        for stopped in [false, true] {
+            let (source, file) = backup_import_fixture(!stopped);
+            let target = temp_config_dir("backup-import-connection");
+            let lock = crate::infra::storage::acquire_data_directory_lock(&target).unwrap();
+            if stopped {
+                let mut config = ServerConfig::empty();
+                config.client.tunnel_status = Some("stopped".into());
+                config.save(&target).unwrap();
+            }
+            import_backup(&target, &file, "synthetic password", |_| Ok(true)).unwrap();
+            let restored = ServerConfig::load_or_default(&target).unwrap();
+            assert_eq!(restored.client_tunnel_stopped(), stopped);
+            assert_eq!(
+                restored.client.tunnel_subdomain.as_deref(),
+                Some("ownerabcde")
+            );
+            drop(lock);
+            fs::remove_dir_all(source).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    #[test]
+    fn backup_import_waits_until_the_client_stops_and_then_moves_in() {
+        use crate::infra::backup::{list_backups, BackupKind};
+
+        let (source, file) = backup_import_fixture(false);
+        let names = ["accounts.key", "server.json"];
         let target = temp_config_dir("backup-import-target");
         let import = |password: &str| {
             let password_file = source.join("password.txt");
@@ -1236,8 +1270,8 @@ mod tests {
         import("synthetic password\n").unwrap();
         for name in names {
             assert_eq!(
-                fs::read(target.join(&name)).unwrap(),
-                fs::read(source.join(&name)).unwrap(),
+                fs::read(target.join(name)).unwrap(),
+                fs::read(source.join(name)).unwrap(),
                 "{name}"
             );
         }

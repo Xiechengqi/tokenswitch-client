@@ -177,6 +177,98 @@ fn transfer_code(error: &anyhow::Error) -> &'static str {
         .code()
 }
 
+async fn assert_restored_stop(state: &ServerState, stopped: bool) {
+    let config = state.config_snapshot().await;
+    let runtime = state.tunnels.status(&tunnel::client_tunnel_key()).await;
+    assert_eq!(config.client_tunnel_stopped(), stopped);
+    assert_eq!(
+        ServerConfig::is_client_tunnel_stop(runtime.as_ref().map(|s| s.status.as_str())),
+        stopped
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_restore_keeps_the_current_public_connection_choice() {
+    let state = test_state();
+    configure_transfer_identity(&state, "same-install", "samehome").await;
+    state
+        .tunnels
+        .stop(&tunnel::client_tunnel_key(), "offline")
+        .await;
+    let running = state.create_consistent_backup(None).await.unwrap();
+    state.set_client_tunnel_stopped(true).await.unwrap();
+    stop_client_tunnel(&state).await;
+    let stopped = state.create_consistent_backup(None).await.unwrap();
+
+    state.restore_backup_command(running.id).await.unwrap();
+    assert_restored_stop(&state, true).await;
+    let state = start_again(state).await;
+    assert_restored_stop(&state, true).await;
+
+    state.set_client_tunnel_stopped(false).await.unwrap();
+    state
+        .tunnels
+        .stop(&tunnel::client_tunnel_key(), "offline")
+        .await;
+    state
+        .restore_backup_command(stopped.id.clone())
+        .await
+        .unwrap();
+    assert_restored_stop(&state, false).await;
+    let state = start_again(state).await;
+    assert_restored_stop(&state, false).await;
+    let original = state.config_dir.join("backups").join(stopped.id);
+    assert!(ServerConfig::load_or_default(&original)
+        .unwrap()
+        .client_tunnel_stopped());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_a_backup_keeps_the_destination_public_connection_choice() {
+    for (stopped, legacy) in [(false, false), (true, false), (true, true)] {
+        let source = test_state();
+        configure_transfer_identity(&source, "original-install", "originalhome").await;
+        if !stopped {
+            source.set_client_tunnel_stopped(true).await.unwrap();
+            stop_client_tunnel(&source).await;
+        } else {
+            source
+                .tunnels
+                .stop(&tunnel::client_tunnel_key(), "offline")
+                .await;
+        }
+        let backup = source.create_consistent_backup(None).await.unwrap();
+        let file = download_backup(&source, &backup.id).await;
+        let target = test_state();
+        configure_transfer_identity(&target, "temporary-install", "temporary").await;
+        if stopped {
+            // Legacy installations may have saved the stop only in tunnels.json.
+            if !legacy {
+                target.set_client_tunnel_stopped(true).await.unwrap();
+            }
+            stop_client_tunnel(&target).await;
+        } else {
+            target
+                .tunnels
+                .stop(&tunnel::client_tunnel_key(), "offline")
+                .await;
+        }
+        let id = upload_backup(&target, &file).await;
+        target.restart_into_backup(id).await.unwrap();
+        let target = start_again(target).await;
+        assert_eq!(
+            target
+                .config_snapshot()
+                .await
+                .client
+                .tunnel_subdomain
+                .as_deref(),
+            Some("originalhome")
+        );
+        assert_restored_stop(&target, stopped).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_transfer_makes_a_new_machine_the_original_installation() {
     let source = usd_limited_state().await;

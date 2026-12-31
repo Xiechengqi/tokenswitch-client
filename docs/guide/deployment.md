@@ -70,28 +70,30 @@ tokenswitch-client doctor
 tokenswitch-client doctor --check-port
 ```
 
-## 远程关闭与 resume
+## 远程关闭和恢复对外连接
 
 Router 首页 Client 卡片的「运维」菜单提供「重启」和「关闭」：
 
 - **重启**：权限与「升级」相同（未出租时为 Client 所有者，出租期间为租户）。Client 按当前部署方式（systemd / OpenRC / 容器 / 独立进程）重启自身；已下载未生效的升级会随本次重启生效。
 - **关闭**：只有已验证的 Client 所有者和 Router 所有者可用，出租中的 Client 任何人都不能关闭（Client 端以 `workspace_leased` 拒绝）。Client 处理完进行中的请求后退出，并保持停止：systemd 单元会 `disable`，OpenRC 服务移出 default runlevel。
 
-关闭时 Client 在数据目录写入 `shutdown-latch.json`，记录发起人角色、原因和启动方式。只要该文件存在，任何方式拉起的进程（Docker 重启策略、守护脚本、主机重启）都只会驻留等待，不监听端口、不建隧道、不访问 Router。重新启动：
+关闭时 Client 在数据目录写入 `shutdown-latch.json`，记录发起人角色、原因和启动方式。只要该文件存在，再次启动的进程就会在监听端口之前退出。
+
+若本机页面显示「对外连接已停止」，请以数据目录所属的服务账号在这台机器上运行第一条命令。只停了对外连接时，运行中的 Client 会在几秒内开始恢复，无需重启。若进程未运行，请按平时的方式启动，启动时会处理请求。通过本机页面查看地址和连接状态，页面会自动更新。
 
 ```bash
-tokenswitch-client resume              # 清除闩锁并按原方式启动
-tokenswitch-client resume --no-start   # 只清除闩锁，自行启动
+tokenswitch-client resume              # 恢复对外连接，如有关闭标记也清除并按原方式启动
+tokenswitch-client resume --no-start   # 登记恢复请求并清除关闭标记，不启动进程
 tokenswitch-client --config-dir /path/to/data resume
 ```
 
-未指定 `--config-dir` 时，`resume` 依次查找默认数据目录、`/var/lib/tokenswitch-client` 和 `/data/tokenswitch-client`。systemd / OpenRC 会被重新启用并重启；容器内会结束驻留进程，由重启策略重新拉起，否则需手动 `docker start`。
+未指定 `--config-dir` 时，`resume` 依次查找默认数据目录、`/var/lib/tokenswitch-client` 和 `/data/tokenswitch-client`。多实例主机请明确指定目标目录。若整台 Client 曾关闭，默认会重新启用并重启 systemd 或 OpenRC 服务。容器可能需要手动执行 `docker start`。没有关闭标记且对外连接未停止时，命令不改动任何数据。
 
 ## CLI 初始化
 
 Router 引导安装仅需要 Router URL 和 Owner 邮箱。请确认 Router 可信且邮箱正确。控制台会按账号的所有权和租约授权。安装不会验证你能否接收该邮箱的邮件。切勿复制他人的邮箱。
 
-服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效。Client 没有本机密码，启动后打开安装摘要或邮件中的 Client URL。
+服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效。Client 没有本机密码。启动后可在本机页面查看并打开 Client 地址，刷新后地址仍会显示。
 
 ```bash
 tokenswitch-client init --router-url "$TOKENSWITCH_ROUTER_URL" \

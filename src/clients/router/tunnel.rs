@@ -492,6 +492,21 @@ impl TunnelSupervisor {
         TunnelStartOutcome::Started { generation }
     }
 
+    pub(crate) async fn stop_all_share_tunnels(&self) {
+        // Include retiring generations even if the replacement already exited.
+        let keys: Vec<_> = self
+            .slots
+            .lock()
+            .await
+            .keys()
+            .filter(|key| key.starts_with("share:"))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.stop(&key, "stopped").await;
+        }
+    }
+
     pub async fn stop(&self, key: &str, status: &str) {
         let slot = self.slot_for(key).await;
         let mut slot = slot.lock().await;
@@ -1881,15 +1896,22 @@ pub fn tunnels_path(config_dir: &Path) -> PathBuf {
 }
 
 pub fn validate_tunnel_store(config_dir: &Path) -> anyhow::Result<()> {
+    stored_client_tunnel_status(config_dir).map(|_| ())
+}
+
+pub(crate) fn stored_client_tunnel_status(config_dir: &Path) -> anyhow::Result<Option<String>> {
     let path = tunnels_path(config_dir);
-    if !path.exists() {
-        return Ok(());
+    if !path.try_exists()? {
+        return Ok(None);
     }
     let content = fs::read_to_string(&path)
         .with_context(|| format!("read tunnel runtime store {}", path.display()))?;
-    serde_json::from_str::<TunnelRuntimeStore>(&content)
+    let mut store = serde_json::from_str::<TunnelRuntimeStore>(&content)
         .with_context(|| format!("parse tunnel runtime store {}", path.display()))?;
-    Ok(())
+    Ok(store
+        .statuses
+        .remove(&client_tunnel_key())
+        .map(|s| s.status))
 }
 
 pub fn renewal_delay(expires_at: &str) -> Option<Duration> {

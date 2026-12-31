@@ -75,9 +75,9 @@ pub enum Command {
     },
     /// Initialize server.json for first-time setup without starting HTTP.
     Init(InitArgs),
-    /// Clear a shutdown requested from the Router and start the Client again.
+    /// Resume a stopped public connection and restart a shut-down Client.
     Resume {
-        /// Only clear the shutdown latch; start the Client yourself.
+        /// Queue connection recovery and clear the shutdown latch without starting a process.
         #[arg(long)]
         no_start: bool,
     },

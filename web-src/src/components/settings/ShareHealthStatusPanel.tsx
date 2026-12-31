@@ -1,3 +1,4 @@
+import { connectionError, publicConnectionStopped, waitingForConnection } from "@/utils/publicConnection";
 import { useMemo } from "react";
 import {
   Activity,
@@ -105,30 +106,33 @@ function stateLabel(value: string, t: TFunction) {
   return label || <span title={value}>{t("share.statuses.unknown")}</span>;
 }
 
-function ShareConnection({ share, t }: { share: ShareHealthItem; t: TFunction }) {
+function ShareConnection({ share, t, publicStopped }: { share: ShareHealthItem; t: TFunction; publicStopped: boolean }) {
   const stopped = paused(share);
   const tunnel = share.tunnelStatus;
   const active = share.enabled && share.shareStatus === "active";
-  const label = stopped ? t("share.statuses.paused")
+  const waiting = publicStopped && active;
+  const label = waiting ? t("settings.share.clientTunnel.waitingStart")
+    : stopped ? t("share.statuses.paused")
     : share.status === "healthy" ? t("settings.share.health.connected")
     : healthLabel(share.status, t);
   return (
     <div className="rounded-md border border-border/50 bg-background/60 px-3 py-2">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="truncate text-sm font-medium">{share.name}</span>
-        <span className={cn("shrink-0 text-xs font-medium", stopped ? "text-muted-foreground" : healthTone(share.status).text)}>
+        <span className={cn("max-w-full text-xs font-medium [overflow-wrap:anywhere]", stopped || waiting ? "text-muted-foreground" : healthTone(share.status).text)}>
           {label}
         </span>
       </div>
-      {share.status !== "healthy" && (
+      {!waiting && share.status !== "healthy" && (
         <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
           {share.shareStatus !== "active" && <span>{stateLabel(share.shareStatus, t)}</span>}
           {active && !tunnel && <span>{t("settings.share.health.notConnected")}</span>}
           {tunnel && !["connected", "running", "active"].includes(tunnel) && <span>{stateLabel(tunnel, t)}</span>}
         </div>
       )}
-      {[...new Set([share.routerLastSyncError, share.tunnelError])].map(error => error && (
-        <p key={error} className="mt-1 text-xs text-red-700 dark:text-red-400 [overflow-wrap:anywhere]">{shareRecoveryError(error) ? t("shareRecovery.unsynced") : error}</p>
+      {!waiting && [...new Set([share.routerLastSyncError, share.tunnelError])].map(error => error &&
+        !(tunnel === "waiting_client" && waitingForConnection(error)) && (
+        <p key={error} className="mt-1 text-xs text-red-700 dark:text-red-400 [overflow-wrap:anywhere]">{shareRecoveryError(error) ? t("shareRecovery.unsynced") : connectionError(error, t)}</p>
       ))}
     </div>
   );
@@ -181,7 +185,7 @@ function HealthLinkCard({
         tone.bg,
       )}
     >
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-2">
             <span className={cn("h-2 w-2 shrink-0 rounded-full", tone.dot)} />
@@ -197,7 +201,7 @@ function HealthLinkCard({
           ) : null}
           {error ? (
             <p className="pl-4 text-xs text-red-700 dark:text-red-400">
-              {error}
+              {connectionError(error, t)}
             </p>
           ) : null}
         </div>
@@ -259,7 +263,9 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
         defaultValue: "未注册",
       });
 
+  const publicStopped = publicConnectionStopped(data.clientTunnel.connectivityStatus);
   const clientMeta = (() => {
+    if (publicStopped) return t("settings.share.clientTunnel.stopped");
     const claimStatus = data.clientTunnel.claimStatus;
     const connectivity = data.clientTunnel.connectivityStatus;
     if (claimStatus === "conflict") {
@@ -279,12 +285,12 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
     }
     if (connectivity === "connected") {
       return t("settings.share.health.clientTunnel.running", {
-        defaultValue: "隧道已连接",
+        defaultValue: "已连接",
       });
     }
     if (connectivity === "connecting") {
       return t("settings.share.health.clientTunnel.connecting", {
-        defaultValue: "已注册，隧道连接中",
+        defaultValue: "正在连接",
       });
     }
     if (data.clientTunnel.expectedUrl || data.clientTunnel.subdomain) {
@@ -298,16 +304,16 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
   })();
 
   const pausedCount = data.shares.filter(paused).length;
-  const healthy = data.shares.filter(share => share.status === "healthy").length - pausedCount;
-  const shareLevel = data.shares.some(share => share.status === "unhealthy")
+  const healthy = publicStopped ? 0 : data.shares.filter(share => share.status === "healthy").length - pausedCount;
+  const shareLevel = publicStopped ? "warning" : data.shares.some(share => share.status === "unhealthy")
     ? "unhealthy" : data.shareIssueCount ? "warning" : "healthy";
   const shareTone = healthTone(shareLevel);
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
       <div
         className={cn(
-          "flex items-center justify-between gap-3 rounded-xl border px-4 py-3",
+          "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3",
           overallTone.border,
           overallTone.bg,
         )}
@@ -372,7 +378,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
 
         <HealthLinkCard
           title={t("settings.share.health.clientTunnel.title", {
-            defaultValue: "Client Tunnel",
+            defaultValue: "对外连接",
           })}
           level={data.clientTunnel.status}
           detail={
@@ -383,7 +389,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
               : undefined)
           }
           meta={clientMeta}
-          error={data.clientTunnel.lastError}
+          error={publicStopped ? null : data.clientTunnel.lastError}
           t={t}
         />
 
@@ -397,7 +403,8 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
               <span className={cn("h-2 w-2 rounded-full", shareTone.dot)} />
               <span className="text-sm font-medium">{t("settings.share.health.shares.title")}</span>
             </div>
-            <HealthBadge level={shareLevel} t={t} />
+            {publicStopped ? <span className="text-xs text-muted-foreground">{t("settings.share.health.notConnected")}</span>
+              : <HealthBadge level={shareLevel} t={t} />}
           </div>
 
           {data.shares.length === 0 ? (
@@ -412,7 +419,7 @@ export function ShareHealthStatusPanel({ query }: { query: ReturnType<typeof use
                 {t("settings.share.health.shares.summary", { healthy })}
                 {pausedCount > 0 && ` · ${t("settings.share.health.shares.paused", { paused: pausedCount })}`}
               </p>
-              {data.shares.map(share => <ShareConnection key={share.id} share={share} t={t} />)}
+              {data.shares.map(share => <ShareConnection key={share.id} share={share} t={t} publicStopped={publicStopped} />)}
             </div>
           )}
         </div>

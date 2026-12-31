@@ -642,7 +642,9 @@ pub(super) async fn authorize(
             || in_family(path, "/api/backup") && path.ends_with("/restore")
             || in_family(path, "/api/backups") && path.ends_with("/restore")
             || in_family(path, "/api/setup") && path != "/api/setup/status"
-            || in_family(path, "/api/router") && request.method() != axum::http::Method::GET
+            || in_family(path, "/api/router")
+                && request.method() != axum::http::Method::GET
+                && path != "/api/router/client-tunnel/reconnect"
             || path.strip_prefix("/web-api/invoke/").is_some_and(|cmd| {
                 matches!(
                     cmd,

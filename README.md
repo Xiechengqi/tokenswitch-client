@@ -33,6 +33,8 @@ cargo run -- --host 0.0.0.0 --port 15721
 # 打开 http://127.0.0.1:15721 完成 setup
 ```
 
+初始化后，重新打开本机页面即可查看和复制 Client 地址。打开该地址，用 TokenSwitch 账号登录。若本机页面显示「对外连接已停止」，在这台机器上运行 `tokenswitch-client resume`。详见[部署与恢复](docs/guide/deployment.md)。
+
 生产部署、配置和 Router 联调：
 
 - [快速开始](docs/guide/getting-started.md)

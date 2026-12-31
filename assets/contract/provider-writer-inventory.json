@@ -5,11 +5,11 @@
   "currentSourceEvidence": [
     {
       "path": "src/admin.rs",
-      "sha256": "e53cf241ad8b1f21fa56694c15594f41b4b0bea56fc232a62c2334eeb9142b08"
+      "sha256": "9263ee8433c20f3ae79ffe13e295aff82d2af444e4b9470d9b81f0b18e097b1d"
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "7f4d98e8fb7066b7165d7c8202a2bab408101f5827dd7ac064e55c4e81d0a943"
+      "sha256": "11a46f262e6d71a33e4c35a0b6c06a2277807a24d62dc32fb8bddaba38c10cda"
     },
     {
       "path": "src/api/providers.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "941d53fe864456c5222d32d13c19b5f78df05c90868a4a4241dc96b60d60612a"
+      "sha256": "6cf9fe5f65c3c2c3956087e613e3d7dfeae61cf1bdc693af7808cc42d8f7a833"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

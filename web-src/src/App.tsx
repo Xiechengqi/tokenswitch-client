@@ -162,18 +162,20 @@ function ClientConsole() {
     };
   }, [queryClient, refreshContext]);
   useEffect(() => {
-    if (context?.mode !== "local-admin") return;
+    const localLogin = context?.mode === "client-login" && context.status === "auth-required"
+      && !isRemoteWebMode() && !isTenantWindow() && context.workspaceRole !== "tenant";
+    if (context?.mode !== "local-admin" && !localLogin) return;
     const refresh = () => {
       if (!context.marketListed && document.visibilityState === "hidden") return;
       void refreshContext(true).catch(() => {});
     };
-    const timer = window.setInterval(refresh, context.marketListed ? 25_000 : 60_000);
+    const timer = window.setInterval(refresh, localLogin ? 10_000 : context.marketListed ? 25_000 : 60_000);
     window.addEventListener("focus", refresh);
     return () => {
       clearInterval(timer);
       window.removeEventListener("focus", refresh);
     };
-  }, [context?.mode, context?.marketListed, refreshContext]);
+  }, [context?.mode, context?.status, context?.workspaceRole, context?.marketListed, refreshContext]);
   const tenant = context?.workspaceRole === "tenant";
   const signOut = useCallback(() => {
     if (tenant) {

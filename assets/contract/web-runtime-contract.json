@@ -2391,6 +2391,15 @@
       "notes": "Custom usage script removed from server."
     },
     {
+      "name": "reconnect_client_tunnel",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "router",
+      "endpoint": "POST /api/router/client-tunnel/reconnect",
+      "notes": "Reconnect without stopping Shares. Requires a running public connection."
+    },
+    {
       "name": "read_live_provider_settings",
       "workspaceAccess": "host",
       "support": "shim",

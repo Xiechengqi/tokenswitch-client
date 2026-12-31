@@ -1736,8 +1736,7 @@
       "generateSubdomain": "随机生成子域名",
       "generateSubdomainFailed": "随机生成子域名失败",
       "localPasswordOff": "请通过 Router 登录",
-      "openRouterConsole": "打开安装邮件或终端里的 Client URL，然后在 Router 用 TokenSwitch 账号登录。",
-      "localRecovery": "Client 没有本机密码。在 Router 登录页可用邮箱验证码或 Router 密码登录。",
+      "openRouterConsole": "打开下面的地址，用 TokenSwitch 账号登录。",
       "loginSubtitlePasswordOnly": "使用 Web 密码登录。",
       "loginTitle": "登录管理控制台",
       "methodApiToken": "API Token",
@@ -1746,10 +1745,14 @@
       "ownerEmail": "Owner 邮箱",
       "resendIn": "{{seconds}} 秒后可重发",
       "routerUnreachableForSubdomain": "Router 不可达，无法随机生成子域名",
-      "setupClaimPending": "Router client 注册状态：{{status}}。请检查 Router 连接后重试。",
       "setupSubtitle": "设置 Owner 邮箱、Router 和 Client 子域名。子域名初始化后不可修改。启动后请在 Router 验证邮箱。",
       "setupTitle": "初始化 Server",
-      "subdomainUnchecked": "未能验证子域名是否可用，提交时可能冲突"
+      "subdomainUnchecked": "未能验证子域名是否可用，提交时可能冲突",
+      "connectionStopped": "对外连接已停止，这个地址暂时打不开。在这台机器上运行下面的命令恢复：",
+      "connectionFailed": "还没连上，Client 会自动重试",
+      "connecting": "正在连接",
+      "copyAddress": "复制 Client 地址",
+      "copyResume": "复制恢复命令"
     },
     "common": {
       "login": "登录",
@@ -2081,20 +2084,21 @@
     "share": {
       "clientTunnel": {
         "connecting": "正在连接 Router",
-        "description": "Client 子域名在初始化时确定，之后只读且不可修改。",
+        "description": "网页地址和所有分享都需要对外连接。",
         "errorDetails": "错误详情",
-        "failed": "失败: {{error}}",
-        "ownerEmail": "Owner 邮箱",
+        "failed": "连接失败：{{error}}",
+        "ownerEmail": "归属邮箱",
         "running": "运行中",
         "recoveryRequired": "Client 身份或域名需要恢复",
         "recoveryHint": "现有配置和供应商账号保持不变。请联系 Router 管理员核验原 Client 身份与域名归属，修复后点击“重新检查”。无需重新初始化或清空数据。",
         "recheckRecovery": "重新检查",
-        "start": "启动",
-        "stop": "停止",
-        "stopped": "未运行",
+        "stopped": "已停止",
         "subdomain": "子域名",
-        "title": "Client Tunnel",
-        "url": "访问地址"
+        "title": "对外连接",
+        "url": "网页地址",
+        "reconnect": "重新连接",
+        "waiting": "等待对外连接恢复",
+        "waitingStart": "等对外连接启动"
       },
       "defaultRouter": {
         "description": "新建 share 时默认使用此路由节点。已创建的 share 仍绑定创建时的节点。"
@@ -2104,10 +2108,10 @@
         "clientTunnel": {
           "claimFailed": "Router 注册失败",
           "conflict": "子域名冲突，未在 Router 注册",
-          "connecting": "已注册，隧道连接中",
-          "running": "隧道已连接",
+          "connecting": "正在连接",
+          "running": "已连接",
           "stopped": "已配置但未连接",
-          "title": "客户端隧道",
+          "title": "对外连接",
           "unclaimed": "已配置，未在 Router 注册"
         },
         "justNow": "刚刚",
@@ -2146,7 +2150,7 @@
           "starting": "启动中",
           "leasing": "申请连接中",
           "connecting": "连接中",
-          "waiting_client": "等待客户端连接",
+          "waiting_client": "等待对外连接恢复",
           "blocked": "连接受阻",
           "retrying": "重试中",
           "renewing": "续期中",
@@ -2160,7 +2164,7 @@
       },
       "sections": {
         "client": {
-          "description": "查看不可变的 Client Tunnel Owner、子域名与启停状态。当前：{{status}}",
+          "description": "归属邮箱、网页地址和对外连接。当前：{{status}}",
           "title": "Client"
         },
         "health": {
@@ -2360,10 +2364,10 @@
     "clientTunnel": {
       "saveError": "保存 Client Tunnel 设置失败",
       "saveSuccess": "Client Tunnel 设置已保存",
-      "startError": "启动 Client Tunnel 失败",
-      "startSuccess": "Client Tunnel 已启动",
-      "stopError": "停止 Client Tunnel 失败",
-      "stopSuccess": "Client Tunnel 已停止"
+      "reconnectSuccess": "正在重新建立对外连接",
+      "reconnectError": "重新建立对外连接失败：{{error}}",
+      "recheckSuccess": "正在重新检查对外连接",
+      "recheckError": "重新检查对外连接失败：{{error}}"
     },
     "confirmDeleteMessage": "确认删除分享 “{{name}}” 吗？若存在运行中的隧道，会先停止再删除。",
     "confirmDeleteTitle": "删除分享",
@@ -2411,7 +2415,7 @@
     "listCount": "{{count}} 个服务在分享",
     "openShareSettings": "前往分享设置",
     "ownerChange": {
-      "action": "换绑 Owner 邮箱",
+      "action": "换绑归属邮箱",
       "confirmMessage": "确认将 server owner 换绑为以下邮箱？本地 share 将同步绑定到新 owner。",
       "currentOwner": "当前 owner",
       "description": "请选择路由节点，并通过新邮箱的验证码确认换绑。",

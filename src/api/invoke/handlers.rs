@@ -3119,41 +3119,70 @@ pub(in crate::api) async fn web_configure_share_tunnel(
     Ok(())
 }
 
+struct ClientTunnelDisplay {
+    runtime: Option<crate::clients::router::tunnel::TunnelRuntimeStatus>,
+    current_spec: bool,
+    expected_url: Option<String>,
+}
+
+impl ClientTunnelDisplay {
+    // A stopped or disconnected tunnel can still carry its last published origin.
+    fn public_url(&self) -> Option<&str> {
+        self.runtime
+            .as_ref()
+            .filter(|_| self.current_spec)
+            .and_then(|status| status.tunnel_url.as_deref())
+            .filter(|url| is_public_client_origin(url))
+            .or(self.expected_url.as_deref())
+    }
+}
+
+// The same address is also shown before sign-in. Never pass through credentials
+// or a path, query or fragment from a stored lease.
+fn is_public_client_origin(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+async fn client_tunnel_display(
+    state: &ServerState,
+    config: &ServerConfig,
+    subdomain: &str,
+) -> ClientTunnelDisplay {
+    use crate::clients::router::tunnel::{client_tunnel_key, local_forward_addr};
+
+    let settings = state.ui_settings.read().await.settings_for_frontend(config);
+    let expected_url = settings["shareRouterDomain"]
+        .as_str()
+        .and_then(|domain| expected_client_tunnel_url(subdomain, domain))
+        .filter(|url| is_public_client_origin(url));
+    let runtime = state.tunnels.status(&client_tunnel_key()).await;
+    let spec =
+        crate::state::client_tunnel_spec_id(state, &local_forward_addr(state.bind_addr)).await;
+    let current_spec = runtime.as_ref().and_then(|s| s.spec_id.as_deref()) == Some(spec.as_str());
+    ClientTunnelDisplay {
+        runtime,
+        current_spec,
+        expected_url,
+    }
+}
+
 pub(in crate::api) async fn web_client_tunnel_state(state: &ServerState) -> Value {
     let config = state.config_snapshot().await;
-    let router_domain = state
-        .ui_settings
-        .read()
-        .await
-        .settings_for_frontend(&config)
-        .get("shareRouterDomain")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let mut runtime = state
-        .tunnels
-        .status(&crate::clients::router::tunnel::client_tunnel_key())
-        .await;
-    if config.workspace.is_none() {
-        let spec = crate::state::client_tunnel_spec_id(
-            state,
-            &crate::clients::router::tunnel::local_forward_addr(state.bind_addr),
-        )
-        .await;
-        runtime = runtime.filter(|status| status.spec_id.as_deref() == Some(spec.as_str()));
-    }
-    let active_tunnel_url = runtime
-        .as_ref()
-        .and_then(|status| status.tunnel_url.clone());
-    let subdomain = config
-        .share_client_subdomain()
-        .unwrap_or_default()
-        .to_owned();
-    let expected_tunnel_url = expected_client_tunnel_url(&subdomain, &router_domain);
-    let tunnel_url = active_tunnel_url
-        .clone()
-        .or_else(|| expected_tunnel_url.clone());
+    let subdomain = config.share_client_subdomain().unwrap_or_default();
+    let display = client_tunnel_display(state, &config, subdomain).await;
+    let tunnel_url = display.public_url().map(str::to_owned);
+    let expected_tunnel_url = display.expected_url;
+    let runtime = display
+        .runtime
+        .filter(|_| config.workspace.is_some() || display.current_spec);
     let owner_email = config.share_owner_email().unwrap_or_default().to_owned();
     let enabled = matches!(
         config.client.tunnel_status.as_deref(),
@@ -3168,15 +3197,16 @@ pub(in crate::api) async fn web_client_tunnel_state(state: &ServerState) -> Valu
                 "remotePort":0,"healthy":enabled,"status":if enabled {"connected"} else {"offline"}})),
                 "lastError":null,"requiresOwnerLogin":false}});
     }
-    let enabled = crate::state::client_control_tunnel_ready(state).await;
-    let mut status = web_client_tunnel_share_status(runtime);
+    let stopped = config.client_tunnel_stopped();
+    let enabled = !stopped && crate::state::client_control_tunnel_ready(state).await;
+    let mut status = web_client_tunnel_share_status(runtime.filter(|_| !stopped));
     if status["tunnelStatus"].is_null() {
         status["tunnelStatus"] = json!(config.client.tunnel_status);
     }
     if status["info"].is_object() {
         status["info"]["healthy"] = json!(enabled);
     }
-    if !enabled && status["recoveryRequired"] != true {
+    if !stopped && !enabled && status["recoveryRequired"] != true {
         let reason = if config
             .router
             .last_register_error
@@ -3201,7 +3231,7 @@ pub(in crate::api) async fn web_client_tunnel_state(state: &ServerState) -> Valu
             "ownerEmail": owner_email,
             "subdomain": subdomain,
             "enabled": enabled,
-            "autoStart": true,
+            "autoStart": !stopped,
             "tunnelUrl": tunnel_url,
             "expectedUrl": expected_tunnel_url,
         }
@@ -3453,8 +3483,13 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
         }));
     }
 
-    let (overall, issue_count, share_issue_count) =
-        share_health_summary(router_level, client_tunnel_level, &share_levels);
+    let stopped = config.client_tunnel_stopped();
+    let (overall, issue_count, share_issue_count) = if stopped {
+        // A deliberate stop is one installation-wide action, independent of Share count.
+        (ShareHealthLevel::Warning, 1, 0)
+    } else {
+        share_health_summary(router_level, client_tunnel_level, &share_levels)
+    };
 
     json!({
         "overall": overall.as_str(),
@@ -3468,10 +3503,10 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
             "lastError": router_last_error,
         },
         "clientTunnel": {
-            "status": client_tunnel_level.as_str(),
+            "status": if stopped { "warning" } else { client_tunnel_level.as_str() },
             "subdomain": client_subdomain,
             "claimStatus": claim_status,
-            "connectivityStatus": connectivity_status,
+            "connectivityStatus": if stopped { "stopped" } else { connectivity_status },
             "expectedUrl": expected_tunnel_url,
             "activeUrl": active_tunnel_url,
             "tunnelUrl": active_tunnel_url.clone().or(expected_tunnel_url.clone()),
@@ -3637,6 +3672,40 @@ pub(in crate::api) fn web_arg_string_any(args: &Value, keys: &[&str]) -> Result<
     web_optional_string_any(args, keys).ok_or_else(|| {
         ApiError::bad_request(format!("{} is required", keys.first().unwrap_or(&"value")))
     })
+}
+
+/// Anonymous direct access gets only the public address and a coarse state.
+/// Never include a lease, diagnostics, or an upstream error in this response.
+pub(in crate::api) async fn local_public_connection(
+    state: &ServerState,
+    config: &ServerConfig,
+) -> Option<Value> {
+    let subdomain = config
+        .client
+        .tunnel_subdomain
+        .as_deref()
+        .unwrap_or_default();
+    let display = client_tunnel_display(state, config, subdomain).await;
+    let url = display.public_url()?;
+    let runtime = display.runtime.as_ref();
+    let phase = runtime.map(|s| s.status.as_str());
+    let status = if config.client_tunnel_stopped_with_runtime(phase) {
+        "stopped"
+    } else if crate::state::client_control_tunnel_ready(state).await {
+        "connected"
+    } else if matches!(phase, Some("retrying" | "blocked" | "failed"))
+        || runtime.is_some_and(|s| s.last_error.is_some())
+        || config.router.last_register_error.is_some()
+        || matches!(
+            config.client.tunnel_status.as_deref(),
+            Some("claim_conflict" | "claim_failed")
+        )
+    {
+        "failed"
+    } else {
+        "connecting"
+    };
+    Some(json!({"url": url, "status": status}))
 }
 
 pub(in crate::api) fn web_runtime_auth_required_payload(

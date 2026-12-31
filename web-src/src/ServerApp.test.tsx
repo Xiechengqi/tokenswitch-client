@@ -483,6 +483,22 @@ describe("Client console role parity", () => {
     expect(requests).not.toContain("/v1/auth/session/logout");
   });
 
+  it("refreshes a stopped local sign-in page after resume without a reload", async () => {
+    window.history.replaceState(null, "", "/");
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(false);
+    let status = "stopped";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      mode: "client-login", status: "auth-required",
+      auth: { publicConnection: { url: "https://my-client.router.test", status } },
+    })));
+    await act(async () => root.render(<QueryClientProvider client={client}><App /></QueryClientProvider>));
+    expect(container.textContent).toContain("tokenswitch-client resume");
+    status = "connected";
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    expect(container.textContent).not.toContain("tokenswitch-client resume");
+    expect(container.textContent).toContain("https://my-client.router.test");
+  });
+
   it("can still clear independent local credentials", async () => {
     window.history.replaceState(null, "", "/");
     writeToken("local-owner");
