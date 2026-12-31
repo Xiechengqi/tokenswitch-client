@@ -200,6 +200,56 @@ fn terminal_cleanup_preserves_late_increases_and_decreases() -> anyhow::Result<(
 }
 
 #[test]
+fn revision_cleanup_skips_bad_checkpoints_and_keeps_advancing() -> anyhow::Result<()> {
+    let (mut conn, scope, _, quota, revision) = setup();
+    let w = evidence_window();
+    let tx = conn.transaction()?;
+    for (day, id) in ["bad", "empty", "good", "later"].into_iter().enumerate() {
+        let at = day as i64 * DAY_MS + 1;
+        admit_in_tx(
+            &tx,
+            &retention_admission(&scope, &w, &quota, &revision, id, at),
+        )?;
+        final_text(&tx, &scope, id, 1, 2)?;
+        final_text(&tx, &scope, id, 2, 7)?;
+    }
+    tx.execute(
+        "UPDATE value_quota_checkpoints SET payload_sha256='bad' WHERE day_start_ms=0",
+        [],
+    )?;
+    write_checkpoint(&tx, &scope.key()?, DAY_MS, &Checkpoint::empty())?;
+    let now = 11 * DAY_MS;
+    let work = retention::Work::Revisions { now };
+    for (cutoff, expected) in [(3 * DAY_MS, 1), (4 * DAY_MS, 1), (4 * DAY_MS, 0)] {
+        let mut changed = 0;
+        for page in 0..4 {
+            let (count, more) = work.page(&tx, "observed", cutoff, usize::MAX)?;
+            changed += count;
+            if !more {
+                break;
+            }
+            assert!(page < 3, "revision cursor stalled");
+        }
+        assert_eq!(changed, expected);
+    }
+    let mut revisions = tx.prepare(
+        "SELECT usage_revision FROM value_quota_revisions WHERE request_id=?1 ORDER BY usage_revision",
+    )?;
+    for id in ["bad", "empty", "good", "later"] {
+        let kept = matches!(id, "bad" | "empty");
+        let rows = revisions
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        assert_eq!(rows, if kept { vec![1, 2] } else { vec![2] });
+        assert_eq!(
+            read_attempt_row(&tx, id, "1")?.unwrap().10,
+            (!kept).then_some(now)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unresolved_evidence_keeps_the_repair_window() -> anyhow::Result<()> {
     let (mut conn, scope, w, quota, revision) = setup();
     let tx = conn.transaction()?;

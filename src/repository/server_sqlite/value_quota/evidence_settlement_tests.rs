@@ -74,8 +74,7 @@ fn interrupted_attempt_keeps_only_received_tokens_through_expiry_and_late_revisi
     .is_ok());
 }
 
-#[test]
-fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_credit() {
+fn legacy_credit_fixture() -> (PathBuf, Scope, Window, ValueQuota, String) {
     let (fixture, scope, mut w, quota, revision) = setup();
     let raw: String = fixture
         .query_row(
@@ -108,18 +107,57 @@ fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_cre
     activate_snapshot(&dir, &scope, &revision).unwrap();
     cover_from(&dir, &scope, 0).unwrap();
     w.ends_at_ms = None;
-    let mut conn = open_database(&database_path(&dir), false).unwrap();
-    let mut log = log_for(&scope, "legacy");
+    (dir, scope, w, quota, revision)
+}
+
+fn record_legacy_interruption(tx: &Transaction<'_>, a: &Admission<'_>) -> UsageLog {
+    let mut log = log_for(a.scope, a.request_id);
     log.is_streaming = true;
     log.stream_status = Some("client_cancelled".into());
     log.value_streamed_text_bytes = Some(9);
+    admit_versioned_in_tx(tx, a, None, false).unwrap();
+    evidence::record_admission(tx, a, true).unwrap();
+    evidence::capture_log(tx, &log, Some(a.scope)).unwrap();
+    super::super::upsert_usage_row(tx, &log).unwrap();
+    settle_log_in_tx(tx, &log, false).unwrap();
+    log
+}
+
+#[test]
+fn legacy_credit_skips_bad_hash_and_missing_reference() -> anyhow::Result<()> {
+    let (dir, scope, w, quota, revision) = legacy_credit_fixture();
+    let mut conn = open_database(&database_path(&dir), false)?;
+    let tx = conn.transaction()?;
+    for id in ["bad-hash", "bad-ref", "valid"] {
+        let a = retention_admission(&scope, &w, &quota, &revision, id, 1);
+        record_legacy_interruption(&tx, &a);
+    }
+    tx.execute_batch(
+        "UPDATE value_quota_attempts SET frozen_tariff_json=frozen_tariff_json||' ' WHERE request_id='bad-hash';
+         UPDATE value_quota_attempts SET frozen_tariff_json=json_object('tariffSha256',hex(zeroblob(32))) WHERE request_id='bad-ref';",
+    )?;
+    tx.commit()?;
+    let preview = legacy_credit::review(&dir, &scope, &w, "epoch", "owner", None)?;
+    assert_eq!(preview["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["rows"][0]["requestId"], "valid");
+    assert_eq!(preview["creditPicos"], "13000000");
+    let apply = Some((
+        preview["previewDigest"].as_str().unwrap(),
+        "reviewed cancellation",
+    ));
+    let receipt = legacy_credit::review(&dir, &scope, &w, "epoch", "owner", apply)?;
+    assert_eq!(receipt["afterUsedPicos"], "26000000");
+    drop(conn);
+    remove_migrated_test_dir(&dir)
+}
+
+#[test]
+fn audited_credit_reconciles_historical_rows_and_late_receipt_without_double_credit() {
+    let (dir, scope, w, quota, revision) = legacy_credit_fixture();
+    let mut conn = open_database(&database_path(&dir), false).unwrap();
     let a = retention_admission(&scope, &w, &quota, &revision, "legacy", 1);
     let tx = conn.transaction().unwrap();
-    admit_versioned_in_tx(&tx, &a, None, false).unwrap();
-    evidence::record_admission(&tx, &a, true).unwrap();
-    evidence::capture_log(&tx, &log, Some(&scope)).unwrap();
-    super::super::upsert_usage_row(&tx, &log).unwrap();
-    settle_log_in_tx(&tx, &log, false).unwrap();
+    let mut log = record_legacy_interruption(&tx, &a);
     tx.commit().unwrap();
     let preview = legacy_credit::review(&dir, &scope, &w, "epoch", "owner", None).unwrap();
     let details = || {

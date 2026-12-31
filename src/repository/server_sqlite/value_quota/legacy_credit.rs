@@ -23,7 +23,7 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
     let clock = evidence::attempt_clock(window);
     let mut query = tx.prepare(&format!(
         "SELECT a.request_id,a.attempt_id,a.effective_model,a.effective_tier,a.usage_revision,a.watermark,
-                a.usage_picos,a.frozen_tariff_json,u.payload_sha256
+                a.usage_picos,a.frozen_tariff_json,u.payload_sha256,a.rowid
          FROM value_quota_attempts a JOIN usage_records u USING(request_id)
          JOIN value_quota_revisions r ON r.request_id=a.request_id AND r.attempt_id=a.attempt_id AND r.usage_revision=a.usage_revision
          LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
@@ -49,7 +49,14 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
         let tier: String = r.get(3)?;
         let revision: i64 = r.get(4)?;
         let before: String = r.get(6)?;
-        let frozen = resolve_frozen_tariff(tx, &request, &attempt, r.get(7)?)?;
+        let Ok(frozen) = resolve_frozen_tariff(tx, &request, &attempt, r.get(7)?) else {
+            let rowid: i64 = r.get(9)?;
+            tracing::warn!(
+                rowid,
+                "skipping legacy credit with unresolved frozen tariff"
+            );
+            continue;
+        };
         let log = archive::request(tx, &request)?.context("missing legacy credit evidence")?;
         if log.request_id != request
             || log.share_id.as_deref() != Some(&scope.share_id)
@@ -71,17 +78,11 @@ fn candidates(tx: &Transaction<'_>, scope: &Scope, window: &Window) -> anyhow::R
         let Some(mut meta) = read_attempt_meta(tx, &request, &attempt)? else {
             continue;
         };
-        let Some(hash) = &meta.frozen_tariff_sha256 else {
-            continue;
-        };
-        ensure!(
-            *hash == sha256_hex(frozen.as_bytes()),
-            "VALUE_QUOTA_FROZEN_TARIFF_CORRUPT"
-        );
         if meta
             .resource_plan
             .as_ref()
             .is_some_and(|p| !p.text_tokens || !p.quantities.is_empty())
+            || meta.frozen_tariff_sha256.as_ref() != Some(&sha256_hex(frozen.as_bytes()))
         {
             continue;
         }

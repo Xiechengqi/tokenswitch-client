@@ -186,17 +186,25 @@ impl Work {
                     }
                     Self::Revisions { now } => {
                         let scope = scope.as_deref().context("missing quota scope")?;
-                        let checkpoint =
-                            read_checkpoint(tx, scope, at.div_euclid(DAY_MS) * DAY_MS)?;
-                        ensure!(checkpoint.count()? > 0, "VALUE_QUOTA_CHECKPOINT_CORRUPT");
-                        tx.prepare_cached("DELETE FROM value_quota_revisions WHERE request_id=?1 AND attempt_id=?2
-                            AND usage_revision<(SELECT usage_revision FROM value_quota_attempts WHERE rowid=?3)")?
-                            .execute(params![request,attempt,entry.rowid])?;
-                        changed += tx
-                            .prepare_cached(
-                                "UPDATE value_quota_attempts SET compacted_at_ms=?2 WHERE rowid=?1",
-                            )?
-                            .execute(params![entry.rowid, now])?;
+                        match read_checkpoint(tx, scope, at.div_euclid(DAY_MS) * DAY_MS)
+                            .and_then(|checkpoint| checkpoint.count())
+                        {
+                            Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+                            Ok(0) | Err(_) => tracing::warn!(
+                                rowid = entry.rowid,
+                                "invalid or empty quota checkpoint, retaining revisions"
+                            ),
+                            Ok(_) => {
+                                tx.prepare_cached("DELETE FROM value_quota_revisions WHERE request_id=?1 AND attempt_id=?2
+                                    AND usage_revision<(SELECT usage_revision FROM value_quota_attempts WHERE rowid=?3)")?
+                                    .execute(params![request, attempt, entry.rowid])?;
+                                changed += tx
+                                    .prepare_cached(
+                                        "UPDATE value_quota_attempts SET compacted_at_ms=?2 WHERE rowid=?1",
+                                    )?
+                                    .execute(params![entry.rowid, now])?;
+                            }
+                        }
                     }
                 }
             }

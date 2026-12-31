@@ -3778,12 +3778,17 @@ impl ServerStateInner {
     async fn maintain_value_history(&self, _config: &ServerConfig) {
         let now = now_ms_i64();
         let dir = self.config_dir.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            ledger::compact_terminal_history(&dir, now)?;
-            ledger::retention::maintain(&dir, now)
-        })
-        .await;
-        match result {
+        match tokio::task::spawn_blocking(move || ledger::compact_terminal_history(&dir, now)).await
+        {
+            Ok(Ok(0)) => {}
+            Ok(Ok(compacted_attempts)) => {
+                tracing::info!(compacted_attempts, "USD ledger terminal history compacted")
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "value quota compaction failed"),
+            Err(error) => tracing::warn!(%error, "value quota compaction task panicked"),
+        }
+        let dir = self.config_dir.clone();
+        match tokio::task::spawn_blocking(move || ledger::retention::maintain(&dir, now)).await {
             Ok(Ok(report)) if report != Default::default() => {
                 tracing::info!(
                     shared_tariffs = report.shared_tariffs,
@@ -3794,10 +3799,8 @@ impl ServerStateInner {
                 )
             }
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error,"value quota maintenance failed; no history is discarded")
-            }
-            Err(error) => tracing::warn!(%error, "value quota maintenance task panicked"),
+            Ok(Err(error)) => tracing::warn!(%error, "value quota retention failed"),
+            Err(error) => tracing::warn!(%error, "value quota retention task panicked"),
         }
     }
 }
