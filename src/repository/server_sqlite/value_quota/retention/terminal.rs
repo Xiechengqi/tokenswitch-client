@@ -167,6 +167,7 @@ impl Work {
             })?
         };
         let mut changed = 0;
+        let mut unchecked = 0usize;
         let mut next = None;
         for entry in &page.entries {
             let (position, eligible, scope) = &entry.key;
@@ -190,10 +191,7 @@ impl Work {
                             .and_then(|checkpoint| checkpoint.count())
                         {
                             Err(error) if error.is::<rusqlite::Error>() => return Err(error),
-                            Ok(0) | Err(_) => tracing::warn!(
-                                rowid = entry.rowid,
-                                "invalid or empty quota checkpoint, retaining revisions"
-                            ),
+                            Ok(0) | Err(_) => unchecked += 1,
                             Ok(_) => {
                                 tx.prepare_cached("DELETE FROM value_quota_revisions WHERE request_id=?1 AND attempt_id=?2
                                     AND usage_revision<(SELECT usage_revision FROM value_quota_attempts WHERE rowid=?3)")?
@@ -211,6 +209,12 @@ impl Work {
             if start.elapsed() >= Duration::from_millis(12) {
                 break;
             }
+        }
+        if unchecked > 0 {
+            tracing::warn!(
+                rows = unchecked,
+                "invalid or empty quota checkpoints, retaining revisions"
+            );
         }
         let more = !page.exhausted || next != page.entries.last().map(|e| &e.key.0);
         if more {
