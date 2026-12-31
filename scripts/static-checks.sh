@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# No argument runs everything. CI runs the three sections as parallel jobs.
+section="${1:-all}"
+case "$section" in
+  all|rust|contracts|web) ;;
+  *) echo "usage: static-checks.sh [rust|contracts|web]" >&2; exit 2 ;;
+esac
+wants() { [[ "$section" == all || "$section" == "$1" ]]; }
+
 if ! command -v rg >/dev/null 2>&1; then
   echo "static checks require ripgrep (rg)" >&2
   exit 1
 fi
 
+if wants rust; then
 echo "== rustfmt check =="
 mapfile -t rust_files < <(rg --files -g '*.rs' src)
 if [[ "${#rust_files[@]}" -gt 0 ]]; then
@@ -16,7 +25,9 @@ fi
 
 echo "== clippy =="
 cargo clippy --all-targets -- -D warnings
+fi
 
+if wants contracts; then
 echo "== json parse =="
 node - <<'NODE'
 const fs = require('fs');
@@ -117,6 +128,9 @@ node scripts/audit/audit-docs-index.mjs
 echo "== web dist size =="
 node scripts/audit/audit-web-dist-size.mjs
 
+fi
+
+if wants web; then
 echo "== web source typecheck =="
 if [[ ! -d web-src/node_modules ]]; then
   echo "web source typecheck/tests require web-src/node_modules; run npm --prefix web-src ci"
@@ -124,7 +138,9 @@ if [[ ! -d web-src/node_modules ]]; then
 fi
 npm --prefix web-src run typecheck
 npm --prefix web-src run test
+fi
 
+if wants contracts; then
 echo "== transform coverage audit =="
 node scripts/audit/audit-transform-coverage.mjs --check
 
@@ -192,4 +208,6 @@ if rg -n 'crate::(api|http|clients|domain|proxy)\b' src/infra; then
   echo 'infra must be the bottom layer'; exit 1
 fi
 
-echo "static checks ok"
+fi
+
+echo "static checks ok ($section)"

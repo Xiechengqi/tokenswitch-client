@@ -49,6 +49,26 @@ jobs:
       - name: Install web dependencies
         run: npm ci --prefix web-src --ignore-scripts --no-audit --no-fund
 
+      - name: Run static contract checks
+        run: scripts/static-checks.sh contracts
+
+  rust-lint:
+    name: Rust format and Clippy
+    runs-on: ubuntu-24.04
+    env:
+      RUST_MIN_STACK: "67108864"
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install static-check dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -62,14 +82,46 @@ jobs:
           cache-targets: true
           cache-bin: false
 
-      - name: Run static contract checks
-        run: scripts/static-checks.sh
+      - name: Run Rust static checks
+        run: |
+          # A commit from before the sections existed runs everything in `validate`.
+          if grep -q '^section=' scripts/static-checks.sh; then scripts/static-checks.sh rust; fi
+
+  web-checks:
+    name: Web typecheck and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install static-check dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web-src/package-lock.json
+
+      - name: Install web dependencies
+        run: npm ci --prefix web-src --ignore-scripts --no-audit --no-fund
+
+      - name: Run web static checks
+        run: |
+          # A commit from before the sections existed runs everything in `validate`.
+          if grep -q '^section=' scripts/static-checks.sh; then scripts/static-checks.sh web; fi
 
   rust-regressions:
     name: Rust contract regressions
     runs-on: ubuntu-24.04
     env:
-      # Limit peak memory while building the library test binary on the hosted runner.
+      # Limit peak memory: with four jobs the library test binary needs 15 GB, nearly the whole runner.
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_TEST_DEBUG: "0"
       # Large debug async forwarding fixtures exceed Rust's default test-thread stack.
@@ -136,9 +188,37 @@ jobs:
         run: TOKENSWITCH_ZEN_TEST_BUN="$(command -v bun)" cargo test --locked zen_bun_ --lib -- --include-ignored
 
       - name: Verify Antigravity retirement
-        run: |
-          cargo test --locked --lib antigravity_retirement
-          cargo test --locked --test api_contract antigravity_retirement
+        run: cargo test --locked --lib antigravity_retirement
+
+  api-contract:
+    name: API contract regression
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "67108864"
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+
+      - name: Cache Rust regression dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: api-contract
+          cache-targets: true
+          cache-bin: false
+
+      # This target links the library a second time, so it has its own runner.
+      - name: Verify Antigravity retirement in the API contract
+        run: cargo test --locked --test api_contract antigravity_retirement
 
   # The committed web-dist can lag web-src. Generate release assets once and
   # pass exactly those bytes to both architecture builds.

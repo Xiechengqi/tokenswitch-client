@@ -6,8 +6,10 @@ license = "MIT"
 
 [profile.release]
 opt-level = "s"
-lto = "fat"
-codegen-units = 1
+# Fat LTO with one unit optimized the main crate twice on a single core: 1,296 s
+# and 55 MB on four cores, against 530 s and 70 MB with these settings.
+lto = "thin"
+codegen-units = 4
 
 # Kept for existing musl packaging scripts. All releases share the same settings.
 [profile.alpine]

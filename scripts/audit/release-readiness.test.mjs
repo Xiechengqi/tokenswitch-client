@@ -24,17 +24,24 @@ test("static checks and Rust regressions run independently and preserve the rele
   }
   const staticJob = job("validate");
   const rustJob = job("rust-regressions");
+  const lintJob = job("rust-lint");
+  const webJob = job("web-checks");
+  const apiJob = job("api-contract");
+  for (const body of [lintJob, webJob, apiJob]) assert.doesNotMatch(body, /^    needs:/m);
   assert.doesNotMatch(staticJob, /^    needs:/m);
   assert.doesNotMatch(rustJob, /^    needs:/m);
   assert.match(job("build"), /^    needs: web$/m);
-  assert.match(staticJob, /^        run: scripts\/static-checks\.sh$/m);
+  assert.match(staticJob, /^        run: scripts\/static-checks\.sh contracts$/m);
+  assert.match(lintJob, /scripts\/static-checks\.sh rust; fi$/m);
+  assert.match(webJob, /scripts\/static-checks\.sh web; fi$/m);
+  assert.match(apiJob, /^        run: cargo test --locked --test api_contract antigravity_retirement$/m);
   assert.doesNotMatch(staticJob, /cargo test /);
   const cacheKey = (body) => {
     const match = body.match(/^          shared-key: (\S+)$/m);
     assert.ok(match, "Rust dependencies must be cached");
     return match[1];
   };
-  assert.notEqual(cacheKey(staticJob), cacheKey(rustJob));
+  assert.equal(new Set([lintJob, rustJob, apiJob].map(cacheKey)).size, 3);
   const jobEnvironment = rustJob.match(/^    env:\n((?:^      [^\n]*\n)+)/m)?.[1] || "";
   assert.match(jobEnvironment, /^      CARGO_BUILD_JOBS: "2"$/m);
   assert.match(jobEnvironment, /^      CARGO_PROFILE_TEST_DEBUG: "0"$/m);
@@ -68,6 +75,18 @@ test("static checks and Rust regressions run independently and preserve the rele
       `${script} must keep the same configurable default stack budget`,
     );
   }
+});
+
+test("the parallel static-check sections together cover the whole script", () => {
+  const script = fs.readFileSync(path.join(repoRoot, "scripts/static-checks.sh"), "utf8");
+  // Everything after the preamble sits inside a section, so CI cannot miss a check.
+  const body = script.split(/^fi$/m).slice(1).join("fi");
+  const sections = [...script.matchAll(/^if wants (\w+); then\n([\s\S]*?)(?=^if wants |^echo "static checks ok)/gm)];
+  assert.deepEqual([...new Set(sections.map((match) => match[1]))].sort(), ["contracts", "rust", "web"]);
+  const headings = (text) => [...text.matchAll(/^echo "== (.+) =="$/gm)].map((match) => match[1]);
+  assert.deepEqual(sections.flatMap((match) => headings(match[2])), headings(body));
+  const unknown = spawnSync("bash", ["scripts/static-checks.sh", "unknown"], { cwd: repoRoot, encoding: "utf8" });
+  assert.equal(unknown.status, 2);
 });
 
 test("skipped local contracts block release readiness and evidence", () => {
