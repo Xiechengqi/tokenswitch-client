@@ -27,7 +27,7 @@ vi.mock("@/lib/api/subscription", () => ({ subscriptionApi: {
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
   upsertBundle: mocks.upsert, getBundle: mocks.get,
   fetchBuddyAccountModels: mocks.models,
-  getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 120, streamIdleTimeoutSeconds: 300 }),
+  getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 300, streamIdleTimeoutSeconds: 300 }),
   getHealthCheckConfig: async () => ({ timeoutSeconds: 30, maxRetries: 0, degradedThresholdSeconds: 10, testModels: {} }),
 } }));
 vi.mock("@/lib/api/share", () => ({ shareApi: { saveProviderBundleShare: async () => undefined } }));

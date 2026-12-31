@@ -7835,7 +7835,12 @@ impl ServerStateInner {
 
         let provider_coverage = ProviderCoverage::load_embedded()?;
         market_workspace.seal_expired(chrono::Utc::now().timestamp())?;
-        let config = market_workspace.effective_config()?;
+        let mut config = market_workspace.effective_config()?;
+        if config.migrate_stream_first_byte_timeout() && config.save(&config_dir).is_err() {
+            tracing::warn!(
+                "could not save the stream first-byte timeout migration to server.json, using in-memory settings and retrying on next startup"
+            );
+        }
         let universal_migration =
             crate::domain::providers::migrate::inspect_remove_universal_layer(&config_dir)?;
         if universal_migration.requires_apply() {
@@ -8622,6 +8627,7 @@ impl ServerStateInner {
             config.client.tunnel_status = Some("delisted".into());
         }
         config.provider_request_defaults = current.provider_request_defaults.clone();
+        config.stream_first_byte_timeout_migrated = current.stream_first_byte_timeout_migrated;
         config.provider_health_check = current.provider_health_check.clone();
         self.validate_market_installation_config(&current, &config)?;
         let http_client = build_http_client()?;
@@ -9607,6 +9613,7 @@ impl ServerStateInner {
             tracing::warn!("completed a pending Codex workspace rebind transaction before reload");
         }
         let mut config = self.market_workspace.effective_config()?;
+        let first_byte_migrated = config.migrate_stream_first_byte_timeout();
         let current_config = self.config.read().await.clone();
         let marker_before = config.initialized_at_ms;
         if config.workspace.is_none()
@@ -9732,7 +9739,7 @@ impl ServerStateInner {
         .map_err(|error| anyhow::anyhow!("[{}] {error}", error.code()))
         .context("validate subscription reference graph before reload")?;
 
-        if preserved_client_state || initialization_changed {
+        if preserved_client_state || initialization_changed || first_byte_migrated {
             persist_state_snapshot(&self.config_dir, config.clone()).await?;
         }
 
@@ -34765,6 +34772,80 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.effective_available, recovers, "{status}");
         }
+    }
+
+    fn write_legacy_request_defaults(dir: &Path, first_byte_seconds: u64) {
+        crate::infra::storage::write_json_pretty(
+            &dir.join("server.json"),
+            &json!({
+                "auth": {}, "owner": {}, "router": {}, "client": {},
+                "providerRequestDefaults": {
+                    "requestTimeoutSeconds": 240,
+                    "streamFirstByteTimeoutSeconds": first_byte_seconds,
+                    "streamIdleTimeoutSeconds": 180
+                }
+            }),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_first_byte_default_migrates_once_and_preserves_later_edits() {
+        for (legacy, expected) in [(None, 300), (Some(120), 300), (Some(90), 90)] {
+            let dir = create_test_config_dir("stream-first-byte");
+            if let Some(seconds) = legacy {
+                write_legacy_request_defaults(&dir, seconds);
+            }
+            let state = test_state_at(dir.clone());
+            let config = state.config_snapshot().await;
+            assert!(config.stream_first_byte_timeout_migrated);
+            let mut defaults = config.provider_request_defaults;
+            assert_eq!(defaults.stream_first_byte_timeout_seconds, expected);
+            if legacy.is_some() {
+                assert_eq!(defaults.request_timeout_seconds, 240);
+                assert_eq!(defaults.stream_idle_timeout_seconds, 180);
+                let saved: Value =
+                    serde_json::from_slice(&fs::read(dir.join("server.json")).unwrap()).unwrap();
+                assert_eq!(saved["streamFirstByteTimeoutMigrated"], true);
+                assert_eq!(saved["providerRequestDefaults"], json!(defaults));
+            }
+
+            defaults.stream_first_byte_timeout_seconds = 120;
+            state
+                .set_provider_request_defaults(defaults.clone())
+                .await
+                .unwrap();
+            drop(state);
+            let restarted = test_state_at(dir.clone());
+            assert_eq!(
+                restarted.config_snapshot().await.provider_request_defaults,
+                defaults
+            );
+            drop(restarted);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reloading_a_legacy_backup_migrates_stream_first_byte_on_disk() {
+        let state = test_state();
+        let dir = state.config_dir.clone();
+        write_legacy_request_defaults(&dir, 120);
+        state.reload_persistent_stores().await.unwrap();
+        let saved = ServerConfig::load_or_default(&dir).unwrap();
+        assert!(saved.stream_first_byte_timeout_migrated);
+        assert_eq!(
+            saved
+                .provider_request_defaults
+                .stream_first_byte_timeout_seconds,
+            300
+        );
+        assert_eq!(
+            saved.provider_request_defaults,
+            state.config_snapshot().await.provider_request_defaults
+        );
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

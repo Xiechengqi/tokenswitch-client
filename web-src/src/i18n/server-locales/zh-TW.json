@@ -324,7 +324,7 @@
     "perAppAuth": "網址和驗證依介面設定",
     "keysReady": "憑證已設定",
     "customTimeout": "自訂逾時",
-    "defaultTimeout": "繼承全域逾時",
+    "defaultTimeout": "使用預設逾時",
     "clientHint": "相容性依目前設定預估。請求紀錄來自已儲存的供應商。",
     "opsTarget": "操作帳號 {{account}}。這裡的操作立即生效。",
     "checkSaved": "手動測試使用已儲存的設定。",
@@ -1588,7 +1588,7 @@
     "addModelId": "新增",
     "removeModelId": "移除 {{model}}",
     "testModelFollowsUpstreamHint": "測試使用目前上游模型 {{model}}",
-    "timeoutHint": "留空即使用全域預設值",
+    "timeoutHint": "留空時使用欄位中顯示的預設值",
     "unsaved": "未儲存",
     "validation": {
       "accountIdentityUnavailable": "OAuth 帳號身分不可用",
@@ -1858,7 +1858,7 @@
         "title": "健康檢查與模型測試"
       },
       "providerDefaults": {
-        "description": "設定供應商請求、首位元組和串流閒置逾時的 Server 預設值",
+        "description": "非串流請求和串流閒置逾時預設皆為 300 秒。全域首位元組逾時為預設的 300 秒時，OpenCode Zen 使用 120 秒。改為其他值後，Zen 會沿用全域設定。個別供應商的設定優先。",
         "invalid": "請檢查逾時範圍",
         "title": "供應商請求預設值"
       }

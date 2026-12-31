@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   shareReadError:false, refetch:vi.fn(), realGrants: false,
   fetchOAuthModelMenu: vi.fn(), fetchBuddyAccountModels: vi.fn(), fetchDevinAccountModels: vi.fn(), fetchSavedModels: vi.fn(),
   getBundles: vi.fn(), getBundleDeletePreview: vi.fn(),
+  streamFirstByteTimeoutSeconds: 300,
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("@/lib/query/providerHealth", () => ({ useProviderHealth: () => ({}), useProviderHealthMap: () => ({}) }));
@@ -42,7 +43,12 @@ vi.mock("@/lib/api/providers", () => ({ providersApi: {
   fetchBuddyAccountModels: mocks.fetchBuddyAccountModels,
   fetchDevinAccountModels: mocks.fetchDevinAccountModels,
   fetchSavedModels: mocks.fetchSavedModels,
-  getRequestDefaults: async () => ({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 120, streamIdleTimeoutSeconds: 300 }),
+  fetchZenModels: async () => ({ source: "opencode_zen_live_model_catalog", stale: false, fetchedAtMs: 1, models: [] }),
+  getRequestDefaults: async () => ({
+    requestTimeoutSeconds: 300,
+    streamFirstByteTimeoutSeconds: mocks.streamFirstByteTimeoutSeconds,
+    streamIdleTimeoutSeconds: 300,
+  }),
   getHealthCheckConfig: async () => ({ timeoutSeconds: 30, maxRetries: 0, degradedThresholdSeconds: 10, testModels: { claude: "test", codex: "test", gemini: "test" } }),
 } }));
 vi.mock("@/lib/api/share", async (original) => ({
@@ -147,6 +153,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   mocks.accounts = [];
   mocks.shares = [];
+  mocks.streamFirstByteTimeoutSeconds = 300;
   mocks.shareReadError=false;
   mocks.preflight.mockResolvedValue({canShare:true});
   mocks.validateBundleDraft.mockResolvedValue({ requiresRebind: false });
@@ -1260,6 +1267,25 @@ describe("Provider editor disclosures", () => {
     } finally {
       if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
+      await view.close();
+    }
+  });
+
+  it.each([
+    { familyId: "family.openrouter", globalSeconds: 300, expected: "300" },
+    { familyId: "family.openrouter", globalSeconds: 90, expected: "90" },
+    { familyId: "family.opencode_zen", globalSeconds: 300, expected: "120" },
+    { familyId: "family.opencode_zen", globalSeconds: 90, expected: "90" },
+  ])("shows the $familyId first-byte placeholder for a $globalSeconds s global timeout", async ({ familyId, globalSeconds, expected }) => {
+    mocks.streamFirstByteTimeoutSeconds = globalSeconds;
+    const view = editorFixture();
+    try {
+      await view.create(familyId);
+      await openPanel(view.container, "#bundle-card-transport");
+      const field = view.container.querySelector<HTMLInputElement>("#provider-bundle-streamFirstByteTimeoutSeconds")!;
+      expect(field.placeholder).toBe(expected);
+      expect(field.value).toBe("");
+    } finally {
       await view.close();
     }
   });

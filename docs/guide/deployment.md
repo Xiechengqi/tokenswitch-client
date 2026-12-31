@@ -196,7 +196,9 @@ scripts/smoke/router-share-smoke.sh
 
 建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。本地 API Token 请按密钥保管。
 
-Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，反代必须流式透传源站 Body并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于 Server 的上游 idle timeout；不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
+Client 默认等待首个流式业务事件 300 秒，与非流式请求的默认总时限一致。全局首字时限为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。后续空闲时限默认仍为 300 秒。升级时，Client 会一次性把旧配置中恰好为 120 秒的全局首字时限改为 300 秒，保留其他值和单个供应商的设置。详情见[转发运行时](configuration.md#5-转发运行时)。
+
+Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，反代必须流式透传源站 Body 并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于首字和空闲两项时限。不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
 
 `TOKENSWITCH_OUTBOUND_HTTP2_KEEPALIVE_ENABLED=1` 只适合在已确认 OpenAI 出站协商 HTTP/2、且真实长链路存在中间网络静默回收时灰度启用。协议级 PING 默认关闭，不能用来放宽 `STREAM_FIRST_BYTE_TIMEOUT_MS`、`STREAM_IDLE_TIMEOUT_MS` 或终态检查；HTTP/1.1 链路也不会从该开关获益。启用前后都应通过同一 Share 做超过 60 秒的真实流，并观察 transport/protocol error 指标。
 

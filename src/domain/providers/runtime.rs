@@ -23,6 +23,9 @@ use super::registry::{
 use super::store::{ProviderStore, StoredProvider};
 
 pub const MIN_PROVIDER_TIMEOUT_SECONDS: u64 = 1;
+pub(crate) const DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECONDS: u64 = 300;
+const DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS: u64 = DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECONDS * 1_000;
+const LEGACY_STREAM_FIRST_BYTE_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS: u64 = 3_600;
 pub const MAX_PROVIDER_FIRST_BYTE_TIMEOUT_SECONDS: u64 = 600;
 pub const MAX_PROVIDER_IDLE_TIMEOUT_SECONDS: u64 = 3_600;
@@ -217,7 +220,7 @@ impl Default for ProviderRequestDefaults {
     fn default() -> Self {
         Self {
             request_timeout_seconds: 300,
-            stream_first_byte_timeout_seconds: 120,
+            stream_first_byte_timeout_seconds: DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECONDS,
             stream_idle_timeout_seconds: 300,
         }
     }
@@ -268,6 +271,16 @@ impl Default for ProviderTransportDefaults {
 }
 
 impl ProviderTransportDefaults {
+    pub(crate) fn first_byte_timeout_ms_for(&self, provider_type: ProviderType) -> u64 {
+        if provider_type == ProviderType::OpenCodeZen
+            && self.stream_first_byte_timeout_ms == DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS
+        {
+            LEGACY_STREAM_FIRST_BYTE_TIMEOUT_MS
+        } else {
+            self.stream_first_byte_timeout_ms
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_timeout_range_ms("request timeout", self.timeout_ms, 3_600_000)?;
         validate_timeout_range_ms(
@@ -834,11 +847,8 @@ pub fn compile_runtime_plan_with_defaults(
     let test_model = runtime_test_model(stored, profile_policy.is_some(), defaults);
     let aws_region = configured_setting(&stored.provider, "AWS_REGION");
     let media_policy = runtime_media_policy(&stored.provider, profile_policy.is_none());
-    let transport_policy = runtime_transport_policy(
-        &stored.provider,
-        profile_policy.is_some(),
-        &defaults.transport,
-    );
+    let (transport_policy, inherits_first_byte_timeout) =
+        runtime_transport_policy(stored, profile_policy.is_some(), &defaults.transport);
     let extra_headers = match runtime_extra_headers(stored, profile_policy) {
         Ok(headers) => headers,
         Err(error) => {
@@ -867,6 +877,14 @@ pub fn compile_runtime_plan_with_defaults(
         "extraHeaders": &extra_headers,
         "driverOptions": &driver_options,
     });
+    // Keep the old default in the fingerprint so upgrades preserve Provider health history.
+    if inherits_first_byte_timeout
+        && transport_policy.stream_first_byte_timeout_ms
+            == Some(DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_MS)
+    {
+        fingerprint_input["transportPolicy"]["streamFirstByteTimeoutMs"] =
+            json!(LEGACY_STREAM_FIRST_BYTE_TIMEOUT_MS);
+    }
     // Preserve existing fingerprints for every other Driver. Only Buddy's
     // new server-owned policy changes its runtime/health/cache identity.
     if let Some(policy) = driver.reasoning_policy {
@@ -1612,18 +1630,18 @@ fn runtime_media_policy(provider: &Provider, legacy: bool) -> Option<Value> {
 }
 
 fn runtime_transport_policy(
-    provider: &Provider,
+    stored: &StoredProvider,
     profiled: bool,
     defaults: &ProviderTransportDefaults,
-) -> RuntimeTransportPolicy {
+) -> (RuntimeTransportPolicy, bool) {
+    let provider = &stored.provider;
+    let first_byte_default_ms = defaults.first_byte_timeout_ms_for(stored.provider_type);
     if profiled {
-        return RuntimeTransportPolicy {
+        let first_byte_ms = typed_timeout_ms(provider, "/transport/streamFirstByteTimeoutMs");
+        let policy = RuntimeTransportPolicy {
             timeout_ms: typed_timeout_ms(provider, "/transport/timeoutMs")
                 .unwrap_or(defaults.timeout_ms),
-            stream_first_byte_timeout_ms: Some(
-                typed_timeout_ms(provider, "/transport/streamFirstByteTimeoutMs")
-                    .unwrap_or(defaults.stream_first_byte_timeout_ms),
-            ),
+            stream_first_byte_timeout_ms: Some(first_byte_ms.unwrap_or(first_byte_default_ms)),
             stream_idle_timeout_ms: Some(
                 typed_timeout_ms(provider, "/transport/streamIdleTimeoutMs")
                     .unwrap_or(defaults.stream_idle_timeout_ms),
@@ -1640,8 +1658,17 @@ fn runtime_transport_policy(
                 .and_then(|value| usize::try_from(value).ok()),
             ..RuntimeTransportPolicy::default()
         };
+        return (policy, first_byte_ms.is_none());
     }
-    RuntimeTransportPolicy {
+    let first_byte_ms = configured_timeout_override_ms(
+        provider,
+        &[
+            "STREAM_FIRST_BYTE_TIMEOUT_MS",
+            "UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS",
+            "FIRST_BYTE_TIMEOUT_MS",
+        ],
+    );
+    let policy = RuntimeTransportPolicy {
         timeout_ms: configured_timeout_ms(
             provider,
             &[
@@ -1652,15 +1679,9 @@ fn runtime_transport_policy(
             defaults.timeout_ms,
         )
         .unwrap_or(defaults.timeout_ms),
-        stream_first_byte_timeout_ms: configured_timeout_ms(
-            provider,
-            &[
-                "STREAM_FIRST_BYTE_TIMEOUT_MS",
-                "UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS",
-                "FIRST_BYTE_TIMEOUT_MS",
-            ],
-            defaults.stream_first_byte_timeout_ms,
-        ),
+        stream_first_byte_timeout_ms: first_byte_ms
+            .or(Some(first_byte_default_ms))
+            .filter(|&ms| ms > 0),
         stream_idle_timeout_ms: configured_timeout_ms(
             provider,
             &[
@@ -1671,7 +1692,8 @@ fn runtime_transport_policy(
             defaults.stream_idle_timeout_ms,
         ),
         ..RuntimeTransportPolicy::default()
-    }
+    };
+    (policy, first_byte_ms.is_none())
 }
 
 fn typed_timeout_ms(provider: &Provider, pointer: &str) -> Option<u64> {
@@ -1681,12 +1703,14 @@ fn typed_timeout_ms(provider: &Provider, pointer: &str) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
-fn configured_timeout_ms(provider: &Provider, keys: &[&str], default_ms: u64) -> Option<u64> {
-    let value = keys
-        .iter()
+fn configured_timeout_override_ms(provider: &Provider, keys: &[&str]) -> Option<u64> {
+    keys.iter()
         .find_map(|key| configured_setting(provider, key))
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(default_ms);
+}
+
+fn configured_timeout_ms(provider: &Provider, keys: &[&str], default_ms: u64) -> Option<u64> {
+    let value = configured_timeout_override_ms(provider, keys).unwrap_or(default_ms);
     (value > 0).then_some(value)
 }
 
@@ -1993,12 +2017,12 @@ mod tests {
         let runtime = ProviderRuntimeDefaults::from_settings(&request, &health);
 
         assert_eq!(request.request_timeout_seconds, 300);
-        assert_eq!(request.stream_first_byte_timeout_seconds, 120);
+        assert_eq!(request.stream_first_byte_timeout_seconds, 300);
         assert_eq!(request.stream_idle_timeout_seconds, 300);
         assert_eq!(health.degraded_threshold_seconds, 6);
         assert_eq!(health.test_models.codex, "gpt-5.6-luna@low");
         assert_eq!(runtime.transport.timeout_ms, 300_000);
-        assert_eq!(runtime.transport.stream_first_byte_timeout_ms, 120_000);
+        assert_eq!(runtime.transport.stream_first_byte_timeout_ms, 300_000);
         assert_eq!(runtime.transport.stream_idle_timeout_ms, 300_000);
     }
 
@@ -2491,6 +2515,131 @@ mod tests {
         let changed = compile_runtime_plan(&stored, &accounts).unwrap();
         assert_eq!(first.runtime_fingerprint, changed.runtime_fingerprint);
         assert_ne!(first.health_fingerprint(), changed.health_fingerprint());
+    }
+
+    fn plan_with_first_byte_default(stored: &StoredProvider, seconds: u64) -> ProviderRuntimePlan {
+        let request = ProviderRequestDefaults {
+            stream_first_byte_timeout_seconds: seconds,
+            ..Default::default()
+        };
+        let defaults = ProviderRuntimeDefaults::from_settings(&request, &Default::default());
+        compile_runtime_plan_with_defaults(stored, &AccountStore::default(), &defaults).unwrap()
+    }
+
+    #[test]
+    fn stream_first_byte_defaults_yield_to_provider_overrides_including_zen() {
+        for (app, profile, kind, inherited, explicit) in [
+            (
+                AppKind::Codex,
+                "codex.openrouter",
+                ProviderType::OpenRouter,
+                300_000,
+                120_000,
+            ),
+            (
+                AppKind::Claude,
+                "claude.opencode_zen",
+                ProviderType::OpenCodeZen,
+                120_000,
+                90_000,
+            ),
+            (
+                AppKind::Codex,
+                "codex.opencode_zen",
+                ProviderType::OpenCodeZen,
+                120_000,
+                300_000,
+            ),
+        ] {
+            let mut stored = provider(profile, kind);
+            stored.app = app;
+            for (global, expected) in [
+                (90, 90_000),
+                (120, 120_000),
+                (200, 200_000),
+                (300, inherited),
+            ] {
+                let plan = plan_with_first_byte_default(&stored, global);
+                assert_eq!(
+                    plan.transport_policy.stream_first_byte_timeout_ms,
+                    Some(expected),
+                    "{profile} with a {global}s global timeout"
+                );
+            }
+            stored.provider.settings_config["transport"] =
+                json!({"streamFirstByteTimeoutMs": explicit});
+            for global in [200, 300] {
+                let plan = plan_with_first_byte_default(&stored, global);
+                assert_eq!(
+                    plan.transport_policy.stream_first_byte_timeout_ms,
+                    Some(explicit)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_byte_default_upgrade_preserves_runtime_and_health_fingerprints() {
+        for legacy in [false, true] {
+            let mut stored = provider("codex.openrouter", ProviderType::OpenRouter);
+            if legacy {
+                stored.resource.profile_id = None;
+                stored.resource.profile_schema_revision = None;
+            }
+            let old = plan_with_first_byte_default(&stored, 120);
+            let upgraded = plan_with_first_byte_default(&stored, 300);
+            assert_eq!(
+                old.transport_policy.stream_first_byte_timeout_ms,
+                Some(120_000)
+            );
+            assert_eq!(
+                upgraded.transport_policy.stream_first_byte_timeout_ms,
+                Some(300_000)
+            );
+            assert_eq!(old.runtime_fingerprint, upgraded.runtime_fingerprint);
+            assert_eq!(old.health_fingerprint(), upgraded.health_fingerprint());
+
+            let custom = plan_with_first_byte_default(&stored, 90);
+            assert_ne!(custom.runtime_fingerprint, upgraded.runtime_fingerprint);
+            assert_ne!(custom.health_fingerprint(), upgraded.health_fingerprint());
+
+            let mut with_override = |ms: u64| {
+                if legacy {
+                    stored.provider.settings_config["env"]
+                        ["UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS"] = json!(ms.to_string());
+                } else {
+                    stored.provider.settings_config["transport"] =
+                        json!({"streamFirstByteTimeoutMs": ms});
+                }
+                plan_with_first_byte_default(&stored, 300)
+            };
+            let explicit_120 = with_override(120_000);
+            let explicit_300 = with_override(300_000);
+            assert_eq!(explicit_120.runtime_fingerprint, old.runtime_fingerprint);
+            assert_eq!(explicit_120.health_fingerprint(), old.health_fingerprint());
+            assert_ne!(
+                explicit_120.runtime_fingerprint,
+                explicit_300.runtime_fingerprint
+            );
+            assert_ne!(
+                explicit_120.health_fingerprint(),
+                explicit_300.health_fingerprint()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_stream_first_byte_env_overrides_or_disables_the_default() {
+        let mut stored = provider("codex.openrouter", ProviderType::OpenRouter);
+        stored.resource.profile_id = None;
+        stored.resource.profile_schema_revision = None;
+        let accounts = AccountStore::default();
+        for (value, expected) in [("45000", Some(45_000)), ("0", None)] {
+            stored.provider.settings_config["env"]["UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS"] =
+                json!(value);
+            let plan = compile_runtime_plan(&stored, &accounts).unwrap();
+            assert_eq!(plan.transport_policy.stream_first_byte_timeout_ms, expected);
+        }
     }
 
     #[test]

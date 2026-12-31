@@ -7315,7 +7315,7 @@ async fn provider_settings_web_invoke_use_seconds_validate_and_persist() {
     )
     .await;
     assert_eq!(request_defaults["requestTimeoutSeconds"], 300);
-    assert_eq!(request_defaults["streamFirstByteTimeoutSeconds"], 120);
+    assert_eq!(request_defaults["streamFirstByteTimeoutSeconds"], 300);
     assert_eq!(request_defaults["streamIdleTimeoutSeconds"], 300);
     assert!(request_defaults.get("timeoutMs").is_none());
 

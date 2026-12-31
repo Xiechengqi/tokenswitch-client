@@ -71,7 +71,8 @@ use crate::domain::providers::bundle::surface_enabled;
 use crate::domain::providers::model::{AppKind, CodexImageToolStripPolicy, ProviderType};
 use crate::domain::providers::runtime::authoritative_managed_account;
 use crate::domain::providers::runtime::{
-    managed_account_binding_with_generation, RuntimeAuthRef, RuntimeModelPolicy,
+    managed_account_binding_with_generation, ProviderTransportDefaults, RuntimeAuthRef,
+    RuntimeModelPolicy,
 };
 use crate::domain::providers::store::{ProviderStore, StoredProvider};
 use crate::domain::sharing::previous_response_cache::PreviousResponseCacheScope;
@@ -39493,7 +39494,7 @@ fn stream_first_byte_timeout(stored: &StoredProvider) -> Option<Duration> {
             "UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS",
             "FIRST_BYTE_TIMEOUT_MS",
         ],
-        120_000,
+        ProviderTransportDefaults::default().first_byte_timeout_ms_for(stored.provider_type),
     )
 }
 
@@ -56727,6 +56728,24 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
             .contains_key("anthropic-ratelimit-unified-reset"));
         assert!(!response.headers().contains_key("set-cookie"));
         assert!(!response.headers().contains_key("server"));
+    }
+
+    #[test]
+    fn stream_first_byte_fallback_respects_zen_and_explicit_timeouts() {
+        for (kind, seconds) in [(ProviderType::Codex, 300), (ProviderType::OpenCodeZen, 120)] {
+            let mut stored = stored_provider(AppKind::Codex, kind, json!({}), None);
+            assert_eq!(
+                stream_first_byte_timeout(&stored),
+                Some(Duration::from_secs(seconds))
+            );
+            stored.provider.settings_config["FIRST_BYTE_TIMEOUT_MS"] = json!("90000");
+            assert_eq!(
+                stream_first_byte_timeout(&stored),
+                Some(Duration::from_secs(90))
+            );
+            stored.provider.settings_config["FIRST_BYTE_TIMEOUT_MS"] = json!("0");
+            assert_eq!(stream_first_byte_timeout(&stored), None);
+        }
     }
 
     #[test]

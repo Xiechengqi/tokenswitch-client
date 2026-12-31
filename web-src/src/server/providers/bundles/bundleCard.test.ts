@@ -41,7 +41,7 @@ function runtime(
     modelPolicy: { mode: "single", upstreamModel: "model" },
     transportPolicy: {
       timeoutMs: 300_000,
-      streamFirstByteTimeoutMs: 120_000,
+      streamFirstByteTimeoutMs: 300_000,
       streamIdleTimeoutMs: 300_000,
       redirectPolicy: "same_origin",
       directConnection: true,

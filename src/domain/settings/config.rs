@@ -15,6 +15,7 @@ use sha3::{Digest, Keccak256};
 
 use crate::domain::providers::runtime::{
     ProviderHealthCheckConfig, ProviderRequestDefaults, ProviderRuntimeDefaults,
+    DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECONDS,
 };
 
 // Clients have no local password: every Web sign-in happens on the Router.
@@ -43,6 +44,9 @@ pub struct ServerConfig {
     pub upgrade_policy: UpgradePolicyConfig,
     #[serde(default)]
     pub provider_request_defaults: ProviderRequestDefaults,
+    // Older releases ignore extra top-level fields but reject them in providerRequestDefaults.
+    #[serde(default)]
+    pub stream_first_byte_timeout_migrated: bool,
     #[serde(default)]
     pub provider_health_check: ProviderHealthCheckConfig,
     /// Web ops terminal entry. Default on; PTY still lazy-created on first attach.
@@ -526,10 +530,26 @@ impl ServerConfig {
             setup_completion_notification: None,
             upgrade_policy: UpgradePolicyConfig::default(),
             provider_request_defaults: ProviderRequestDefaults::default(),
+            stream_first_byte_timeout_migrated: true,
             provider_health_check: ProviderHealthCheckConfig::default(),
             enable_web_terminal: true,
             request_body_limits: RequestBodyLimitsConfig::default(),
         }
+    }
+
+    /// Record the decision even for custom values so a later choice of 120 survives restarts.
+    pub(crate) fn migrate_stream_first_byte_timeout(&mut self) -> bool {
+        if self.stream_first_byte_timeout_migrated {
+            return false;
+        }
+        let seconds = &mut self
+            .provider_request_defaults
+            .stream_first_byte_timeout_seconds;
+        if *seconds == 120 {
+            *seconds = DEFAULT_STREAM_FIRST_BYTE_TIMEOUT_SECONDS;
+        }
+        self.stream_first_byte_timeout_migrated = true;
+        true
     }
 
     pub fn provider_runtime_defaults(&self) -> ProviderRuntimeDefaults {
@@ -595,6 +615,7 @@ impl ServerConfig {
         let value = if self.workspace.is_some() {
             stored = Self::empty();
             stored.provider_request_defaults = self.provider_request_defaults.clone();
+            stored.stream_first_byte_timeout_migrated = self.stream_first_byte_timeout_migrated;
             stored.provider_health_check = self.provider_health_check.clone();
             &stored
         } else {
@@ -819,6 +840,7 @@ impl ServerConfig {
             setup_completion_notification: None,
             upgrade_policy: UpgradePolicyConfig::default(),
             provider_request_defaults: ProviderRequestDefaults::default(),
+            stream_first_byte_timeout_migrated: true,
             provider_health_check: ProviderHealthCheckConfig::default(),
             enable_web_terminal: true,
             request_body_limits: RequestBodyLimitsConfig::default(),

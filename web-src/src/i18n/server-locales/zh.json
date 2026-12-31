@@ -324,7 +324,7 @@
     "perAppAuth": "地址和认证按接口配置",
     "keysReady": "凭据已配置",
     "customTimeout": "自定义超时",
-    "defaultTimeout": "继承全局超时",
+    "defaultTimeout": "使用默认超时",
     "clientHint": "兼容性按当前配置预估。请求记录来自已保存的供应商。",
     "opsTarget": "操作账号 {{account}}。这里的操作立即生效。",
     "checkSaved": "手动测试使用已保存的配置。",
@@ -1589,7 +1589,7 @@
     "addModelId": "添加",
     "removeModelId": "移除 {{model}}",
     "testModelFollowsUpstreamHint": "测试使用当前上游模型 {{model}}",
-    "timeoutHint": "留空即使用全局默认值",
+    "timeoutHint": "留空时使用输入框中显示的默认值",
     "unsaved": "未保存",
     "validation": {
       "accountIdentityUnavailable": "OAuth 账号身份不可用",
@@ -1859,7 +1859,7 @@
         "title": "健康检查与模型测试"
       },
       "providerDefaults": {
-        "description": "设置供应商请求、首字节和流空闲超时的 Server 默认值",
+        "description": "非流式请求和流空闲超时默认均为 300 秒。全局首字节超时为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。",
         "invalid": "请检查超时范围",
         "title": "供应商请求默认值"
       }

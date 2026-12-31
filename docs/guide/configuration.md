@@ -64,7 +64,8 @@
 
 | 领域 | 配置 |
 | --- | --- |
-| Streaming 超时 | Provider 默认首业务事件超时 120 秒、后续事件空闲超时 300 秒；`STREAM_FIRST_BYTE_TIMEOUT_MS` / `UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS` 和 `STREAM_IDLE_TIMEOUT_MS` / `UPSTREAM_STREAM_IDLE_TIMEOUT_MS` 可覆盖，设为 `0` 关闭对应超时 |
+| Streaming 超时 | 等待首个业务事件默认 300 秒，与非流式请求的默认总时限一致。全局首字时限为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。后续事件的空闲时限仍为 300 秒。旧格式供应商可用 `STREAM_FIRST_BYTE_TIMEOUT_MS` / `UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS` / `FIRST_BYTE_TIMEOUT_MS` 覆盖首字时限，用 `STREAM_IDLE_TIMEOUT_MS` / `UPSTREAM_STREAM_IDLE_TIMEOUT_MS` / `IDLE_TIMEOUT_MS` 覆盖空闲时限，设为 `0` 关闭对应超时 |
+| 首字时限升级 | 首次加载旧版 `server.json` 时，只有 `providerRequestDefaults.streamFirstByteTimeoutSeconds` 恰好为 `120` 才会改成 `300`。Client 在文件顶层记录 `streamFirstByteTimeoutMigrated: true`。启动时若保存失败，Client 会记录警告，继续使用内存中的设置，下次启动再试。标记保存后，在「设置 → 高级 → 供应商请求默认值」中改回 120 秒，重启后仍会保留。单个供应商的首字时限不参与升级 |
 | Claude OAuth cache | billing block 固定不带 `cache_control`；identity/prompt block 默认保持 CLI 兼容的 5 分钟 TTL，`TOKENSWITCH_CLAUDE_CACHE_TTL=1h` 可启用 1 小时 prompt cache |
 | Claude OAuth CLI identity | 默认使用审计 profile 的 Claude Code `2.1.280`，`.env.example` 不再写死 override。`TOKENSWITCH_CLI_UA_VERSION` 仅接受不低于内建 profile 的有界三段数字版本；`TOKENSWITCH_CLI_UA` 仅接受以不低于内建 profile 的 `claude-cli/<三段数字版本>` 开头、无控制字符且长度有界的完整 UA，合法完整 UA 优先。两者仅用于上游版本门禁的紧急覆盖；无效或旧候选会被忽略，没有任何合法覆盖时 fail closed 到固定 profile。启动日志和 `tokenswitch_claude_wire_profile_info` 会显示 effective version、来源与 `stale_override_rejected` |
 | Codex WebSocket cache | 默认最多缓存 64 条空闲连接，容量和内存压力可继续缩减至 0 条，idle TTL 5 分钟、max age 55 分钟；`TOKENSWITCH_CODEX_WS_CACHE_MAX_CONNECTIONS`、`TOKENSWITCH_CODEX_WS_CACHE_IDLE_MS`、`TOKENSWITCH_CODEX_WS_CACHE_MAX_AGE_MS` 可覆盖，provider 的 `codexWebsocketEnabled=false` 可紧急关闭 WS |

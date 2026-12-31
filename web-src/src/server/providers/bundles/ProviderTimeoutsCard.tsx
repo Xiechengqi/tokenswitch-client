@@ -24,6 +24,10 @@ export function ProviderTimeoutsCard({
   const { validation, validationMessage } = validationState;
   const panel = useProviderPanel("transport");
   const custom = Object.values(draft.transport).some((value) => value.trim());
+  const defaults =
+    draft.familyId === "family.opencode_zen" && requestDefaults?.streamFirstByteTimeoutSeconds === 300
+      ? { ...requestDefaults, streamFirstByteTimeoutSeconds: 120 }
+      : requestDefaults;
   return (
     <ConfigCard
       id="bundle-card-transport"
@@ -78,7 +82,7 @@ export function ProviderTimeoutsCard({
                   max={max}
                   step={1}
                   value={draft.transport[key]}
-                  placeholder={requestDefaults ? String(requestDefaults[defaultKey]) : undefined}
+                  placeholder={defaults ? String(defaults[defaultKey]) : undefined}
                   className="pr-9 focus:placeholder:text-transparent [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                   onChange={(event) =>
                     setDraft((current) => ({

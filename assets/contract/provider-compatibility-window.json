@@ -33,7 +33,7 @@
     },
     {
       "path": "src/domain/providers/runtime.rs",
-      "sha256": "70c74a9505afa6c09a51988bd1736ff3f0e1cdd0fb18bdffa545ee2927f5a2b6"
+      "sha256": "5172df5361d8486465bdc1e93264a73609055e342f883f3ac885393ccda9a58e"
     },
     {
       "path": "src/domain/providers/store.rs",

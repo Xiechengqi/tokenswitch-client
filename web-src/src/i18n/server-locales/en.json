@@ -1591,7 +1591,7 @@
     "addModelId": "Add",
     "removeModelId": "Remove {{model}}",
     "testModelFollowsUpstreamHint": "Tests use the configured upstream model {{model}}",
-    "timeoutHint": "Leave empty to use the global default",
+    "timeoutHint": "Leave a field blank to use the default shown.",
     "unsaved": "Unsaved",
     "validation": {
       "accountIdentityUnavailable": "OAuth account identity is unavailable",
@@ -1861,7 +1861,7 @@
         "title": "Health Checks & Model Tests"
       },
       "providerDefaults": {
-        "description": "Set Server defaults for request, first-byte, and stream-idle timeouts",
+        "description": "Non-streaming requests and idle streams time out after 300 seconds by default. When the global first-byte timeout is the default 300 seconds, OpenCode Zen uses 120 seconds. If you change it to any other value, Zen uses that value. Per-provider settings take precedence.",
         "invalid": "Check the timeout ranges",
         "title": "Provider Request Defaults"
       }

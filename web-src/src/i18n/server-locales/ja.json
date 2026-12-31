@@ -1588,7 +1588,7 @@
     "addModelId": "追加",
     "removeModelId": "{{model}} を削除",
     "testModelFollowsUpstreamHint": "テストには設定済みの上流モデル {{model}} を使用します",
-    "timeoutHint": "空欄ならグローバル既定値を使用",
+    "timeoutHint": "空欄にすると、各欄に表示された既定値を使用します。",
     "unsaved": "未保存",
     "validation": {
       "accountIdentityUnavailable": "OAuth アカウントの識別情報を利用できません",
@@ -1858,7 +1858,7 @@
         "title": "ヘルスチェックとモデルテスト"
       },
       "providerDefaults": {
-        "description": "リクエスト、最初のバイト、ストリームアイドルの各タイムアウトに Server の既定値を設定します",
+        "description": "非ストリーミングリクエストとストリームのアイドル時のタイムアウトは既定で各 300 秒です。最初のバイトを待つ時間の全体設定が既定の 300 秒の場合、OpenCode Zen は 120 秒待ちます。別の値に変更すると、Zen にもその値が適用されます。プロバイダーごとの設定が優先されます。",
         "invalid": "タイムアウト範囲を確認してください",
         "title": "プロバイダーリクエストの既定値"
       }

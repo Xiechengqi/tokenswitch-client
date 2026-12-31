@@ -422,7 +422,7 @@ export const SettingsPage = forwardRef<
                                     "settings.advanced.providerDefaults.description",
                                     {
                                       defaultValue:
-                                        "设置供应商请求、首字节和流空闲超时的 Server 默认值",
+                                        "非流式请求和流空闲超时默认均为 300 秒。全局首字节超时为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。",
                                     },
                                   )}
                                 </p>
