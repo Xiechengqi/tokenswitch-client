@@ -45,6 +45,15 @@ pub fn auth_methods(config: &ServerConfig) -> AuthMethods {
     }
 }
 
+pub(crate) fn mask_owner_email(email: &str) -> Option<String> {
+    let email = crate::domain::settings::config::normalize_email(email).ok()?;
+    let (local, domain) = email.split_once('@')?;
+    let visible = local.chars().count().saturating_sub(1).min(2);
+    let prefix = local.chars().take(visible).collect::<String>();
+    let masked = format!("{prefix}•••@{domain}");
+    (masked != email).then_some(masked)
+}
+
 pub fn router_available(config: &ServerConfig) -> bool {
     config
         .router
@@ -104,6 +113,19 @@ mod tests {
             assert_eq!(methods.methods, ["email"]);
             assert_eq!(methods.owner_email.as_deref(), Some("owner@example.com"));
         }
+    }
+
+    #[test]
+    fn masked_hint_hides_even_short_addresses() {
+        for (email, hint) in [
+            ("seller@example.test", "se•••@example.test"),
+            ("ab@example.test", "a•••@example.test"),
+            ("a@example.test", "•••@example.test"),
+        ] {
+            assert_eq!(mask_owner_email(email).as_deref(), Some(hint));
+        }
+        assert!(mask_owner_email("bad@@example.test").is_none());
+        assert!(mask_owner_email("se•••@example.test").is_none());
     }
 
     #[test]

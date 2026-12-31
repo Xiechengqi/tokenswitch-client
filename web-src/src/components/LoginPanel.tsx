@@ -73,7 +73,14 @@ function CopyValue({ value, label }: { value: string; label: string }) {
   );
 }
 
-const resumeCommand = "tokenswitch-client resume";
+function RecoveryCommand({ command, label }: { command: string; label: string }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/50 p-2 text-foreground">
+      <code className="min-w-0 flex-1 select-all" dir="ltr">{command}</code>
+      <CopyValue value={command} label={label} />
+    </div>
+  );
+}
 
 export function LoginPanel({
   context,
@@ -86,6 +93,9 @@ export function LoginPanel({
   const setupRequired =
     context.status === "setup-required" || context.auth?.setupRequired;
   const [ownerEmail, setOwnerEmail] = useState(context.auth?.ownerEmail ?? "");
+  const email = ownerEmail.trim();
+  const validEmail = /^[^\s@.]+(?:\.[^\s@.]+)*@[^\s@.]+(?:\.[^\s@.]+)+$/.test(email);
+  const invalidEmail = email.length > 0 && !validEmail;
   const [routerDomain, setRouterDomain] = useState(DEFAULT_SHARE_ROUTER_DOMAIN);
   const [routerDomainError, setRouterDomainError] = useState<string | null>(null);
   const [clientTunnelSubdomain, setClientTunnelSubdomain] = useState("");
@@ -173,6 +183,7 @@ export function LoginPanel({
 
   async function submitSetup(event?: FormEvent) {
     event?.preventDefault();
+    if (!validEmail) return;
     setError(null);
     setRouterDomainError(null);
     if (subdomainStatus === "unavailable") {
@@ -190,7 +201,7 @@ export function LoginPanel({
         return;
       }
       await saveSetupConfig({
-        ownerEmail,
+        ownerEmail: email,
         routerDomain: normalizedRouterDomain,
         clientTunnelSubdomain: clientTunnelSubdomain.trim() || undefined,
       });
@@ -227,14 +238,17 @@ export function LoginPanel({
                 {connection.status === "stopped" ? (
                   <>
                     <p>{t("server.auth.connectionStopped")}</p>
-                    <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/50 p-2 text-foreground">
-                      <code className="min-w-0 flex-1 select-all" dir="ltr">{resumeCommand}</code>
-                      <CopyValue value={resumeCommand} label={t("server.auth.copyResume")} />
-                    </div>
+                    <RecoveryCommand command="tokenswitch-client resume" label={t("server.auth.copyResume")} />
                   </>
                 ) : connection.status === "failed"
                   ? t("server.auth.connectionFailed")
                   : t("server.auth.connecting")}
+              </div>
+            )}
+            {context.auth?.maskedOwnerEmail && (
+              <div className="min-w-0 space-y-2 text-sm text-muted-foreground">
+                <p>{t("server.auth.pendingOwner", { email: context.auth.maskedOwnerEmail })}</p>
+                <RecoveryCommand command="tokenswitch-client owner-email" label={t("server.auth.copyOwnerCommand")} />
               </div>
             )}
           </section>
@@ -245,9 +259,9 @@ export function LoginPanel({
 
   return (
     <div className="auth-shell">
-      <div className="auth-shell-card">
+      <div className="auth-shell-card min-w-0">
         <AuthLanguageSwitcher />
-        <form className="auth-panel" onSubmit={(event) => void submitSetup(event)}>
+        <form className="auth-panel grid-cols-1 [overflow-wrap:anywhere]" onSubmit={(event) => void submitSetup(event)}>
           <div className="auth-panel-header">
             <div className="auth-panel-brand">
               <img
@@ -279,7 +293,17 @@ export function LoginPanel({
                   value={ownerEmail}
                   onChange={(event) => setOwnerEmail(event.target.value)}
                   autoComplete="email"
+                  inputMode="email"
+                  autoCapitalize="none"
+                  disabled={busy !== null}
+                  aria-invalid={invalidEmail}
+                  aria-describedby={invalidEmail ? "setup-email-error" : undefined}
                 />
+                {invalidEmail && (
+                  <span id="setup-email-error" role="alert" className="text-xs text-red-700 dark:text-red-400">
+                    {t("server.auth.invalidOwnerEmail")}
+                  </span>
+                )}
               </label>
               <label>
                 <span>
@@ -297,16 +321,16 @@ export function LoginPanel({
                   error={routerDomainError}
                 />
               </label>
-              <label>
-                <div className="field-label-row">
+              <div className="col-span-full grid min-w-0 gap-1.5">
+                <label className="field-label-row" htmlFor="setup-client-subdomain">
                   <span>{t("server.auth.clientSubdomain")}</span>
                   <span className="field-label-hint">
                     {t("server.auth.clientSubdomainAuto")}
                   </span>
-                </div>
+                </label>
                 <div className="subdomain-field">
                   <input
-                    className="subdomain-field-input"
+                    id="setup-client-subdomain"
                     value={clientTunnelSubdomain}
                     autoComplete="off"
                     disabled={busy !== null}
@@ -349,17 +373,22 @@ export function LoginPanel({
                     {subdomainHint}
                   </span>
                 ) : null}
-              </label>
+              </div>
             </div>
           ) : null}
 
           {error ? <div className="form-error">{error}</div> : null}
 
+          {validEmail && (
+            <p className="min-w-0 text-sm text-foreground" aria-live="polite">
+              {t("server.auth.setupDestination", { email })}
+            </p>
+          )}
           <div className="auth-panel-footer">
             <button
               className="primary-button"
               type="submit"
-              disabled={busy !== null || !ownerEmail.trim() || !routerDomain.trim()}
+              disabled={busy !== null || !validEmail || !routerDomain.trim()}
             >
               {busy === "setup" ? (
                 <Loader2 size={16} className="spin" />

@@ -63,6 +63,7 @@ export function SubdomainGeneratorButton({
       onClick={() => void handleClick()}
     >
       {busy ? <Loader2 size={15} className="spin" /> : <Shuffle size={15} />}
+      {embedded && label}
     </button>
   );
 }

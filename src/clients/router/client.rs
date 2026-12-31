@@ -428,6 +428,23 @@ pub struct InstallationOwnerEmailStatus {
     pub owner_verified: bool,
 }
 
+impl InstallationOwnerEmailStatus {
+    pub(crate) fn activation_for(&self, config: &ServerConfig) -> anyhow::Result<bool> {
+        if !self.owner_verified
+            && self.owner_email.as_deref().is_some_and(|email| {
+                !config
+                    .owner
+                    .email
+                    .as_deref()
+                    .is_some_and(|current| email.eq_ignore_ascii_case(current))
+            })
+        {
+            bail!("Router owner differs from this installation. Nothing changed.");
+        }
+        Ok(self.owner_verified)
+    }
+}
+
 impl From<InstallationOwnerEmailResponse> for InstallationOwnerEmailStatus {
     fn from(response: InstallationOwnerEmailResponse) -> Self {
         Self {
@@ -1799,6 +1816,12 @@ pub async fn get_installation_owner_email_status(
             .map_err(|error| {
                 InstallationOwnerEmailStatusError::InvalidResponse(error.to_string())
             })?;
+        if !body.ok {
+            return Err(InstallationOwnerEmailStatusError::InvalidResponse(
+                "Router did not confirm installation owner status".into(),
+            )
+            .into());
+        }
         return Ok(body.into());
     }
     let status = response.status();

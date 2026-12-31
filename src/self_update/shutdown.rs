@@ -326,6 +326,10 @@ pub(crate) struct ConnectionResume {
 /// Never write the server's configuration from the CLI. The live process (or
 /// the next start) checks this request against its own current stop.
 pub fn run_resume(config_dir: &Path, explicit_dir: bool, no_start: bool) -> anyhow::Result<()> {
+    resume_from_dirs(&candidate_dirs(config_dir, explicit_dir), no_start)
+}
+
+pub(crate) fn candidate_dirs(config_dir: &Path, explicit_dir: bool) -> Vec<PathBuf> {
     let mut searched = vec![config_dir.to_path_buf()];
     if !explicit_dir {
         for dir in WELL_KNOWN_CONFIG_DIRS {
@@ -335,7 +339,7 @@ pub fn run_resume(config_dir: &Path, explicit_dir: bool, no_start: bool) -> anyh
             }
         }
     }
-    resume_from_dirs(&searched, no_start)
+    searched
 }
 
 struct ResumeCandidate {

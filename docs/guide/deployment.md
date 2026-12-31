@@ -102,6 +102,36 @@ tokenswitch-client init --router-url "$TOKENSWITCH_ROUTER_URL" \
 
 安装脚本、CLI 及 Web 引导均不允许设密。两个 `scripts/bootstrap/server-init-*.sh` 脚本使用 `TOKENSWITCH_OWNER_EMAIL` 和 `TOKENSWITCH_ROUTER_URL`，拒绝旧变量 `TOKENSWITCH_ADMIN_PASSWORD`。HTTP 初始化只应通过受保护的管理通道执行。先升级 Router，再安装配套 Client。
 
+网页安装时，提交按钮上方会显示收验证码的邮箱。请核对拼写，填成别人的邮箱可能让对方先激活这台 Client。激活前，本机页面只显示遮挡后的地址。安装通知已经发出时无法撤回。
+
+普通 `init` 重跑时会核对邮箱、Router 地址和显式指定的子域名。相同则成功退出，省略子域名沿用已有值。不同则显示当前设置并以非零状态退出，不覆盖安装。`--force` 不用于改邮箱。`--install-summary` 仍供安装脚本读取，重复安装时仍会报错。
+
+### 激活前改正归属邮箱
+
+用数据目录所属的服务账号在这台机器上操作。先查完整邮箱、公开地址和激活状态，查询期间可以保持服务运行。
+
+```bash
+tokenswitch-client owner-email
+```
+
+未指定目录时会检查默认目录、`/var/lib/tokenswitch-client` 和 `/data/tokenswitch-client`。找到多个安装或使用自定义目录时，在子命令前加 `--config-dir /path/to/data`。
+
+若显示 `Activated: no` 且邮箱填错，按查询结果逐行停机、更正、启动，把 `YOUR_EMAIL` 换成自己的邮箱。命令只显示操作步骤，不会替你启停服务。只停止对外连接仍会占用数据目录。
+
+- systemd 用 `systemctl stop tokenswitch-client.service` 停机，改完用 `systemctl start tokenswitch-client.service` 启动。
+- OpenRC 用 `rc-service tokenswitch-client stop` 停机，改完用 `rc-service tokenswitch-client start` 启动。
+- nohup 或未识别出唯一服务管理器时，按原部署方式停机和启动。停机后执行更正命令，例如
+
+```bash
+tokenswitch-client owner-email --set seller@example.test
+```
+
+命令沿用原 Router，重新登记安装身份。原子域名被占用时会自动换一个。按原方式启动服务，打开命令输出的 **Client URL**，用正确邮箱登录激活。如果之前手动停止过对外连接，再执行 `tokenswitch-client resume`。旧身份不会重新连接，Client 也不会重试旧安装通知。
+
+- 已激活、已挂售、出租中、有服务、账号、分享或用量数据时不能用这条命令。请登录后在「设置 → 分享 → Client」换绑，并验证新邮箱。若陌生人已激活，先保持服务停止，联系 Router 管理员处理。
+- 无法确认激活状态时会拒绝修改。先检查网络、Router 和安装登记，再重新查询。不要删除数据目录。
+- 登记和地址申领成功后，命令会在数据目录备份原始 `server.json` 到 `server.before-owner-<UUID>.json`，再原子替换配置。备份含旧身份密钥，须保密。失败时保留原配置。若文件系统故障导致自动回退失败，保持停机，按命令提示从备份恢复原文件并检查归属和权限。恢复旧身份也会恢复旧邮箱和通知状态，重新启动前请先核实归属。
+
 ### 登录与恢复
 
 - 打开 Client URL 会跳到 Router 登录页，用 TokenSwitch 账号的邮箱验证码或 Router 密码登录。首次登录同时完成认领，需要 10 分钟内的新登录，旧会话不能认领。只认领自己控制或信任的主机。陌生安装可点「不是我安装的？」拒绝并关闭隧道。

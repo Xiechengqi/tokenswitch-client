@@ -293,6 +293,14 @@ async fn shutdown_signal(state: ServerState) {
     state.begin_managed_account_refresh_shutdown();
 }
 
+async fn private_auth_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 pub fn app_router(state: ServerState) -> Router {
     state.supplier_cache();
     let mut app = Router::new()
@@ -378,7 +386,7 @@ pub fn app_router(state: ServerState) -> Router {
             post(control_abort_client_subdomain_adoption),
         )
         .route(CLIENT_LOG_TAIL_PATH, get(control_client_log_tail))
-        .route("/api/setup/status", get(setup_status))
+        .route("/api/setup/status", get(setup_status).layer(axum::middleware::map_response(private_auth_response)))
         .route("/api/setup/check-router", post(setup_check_router))
         .route(
             "/api/setup/suggest-subdomain",
@@ -744,7 +752,7 @@ pub fn app_router(state: ServerState) -> Router {
             post(router_pull_share_edits),
         )
         .route("/api/proxy/capabilities", get(proxy_capabilities))
-        .route("/web-api/auth/methods", get(web_auth_methods))
+        .route("/web-api/auth/methods", get(web_auth_methods).layer(axum::middleware::map_response(private_auth_response)))
         // Older Web bundles: answer with a clear "sign in on the Router" error.
         .route("/web-api/auth/email/request-code", post(local_sign_in_removed))
         .route("/web-api/auth/email/verify-code", post(local_sign_in_removed))
@@ -754,7 +762,7 @@ pub fn app_router(state: ServerState) -> Router {
             "/web-api/oauth/openai-cli/callback",
             get(openai_cli_oauth_callback),
         )
-        .route("/web-api/context", get(web_runtime_context))
+        .route("/web-api/context", get(web_runtime_context).layer(axum::middleware::map_response(private_auth_response)))
         .route("/web-api/owner/backup",post(market_workspace::owner_export))
         .route(
             "/web-api/backups/:id/download",
@@ -8187,7 +8195,7 @@ async fn web_runtime_context(
             "auth": {
                 "authenticated": false,
                 "setupRequired": true,
-                "ownerEmail": config.owner.email,
+                "ownerEmail": null,
                 "methods": []
             },
             "features": {
@@ -8205,6 +8213,16 @@ async fn web_runtime_context(
     let Some(principal) = resolve_web_admin_principal(&state, &headers).await? else {
         let mut payload = web_runtime_auth_required_payload(&config, contract);
         if ingress.is_none() {
+            if let Some(masked) = config
+                .owner
+                .email
+                .as_deref()
+                .and_then(crate::domain::web_auth::mask_owner_email)
+            {
+                if state.owner_activation_pending(&config).await {
+                    payload["auth"]["maskedOwnerEmail"] = json!(masked);
+                }
+            }
             if let Some(connection) = local_public_connection(&state, &config).await {
                 payload["auth"]["publicConnection"] = connection;
             }

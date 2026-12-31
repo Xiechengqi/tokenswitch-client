@@ -3730,7 +3730,7 @@ pub(in crate::api) fn web_runtime_auth_required_payload(
         "auth": {
             "authenticated": false,
             "setupRequired": false,
-            "ownerEmail": config.owner.email,
+            "ownerEmail": null,
             "methods": web_runtime_auth_methods(config)
         },
         "features": {

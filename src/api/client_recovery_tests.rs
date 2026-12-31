@@ -37,6 +37,16 @@ async fn identity_recovery_keeps_local_api_token_login_and_bootstrap_closed() {
     .unwrap();
     assert_eq!(status["needsSetup"], false);
     assert_eq!(status["initialized"], true);
+    assert!(status["ownerEmail"].is_null());
+    for path in ["/web-api/auth/methods", "/web-api/context"] {
+        let response = request_json(
+            &state,
+            Request::builder().uri(path).body(Body::empty()).unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert!(!response.to_string().contains("owner@example.com"));
+    }
 
     for path in ["/api/setup", "/api/setup/bootstrap", "/api/setup/validate"] {
         let result = app
@@ -293,6 +303,22 @@ async fn only_direct_anonymous_context_gets_the_public_address_and_coarse_status
     assert_eq!(remote["status"], "auth-required");
     assert!(remote["auth"].get("publicConnection").is_none());
     assert!(!remote.to_string().contains(address));
+    assert!(!remote.to_string().contains("owner@example.com"));
+    assert!(remote["auth"].get("maskedOwnerEmail").is_none());
+    configure_test_share(&state, "shared-client", AppKind::Codex).await;
+    let shared = signed_catalog_request(
+        request(),
+        "shared-context",
+        Some("shared-client"),
+        crate::clients::router::ingress::SIGNATURE_VERSION_V2,
+        chrono::Utc::now().timestamp_millis(),
+        "shared-client.router.test",
+        "",
+    )
+    .await;
+    let shared = request_json(&state, shared, StatusCode::OK).await;
+    assert!(!shared.to_string().contains("owner@example.com"));
+    assert!(shared["auth"].get("maskedOwnerEmail").is_none());
 }
 
 #[tokio::test]
@@ -356,5 +382,66 @@ async fn local_sign_in_and_settings_use_the_same_published_client_url() {
             local["auth"]["publicConnection"],
             json!({"url":url, "status":status})
         );
+    }
+}
+
+#[tokio::test]
+async fn only_direct_pending_context_has_a_masked_owner_and_sessions_keep_the_full_email() {
+    for verified in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route("/v1/installations/owner-email", axum::routing::get(move || async move {
+            Json(json!({"ok":true,"ownerVerified":verified,"ownerEmail":verified.then_some("seller@example.test")}))
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let state = catalog_test_state("masked-owner");
+        let mut config = crate::domain::settings::config::ServerConfig::from_router_setup(
+            crate::domain::settings::config::SetupInput {
+                password: String::new(),
+                owner_email: "seller@example.test".into(),
+                router_url: format!("http://{addr}"),
+                client_tunnel_subdomain: Some("my-client".into()),
+                options: None,
+            },
+        )
+        .unwrap();
+        let mut identity = crate::clients::router::client::generate_identity_without_installation();
+        identity.installation_id = TEST_INSTALLATION_ID.into();
+        identity.control_secret = Some(TEST_CONTROL_SECRET.into());
+        config.router.domain = Some(TEST_ROUTER_DOMAIN.into());
+        config.router.identity = Some(identity);
+        state.replace_config(config).await.unwrap();
+        let session = issue_login_response(&state).await;
+        for path in [
+            "/web-api/context",
+            "/web-api/auth/methods",
+            "/api/setup/status",
+        ] {
+            let request = || Request::builder().uri(path).body(Body::empty()).unwrap();
+            let local = request_json(&state, request(), StatusCode::OK).await;
+            assert!(!local.to_string().contains("seller@example.test"));
+            assert_eq!(
+                local["auth"]["maskedOwnerEmail"].as_str(),
+                (!verified && path == "/web-api/context").then_some("se•••@example.test")
+            );
+            let admin = request_json(
+                &state,
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
+                    .body(Body::empty())
+                    .unwrap(),
+                StatusCode::OK,
+            )
+            .await;
+            let auth = if path == "/web-api/context" {
+                &admin["auth"]
+            } else {
+                &admin
+            };
+            assert_eq!(auth["ownerEmail"], "seller@example.test");
+            assert!(auth.get("maskedOwnerEmail").is_none());
+        }
+        task.abort();
     }
 }

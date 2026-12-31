@@ -183,6 +183,11 @@
     "clientMayRederive": false
   },
   "clientWebTransport": {
+    "ownerEmailVisibility": {
+      "anonymous": "ownerEmail is null on /web-api/auth/methods, /api/setup/status and setup responses. auth.ownerEmail is null on /web-api/context.",
+      "directPending": "Only direct anonymous /web-api/context may include auth.maskedOwnerEmail (string) when the Router confirms pending activation. No correction endpoint.",
+      "authenticated": "The owner session retains auth.ownerEmail in /web-api/context."
+    },
     "privatePrefix": "/web-api/",
     "publicPaths": [
       "/web-api/auth/methods",

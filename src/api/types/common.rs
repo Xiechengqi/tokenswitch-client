@@ -90,7 +90,7 @@ impl SetupResponse {
             ok: outcome.ok,
             already_complete: outcome.already_complete,
             dry_run: outcome.dry_run,
-            owner_email: outcome.owner_email,
+            owner_email: None,
             router_url: outcome.router_url,
             client_tunnel_subdomain: outcome.client_tunnel_subdomain,
             client_tunnel_claim_status: outcome.client_tunnel_claim_status,

@@ -1,3 +1,6 @@
+mod owner_email;
+pub use owner_email::run_owner_email;
+
 use std::net::SocketAddr;
 
 use axum::http::StatusCode;
@@ -117,6 +120,8 @@ pub async fn complete_setup(
         let config = state.config.read().await;
         if config.is_initialized() {
             if exec.idempotent {
+                check_existing_setup(&config, &input)
+                    .map_err(|error| ApiError::conflict(error.to_string()))?;
                 return Ok(SetupOutcome::already_complete(&config));
             }
             return Err(ApiError::conflict_code(
@@ -331,6 +336,47 @@ pub fn setup_web_url(bind_addr: SocketAddr) -> String {
     format!("http://{host}:{}", bind_addr.port())
 }
 
+fn check_existing_setup(config: &ServerConfig, input: &SetupInput) -> anyhow::Result<()> {
+    let owner = config.owner.email.as_deref().unwrap_or_default();
+    let router = config.router.url.as_deref().unwrap_or_default();
+    let subdomain = config
+        .client
+        .tunnel_subdomain
+        .as_deref()
+        .unwrap_or_default();
+    let requested = input
+        .client_tunnel_subdomain
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    anyhow::ensure!(
+        owner.eq_ignore_ascii_case(input.owner_email.trim())
+            && router.trim_end_matches('/') == input.router_url.trim().trim_end_matches('/')
+            && (requested.is_empty() || subdomain.eq_ignore_ascii_case(requested)),
+        "Setup already complete. Nothing changed. Current Owner: {owner}, Router: {router}, Client subdomain: {subdomain}. Before activation, run tokenswitch-client owner-email for correction instructions. After activation, change the email in Settings. To use a different Router or subdomain, initialize a separate empty --config-dir."
+    );
+    Ok(())
+}
+
+fn report_existing_setup(
+    root: &std::path::Path,
+    outcome: &SetupOutcome,
+    args: &crate::cli::InitArgs,
+) -> anyhow::Result<()> {
+    if args.install_summary {
+        anyhow::bail!("Client is already initialized; no credentials were changed");
+    }
+    anyhow::ensure!(!args.force, "server setup is already complete");
+    println!("setup already complete in {}", root.display());
+    if let Some(status) = outcome.setup_completion_notification_status.as_deref() {
+        println!("setup completion email status: {status}");
+    }
+    for warning in &outcome.warnings {
+        println!("warning: {warning}");
+    }
+    Ok(())
+}
+
 pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> anyhow::Result<()> {
     use crate::logging::{LogCapture, RING_BUFFER_CAPACITY};
     use std::sync::Arc;
@@ -340,10 +386,6 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
         !crate::self_update::uninstall::pending(&root),
         "Client cleanup incomplete"
     );
-    let log_capture = Arc::new(LogCapture::new(RING_BUFFER_CAPACITY));
-    let state = crate::state::ServerStateInner::load(cli.clone(), log_capture)
-        .context("load server state for init")?;
-
     let input = SetupInput {
         password: String::new(),
         owner_email: args.owner_email.clone(),
@@ -356,6 +398,16 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
             issue_api_token: false,
         }),
     };
+
+    // Repeated init must work against a running Client without opening or migrating stores.
+    let existing = ServerConfig::load_or_default(&root)?;
+    if existing.is_initialized() {
+        check_existing_setup(&existing, &input)?;
+        return report_existing_setup(&root, &SetupOutcome::already_complete(&existing), &args);
+    }
+    let log_capture = Arc::new(LogCapture::new(RING_BUFFER_CAPACITY));
+    let state = crate::state::ServerStateInner::load(cli.clone(), log_capture)
+        .context("load server state for init")?;
 
     let outcome = complete_setup(
         &state,
@@ -372,18 +424,8 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     if !outcome.dry_run {
         crate::self_update::uninstall::reinitialize(&root)?;
     }
-    if args.install_summary && outcome.already_complete {
-        anyhow::bail!("Client is already initialized; no credentials were changed");
-    }
     if outcome.already_complete {
-        println!("setup already complete in {}", state.config_dir.display());
-        if let Some(status) = outcome.setup_completion_notification_status.as_deref() {
-            println!("setup completion email status: {status}");
-        }
-        for warning in &outcome.warnings {
-            println!("warning: {warning}");
-        }
-        return Ok(());
+        return report_existing_setup(&root, &outcome, &args);
     }
 
     if outcome.dry_run {
@@ -441,13 +483,14 @@ pub async fn run_cli_init(cli: &crate::cli::Cli, args: crate::cli::InitArgs) -> 
     if outcome.client_tunnel_claim_status.as_deref() == Some("claimed") {
         println!("Client URL: {url}");
         println!(
-            "Owner: {}",
-            outcome.owner_email.as_deref().unwrap_or_default()
-        );
-        println!(
             "Sign in: open the Client URL and sign in on the Router with your TokenSwitch account"
         );
     }
+    println!(
+        "Owner: {}",
+        outcome.owner_email.as_deref().unwrap_or_default()
+    );
+    println!("Wrong email? Run tokenswitch-client owner-email for correction steps.");
     println!("setup completion email status: {notification}");
     if !outcome.warnings.is_empty() {
         for warning in &outcome.warnings {
@@ -647,6 +690,36 @@ mod tests {
             .await
             .setup_completion_notification
             .is_none());
+    }
+
+    #[test]
+    fn repeated_init_compares_only_requested_settings() {
+        let config = ServerConfig::from_router_setup(test_setup_input()).unwrap();
+        let mut input = test_setup_input();
+        input.client_tunnel_subdomain = None;
+        input.owner_email = " OWNER@example.com ".into();
+        input.router_url.push('/');
+        check_existing_setup(&config, &input).unwrap();
+        for field in ["email", "router", "subdomain"] {
+            let mut input = test_setup_input();
+            match field {
+                "email" => input.owner_email = "different@example.test".into(),
+                "router" => input.router_url = "http://127.0.0.1:10".into(),
+                _ => input.client_tunnel_subdomain = Some("different".into()),
+            }
+            let reason = check_existing_setup(&config, &input)
+                .unwrap_err()
+                .to_string();
+            for expected in [
+                "owner@example.com",
+                "ownerabcde",
+                "http://127.0.0.1:9",
+                "owner-email",
+                "Nothing changed",
+            ] {
+                assert!(reason.contains(expected));
+            }
+        }
     }
 
     #[tokio::test]
