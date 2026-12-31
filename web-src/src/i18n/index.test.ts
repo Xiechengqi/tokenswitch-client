@@ -120,6 +120,18 @@ describe("language normalization", () => {
 });
 
 describe("i18n resources", () => {
+  it.each(languages)("spells out Usage ranges and refresh intervals in %s", lng => {
+    const { usage, common } = serverLocales[lng];
+    expect([usage.preset1d, usage.preset7d, usage.preset14d, usage.preset30d]).not.toContainEqual(expect.stringMatching(/^\d+d$/));
+    expect(common.navigation).toBeTruthy();
+    expect(usage.refreshSeconds).toContain("{{seconds}}");
+    for (const seconds of [10, 30, 60]) {
+      const label = i18n.t("usage.refreshSeconds", { lng, seconds });
+      expect(label).toContain(String(seconds));
+      expect(label).toMatch(/秒|seconds/);
+    }
+  });
+
   it("keeps every nested USD quota message complete without locale fallback", () => {
     const leaves=(value:unknown,prefix=""):string[] => value && typeof value==="object"
       ? Object.entries(value).flatMap(([key,child])=>leaves(child,prefix ? `${prefix}.${key}`:key)) : [prefix];

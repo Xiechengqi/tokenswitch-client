@@ -162,6 +162,15 @@ export function ProviderBundlesPage({
   const queryClient = useQueryClient();
   const bundlesQuery = useProviderBundlesQuery();
   const sharesQuery = useSharesQuery();
+  // Keep keyboard order aligned with the two toolbar layouts.
+  const [desktopQuery] = useState(() => window.matchMedia?.("(min-width: 768px)"));
+  const [desktop, setDesktop] = useState(desktopQuery?.matches);
+  useEffect(() => {
+    if (!desktopQuery) return;
+    const update = () => setDesktop(desktopQuery.matches);
+    desktopQuery.addEventListener("change", update);
+    return () => desktopQuery.removeEventListener("change", update);
+  }, [desktopQuery]);
   const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
   // Keep the complete collection for optimistic sorting and rollback. Archived
   // bundles retain their positions even though their cards cannot be dragged.
@@ -482,6 +491,7 @@ export function ProviderBundlesPage({
     if (list) list.scrollTop = 0;
   };
 
+  const addLabel = tenant && !bundles.length ? t("provider.tenantTitle") : t("providers.addProvider");
   const filterClass = (pressed: boolean) => cn(
     "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
     pressed
@@ -492,22 +502,27 @@ export function ProviderBundlesPage({
   return (
     <div className="flex min-h-full flex-col pb-16">
       {overview}
-      <div className="sticky top-0 z-30 mb-3 shrink-0 bg-background/95 backdrop-blur-md">
-        <div className="flex min-h-14 items-center gap-1 sm:gap-3">
+      <header className={cn(
+        "sticky top-0 z-30 -mx-3 shrink-0 bg-background/95 px-3 pb-1 backdrop-blur-md md:mx-0 md:px-0 md:pb-0",
+        !filters.length && "mb-3",
+      )}>
+        <div className="flex h-12 items-center gap-3 md:h-14">
           <a
             href={routerHome}
             target="_blank"
             rel="noreferrer"
-            className="shrink-0 rounded-lg focus-visible:outline-primary"
+            className="flex size-11 shrink-0 items-center justify-center rounded-lg focus-visible:outline-primary md:size-8"
           >
             <img src="./favicon.png" alt="TokenSwitch Router" className="size-7 sm:size-8" />
           </a>
-          {toolbarActions}
+          {desktop && toolbarActions}
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <Button
               type="button"
               size="icon"
               variant="outline"
+              className="size-11 md:size-9"
+              aria-label={t("common.refresh")}
               title={t("common.refresh")}
               disabled={bundlesQuery.isFetching}
               onClick={() =>
@@ -520,77 +535,79 @@ export function ProviderBundlesPage({
               type="button"
               size="icon"
               variant={bundles.length ? "default" : "outline"}
-              className={cn("h-8 w-8 shrink-0 rounded-full", bundles.length ? "bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600" : "focus-visible:ring-inset")}
-              title={tenant && !bundles.length ? t("provider.tenantTitle") : t("providers.addProvider", { defaultValue: "添加供应商" })}
+              className={cn("size-11 shrink-0 rounded-full md:h-9 md:w-auto md:px-3 md:text-xs lg:text-sm", bundles.length ? "bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600" : "focus-visible:ring-inset")}
+              aria-label={addLabel}
               onClick={() => setEditing({ mode: "create" })}
             >
-              <Plus className="h-5 w-5" />
+              <Plus className="size-5 md:size-4" />
+              <span className="hidden md:inline">{addLabel}</span>
             </Button>
           </div>
         </div>
-        {filters.length > 0 && (
-          <div
-            role="group"
-            aria-label={t("usage.providerType")}
-            className="flex items-center gap-1 pb-2"
+        {!desktop && toolbarActions}
+      </header>
+      {filters.length > 0 && (
+        <div
+          role="group"
+          aria-label={t("usage.providerType")}
+          className="mb-3 flex shrink-0 items-center gap-1 pb-2 md:sticky md:top-14 md:z-30 md:bg-background/95 md:backdrop-blur-md"
+        >
+          <button
+            type="button"
+            className={filterClass(!selected.length && !troubleOnly)}
+            aria-pressed={!selected.length && !troubleOnly}
+            onClick={event => changeFilter(event.currentTarget, [], false)}
           >
+            {t("common.all")}
+          </button>
+          {troubled.size > 0 && (
             <button
               type="button"
-              className={filterClass(!selected.length && !troubleOnly)}
-              aria-pressed={!selected.length && !troubleOnly}
-              onClick={event => changeFilter(event.currentTarget, [], false)}
+              aria-pressed={troubleOnly}
+              className={cn(filterClass(troubleOnly), troubleOnly
+                ? "bg-red-600 text-white dark:bg-red-700 dark:text-white"
+                : "bg-red-500/10 text-red-700 hover:bg-red-500/20 hover:text-red-800 dark:text-red-400")}
+              onClick={event => changeFilter(event.currentTarget, selected, !troubleOnly)}
             >
-              {t("common.all")}
+              {t("health.filter", { count: troubled.size })}
             </button>
-            {troubled.size > 0 && (
-              <button
-                type="button"
-                aria-pressed={troubleOnly}
-                className={cn(filterClass(troubleOnly), troubleOnly
-                  ? "bg-red-600 text-white dark:bg-red-700 dark:text-white"
-                  : "bg-red-500/10 text-red-700 hover:bg-red-500/20 hover:text-red-800 dark:text-red-400")}
-                onClick={event => changeFilter(event.currentTarget, selected, !troubleOnly)}
-              >
-                {t("health.filter", { count: troubled.size })}
-              </button>
-            )}
-            {troubled.size > 0 && !tenant && alerts.data?.channel === null && (
-              <Button
-                type="button"
-                variant="link"
-                size="sm"
-                className="shrink-0 px-2 focus-visible:ring-inset"
-                onClick={onOpenAlertSettings}
-              >
-                {t("health.notifyMe")}
-              </Button>
-            )}
-            <div className="scrollbar-hidden flex min-w-0 items-center gap-1 overflow-x-auto">
-              {filters.map(({ id, label, count }) => {
-                const pressed = selected.includes(id);
-                const title = `${label} (${count})`;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    title={title}
-                    aria-label={title}
-                    aria-pressed={pressed}
-                    className={filterClass(pressed)}
-                    onClick={event => changeFilter(
-                      event.currentTarget,
-                      pressed ? selected.filter(key => key !== id) : [...selected, id],
-                    )}
-                  >
-                    <ProviderIcon icon={resolveBundleIcon(id)} name={label} size={16} />
-                    <span className="tabular-nums">{count}</span>
-                  </button>
-                );
-              })}
-            </div>
+          )}
+          {troubled.size > 0 && !tenant && alerts.data?.channel === null && (
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="shrink-0 px-2 focus-visible:ring-inset"
+              onClick={onOpenAlertSettings}
+            >
+              {t("health.notifyMe")}
+            </Button>
+          )}
+          <div className="scrollbar-hidden flex min-w-0 items-center gap-1 overflow-x-auto">
+            {filters.map(({ id, label, count }) => {
+              const pressed = selected.includes(id);
+              const title = `${label} (${count})`;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={title}
+                  aria-label={title}
+                  aria-pressed={pressed}
+                  className={filterClass(pressed)}
+                  onClick={event => changeFilter(
+                    event.currentTarget,
+                    pressed ? selected.filter(key => key !== id) : [...selected, id],
+                  )}
+                >
+                  <ProviderIcon icon={resolveBundleIcon(id)} name={label} size={16} />
+                  <span className="tabular-nums">{count}</span>
+                </button>
+              );
+            })}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {bundlesQuery.isLoading ? (
         <div className="flex flex-1 items-center justify-center py-20 text-muted-foreground">

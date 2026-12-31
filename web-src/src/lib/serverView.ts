@@ -19,6 +19,7 @@ export const SERVICE_ALERTS_SETTINGS_SECTION: ServerSettingsSection =
 export const SERVER_VIEWS = [
   "providers",
   "shares",
+  "usage",
   "settings",
   "terminal",
 ] as const;
@@ -29,6 +30,7 @@ export function isServerView(value: string | null | undefined): value is ServerV
   return (
     value === "providers" ||
     value === "shares" ||
+    value === "usage" ||
     value === "settings" ||
     value === "terminal"
   );

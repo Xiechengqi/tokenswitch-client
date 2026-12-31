@@ -44,8 +44,6 @@ import { ThemeSettings } from "@/components/settings/ThemeSettings";
 import { BackupListSection } from "@/components/settings/BackupListSection";
 import { ModelTestConfigPanel } from "@/components/usage/ModelTestConfigPanel";
 import { ProviderRuntimeDefaultsPanel } from "@/components/settings/ProviderRuntimeDefaultsPanel";
-import type { UsageEntry } from "@/types/usage";
-import { UsageDashboard } from "@/components/usage/UsageDashboard";
 import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { ApiManagementPanel } from "@/components/settings/ApiManagementPanel";
 import { ClientLifecycleSettings } from "./ClientLifecycleSettings";
@@ -75,8 +73,7 @@ import { useSettings } from "@/hooks/useSettings";
 import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "@/hooks/useSettings";
 
-export type SettingsTab =
-  "general" | "proxy" | "share" | "advanced" | "usage";
+export type SettingsTab = "general" | "share" | "advanced";
 
 interface SettingsDialogProps {
   troubleCount?: number;
@@ -84,8 +81,7 @@ interface SettingsDialogProps {
   open: boolean;
   embedded?: boolean;
   onOpenChange: (open: boolean) => void;
-  usageEntry?: UsageEntry;
-  defaultTab?: SettingsTab | "router" | "diagnostics" | "tunnel" | "backup";
+  defaultTab?: SettingsTab | "proxy" | "router" | "diagnostics" | "tunnel" | "backup";
   /** Scroll to this section (its DOM id) once, on the tab that holds it. */
   focusSection?: ServerSettingsSection | null;
   onSignOut?: () => void;
@@ -103,7 +99,7 @@ export const SettingsPage = forwardRef<
   SettingsPageHandle,
   SettingsDialogProps
 >(function SettingsPage(
-  { open, embedded, onOpenChange, troubleCount, onViewTrouble, defaultTab = "general", usageEntry, focusSection, onSignOut },
+  { open, embedded, onOpenChange, troubleCount, onViewTrouble, defaultTab = "general", focusSection, onSignOut },
   ref,
 ) {
   const { t } = useTranslation();
@@ -132,7 +128,6 @@ export const SettingsPage = forwardRef<
   const [shareSaveState, setShareSaveState] =
     useState<ShareSettingsSaveState | null>(null);
 
-  const [jumpToRequests, setJumpToRequests] = useState(Boolean(usageEntry));
   const [activeTab, setActiveTab] = useState<string>("general");
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation | null>(null);
@@ -226,7 +221,6 @@ export const SettingsPage = forwardRef<
   const handleTabChange = useCallback(
     (nextTab: string) => {
       if (nextTab === activeTab) return;
-      setJumpToRequests(false);
       if (activeTab === "advanced") {
         requestNavigation({ kind: "tab", tab: nextTab });
         return;
@@ -318,7 +312,7 @@ export const SettingsPage = forwardRef<
           className="flex min-h-0 flex-1 flex-col"
         >
           <TabsList
-            className="glass mb-4 grid w-full grid-cols-4 rounded-lg sm:mb-6 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:px-1 [&>button]:text-xs sm:[&>button]:text-sm"
+            className="glass mb-4 grid w-full grid-cols-3 rounded-lg sm:mb-6 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:px-1 [&>button]:text-xs sm:[&>button]:text-sm"
           >
             <TabsTrigger value="general">
               {t("settings.tabGeneral")}
@@ -329,7 +323,6 @@ export const SettingsPage = forwardRef<
             <TabsTrigger value="advanced">
               {t("settings.tabAdvanced")}
             </TabsTrigger>
-            <TabsTrigger value="usage">{t("usage.title")}</TabsTrigger>
           </TabsList>
 
           <div className="flex-1 min-h-0 flex flex-col">
@@ -585,10 +578,6 @@ export const SettingsPage = forwardRef<
                     })}
                   </p>
                 )}
-              </TabsContent>
-
-              <TabsContent value="usage" className="mt-0">
-                <UsageDashboard initial={usageEntry} jumpToRequests={jumpToRequests} />
               </TabsContent>
             </div>
 

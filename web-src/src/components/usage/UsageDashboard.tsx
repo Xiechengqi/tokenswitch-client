@@ -50,7 +50,7 @@ function decoded(value: string) {
   return value === ALL ? undefined : value.slice(2);
 }
 
-export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initial?: UsageEntry; jumpToRequests?: boolean }) {
+export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const [range, setRange] = useState<UsageRangeSelection>({ preset: initial ? "1d" : "today" });
@@ -104,7 +104,7 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
     : getUsageRangePresetLabel(range.preset, t);
   const requestTableKey = JSON.stringify([range, filters, jump]);
   const records = useRef<HTMLDivElement>(null);
-  const jumpKey = useRef(jumpToRequests ? requestTableKey : null);
+  const jumpKey = useRef(initial ? requestTableKey : null);
   const showRecords = (target: UsageFilters) => {
     setBundleId(target.bundleId ?? bundleId);
     setShareId(target.shareId ?? shareId);
@@ -165,66 +165,60 @@ export function UsageDashboard({ initial, jumpToRequests = !!initial }: { initia
 
   return (
     <div className="min-w-0 max-w-full space-y-6 pb-8">
-      <header className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
-        <div>
-          <h2 className="text-2xl font-semibold">{t("usage.title", "使用统计")}</h2>
-          <p className="mt-1 text-sm text-muted-foreground">{t("usage.subtitle", "查看请求结果、耗时和用量。")}</p>
+      <header className="flex w-full flex-wrap items-center gap-2">
+        <div className="flex h-9 items-center rounded-md border bg-background p-1">
+          {(["all", ...USAGE_APPS] as UsageAppFilter[]).map((value) => {
+            const label = value === "all" ? t("common.all", "全部") : t(`usage.appFilter.${value}`, value);
+            return <button key={value} type="button" title={label} aria-label={label} onClick={() => changeApp(value)} className={cn("flex h-7 min-w-8 items-center justify-center rounded px-2", app === value ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground")}>
+              {value === "all" ? <LayoutGrid className="h-4 w-4" /> : <ProviderIcon icon={APP_ICONS[value]} name={value} size={16} />}
+            </button>;
+          })}
         </div>
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-          <div className="flex h-9 items-center rounded-md border bg-background p-1">
-            {(["all", ...USAGE_APPS] as UsageAppFilter[]).map((value) => {
-              const label = value === "all" ? t("common.all", "全部") : t(`usage.appFilter.${value}`, value);
-              return <button key={value} type="button" title={label} aria-label={label} onClick={() => changeApp(value)} className={cn("flex h-7 min-w-8 items-center justify-center rounded px-2", app === value ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground")}>
-                {value === "all" ? <LayoutGrid className="h-4 w-4" /> : <ProviderIcon icon={APP_ICONS[value]} name={value} size={16} />}
-              </button>;
-            })}
-          </div>
 
-          <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有供应商")}>
-            {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{usageService(t, item).name}</SelectItem>)}
-          </FilterSelect>
-          <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
-            {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{item.shareName || item.shareSlug || item.shareId}</SelectItem>)}
-          </FilterSelect>
-          <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
-            {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
-          </FilterSelect>
-          <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
-            {(facets?.models ?? []).filter((item) => app === "all" || item.app === app).map((item) => {
-              const key = JSON.stringify([item.app, item.actualModel]);
-              return <SelectItem key={key} value={encoded(key)}>{item.app} · {usageModel(t, item.actualModel)}</SelectItem>;
-            })}
-          </FilterSelect>
-          <FilterSelect value={encoded(failure ?? outcome)} onChange={changeResult} placeholder={t("usage.allOutcomes", "所有结果")}>
-            {(["success", "pending"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.outcomeValue.${key}`)}</SelectItem>)}
-            <SelectItem value={encoded("failed")}>{t("usage.allFailed")}</SelectItem>
-            <SelectItem value={encoded("service")}>{t("usage.failureClass.service")}</SelectItem>
-            {SERVICE_FAILURE_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.serviceFailure.${key}`)}</SelectItem>)}
-            <SelectItem value={encoded("blocked")}>{t("usage.failureClass.blocked")}</SelectItem>
-            {BLOCK_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.blockReason.${key}`)}</SelectItem>)}
-            {(["stopped", "rejected", "unknown"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.failureClass.${key}`)}</SelectItem>)}
-          </FilterSelect>
-          <FilterSelect value={encoded(usageState)} onChange={(value) => {
-            const next = decoded(value) as UsageFilters["usageState"];
-            setUsageState(next);
-            if (next === "missing_on_success") {
-              setOutcome("success");
-              setFailure(undefined);
-            }
-          }} placeholder={t("usage.allUsageStates", "所有用量状态")}>
-            <SelectItem value={encoded("missing_on_success")}>{t("usage.usageState.missing_on_success")}</SelectItem>
-            {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, item.value)}</SelectItem>)}
-          </FilterSelect>
-          <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
-            {(facets?.clients ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{agentClientLabel(item.value, null, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") })}</SelectItem>)}
-          </FilterSelect>
+        <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有供应商")}>
+          {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{usageService(t, item).name}</SelectItem>)}
+        </FilterSelect>
+        <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
+          {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{item.shareName || item.shareSlug || item.shareId}</SelectItem>)}
+        </FilterSelect>
+        <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
+          {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
+        </FilterSelect>
+        <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
+          {(facets?.models ?? []).filter((item) => app === "all" || item.app === app).map((item) => {
+            const key = JSON.stringify([item.app, item.actualModel]);
+            return <SelectItem key={key} value={encoded(key)}>{item.app} · {usageModel(t, item.actualModel)}</SelectItem>;
+          })}
+        </FilterSelect>
+        <FilterSelect value={encoded(failure ?? outcome)} onChange={changeResult} placeholder={t("usage.allOutcomes", "所有结果")}>
+          {(["success", "pending"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.outcomeValue.${key}`)}</SelectItem>)}
+          <SelectItem value={encoded("failed")}>{t("usage.allFailed")}</SelectItem>
+          <SelectItem value={encoded("service")}>{t("usage.failureClass.service")}</SelectItem>
+          {SERVICE_FAILURE_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.serviceFailure.${key}`)}</SelectItem>)}
+          <SelectItem value={encoded("blocked")}>{t("usage.failureClass.blocked")}</SelectItem>
+          {BLOCK_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.blockReason.${key}`)}</SelectItem>)}
+          {(["stopped", "rejected", "unknown"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.failureClass.${key}`)}</SelectItem>)}
+        </FilterSelect>
+        <FilterSelect value={encoded(usageState)} onChange={(value) => {
+          const next = decoded(value) as UsageFilters["usageState"];
+          setUsageState(next);
+          if (next === "missing_on_success") {
+            setOutcome("success");
+            setFailure(undefined);
+          }
+        }} placeholder={t("usage.allUsageStates", "所有用量状态")}>
+          <SelectItem value={encoded("missing_on_success")}>{t("usage.usageState.missing_on_success")}</SelectItem>
+          {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, item.value)}</SelectItem>)}
+        </FilterSelect>
+        <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
+          {(facets?.clients ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{agentClientLabel(item.value, null, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") })}</SelectItem>)}
+        </FilterSelect>
 
-          <Select value={String(refreshIntervalMs)} onValueChange={(value) => { setRefreshIntervalMs(Number(value)); void queryClient.invalidateQueries({ queryKey: usageKeys.all }); }}>
-            <SelectTrigger className="h-9 w-[92px]" title={t("usage.refreshInterval", "刷新间隔")}><span className="flex items-center gap-2"><RefreshCw className="h-3.5 w-3.5" /><SelectValue /></span></SelectTrigger>
-            <SelectContent>{REFRESH_INTERVALS.map((value) => <SelectItem key={value} value={String(value)}>{value === 0 ? t("usage.refreshOff", "关闭") : `${value / 1_000}s`}</SelectItem>)}</SelectContent>
-          </Select>
-          <UsageDateRangePicker selection={range} triggerLabel={rangeLabel} onApply={setRange} />
-        </div>
+        <Select value={String(refreshIntervalMs)} onValueChange={(value) => { setRefreshIntervalMs(Number(value)); void queryClient.invalidateQueries({ queryKey: usageKeys.all }); }}>
+          <SelectTrigger className="h-9 w-fit max-w-full gap-2" title={t("usage.refreshInterval", "刷新间隔")}><span className="flex items-center gap-2"><RefreshCw className="h-3.5 w-3.5" /><SelectValue /></span></SelectTrigger>
+          <SelectContent>{REFRESH_INTERVALS.map((value) => <SelectItem key={value} value={String(value)}>{value === 0 ? t("usage.refreshOff", "关闭") : t("usage.refreshSeconds", { seconds: value / 1_000 })}</SelectItem>)}</SelectContent>
+        </Select>
+        <UsageDateRangePicker selection={range} triggerLabel={rangeLabel} onApply={setRange} />
       </header>
 
       <UsageHero onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} />

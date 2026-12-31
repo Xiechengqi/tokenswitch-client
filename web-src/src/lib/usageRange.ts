@@ -68,13 +68,13 @@ export function getUsageRangePresetLabel(
     case "today":
       return t("usage.presetToday", { defaultValue: "当天" });
     case "1d":
-      return t("usage.preset1d", { defaultValue: "1d" });
+      return t("usage.preset1d", { defaultValue: "近 24 小时" });
     case "7d":
-      return t("usage.preset7d", { defaultValue: "7d" });
+      return t("usage.preset7d", { defaultValue: "近 7 天" });
     case "14d":
-      return t("usage.preset14d", { defaultValue: "14d" });
+      return t("usage.preset14d", { defaultValue: "近 14 天" });
     case "30d":
-      return t("usage.preset30d", { defaultValue: "30d" });
+      return t("usage.preset30d", { defaultValue: "近 30 天" });
     case "custom":
       return t("usage.customRange", { defaultValue: "日历筛选" });
   }

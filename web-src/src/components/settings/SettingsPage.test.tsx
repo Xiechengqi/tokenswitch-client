@@ -120,9 +120,6 @@ vi.mock("@/components/settings/ProviderRuntimeDefaultsPanel", () => ({
 vi.mock("@/components/usage/ModelTestConfigPanel", () => ({
   ModelTestConfigPanel: sharedPanel("modelTest"),
 }));
-vi.mock("@/components/usage/UsageDashboard", () => ({
-  UsageDashboard: sharedPanel("usage"),
-}));
 vi.mock("@/components/settings/ShareHealthStatusPanel", async (original) => ({
   ...(await original<object>()),
   ShareHealthStatusPanel: sharedPanel("health"),
@@ -226,7 +223,7 @@ describe("SettingsPage in tenant scope", () => {
     await mount(OWNER_SCOPE);
     const owner = tabLabels();
     await remount(TENANT_SCOPE);
-    expect(owner).toHaveLength(4);
+    expect(owner).toEqual([i18n.t("settings.tabGeneral"), i18n.t("settings.tabShare"), i18n.t("settings.tabAdvanced")]);
     expect(tabLabels()).toEqual(owner);
   });
 

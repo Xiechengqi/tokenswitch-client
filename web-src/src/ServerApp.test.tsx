@@ -44,7 +44,7 @@ let root: Root;
 let client: QueryClient;
 let requests: string[];
 
-async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [], shares: typeof share[] | null = []) {
+async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [], shares: typeof share[] | null = [], enableWebTerminal = true) {
   const tenant = role === "tenant";
   await act(async () => root.render(null));
   client.clear();
@@ -60,7 +60,7 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
           localOwner: role === "local",
           router: { domain: "router.example.test:8443", url: "https://internal.example.test" },
           workspaceRole: tenant ? "tenant" : null, leaseId: tenant ? "lease-1" : null,
-          runtime: { language: "en", enableWebTerminal: true },
+          runtime: { language: "en", enableWebTerminal },
         });
       case "/web-api/invoke/get_provider_bundles": return Response.json(bundles);
       case "/web-api/invoke/get_provider_health_check_config": return Response.json({ testModels: {} });
@@ -90,8 +90,8 @@ async function settle() {
 }
 
 function toolbarButton(label: string) {
-  return Array.from(container.querySelectorAll<HTMLButtonElement>("button[title]")).find(
-    button => button.title === label,
+  return Array.from(container.querySelectorAll<HTMLButtonElement>("nav button, button[title]")).find(
+    button => button.title === label || button.textContent === label,
   );
 }
 
@@ -121,7 +121,7 @@ async function navigate(label: string) {
 function pageContent() {
   const main = container.querySelector("main")!;
   return {
-    text: main.textContent,
+    text: main.textContent?.replace(i18n.t("terminal.nav"), ""),
     buttons: Array.from(main.querySelectorAll("button")).map(button =>
       button.title || button.getAttribute("aria-label") || button.textContent,
     ).filter(label => label !== i18n.t("terminal.nav")),
@@ -152,6 +152,43 @@ afterEach(async () => {
 });
 
 describe("Client console role parity", () => {
+  it.each([false, true])("orders named toolbar controls for desktop=%s", async desktop => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: desktop && query === "(min-width: 768px)", addEventListener() {}, removeEventListener() {},
+    }));
+    await mount("owner", [bundle]);
+    const nav = container.querySelector("nav[aria-label]");
+    expect(nav).toBeTruthy();
+    const buttons = Array.from(nav!.querySelectorAll("button"));
+    expect(buttons.map(button => button.textContent)).toEqual(["Accounts", "Sharing", "Usage", "Terminal", "Settings"]);
+    for (const button of buttons) {
+      expect(button.querySelector("svg")).toBeTruthy();
+      expect(button.hasAttribute("title") || button.hasAttribute("aria-label")).toBe(false);
+    }
+    const refresh = container.querySelector('button[aria-label="Refresh"]');
+    const add = container.querySelector('button[aria-label="Add provider"]');
+    expect(add?.textContent).toBe("Add provider");
+    const controls = Array.from(container.querySelectorAll("main a, main button")).slice(1, 8);
+    expect(controls).toEqual(desktop ? [...buttons, refresh, add] : [refresh, add, ...buttons]);
+    const terminal = nav!.querySelector<HTMLButtonElement>("[data-terminal-launch]")!;
+    expect(terminal.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => terminal.click());
+    expect(terminal.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it.each(["owner", "tenant"] as const)("opens Usage directly for %s without terminal access", async role => {
+    await mount(role, [bundle], [], role === "tenant");
+    const buttons = Array.from(container.querySelectorAll("nav button"));
+    expect(buttons.map(button => button.textContent)).toEqual(["Accounts", "Sharing", "Usage", "Settings"]);
+    await navigate(i18n.t("usage.title"));
+    expect(Array.from(dialog().querySelectorAll("h2"), el => el.textContent)).toEqual(["Usage"]);
+    const firstFilter = dialog().querySelector("header > :first-child button");
+    expect(firstFilter?.getAttribute("aria-label")).toBe(i18n.t("common.all"));
+    expect(dialog().querySelectorAll('[role="tab"]')).toHaveLength(5);
+    expect(dialog().querySelector('button[title="Auto-refresh interval"]')?.textContent).toBe("Every 30 seconds");
+    expect(requests).not.toContain("/web-api/invoke/get_settings");
+  });
+
   it.each([
     { state: "populated", bundles: [bundle], shares: [], label: "connection.connect" },
     { state: "sharing", bundles: [bundle], shares: [share], label: "bundleActions.connected" },
@@ -334,10 +371,10 @@ describe("Client console role parity", () => {
     expect(dialog()).toBeNull();
   });
 
-  it.each(["settings", "shares"])("keeps %s deep links usable without reopening after close", async view => {
+  it.each(["settings", "shares", "usage"] as const)("keeps %s deep links usable without reopening after close", async view => {
     window.history.replaceState(null, "", `/?embed=1&view=${view}#test`);
     await mount("owner");
-    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t(view === "settings" ? "settings.title" : "share.title"));
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t(view === "shares" ? "share.title" : `${view}.title`));
     await closeDialog();
     expect(window.location.search + window.location.hash).toBe("?embed=1#test");
   });
@@ -348,7 +385,7 @@ describe("Client console role parity", () => {
       await mount(role);
       await navigate(i18n.t("common.settings"));
       const currentTabs = Array.from(dialog().querySelectorAll('[role="tab"]'), tab => tab.textContent);
-      expect(currentTabs).toHaveLength(4);
+      expect(currentTabs).toHaveLength(3);
       expect(currentTabs).not.toContain(i18n.t("settings.tabAuth"));
       tabs.push(currentTabs);
       expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(role === "owner");
@@ -577,7 +614,9 @@ describe("Home request history", () => {
     expect(warning.textContent).toContain(i18n.t("usage.serviceFailure.auth"));
     expect(container.textContent).toContain(i18n.t("usage.traffic.badge"));
     expect(container.textContent).not.toContain(i18n.t("health.unknown"));
-    await act(async () => warning.querySelector("button")!.click());
+    const trigger = warning.querySelector("button")!;
+    trigger.focus();
+    await act(async () => trigger.click());
     await settle();
     await settle();
     expect(fetchPage).toHaveBeenCalledOnce();
@@ -609,12 +648,12 @@ describe("Home request history", () => {
     };
     await switchTab(i18n.t("usage.modelStats"));
     await switchTab(i18n.t("usage.requestLogs"));
-    await switchTab(i18n.t("settings.tabGeneral"));
-    await switchTab(i18n.t("usage.title"));
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("usage.title"));
     expect(scroll).toHaveBeenCalledOnce();
     await closeDialog();
-    await navigate(i18n.t("common.settings"));
-    await switchTab(i18n.t("usage.title"));
+    expect(document.activeElement).toBe(trigger);
+    await navigate(i18n.t("usage.title"));
+    await frame();
     const [normal] = fetchPage.mock.calls.at(-1)!;
     expect(normal.bundleId).toBeUndefined();
     expect(normal.outcome).toBeUndefined();
@@ -677,8 +716,7 @@ describe("Usage failure diagnostics", () => {
       meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 },
     });
     await mount("owner", [service, { ...service, id: "other", name: "Other" }], shares);
-    await navigate(i18n.t("common.settings"));
-    await tab("usage.title");
+    await navigate(i18n.t("usage.title"));
     await settle();
     return pages;
   }
@@ -742,9 +780,13 @@ describe("Usage failure diagnostics", () => {
     const query = overview.mock.calls[0][0];
     expect(query.toMs - query.fromMs).toBe(86_400_000);
     const alert = Array.from(container.querySelectorAll("button")).find(b => b.textContent === i18n.t("usage.blockAlert.multiple", { people: 2, count: 8 }));
+    alert!.focus();
     await act(async () => alert!.click());
     await settle();
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("usage.title"));
     expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: share.id, failure: "blocked" });
+    await closeDialog();
+    expect(document.activeElement).toBe(alert);
   });
 
   it("expands grouped failures, filters network requests and opens only an existing service", async ({ onTestFinished }) => {
@@ -780,11 +822,10 @@ describe("Usage failure diagnostics", () => {
   });
 
   it("asks before leaving an unsaved service and keeps the draft on cancel", async () => {
-    window.history.replaceState(null, "", "/?view=settings&editBundle=other");
+    window.history.replaceState(null, "", "/?view=usage&editBundle=other");
     vi.spyOn(usageApi, "overview").mockResolvedValue({ data } as UsageResponse<UsageOverview>);
     await mount("owner", [service, { ...service, id: "other", name: "Other" }]);
     await settle();
-    await tab("usage.title");
     await act(async () => container.querySelector<HTMLButtonElement>("#bundle-nav-connection")!.click());
     const field = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
     await act(async () => {

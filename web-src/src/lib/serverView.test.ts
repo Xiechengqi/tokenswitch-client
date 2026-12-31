@@ -14,6 +14,7 @@ import {
 describe("serverView", () => {
   it("reads the requested view from the query string", () => {
     expect(requestedServerView("?view=terminal")).toBe("terminal");
+    expect(requestedServerView("?view=usage")).toBe("usage");
     expect(requestedServerView("view=shares")).toBe("shares");
     expect(requestedServerView("?view=unknown")).toBeNull();
     expect(requestedServerView("")).toBeNull();

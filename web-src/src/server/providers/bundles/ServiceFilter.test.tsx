@@ -81,7 +81,7 @@ async function mount(allowed = true) {
   </QueryClientProvider>));
 }
 async function openSettings() {
-  await click(host.querySelector<HTMLButtonElement>('button[aria-label="设置"]')!);
+  await click(button("设置"));
   const tab = buttons().find(b => b.role === "tab" && b.textContent === i18n.t("settings.tabShare"))!;
   await act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
   return document.querySelector<HTMLElement>('[role="tabpanel"] button:has(svg.lucide-activity)')!;

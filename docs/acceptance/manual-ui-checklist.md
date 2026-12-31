@@ -22,6 +22,9 @@ Run the checks manually at:
 - Shell renders without blank first screen after setup/login state is known.
 - Navigation labels do not wrap into unreadable text or overlap icons.
 - Topbar actions remain clickable and do not cover page content.
+- [ ] 在 1360、768、390 和 320 像素宽度下切换简体中文、繁体中文、英文和日文。无需悬停即可依次看到「账号、分享、使用统计、终端、设置」的图标与文字，名称完整，页面不横向滚动。账号用人物图标，使用统计用柱状图标。按 Tab 核对焦点顺序与画面一致，读屏名称与文字一致。
+- [ ] 768 像素及以上时，导航与标志、刷新、添加供应商同一行，添加按钮有文字。窄屏时，刷新和添加只显示图标，读屏能区分两项。导航单独占第二行，各项等宽，图标在上，文字在下，触控高度至少 44 像素。滚动后只有这两行固定，总高不超过 120 像素。筛选条随列表滚动，键盘焦点不被遮挡。
+- [ ] 分别用禁用终端的站长和租客工作区核对四个入口均匀排列，仍能打开使用统计。有终端权限时，打开、最小化和关闭终端，核对按钮高亮与按下状态。
 - Tables scroll horizontally when needed instead of overflowing the viewport.
 - Buttons and inputs keep stable dimensions while loading or changing state.
 - Input and textarea placeholder text stays visibly lighter than entered values in both themes.
@@ -141,6 +144,10 @@ Run the checks manually at:
 
 ## Usage
 
+- [ ] 从顶栏点一次「使用统计」或打开 `?view=usage`，弹窗只显示一次标题，筛选区占满整行，控件从左侧开始排列，保留五个表格标签。关闭后地址不再含 `view=usage`，其他参数和锚点保留。刷新后不自动重开。
+- [ ] 分别点击首页请求摘要、连续失败的「查看请求记录」和多人被挡提醒。核对近 24 小时的服务、失败结果或分享被挡筛选，记录加载后自动滚到请求列表。关闭后焦点回到原按钮。从顶栏重新打开时显示当天数据，不沿用卡片筛选。
+- [ ] 四种语言下核对自动刷新关闭及每 10、30、60 秒选项，以及当天、近 24 小时、近 7、14、30 天的范围。菜单、选中值和趋势图范围均使用本地语言，不显示 `30s`、`7d` 等缩写。
+
 - Overview cards and trends use the same half-open time range and global filters as every table. Request count includes only user inference; supplemental calls add Token volume without adding requests; health probes stay absent.
 - The five tabs are Requests, Providers, Models, Share / Users, and Clients. Provider rows aggregate a Bundle once and show its Claude/Codex/Gemini Surface breakdown; models are grouped by `(Surface, actual upstream model)`; clients are grouped by `(client family, version)` with non-success outcomes, the top failure kinds, and the last success and failure times. Records written before client detection appear as Not recorded.
 - Filters for Claude/Codex/Gemini Surface, Provider Bundle, Share, normalized user email, `(Surface, actual model)`, outcome, Usage state, agent client, and time range remain usable. Selecting a model also selects its Surface.
@@ -152,6 +159,8 @@ Run the checks manually at:
 - OAuth quota remains display-only unless the upstream reports an explicit, unexpired rate-limit or exhaustion state; Share Token limits and Share Market seat pricing remain available in their owning screens.
 
 ## Settings, Auth, Router, Backup
+
+- [ ] 站长和租客的设置只显示「通用、分享、高级」。核对保存和未保存时的关闭提醒，取消关闭后草稿保留。验证 `?view=settings`、`?view=shares` 和有权限时的 `?view=terminal`。在设置链接后分别加 `&section=service-alerts` 和 `&section=server-storage`，核对定位、焦点和关闭后的参数清理。
 
 - Verify first setup, Router password and email code sign-in, API token access, Router configuration, Client tunnel status and backup/restore.
 - Open an owner console through a Client URL and in a Router frame. Settings → General explains where to sign out on the Router and has no sign-out button. Closing Settings keeps the console open. Signing out on the Router invalidates the window’s access.
