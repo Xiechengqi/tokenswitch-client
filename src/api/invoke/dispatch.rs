@@ -441,6 +441,21 @@ async fn web_invoke_dispatch(
                 rebind_custom_provider_bundle_action(state, input).await?
             ))
         }
+        "preview_bundle_switch" | "apply_bundle_switch" => {
+            let principal = require_web_admin_session(state, headers).await?;
+            if principal.source == crate::api::session::WebPrincipalSource::LeaseTenant
+                || state.market_workspace.access().1.is_some()
+            {
+                return Err(ApiError::forbidden("Client owner required"));
+            }
+            require_provider_write_contract(state, headers)?;
+            Box::pin(web_bundle_switch(
+                state,
+                &args,
+                command == "apply_bundle_switch",
+            ))
+            .await
+        }
         "delete_provider_bundle" => {
             require_provider_write_contract(state, headers)?;
             let id = web_arg_string_any(&args, &["id", "bundleId"])?;

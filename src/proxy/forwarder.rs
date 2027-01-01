@@ -3276,6 +3276,11 @@ async fn forward_with_attempt_inner(
                 && invocation.provider_type == ProviderType::CodexOAuth
                 && !crate::state::token_market::active()
             {
+                // A retry must not redeem a reset on the new supplier.
+                if let Some(pinned) = attempt_context.execution.as_ref() {
+                    let shares = state.shares.read().await;
+                    ensure_execution_matches_share_binding(pinned, &shares, app, &share_id)?;
+                }
                 legacy_share_reset(&state, &share_id).await;
             }
             request_context.share_name = Some(invocation.share_name);
@@ -16833,6 +16838,23 @@ async fn bridge_responses_websocket_inner(
                             }
                             AxumWsMessage::Pong(_) => continue,
                             AxumWsMessage::Text(_) | AxumWsMessage::Binary(_) => {}
+                        }
+                        // The admission guard spans the socket, not just one turn.
+                        // A forced switch may have moved the address since upgrade.
+                        // Never start a turn or steer on the old account afterwards.
+                        if let Some(id) = request_context.share_id.as_deref() {
+                            let current = {
+                                let shares = state.shares.read().await;
+                                ensure_execution_matches_share_binding(&execution, &shares, AppKind::Codex, id)
+                            };
+                            if let Err(error) = current {
+                                downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error)))
+                                    .await.map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
+                                if response_in_flight {
+                                    continue;
+                                }
+                                return Err(error);
+                            }
                         }
                         let inbound_received_at = Instant::now();
                         let resumed = if expiry.is_some() && !response_in_flight && !session_image_controls {
@@ -40510,6 +40532,23 @@ pub(crate) mod tests {
                 .map(|execution| execution.stored.provider.id.as_str()),
             Some("codex-fixture")
         );
+
+        // A forced address switch must not replay this attempt on its successor.
+        let mut shares = ShareStore::default();
+        shares.shares.push(bound_test_share(
+            "moving",
+            AppKind::Codex,
+            ProviderType::Codex,
+            "successor",
+        ));
+        let conflict = ensure_execution_matches_share_binding(
+            next.execution.as_ref().unwrap(),
+            &shares,
+            AppKind::Codex,
+            "moving",
+        )
+        .unwrap_err();
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
 
         let refreshed = next.reserve_auth_refresh(&execution).unwrap();
         assert!(refreshed.auth_refresh_attempted());

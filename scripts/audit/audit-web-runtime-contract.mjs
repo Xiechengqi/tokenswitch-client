@@ -109,6 +109,12 @@ for (const command of commands) {
   }
 }
 
+for (const name of ["preview_bundle_switch", "apply_bundle_switch"]) {
+  const entry = commandByName.get(name);
+  if (!entry?.implemented || entry.workspaceAccess !== "host" || entry.feature !== "shares") {
+    fail(name + " must be a host-only share operation");
+  }
+}
 const updateUsers = commandByName.get("update_share_users");
 if (!updateUsers?.implemented || updateUsers.feature !== "shares" ||
     updateUsers.workspaceAccess !== commandByName.get("update_share_expiration")?.workspaceAccess) {

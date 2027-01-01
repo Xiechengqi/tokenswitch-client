@@ -64,6 +64,7 @@ import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { enableBundleShare, shareForBundle, type ShareFocus } from "./bundleShare";
 import { accountPreflightIssue, isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } from "./bundleCard";
+import { SwitchServiceDialog, addressUsers } from "./SwitchServiceDialog";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
@@ -242,6 +243,9 @@ export function ProviderBundlesPage({
   >(null);
   const { role, leaseId, routerHome, commands } = useWorkspaceScope();
   const tenant = role === "tenant";
+  const canSwitch = !tenant && (!commands || (commands.has("preview_bundle_switch") && commands.has("apply_bundle_switch")));
+  const switchService = (id: string) => open({ dialog: { id, switching: true } });
+  const deleteUsers = addressUsers(deleting?.share);
   const recoveryButton = useRef<HTMLButtonElement>(null);
   const refreshButton = useRef<HTMLButtonElement>(null);
   const confirmOverwrite = popup === "overwrite";
@@ -848,6 +852,7 @@ export function ProviderBundlesPage({
                   onPrepareAccess={() => void handlePrepareAccess(bundle)}
                   menuOpen={typeof popup === "object" && popup.menu === bundle.id}
                   onMenuChange={shown => shown ? open({ popup: { menu: bundle.id } }) : close()}
+                  onSwitch={canSwitch && sharesByBundle.get(bundle.id) ? () => switchService(bundle.id) : undefined}
                   onDelete={() => {
                     setDeleting({ bundle, share: sharesByBundle.get(bundle.id) });
                     open({ popup: "delete" });
@@ -864,7 +869,20 @@ export function ProviderBundlesPage({
         <ShareInvitationDialog invitation={invitation} close={close}
           restoreFocus={() => refreshButton.current?.focus()} />
       )}
-      {active &&
+      {dialog?.switching && canSwitch && (
+        <SwitchServiceDialog key={dialog.id} sourceId={dialog.id} bundles={bundles} addresses={sharesByBundle}
+          troubled={troubled} accounts={accountsQuery.data ?? []} navigation={navigation}
+          loading={bundlesQuery.isLoading || sharesQuery.isLoading || accountsQuery.isLoading}
+          failed={bundlesQuery.isError || sharesQuery.isError || accountsQuery.isError}
+          editAccess={bundle => editService(bundle, "share")}
+          add={canCreate ? () => openEditor({ mode: "create" }) : undefined}
+          restoreFocus={() => {
+            const menu = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-service-menu]"))
+              .find(button => button.dataset.serviceMenu === dialog.id);
+            (menu ?? refreshButton.current)?.focus({ preventScroll: true });
+          }} />
+      )}
+      {active && !dialog?.switching &&
         (connection && showConnection ? (
           <OpenAccountService.Provider value={editAccountService}>
             <ShareConnectionDialog
@@ -902,7 +920,12 @@ export function ProviderBundlesPage({
       <ConfirmDialog
         isOpen={popup === "delete" && deleting !== null}
         title={t("confirm.deleteProvider", { defaultValue: "删除服务" })}
-        message={t(deleting?.share ? "bundleActions.deleteAccess" : "confirm.deleteProviderMessage", {
+        options={canSwitch && deleting && deleteUsers > 0 && (
+          <Button variant="outline" className="mx-6 my-3" disabled={deletePending} onClick={() => switchService(deleting.bundle.id)}>
+            {t("switchService.title")}
+          </Button>
+        )}
+        message={(canSwitch && deleteUsers > 0 ? t("switchService.users", { count: deleteUsers }) + "\n" + t("switchService.keepAccess") + "\n" : "") + t(deleting?.share ? "bundleActions.deleteAccess" : "confirm.deleteProviderMessage", {
           defaultValue: "确定删除 {{name}}？此操作无法撤销。",
           name: deleting?.bundle.name ?? "",
         })}

@@ -131,9 +131,19 @@ Run the checks manually at:
 - Fixed Family/Profile identity, canonical website, endpoint, protocol, and auth fields cannot be changed through display-name or metadata edits. The Custom Family exposes only the explicit custom controls allowed by the registry.
 - The editor has exactly one global Save action at the bottom. There are no per-tab Save buttons, and saving submits the complete Bundle plus the one Bundle-scoped Share configuration.
 - Create/edit/test/fetch-model actions follow the capability gates of the active Surface without introducing a current/selected service state.
-- Bundle cards and the editor expose no Switch, Select, Set Current, Clear Current, or hot-switch action. Runtime routing is resolved from the request route, Bundle Surface, or Share binding.
+- Bundle cards and the editor have no global current-service selector or automatic failover. Runtime routing is resolved from the request route, Bundle Surface, or Share binding.
 - [ ] 首页卡片、编辑页导航和分享详情显示「不限模型」「只允许 N 个模型」「不允许 N 个模型」或「都用 X」。首页相同设置合并，指定模型可写成「Claude → X」。不同设置分别显示，长名称不挤压操作按钮。
 - Saving, reloading, editing, and deleting a Bundle preserve its complete Surface set and revision. One confirmation removes an exclusively bound Share and its Bundle. Stale revisions, mixed bindings, active rentals and in-flight requests must block removal.
+
+### 换供应商
+
+- [ ] 在简中、繁中、英文和日文，亮暗两种主题，320、390、768、1360 像素宽度下检查菜单、弹窗和确认按钮。长服务名、接口名和模型名能换行，正文可滚动，键盘焦点清楚，页面没有横向滚动。
+- [ ] 从卡片菜单、连续失败提示、登录失效提示、有人使用时的删除确认框分别进入。删除确认框说明换供应商可以保留地址和名单，按钮上下有间距，删除仍可继续。检查原来的接口重新检测和连接窗口工具连接状态。租客和无权限会话没有入口，直接打开链接也不能操作。
+- [ ] 只有一个服务时可添加服务。未使用的服务在前，异常的服务靠后并仍可选。检查禁用行原因。直接打开和刷新 `?switchBundle=<id>` 不泄露人员或选择。同名服务用账号或地址前缀区分。长列表选中后只留一行与「重新选」，换回时也直接显示影响。预览时返回或关闭不提示丢弃，正在提交时禁止关闭。检查加载失败重试和关闭后焦点。
+- [ ] 分别验证单向移交、双方都有使用者、三接口与单接口互换。核对近七天去重人数只计当前可访问者，本人另列。没人用的停用接口合并且不标红，对方没有其他使用者时只写一句。核对受限模型，目录不全时不作保证。对方也有人时明确列出改用的服务和人数，确认按钮显示「互换」。
+- [ ] 制造版本冲突、挂售、出租、未结算、登录失效、无可用接口、跨账号重置周期和美元无法计量的情况，确认双方均未改变。账号周期错误可直接打开对应服务的「接入与授权」修改「额度周期」。用长请求检查等待数量、两秒重试、取消及一分钟超时。等十秒后核对直接切换按钮和中断提示，检查旧请求不向新服务重放、旧连接的新一轮请求需重连，已完成的请求仍归原服务和原用户。
+- [ ] 在授权测试环境用原地址及原名单实际发请求，核对新上游，名单外请求仍被拒。检查地址、总量、每人已用量、限额、到期、并发、暂停、公开和仅本人状态，个人工具权限没有自动转给其他账号。首页卡片没有额外地址行。重启后复查分享页、统计的服务与地址，历史请求仍归实际服务，按人用量连续。
+- [ ] 确认两份描述同步。模拟保存成功后 Router 同步暂时失败，核对未同步提示、重试后生效和「换回去」再次预览。检查恢复上游时原有接口限制不会放宽。
 
 ## Shares
 

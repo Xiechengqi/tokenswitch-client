@@ -31,6 +31,9 @@ export function ShareUsageTable({ report, onRecords }: ShareUsageTableProps) {
     const name = share && (!child || byUser) ? label(share) : undefined;
     const shareName = name && <>
       <div className="truncate font-medium" title={name.name}>{name.name}</div>
+      {share?.shareSlug && share.shareSlug !== name.name && (
+        <div className="truncate text-xs text-muted-foreground" title={share.shareSlug}>{share.shareSlug}</div>
+      )}
       {name.shortId && <div className="font-mono text-xs text-muted-foreground">{name.shortId}</div>}
     </>;
     const user = email !== undefined && (!child || !byUser) && (

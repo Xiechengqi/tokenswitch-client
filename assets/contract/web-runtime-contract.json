@@ -1938,6 +1938,24 @@
       "notes": "Atomically creates or updates every Surface in a Provider Bundle."
     },
     {
+      "name": "preview_bundle_switch",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/preview_bundle_switch",
+      "notes": "Check both revisions and report the impact on each address."
+    },
+    {
+      "name": "apply_bundle_switch",
+      "workspaceAccess": "host",
+      "support": "native",
+      "implemented": true,
+      "feature": "shares",
+      "endpoint": "POST /web-api/invoke/apply_bundle_switch",
+      "notes": "Move or exchange addresses in a single local transaction."
+    },
+    {
       "name": "delete_provider_bundle",
       "workspaceAccess": "tenant",
       "support": "native",

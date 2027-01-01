@@ -11,6 +11,10 @@ use crate::domain::sharing::router_contract::{
     ShareUserUsageEditAction,
 };
 
+#[path = "bundle_switch.rs"]
+mod bundle_switch;
+pub(in crate::api) use bundle_switch::web_bundle_switch;
+
 #[cfg(test)]
 #[path = "share_router_preflight_tests.rs"]
 mod share_router_preflight_tests;
