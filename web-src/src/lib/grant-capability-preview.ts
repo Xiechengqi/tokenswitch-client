@@ -46,7 +46,7 @@ export type GrantPreview = {
   subject?: string;
   ready: boolean;
   unavailable: boolean;
-  rows: { operation: ShareOperation; available: boolean; selected: boolean; needsReconfirm: boolean; usdAvailable?: boolean; codexBilling?: CodexBilling[] }[];
+  rows: { operation: ShareOperation; availableApps?: string[]; available: boolean; selected: boolean; needsReconfirm: boolean; usdAvailable?: boolean; codexBilling?: CodexBilling[] }[];
   requiredAcknowledgements?: { condition: string; scope: string; operation: ShareOperation }[];
   previewCredential?: string;
   expiresAt?: number;
@@ -59,6 +59,8 @@ export function parseGrantPreview(raw: unknown, shareId: string, input: GrantPre
     || typeof preview.ready !== "boolean" || typeof preview.unavailable !== "boolean"
     || !Array.isArray(preview.rows) || preview.rows.length > SHARE_OPERATIONS.length
     || preview.rows.some(row => !row || !SHARE_OPERATIONS.includes(row.operation)
+      || row.availableApps !== undefined && (!Array.isArray(row.availableApps) || row.availableApps.length > 3
+        || row.availableApps.some(app => !["claude", "codex", "gemini"].includes(app)))
       || typeof row.available !== "boolean" || typeof row.selected !== "boolean" || typeof row.needsReconfirm !== "boolean" || row.usdAvailable !== undefined && typeof row.usdAvailable !== "boolean" || !validCodexBilling(row.codexBilling))
     || preview.requiredAcknowledgements && (!Array.isArray(preview.requiredAcknowledgements)
       || preview.requiredAcknowledgements.some(a => !a || typeof a.scope !== "string" || typeof a.condition !== "string"

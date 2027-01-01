@@ -24,6 +24,7 @@ function bundle(app: App, modelPolicy: ProviderRuntimePlan["modelPolicy"] = { mo
 
 const toml = `model = "demo"
 model_provider = "tokenswitch"
+web_search = "disabled"
 
 [model_providers.tokenswitch]
 name = "TokenSwitch"
@@ -74,7 +75,7 @@ ${prefix}ANTHROPIC_MODEL='demo'
 ${prefix}ANTHROPIC_DEFAULT_HAIKU_MODEL='demo'
 claude`,
       codex: `${prefix}TOKENSWITCH_ONCE_KEY='example'
-codex -c 'model_provider=tokenswitch' -c 'model_providers.tokenswitch.name=TokenSwitch' -c 'model_providers.tokenswitch.wire_api=responses' -c 'model_providers.tokenswitch.env_key=TOKENSWITCH_ONCE_KEY' -c 'model_providers.tokenswitch.base_url=https://demo.example/v1' -c 'model_providers.tokenswitch.model_catalog_url=https://demo.example/v1/models' -c 'model=demo'`,
+codex -c 'model_provider=tokenswitch' -c 'web_search=disabled' -c 'model_providers.tokenswitch.name=TokenSwitch' -c 'model_providers.tokenswitch.wire_api=responses' -c 'model_providers.tokenswitch.env_key=TOKENSWITCH_ONCE_KEY' -c 'model_providers.tokenswitch.base_url=https://demo.example/v1' -c 'model_providers.tokenswitch.model_catalog_url=https://demo.example/v1/models' -c 'model=demo'`,
       gemini: `${prefix}GOOGLE_GEMINI_BASE_URL='https://demo.example'
 ${prefix}GEMINI_API_KEY='example'
 gemini -m 'demo'`,

@@ -615,7 +615,7 @@ function ActiveProviderBundleEditor({
       disclosures.reveal({ clients: true });
       focusWhenRendered(editorRef.current, "bundle-card-clients", "start");
     } else if (typeof initialSection === "object") {
-      openShare("bundle-share-search");
+      openShare(initialSection.operation ? undefined : "bundle-share-search");
     } else if (initialSection === "ownerOnly") {
       openShare("bundle-share-owner-only");
     } else if (initialSection === "addUser" || initialSection === "parallel") {
@@ -902,6 +902,7 @@ function ActiveProviderBundleEditor({
         )}
         <ProviderShareSection
           bundleId={savedBundle?.id}
+          initialOperation={typeof initialSection === "object" ? initialSection.operation : undefined}
           initialEmail={typeof initialSection === "object" ? initialSection.email : undefined}
           limits={limits}
           onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}

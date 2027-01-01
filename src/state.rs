@@ -15952,7 +15952,10 @@ impl ServerStateInner {
     ) {
         let share_block = share_block.filter(|_| !interrupted && status_code >= 400);
         let filtered = status_code == 403
-            && failure_kind.as_deref() == Some("provider_requested_model_filtered");
+            && matches!(
+                failure_kind.as_deref(),
+                Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
+            );
         let mut route = route.filter(|_| !interrupted && (status_code >= 500 || filtered));
         let outcome = if interrupted {
             UsageOutcome::Interrupted
@@ -16046,7 +16049,7 @@ impl ServerStateInner {
                     log.outcome = outcome;
                     log.failure_kind = update_failure_kind;
                 }
-                log.share_block = share_block;
+                log.share_block = share_block.clone();
                 log.completed_at_ms = completed_at_ms;
                 log.end_to_end_duration_ms = duration_ms;
                 log.attempt_count = log.attempt_count.max(attempt_count.max(1));

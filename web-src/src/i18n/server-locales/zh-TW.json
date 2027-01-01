@@ -286,12 +286,12 @@
     "claudeFile": "沒有檔案就新建。已有內容時，把這幾項加進 env，保留其他設定。",
     "geminiFile": "沒有檔案就新建。已有內容時，把 auth.selectedType 加進 security，保留其他設定。",
     "envFile": "沒有檔案就新建。已有內容時，加入下面幾行，直接替換同名的行。",
-    "top": "沒有檔案就新建。已有內容請保留，將 model_provider 和 model（如有）放在檔案最上方，所有 [表格] 之前。同名項目請替換。",
+    "top": "沒有檔案就新建。保留已有內容，將 model_provider、model 和 web_search（如有）放在檔案最上方，所有 [表格] 之前。同名項目請替換。",
     "reopen": "工具已開啟的話，請先結束再重新開啟。",
     "claudePriority": "如果 settings.json 裡已儲存這些設定，以檔案裡的為準。",
     "geminiProject": "專案資料夾或上層目錄有 .env 時，Gemini 只讀取那一份。也把這幾行加進去，或改用「只用這一次」。詢問是否信任資料夾時，請確認來源安全後選擇信任。",
     "undoClaude": "換回原來的帳號時，刪除剛加進 env 的幾項，還原原本的值，再重新開啟 Claude Code。",
-    "undoCodex": "換回原來的帳號時，刪除剛加的設定，再重新開啟 Codex。至少要刪除 config.toml 裡的 model_provider 行，model 行（如有）請刪除或改回原來的值。",
+    "undoCodex": "換回原來的帳號時，刪除剛加的設定，再重新開啟 Codex。至少要刪除 config.toml 裡的 model_provider 行，model 和 web_search 行（如有）請刪除或改回原來的值。",
     "undoGemini": "換回原來的帳號時，刪除各個 .env 裡剛加的幾行，重新開啟 Gemini CLI，用 /auth 選回原來的登入方式。",
     "terminal": "在終端機執行",
     "geminiAuth": "出現登入選項時，按兩次 Enter，選擇「Use Gemini API Key」並確認金鑰。以前用 Google 帳號登入過？請在 Gemini CLI 輸入 /auth，切換到「Use Gemini API Key」。",
@@ -318,7 +318,21 @@
     "empty": "尚無模型清單，請稍後重新整理。",
     "link": "複製分享連結",
     "wait": "尚未確認 Router 同步，請檢查分享狀態。",
-    "forgot": "忘記密碼？可切換至信箱驗證碼登入。"
+    "forgot": "忘記密碼？可切換至信箱驗證碼登入。",
+    "searchOff": "沒開。{{tool}} 無法搜尋網頁，其他都能用。",
+    "searchOn": "已開。",
+    "searchSaving": "正在儲存…",
+    "searchTokens": "搜尋次數不計入 Token 限額。",
+    "searchAdd": "已經設定過的，在 config.toml 頂部加上 web_search = \"disabled\"，再重新開啟 Codex。",
+    "searchRemove": "已經設定過的，把 config.toml 裡 web_search 那一行刪掉，再重新開啟 Codex。",
+    "searchConflict": "授權已變更，無法儲存。請重新讀取。",
+    "searchFailed": "無法確認儲存結果。請檢查連線後重試。",
+    "toolBlocked": "收到了 {{tool}} 的請求，但{{operation}}沒開，被拒絕了。",
+    "searchFix": "開啟上方的「網頁搜尋」，或在 config.toml 頂部加上 web_search = \"disabled\"，再重新開啟 Codex。",
+    "searchConfig": "在 config.toml 頂部加上 web_search = \"disabled\"，再重新開啟 Codex。",
+    "searchAbove": "開啟上方的「網頁搜尋」。",
+    "searchAsk": "請聯絡分享給你的人開啟網頁搜尋。",
+    "toolFix": "請在「接入與授權」裡開啟對應工具。"
   },
   "openaiAccount": {
     "featureTitle": "模型能力與測試",
@@ -3129,7 +3143,10 @@
       "denied": "沒有修改權限，請檢查登入狀態。",
       "check": "無法儲存，請到「編輯分享」確認授權和額度。",
       "failed": "無法確認儲存結果，請檢查連線後重試。",
-      "message": "我把這些服務分享給你了。\n{{services}}\n1. 開啟連結，用 {{email}} 登入，首次登入時請到信箱收取驗證碼。\n2. 在每個服務卡片右上角點選鏈條圖示（連線），產生自己的 API Key，再依照頁面說明設定工具。"
+      "message": "我把這些服務分享給你了。\n{{services}}\n1. 開啟連結，用 {{email}} 登入，首次登入時請到信箱收取驗證碼。\n2. 在每個服務卡片右上角點選鏈條圖示（連線），產生自己的 API Key，再依照頁面說明設定工具。",
+      "allowSearch": "允許網頁搜尋",
+      "cancelled": "未儲存，你取消了確認。",
+      "noSearch": "不支援網頁搜尋"
     },
     "invite": {
       "title": "把這段話傳給他們",
@@ -3541,7 +3558,8 @@
       "share_expired": "分享已到期",
       "share_paused": "分享已暫停",
       "quota_unavailable": "暫時無法核對額度",
-      "model_not_allowed": "模型不在允許範圍"
+      "model_not_allowed": "模型不在允許範圍",
+      "capability_disabled": "工具沒開"
     },
     "blockAction": {
       "user_exhausted": "在分享的授權名單裡調高這個人的額度",
@@ -3555,7 +3573,8 @@
       "share_expired": "延長分享的有效期",
       "share_paused": "恢復分享",
       "quota_unavailable": "檢查額度設定和同步狀態",
-      "model_not_allowed": "想讓對方使用，就在「介面與模型」裡允許這個模型。否則請對方改用允許的模型"
+      "model_not_allowed": "想讓對方使用，就在「介面與模型」裡允許這個模型。否則請對方改用允許的模型",
+      "capability_disabled": "在「接入與授權」裡為這個人開啟對應工具"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} 的額度已用完，被擋 {{count}} 次",
@@ -3574,7 +3593,9 @@
       "model_not_allowed": "{{email}} 用了不允許的模型：{{models}}，被擋 {{count}} 次",
       "modelMultiple": "{{people}} 人用了不允許的模型 · {{models}} · 共 {{count}} 次",
       "modelSeparator": "、",
-      "modelList": "{{models}} 等 {{count}} 個"
+      "modelList": "{{models}} 等 {{count}} 個",
+      "capability_disabled": "{{email}} 用{{tool}}被擋 {{count}} 次",
+      "toolMultiple": "{{people}} 人因工具沒開被擋 · 共 {{count}} 次"
     },
     "blockTimes_one": "{{count}} 次",
     "omittedBlocks_one": "另有 {{count}} 次被擋未列出",
@@ -3612,7 +3633,11 @@
     },
     "deletedService": "已刪除的服務",
     "deletedShare": "已刪除的分享",
-    "otherReason": "其他原因"
+    "otherReason": "其他原因",
+    "toolDisabled": "{{tool}}沒開",
+    "builtInTools": "內建工具",
+    "builtInDisabled": "內建工具沒開",
+    "openTool": "開啟"
   },
   "buddyOps": {
     "adoptNow": "領養貓貓",

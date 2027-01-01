@@ -87,6 +87,44 @@ pub(super) fn usage_route(
     }
 }
 
+pub(super) fn record_capability_route(
+    state: &ServerState,
+    stored: &StoredProvider,
+    context: &UsageLogContext,
+    request: &super::adapters::AdapterRequest,
+    error: &anyhow::Error,
+) {
+    if error.to_string() != "SHARE_CAPABILITY_DISABLED" || context.is_health_check {
+        return;
+    }
+    let Some(id) = context.request_id.as_deref() else {
+        return;
+    };
+    let mut route = usage_route(
+        stored,
+        UsageModelMetadata {
+            requested_model: request
+                .requested_model
+                .clone()
+                .or_else(|| request.model.clone()),
+            ..Default::default()
+        },
+        context,
+        request.stream_requested,
+    );
+    // Like a model filter, this denial has no upstream attempt or account.
+    route.provider_id.clear();
+    route.account_ref = None;
+    route.auth_identity_generation = None;
+    state.enrich_audit_request(
+        id,
+        AuditRequestDetails {
+            usage_route: Some(Box::new(route)),
+            ..Default::default()
+        },
+    );
+}
+
 /// HTTP uses the admitted request's finalizer. Native socket frames and
 /// local invocations have no HTTP terminal of their own.
 pub(crate) async fn record_model_block(
@@ -592,6 +630,7 @@ pub(super) async fn update_websocket_stream_usage(
     stream_status: &str,
     error_message: Option<&str>,
     raw: Option<StreamUsageResult>,
+    share_block: Option<crate::domain::usage::traffic::ShareBlock>,
 ) {
     let persisted = state
         .update_usage_log_if(request_id, |log| {
@@ -612,6 +651,9 @@ pub(super) async fn update_websocket_stream_usage(
                 raw.response_model.apply(log);
                 log.value_resources = raw.resources.clone();
                 log.value_streamed_text_bytes = Some(raw.streamed_text_bytes);
+            }
+            if status_code == 403 && share_block.is_some() {
+                log.share_block = share_block;
             }
             let next_error = error_message.map(str::to_string);
             router_visible_changed |= log.error_message != next_error;

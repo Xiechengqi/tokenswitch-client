@@ -1,3 +1,4 @@
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { useContext } from "react";
 import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
 import { useProviderBundlesQuery } from "@/lib/query/providerBundles";
@@ -21,5 +22,12 @@ export function useFailureServices() {
     return bundle && !isArchivedFamily(bundle.familyId) && !isRetiredBundle(bundle) ? bundle : undefined;
   }
 
-  return { edit, serviceFor };
+  const { role, commands } = useWorkspaceScope();
+  function canEditTools(shareId?: string | null, email?: string | null) {
+    const share = shares?.find(s => s.id === shareId);
+    const grant = email && share?.userGrants?.[email];
+    return role !== "tenant" && (!commands || commands.has("save_provider_bundle_share"))
+      && !!share && !!email && (!grant || grant.manager !== "routerShareMarket" && !grant.role.startsWith("token_market"));
+  }
+  return { edit, serviceFor, canEditTools };
 }

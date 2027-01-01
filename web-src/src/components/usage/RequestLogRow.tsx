@@ -3,13 +3,15 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { hasObservedUsage, requestProcessedTokens, type UsageApp, type UsageRequest } from "@/types/usage";
-import { fmtInt, formatDurationMs, getLocaleFromLanguage, outcomeLabelKey, requestDurationMs, usageModel, type UsageLabel } from "./format";
+import { disabledTools, fmtInt, formatDurationMs, getLocaleFromLanguage, outcomeLabelKey, requestDurationMs, usageModel, type UsageLabel } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
 export function RequestOutcome({ row, showStatus = true }: { row: UsageRequest; showStatus?: boolean }) {
   const { t } = useTranslation();
-  const reason = t(outcomeLabelKey(row), t("usage.failureClass.unknown"));
+  const reason = row.shareBlock?.reason === "capability_disabled"
+    ? row.shareBlock.operations?.length ? t("usage.toolDisabled", { tool: disabledTools(t, row.shareBlock.operations) }) : t("usage.builtInDisabled")
+    : t(outcomeLabelKey(row), t("usage.failureClass.unknown"));
   const limit = row.shareBlock?.limit;
   const color = row.outcome === "success" ? "text-emerald-700 dark:text-emerald-400"
     : row.outcome === "pending" ? "text-amber-700 dark:text-amber-400" : "text-red-700 dark:text-red-400";

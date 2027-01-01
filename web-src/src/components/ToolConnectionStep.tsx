@@ -9,7 +9,7 @@ import type { UsageRequest } from "@/types/usage";
 import { formatRelativeTime } from "@/utils/providerQuotaUi";
 import { Button } from "./ui/button";
 import { ConnectionFailure } from "./ConnectionDiagnosis";
-import { getLocaleFromLanguage } from "./usage/format";
+import { disabledTools, getLocaleFromLanguage } from "./usage/format";
 import type { useToolConnection } from "./useToolConnection";
 
 function toolName(row: UsageRequest, version = false) {
@@ -58,13 +58,17 @@ export function ToolConnectionBar({ panel, step, watch, tool, personal }: ToolSt
   );
 }
 
-export function ToolConnectionStep({ step, watch, steps, tool, personal, navigation }: ToolStatusProps & {
+export function ToolConnectionStep({ step, watch, steps, tool, personal, navigation, searchVisible }: ToolStatusProps & {
+  searchVisible: boolean;
   steps: SetupStep[];
   navigation?: ServerNavigation;
 }) {
   const { t, i18n } = useTranslation();
   const { request, previous, now, tips, unavailable, paused, since } = watch;
   if (watch.hidden) return null;
+  const searchAdvice = request?.app === "codex"
+    ? searchVisible ? "connection.searchFix" : "connection.searchConfig"
+    : searchVisible ? "connection.searchAbove" : "connection.searchAsk";
   const files = steps.flatMap(step => step.path ?? []);
   const success = request?.outcome === "success";
   const model = request?.requestedModel || request?.model || request?.actualModel;
@@ -94,6 +98,11 @@ export function ToolConnectionStep({ step, watch, steps, tool, personal, navigat
             <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0" />
             <span>{summary}</span>
           </p>
+        ) : request.shareBlock?.reason === "capability_disabled" || request.failureKind === "SHARE_CAPABILITY_DISABLED" ? (
+          <>
+            <p>{t("connection.toolBlocked", { tool, operation: disabledTools(t, request.shareBlock?.operations) })}</p>
+            <p>{t(request.shareBlock?.operations?.includes("tool.web_search") ? searchAdvice : "connection.toolFix")}</p>
+          </>
         ) : (
           <>
             <p>{summary}</p>

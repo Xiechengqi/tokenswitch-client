@@ -57,18 +57,20 @@ export interface UsageSurface {
 
 export const BLOCK_REASONS = [
   "user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed", "user_parallel_limit",
-  "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable", "model_not_allowed",
+  "share_parallel_limit", "share_exhausted", "share_expired", "share_paused", "quota_unavailable", "model_not_allowed", "capability_disabled",
 ] as const;
 export type BlockReason = typeof BLOCK_REASONS[number];
 export const isParallelBlock = (reason: BlockReason) =>
   reason === "user_parallel_limit" || reason === "share_parallel_limit";
 
 export interface ShareBlock {
+  operations?: import("@/lib/share-capabilities").ShareOperation[];
   reason: BlockReason;
   limit?: number | null;
 }
 
 export interface BlockedCaller extends ShareBlock {
+  operation?: import("@/lib/share-capabilities").ShareOperation;
   app?: UsageApp;
   models?: { model: string | null; count: number }[];
   omittedModelCount?: number;

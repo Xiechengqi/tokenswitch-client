@@ -1,5 +1,6 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
+use crate::domain::sharing::capabilities::ShareOperation;
 use serde::Serialize;
 
 use crate::domain::providers::model::{AppKind, ProviderType};
@@ -77,6 +78,10 @@ pub enum UsageCursorError {
 
 impl UsageQuery {
     fn matches(&self, log: &UsageLog) -> bool {
+        self.matches_scope(log) && self.matches_request(log)
+    }
+
+    fn matches_scope(&self, log: &UsageLog) -> bool {
         log.record_kind != UsageRecordKind::HealthProbe
             && self.from_ms.is_none_or(|from| log.started_at_ms >= from)
             && self.to_ms.is_none_or(|to| log.started_at_ms < to)
@@ -94,10 +99,12 @@ impl UsageQuery {
                     .as_deref()
                     .is_some_and(|email| email.eq_ignore_ascii_case(user_email))
             })
-            && self
-                .actual_model
-                .as_deref()
-                .is_none_or(|model| effective_model(log) == model)
+    }
+
+    fn matches_request(&self, log: &UsageLog) -> bool {
+        self.actual_model
+            .as_deref()
+            .is_none_or(|model| effective_model(log) == model)
             && self.outcome.is_none_or(|filter| match filter {
                 OutcomeFilter::Failed => {
                     !matches!(log.outcome, UsageOutcome::Success | UsageOutcome::Pending)
@@ -330,6 +337,10 @@ pub struct BlockedCaller {
     pub share_id: String,
     pub share_name: Option<String>,
     pub reason: BlockReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<ShareOperation>,
+    #[serde(skip)]
+    pub(crate) last_block_by_app: BTreeMap<AppKind, u128>,
     pub user_email: String,
     pub limit: Option<u32>,
     pub count: u64,
@@ -598,7 +609,8 @@ pub(crate) trait UsageReport: Send + 'static {
 
 #[derive(Default)]
 pub(crate) struct OverviewReport {
-    blocked: BTreeMap<(String, BlockReason, String), BlockedCaller>,
+    codex_success: BTreeMap<(String, String), u128>,
+    blocked: BTreeMap<(String, BlockReason, String, Option<ShareOperation>), BlockedCaller>,
     failures: BTreeMap<(String, FailureReason), (String, u64, u128)>,
     budget: ReportBudget,
     total: MetricsAccumulator,
@@ -608,56 +620,103 @@ pub(crate) struct OverviewReport {
 impl UsageReport for OverviewReport {
     type Output = UsageOverview;
     const INFERENCE_ONLY: bool = false;
+
+    fn observe(&mut self, query: &UsageQuery, log: &UsageLog) -> anyhow::Result<()> {
+        if !query.matches_scope(log) {
+            return Ok(());
+        }
+        // A failure-only view still needs recovery evidence from the same scan.
+        if log.app == AppKind::Codex
+            && log.is_user_inference()
+            && !log.is_health_check
+            && log.outcome == UsageOutcome::Success
+        {
+            if let (Some(id), Some(email)) = (&log.share_id, &log.user_email) {
+                let email = email.trim().to_ascii_lowercase();
+                let retained = id.len() + email.len();
+                let last = self
+                    .budget
+                    .entry(&mut self.codex_success, (id.clone(), email), retained)?
+                    .or_default();
+                *last = (*last).max(log.completed_at_ms);
+            }
+        }
+        if query.matches_request(log) {
+            self.push(log)?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
         if let Some(block) =
             share_block(log).filter(|_| failure_class(log) == Some(FailureClass::Blocked))
         {
             if let (Some(id), Some(email)) = (&log.share_id, &log.user_email) {
                 let email = email.trim().to_ascii_lowercase();
-                let retained = 2 * (id.len() + email.len());
-                let row = self
-                    .budget
-                    .entry(
-                        &mut self.blocked,
-                        (id.clone(), block.reason, email.clone()),
-                        retained,
-                    )?
-                    .or_insert_with(|| BlockedCaller {
-                        share_id: id.clone(),
-                        share_name: None,
-                        user_email: email,
-                        reason: block.reason,
-                        count: 0,
-                        limit: None,
-                        last_at_ms: 0,
-                        active: None,
-                        models: Vec::new(),
-                        omitted_model_count: None,
-                        alert_model_count: None,
-                        model_counts: BTreeMap::new(),
-                        app: log.app,
-                    });
-                row.count += 1;
-                if block.reason == BlockReason::ModelNotAllowed {
-                    let model = log
-                        .requested_model
-                        .clone()
-                        .filter(|id| !id.trim().is_empty());
-                    let retained = optional_len(&model);
-                    let (count, apps) = self
+                // A request counts once in metrics, once per denied operation in the breakdown.
+                let operations = block
+                    .operations
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .chain(block.operations.is_empty().then_some(None));
+                for operation in operations {
+                    let retained = 2 * (id.len() + email.len());
+                    let row = self
                         .budget
-                        .entry(&mut row.model_counts, model, retained + 128)?
-                        .or_default();
-                    *count += 1;
-                    apps.insert(log.app);
-                }
-                if log.completed_at_ms >= row.last_at_ms {
-                    self.budget
-                        .replace(optional_len(&row.share_name), optional_len(&log.share_name))?;
-                    row.share_name.clone_from(&log.share_name);
-                    row.limit = block.limit;
-                    row.last_at_ms = log.completed_at_ms;
-                    row.app = log.app;
+                        .entry(
+                            &mut self.blocked,
+                            (id.clone(), block.reason, email.clone(), operation),
+                            retained,
+                        )?
+                        .or_insert_with(|| BlockedCaller {
+                            share_id: id.clone(),
+                            share_name: None,
+                            user_email: email.clone(),
+                            operation,
+                            last_block_by_app: BTreeMap::new(),
+                            reason: block.reason,
+                            count: 0,
+                            limit: None,
+                            last_at_ms: 0,
+                            active: None,
+                            models: Vec::new(),
+                            omitted_model_count: None,
+                            alert_model_count: None,
+                            model_counts: BTreeMap::new(),
+                            app: log.app,
+                        });
+                    row.count += 1;
+                    if operation.is_some() {
+                        let last = self
+                            .budget
+                            .entry(&mut row.last_block_by_app, log.app, 0)?
+                            .or_default();
+                        *last = (*last).max(log.completed_at_ms);
+                    }
+                    if block.reason == BlockReason::ModelNotAllowed {
+                        let model = log
+                            .requested_model
+                            .clone()
+                            .filter(|id| !id.trim().is_empty());
+                        let retained = optional_len(&model);
+                        let (count, apps) = self
+                            .budget
+                            .entry(&mut row.model_counts, model, retained + 128)?
+                            .or_default();
+                        *count += 1;
+                        apps.insert(log.app);
+                    }
+                    if log.completed_at_ms >= row.last_at_ms {
+                        self.budget.replace(
+                            optional_len(&row.share_name),
+                            optional_len(&log.share_name),
+                        )?;
+                        row.share_name.clone_from(&log.share_name);
+                        row.limit = block.limit;
+                        row.last_at_ms = log.completed_at_ms;
+                        row.app = log.app;
+                    }
                 }
             }
         } else if is_failure(log) {
@@ -710,8 +769,22 @@ impl UsageReport for OverviewReport {
         service_failures.truncate(SERVICE_FAILURE_LIMIT);
         let blocked_callers = self
             .blocked
-            .into_values()
-            .map(|mut row| {
+            .into_iter()
+            .map(|((id, _, email, _), mut row)| {
+                // Codex advertises search on every turn by default. A later success
+                // clears only that surface, never an explicit Claude tool request.
+                if row.operation == Some(ShareOperation::WebSearch)
+                    && row
+                        .last_block_by_app
+                        .get(&AppKind::Codex)
+                        .is_some_and(|blocked| {
+                            self.codex_success
+                                .get(&(id, email))
+                                .is_some_and(|success| success > blocked)
+                        })
+                {
+                    row.last_block_by_app.remove(&AppKind::Codex);
+                }
                 if !row.model_counts.is_empty() {
                     let mut ranked: Vec<_> = row
                         .model_counts
@@ -1234,7 +1307,14 @@ impl UsageStore {
         self.visit_logs(&self.report_selection([query])?, |log| {
             // Admission blocks belong in request history and the blocked
             // overview, never in the service's attempt totals or streaks.
-            if log.failure_kind.as_deref() == Some("provider_requested_model_filtered") {
+            if matches!(
+                log.failure_kind.as_deref(),
+                Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
+            ) || log
+                .share_block
+                .as_ref()
+                .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
+            {
                 return Ok(());
             }
             let matched = query.matches(log);

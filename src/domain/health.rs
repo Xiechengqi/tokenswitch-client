@@ -91,6 +91,7 @@ pub(crate) fn probe_failure_reason(
         | "invalidRequest"
         | "unsupported"
         | "unsupported_feature"
+        | "SHARE_CAPABILITY_DISABLED"
         | "provider_requested_model_filtered"
         | "tokenswitch_invalid_request"
         | "tokenswitch_conflict"
@@ -733,7 +734,7 @@ mod tests {
             ("model", "modelNotFound tokenswitch_not_found tokenswitch_devin_model_access_denied"),
             ("response", "upstream_response_invalid"),
             ("incomplete", "streamIncomplete"),
-            ("rejected", "protocol invalidConfig invalidRequest unsupported unsupported_feature provider_requested_model_filtered tokenswitch_invalid_request tokenswitch_conflict tokenswitch_transform_error tokenswitch_protocol_incompatible tokenswitch_devin_content_policy_blocked tokenswitch_devin_tool_configuration_rejected"),
+            ("rejected", "protocol invalidConfig invalidRequest unsupported unsupported_feature SHARE_CAPABILITY_DISABLED provider_requested_model_filtered tokenswitch_invalid_request tokenswitch_conflict tokenswitch_transform_error tokenswitch_protocol_incompatible tokenswitch_devin_content_policy_blocked tokenswitch_devin_tool_configuration_rejected"),
             ("unknown", "tokenswitch_no_available_provider zenRequestGate zenLocalCooldown zenFuture"),
         ] {
             for code in codes.split_whitespace() {

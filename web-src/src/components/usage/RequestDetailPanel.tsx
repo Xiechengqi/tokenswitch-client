@@ -40,8 +40,11 @@ function Detail({ label, value }: { label: string; value: ReactNode }) {
 
 export function FailureAction({ request, onClose }: { request: UsageRequest; onClose?: () => void }) {
   const { t } = useTranslation();
-  const { edit, serviceFor } = useFailureServices();
+  const { edit, serviceFor, canEditTools } = useFailureServices();
   const block = request.shareBlock;
+  const toolBlock = block?.reason === "capability_disabled";
+  const operation = block?.operations?.[0];
+  const target = toolBlock && operation && request.userEmail ? { email: request.userEmail, operation } : undefined;
   const modelBlock = block?.reason === "model_not_allowed";
   const bundle = (block || request.failureClass === "blocked") && request.shareId
     ? serviceFor({ shareId: request.shareId ?? undefined, app: request.app })
@@ -66,8 +69,8 @@ export function FailureAction({ request, onClose }: { request: UsageRequest; onC
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="min-w-0 flex-[1_1_16rem]"><span className="sr-only">{t("usage.blockAdvice")} </span>{advice}</p>
-      {bundle && !restarted && !stopped && (
-        <Button size="sm" onClick={() => { onClose?.(); edit(bundle, modelBlock ? "model" : undefined); }}>{t("usage.openService")}</Button>
+      {bundle && !restarted && !stopped && (!toolBlock || canEditTools(request.shareId, request.userEmail)) && (
+        <Button size="sm" onClick={() => { onClose?.(); edit(bundle, modelBlock ? "model" : target); }}>{t("usage.openService")}</Button>
       )}
     </div>
   );

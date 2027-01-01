@@ -42,7 +42,7 @@ import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
 import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
-import { fmtInt, getLocaleFromLanguage, modelBlockAlert } from "@/components/usage/format";
+import { disabledTools, fmtInt, getLocaleFromLanguage, modelBlockAlert } from "@/components/usage/format";
 import type { ShareFocus } from "./bundleShare";
 import { isParallelBlock, type BlockedCaller, type ProviderBundleUsage, type UsageEntry } from "@/types/usage";
 import { useProviderHealth } from "@/lib/query/providerHealth";
@@ -323,6 +323,18 @@ export function ProviderBundleCard({
         share.userGrants[row.userEmail]?.manager !== "routerShareMarket")
     : undefined;
   const modelAlert = shareBlocks && modelBlockAlert(t, shareBlocks);
+  const tools = shareBlocks?.filter(row => row.reason === "capability_disabled" && row.active && row.operation && row.count >= 3);
+  const tool = tools?.[0];
+  const toolAlert = tool?.operation && tools && (tools.length === 1 ? {
+    text: t("usage.blockAlert.capability_disabled", { email: tool.userEmail, tool: disabledTools(t, [tool.operation]), count: tool.count }),
+    open: adjustShare && (() => adjustShare({ email: tool.userEmail, operation: tool.operation })),
+  } : {
+    text: t("usage.blockAlert.toolMultiple", {
+      people: new Set(tools.map(row => row.userEmail)).size,
+      count: tools.reduce((sum, row) => sum + row.count, 0),
+    }),
+    open: onOpenUsage && (() => onOpenUsage({ shareId: tool.shareId, failure: "capability_disabled" })),
+  });
   const blocks = shareBlocks?.filter(row => row.active && (isParallelBlock(row.reason) ? row.count >= 3 && row.limit != null :
     ["user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed"].includes(row.reason)));
   const first = blocks?.[0];
@@ -460,6 +472,10 @@ export function ProviderBundleCard({
               <button key={warning.field} type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400"
                 onClick={() => adjustShare(warning.field)}>{warning.text}</button>
             ) : <p key={warning.field} className="text-sm font-medium text-amber-700 dark:text-amber-400">{warning.text}</p>))}
+            {toolAlert && (toolAlert.open ? (
+              <button type="button" onClick={toolAlert.open}
+                className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]">{toolAlert.text}</button>
+            ) : <p className="text-sm font-medium text-amber-700 dark:text-amber-400 [overflow-wrap:anywhere]">{toolAlert.text}</p>)}
             {modelAlert && (canEdit && onEditShare ? (
               <button type="button" onClick={() => onEditShare("model")}
                 className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]">{modelAlert}</button>

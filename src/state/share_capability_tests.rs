@@ -1179,11 +1179,11 @@ async fn grant_capability_save_is_personal_signed_and_replayable() {
         .await
         .unwrap();
     assert_eq!(candidates["unavailable"], true);
-    assert!(candidates["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| { row["operation"] == "tool.web_search" && row["available"] == true }));
+    assert!(candidates["rows"].as_array().unwrap().iter().any(|row| {
+        row["operation"] == "tool.web_search"
+            && row["available"] == true
+            && row["availableApps"] == json!(["codex"])
+    }));
     let reconfirm = json!({
         "expectedConfigRevision":current.config_revision,
         "grantCapabilityEdits":{(email):{"operations":[operation],"reconfirm":[operation],"expectedRevision":revision}}

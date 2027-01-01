@@ -1977,6 +1977,7 @@ fn upsert_usage_row(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Re
     let payload_json = serde_json::to_string(log)?;
     let block = log
         .share_block
+        .as_ref()
         .map(|b| serde_json::to_string(&b))
         .transpose()?;
     let write = || -> anyhow::Result<usize> {

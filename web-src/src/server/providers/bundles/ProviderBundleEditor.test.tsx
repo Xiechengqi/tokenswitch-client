@@ -424,6 +424,25 @@ describe("Provider editor disclosures", () => {
     expect(i18n.getResource(lang, "translation", "share.shareSlug")).not.toMatch(/slug/i);
   });
 
+  it("opens the caller and focuses the denied operation after preview", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    const email = "alice@example.com";
+    Object.assign(mocks.shares![0], { grantCapabilityPolicy: true, configRevision: 1, userGrants: {
+      [email]: { email, active: true, role: "shareto", revision: 1, policy: { tokenPeriod: "lifetime" } },
+    } });
+    mocks.realGrants = true;
+    mocks.previewGrant.mockResolvedValue({ ready: true, rows: [
+      { operation: "tool.web_search", available: true, selected: false, needsReconfirm: false },
+    ] });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: { email, operation: "tool.web_search" } });
+      await vi.waitFor(() => expect(document.activeElement?.id).toMatch(/tool.web_search$/));
+      expect(document.querySelector<HTMLInputElement>("#share-user-email")?.value).toBe(email);
+    } finally { mocks.realGrants = false; await view.close(); }
+  });
+
   it("focuses the blocked caller search, add button and total concurrency limit", async () => {
     const view = editorFixture();
     const bundle = fixture();

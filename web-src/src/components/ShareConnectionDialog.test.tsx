@@ -1203,6 +1203,20 @@ it.each(["tenant", "zen", "forbidden"])("omits the entire setup check for %s", a
   expect(document.body.textContent).not.toContain("Send a message in the tool");
 });
 
+it("explains a hosted tool rejection and old requests without operation names", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  const failure = { ...toolRequest, ...failed, startedAtMs: serverNow + 1, statusCode: 403, failureClass: "blocked" as const,
+    serviceFailureReason: null, failureKind: "SHARE_CAPABILITY_DISABLED" };
+  requests.mockResolvedValue(historyPage(failure));
+  await tick(3000);
+  expect(watchText()).toContain("Built-in tools");
+  requests.mockResolvedValue(historyPage({ ...failure, shareBlock: { reason: "capability_disabled", operations: ["tool.web_search"] } }));
+  await tick(3000);
+  expect(watchText()).toContain("Web search");
+  expect(watchText()).toContain('web_search = "disabled"');
+});
+
 it("keeps the failure details open until dismissed even when a new success arrives", async () => {
   const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
   await setupWatch();
@@ -1326,4 +1340,195 @@ it.each(["tenant", "zen", "forbidden"])("does not observe or offer a setup short
   await setupWatch({ tenant: mode === "tenant", zen: mode === "zen" });
   expect(observer.step).toBeUndefined();
   expect(document.body.textContent).not.toContain("Waiting for the first request");
+});
+
+it.each(["ready", "off", "mixed", "offline", "error", "conflict", "pending", "reconfirm", "tenant"] as const)(
+  "uses the current grant and surface for search (%s)", async mode => {
+    auth.remote = false;
+    const email = share.ownerEmail;
+    const owner = { email, role: "owner", active: true, revision: 3,
+      policy: { tokenLimit: 500, allowedOperations: ["image.edit" as const] } };
+    const selected = !["ready", "conflict", "pending"].includes(mode);
+    const approved = { ...owner, policy: { ...owner.policy, allowedOperations: ["image.edit" as const, "tool.web_search" as const] } };
+    const current = { ...share, configRevision: 5, grantCapabilityPolicy: true, tokenLimit: 1000, parallelLimit: 2,
+      userGrants: { [email]: selected ? approved : owner,
+        "friend@example.com": { ...approved, role: "shareto", email: "friend@example.com" } } } as ShareRecord;
+    const preview = vi.spyOn(shareApi, "previewGrantCapabilities").mockImplementation(async (_id, input) => {
+      if (mode === "error") throw Error("offline");
+      return { displayVersion: 3, shareId: share.id, configRevision: 5, ready: mode !== "offline", unavailable: false,
+        rows: [{ operation: "tool.web_search", available: true, availableApps: mode === "mixed" ? ["claude"] : ["codex"],
+          selected, needsReconfirm: mode === "reconfirm" }],
+        ...(!input.subject && { previewCredential: "review", expiresAt: Date.now() + 50000,
+          requiredAcknowledgements: [{ scope: email, condition: "gap", operation: "tool.web_search" as const }] }) };
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(shareApi, "preflightProviderBundleShare").mockResolvedValue({ canShare: true } as never);
+    const save = vi.spyOn(shareApi, "saveProviderBundleShare").mockResolvedValue({
+      ...current, configRevision: 6, routerSync: { status: mode === "pending" ? "pending" : "synced" },
+      userGrants: { ...current.userGrants, [email]: mode === "off" ? owner : approved },
+    });
+    if (mode === "conflict") save.mockRejectedValue({ status: 409 });
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <WorkspaceScope.Provider value={{ role: mode === "tenant" ? "tenant" : "owner", commands: null, ownerEmail: email, tenantEmail: email }}>
+        <ShareConnectionDialog share={current} close={close} bundle={{ ...modelBundle({ mode: "passthrough" }), id: "bundle" }} />
+      </WorkspaceScope.Provider>
+    </QueryClientProvider>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    const toggle = () => document.querySelector<HTMLButtonElement>('button[role=switch]');
+    const disabled = () => document.body.textContent!.includes('web_search = "disabled"');
+    expect(preview).toHaveBeenCalled();
+    expect(disabled()).toBe(mode !== "tenant" && mode !== "off");
+    if (mode === "off") {
+      await clickLabel(i18n.t("connection.once"));
+      expect(document.querySelector("pre")!.textContent).not.toContain("web_search=disabled");
+      await act(async () => toggle()!.click());
+      expect(document.querySelector("pre")!.textContent).toContain("web_search=disabled");
+      expect(save.mock.calls[0][0].grantCapabilityEdits).toEqual({ [email]: { operations: ["image.edit"], expectedRevision: 3 } });
+      expect(document.body.textContent).toContain(i18n.t("connection.searchAdd"));
+      return;
+    }
+    if (mode === "mixed" || mode === "tenant") {
+      expect(toggle()).toBeNull();
+      if (mode === "mixed") {
+        await clickLabel("Claude Code");
+        expect(toggle()?.getAttribute("aria-checked")).toBe("true");
+      }
+      return;
+    }
+    if (mode === "offline" || mode === "error") {
+      expect(toggle()?.getAttribute("aria-checked")).not.toBe("true");
+      return;
+    }
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => toggle()!.click());
+    expect(confirm).toHaveBeenCalledOnce();
+    const sent = save.mock.calls[0][0];
+    expect(sent.grantCapabilityEdits).toEqual({ [email]: { operations: ["image.edit", "tool.web_search"], expectedRevision: 3,
+      ...(mode === "reconfirm" && { reconfirm: ["tool.web_search"] }) } });
+    expect(Object.keys(sent.userGrantEdits ?? {})).toEqual([]);
+    expect(Object.keys(sent.userUsageEdits ?? {})).toEqual([]);
+    expect(sent).toMatchObject({ tokenLimit: 1000, parallelLimit: 2, capabilityConsent: { acceptUncovered: ["gap"] } });
+    const failed = mode === "conflict" || mode === "pending";
+    expect(disabled()).toBe(failed);
+    expect(toggle()?.getAttribute("aria-checked") === "true").toBe(!failed);
+    if (failed) {
+      expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+      expect(document.querySelector('[role=alert]')).toBeTruthy();
+      expect(document.body.textContent).toContain(i18n.t(mode === "pending" ? "connection.wait" : "connection.searchConflict"));
+    }
+    else expect(document.body.textContent).toContain(i18n.t("connection.searchRemove"));
+  });
+
+function searchSession() {
+  vi.useFakeTimers();
+  const bundle = { ...modelBundle({ mode: "passthrough" }, "original"), id: "bundle" };
+  const email = share.ownerEmail;
+  function snapshot(configRevision: number, enabled: boolean) {
+    return { ...share, grantCapabilityPolicy: true, configRevision, tokenLimit: -1, parallelLimit: 2,
+      userGrants: { [email]: { email, role: "owner", active: true, revision: configRevision,
+        policy: { allowedOperations: enabled ? ["tool.web_search"] : [] } } } } as ShareRecord;
+  }
+  client.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } });
+  client.setQueryData([...shareKeys.connectInfo(share.id), 5], {
+    ...info, snippets: [...info.snippets, { app: "gemini", title: "Gemini", env: {} }],
+  });
+  vi.spyOn(shareApi, "previewGrantCapabilities").mockImplementation(async (shareId, input) => ({
+    displayVersion: 3, shareId, configRevision: input.expectedConfigRevision, ready: true, unavailable: false,
+    rows: [{ operation: "tool.web_search", available: true, availableApps: ["codex", "claude", "gemini"],
+      selected: false, needsReconfirm: false }],
+    previewCredential: "review", expiresAt: Date.now() + 50000,
+  }));
+  vi.spyOn(shareApi, "preflightProviderBundleShare").mockResolvedValue({ canShare: true } as never);
+  vi.spyOn(shareApi, "saveProviderBundleShare").mockImplementation(async params =>
+    snapshot(params.expectedConfigRevision! + 1, !!params.grantCapabilityEdits?.[email].operations.length));
+  return async (revision: number, { ownerEmail = email, service = bundle, editable = true } = {}) => {
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <WorkspaceScope.Provider value={{ role: "owner", ownerEmail, commands: editable ? null : new Set(["preview_share_capabilities"]) }}>
+        <ShareConnectionDialog share={snapshot(revision, revision === 6)} close={close} bundle={service} />
+      </WorkspaceScope.Provider>
+    </QueryClientProvider>));
+    await tick(1);
+  };
+}
+
+it("keeps the local model, key, command and watch through both search saves only", async () => {
+  auth.remote = false;
+  const show = searchSession();
+  await show(5);
+  await typeInto(modelField(), "chosen-model");
+  await fill("example-local");
+  await clickLabel(i18n.t("connection.once"));
+  const system = document.querySelector("select")!;
+  await act(async () => {
+    system.value = "windows";
+    system.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const requests = vi.mocked(usageApi.requests);
+  requests.mockResolvedValue(page({ ...toolRequest, app: "codex", userEmail: share.ownerEmail, startedAtMs: 105 }));
+  await tick(3000);
+  expect(document.body.textContent).toContain("Connected");
+  const panel = password().closest<HTMLElement>(".overflow-y-auto")!;
+  panel.scrollTop = 317;
+  const calls = requests.mock.calls.length;
+  await act(async () => commandButton(0).click());
+  const before = copy.mock.lastCall![0] as string;
+  expect(before.includes("model=chosen-model") && before.includes("example-local") && before.includes("web_search=disabled")).toBe(true);
+  for (const revision of [6, 7]) {
+    await act(async () => document.querySelector<HTMLButtonElement>("#connection-search")!.click());
+    await show(revision);
+    expect.soft(modelField()?.value).toBe("chosen-model");
+    expect.soft(password()?.value === "example-local").toBe(true);
+    expect.soft(document.querySelector("select")?.value).toBe("windows");
+    expect.soft(button(i18n.t("connection.once")).getAttribute("aria-pressed")).toBe("true");
+    expect.soft(password()?.closest(".overflow-y-auto")?.scrollTop).toBe(317);
+    expect.soft(document.body.textContent).toContain("Connected");
+    expect.soft(requests.mock.calls.length).toBe(calls);
+    await act(async () => commandButton(0).click());
+    expect.soft(copy.mock.lastCall![0] === (revision === 6 ? before.replace(" -c 'web_search=disabled'", "") : before)).toBe(true);
+  }
+  await show(8);
+  expect(modelField().value).toBe("original");
+  expect(password().value).toBe("");
+  await fill("local");
+  await show(8, { ownerEmail: "new@example.com" });
+  expect(password().value).toBe("");
+  await fill("local");
+  await show(8, { ownerEmail: "new@example.com", service: { ...modelBundle({ mode: "passthrough" }), id: "another" } });
+  expect(password().value).toBe("");
+});
+
+it("keeps the models tab and its filter when the search save refreshes the share", async () => {
+  const show = searchSession();
+  await show(5);
+  auth.send.mockResolvedValueOnce(catalog("one", "two"));
+  await clickLabel(i18n.t("connection.models"));
+  const filter = () => document.querySelector<HTMLInputElement>('input[aria-label="' + i18n.t("bundleActions.search") + '"]');
+  await typeInto(filter()!, "two");
+  await clickLabel(i18n.t("connection.setup"));
+  await act(async () => document.querySelector<HTMLButtonElement>("#connection-search")!.click());
+  await clickLabel(i18n.t("connection.models"));
+  await show(6);
+  expect(button(i18n.t("connection.models")).getAttribute("aria-selected")).toBe("true");
+  expect(filter()?.value).toBe("two");
+  expect(auth.send).toHaveBeenCalledOnce();
+});
+
+it.each(["codex", "claude", "gemini"] as const)("gives visible and read-only web search advice for %s", async app => {
+  const show = searchSession();
+  const name = { codex: "Codex", claude: "Claude Code", gemini: "Gemini CLI" }[app];
+  await show(5);
+  if (app !== "codex") await clickLabel(name);
+  const failure = { ...toolRequest, ...failed, app, userEmail: share.ownerEmail, statusCode: 403,
+    failureClass: "blocked" as const, serviceFailureReason: null, failureKind: "SHARE_CAPABILITY_DISABLED",
+    shareBlock: { reason: "capability_disabled" as const, operations: ["tool.web_search" as const] } };
+  vi.mocked(usageApi.requests).mockResolvedValue(page(failure));
+  await tick(3000);
+  expect(document.body.textContent).toContain(i18n.t("connection.searchOff", { tool: name }));
+  expect.soft(document.body.textContent).toContain("Turn on Web search above");
+  const advice = () => Array.from(document.querySelectorAll('[role="status"]')).find(el => el.textContent?.includes("rejected"))?.textContent;
+  expect(advice()?.includes('web_search = "disabled"')).toBe(app === "codex");
+  await show(5, { editable: false });
+  expect(document.querySelector("#connection-search")).toBeNull();
+  expect(advice()).not.toContain("Turn on");
+  expect(advice()).toContain(app === "codex" ? 'web_search = "disabled"' : "Ask the person who shared");
 });

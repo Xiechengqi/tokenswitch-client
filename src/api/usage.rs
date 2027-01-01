@@ -363,6 +363,10 @@ pub(crate) async fn resolve_blocked_callers(
     use crate::domain::usage::traffic::{BlockReason, ShareBlock};
     let rows = &mut data.blocked_callers;
     for row in rows.iter_mut() {
+        if row.reason == BlockReason::CapabilityDisabled {
+            row.active = state.capability_block_active(row, now).await;
+            continue;
+        }
         if row.reason == BlockReason::ModelNotAllowed {
             // Check every affected surface, including models omitted from the
             // display. An unrestricted surface also allows unnamed legacy requests.
@@ -453,7 +457,12 @@ pub(crate) async fn resolve_blocked_callers(
         (b.active == Some(true), b.last_at_ms)
             .cmp(&(a.active == Some(true), a.last_at_ms))
             .then_with(|| {
-                (&a.share_id, a.reason, &a.user_email).cmp(&(&b.share_id, b.reason, &b.user_email))
+                (&a.share_id, a.reason, &a.user_email, a.operation).cmp(&(
+                    &b.share_id,
+                    b.reason,
+                    &b.user_email,
+                    b.operation,
+                ))
             })
     });
     data.omitted_blocked_caller_count = rows.iter().skip(50).map(|r| r.count).sum();

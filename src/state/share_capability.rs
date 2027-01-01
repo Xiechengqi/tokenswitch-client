@@ -995,7 +995,20 @@ impl ServerStateInner {
             } else {
                 codex_chat_enabled(&runtime)
             };
-            anyhow::ensure!(enabled, "SHARE_CAPABILITY_DISABLED");
+            if !enabled {
+                return Err(DisabledOperations(
+                    operations
+                        .into_iter()
+                        .filter(|op| {
+                            matches!(
+                                op,
+                                ShareOperation::ImageGenerate | ShareOperation::ImageEdit
+                            )
+                        })
+                        .collect(),
+                )
+                .into());
+            }
         }
         let fingerprint = binding_fingerprint(&runtime);
         anyhow::ensure!(
@@ -1027,7 +1040,13 @@ impl ServerStateInner {
                     && !sources
                         .providers
                         .surface_is_disabled(app, &binding.provider_id),
-                "SHARE_CAPABILITY_DISABLED"
+                DisabledOperations(
+                    operations
+                        .iter()
+                        .copied()
+                        .filter(|op| !allowed || *op != ShareOperation::WebSearch)
+                        .collect()
+                )
             );
             anyhow::ensure!(
                 crate::domain::providers::share_operations::market_search_supported(
@@ -1080,21 +1099,27 @@ impl ServerStateInner {
         let scope = grant.map(|g| g.email.as_str()).unwrap_or("$default");
         let quota_unit = unit(share, grant.map(|g| &g.policy));
         if let Some(permissions) = &share.grant_capabilities {
-            let grant = grant.context("SHARE_CAPABILITY_DISABLED")?;
+            let grant = grant.ok_or_else(|| DisabledOperations(operations.clone()))?;
             let policy = permissions
                 .get(scope)
-                .context("SHARE_CAPABILITY_DISABLED")?;
+                .ok_or_else(|| DisabledOperations(operations.clone()))?;
             let fingerprint = grant_binding_fingerprint(share, app, &runtime);
             anyhow::ensure!(
                 crate::domain::sharing::shares::share_app_api_enabled(share, app)
                     && (grant.policy.allowed_apps.is_empty()
                         || grant.policy.allowed_apps.contains(&app)),
-                "SHARE_CAPABILITY_DISABLED"
+                DisabledOperations(operations.clone())
             );
-            for op in operations {
+            for op in operations.iter().copied() {
                 anyhow::ensure!(
                     policy.allowed_operations.contains(&op),
-                    "SHARE_CAPABILITY_DISABLED"
+                    DisabledOperations(
+                        operations
+                            .iter()
+                            .copied()
+                            .filter(|op| !policy.allowed_operations.contains(op))
+                            .collect()
+                    )
                 );
                 anyhow::ensure!(implemented(&runtime, op)
                     && runtime.configuration_state != crate::domain::providers::runtime::RuntimeConfigurationState::NeedsAttention
@@ -1161,13 +1186,22 @@ impl ServerStateInner {
         } else {
             None
         };
+        let allowed = |op: &ShareOperation| {
+            policy.allowed_operations.contains(op)
+                && grant
+                    .and_then(|g| g.policy.allowed_operations.as_ref())
+                    .is_none_or(|ops| ops.contains(op))
+        };
         for op in &operations {
             anyhow::ensure!(
-                policy.allowed_operations.contains(op)
-                    && grant
-                        .and_then(|g| g.policy.allowed_operations.as_ref())
-                        .is_none_or(|ops| ops.contains(op)),
-                "SHARE_CAPABILITY_DISABLED"
+                allowed(op),
+                DisabledOperations(
+                    operations
+                        .iter()
+                        .copied()
+                        .filter(|op| !allowed(op))
+                        .collect()
+                )
             );
             anyhow::ensure!(implemented(&runtime, *op), "CAPABILITY_NOT_SUPPORTED");
             anyhow::ensure!(

@@ -1,8 +1,8 @@
 import { Fragment, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFailureServices } from "./useFailureServices";
-import { type UsageFilters, type UsageOverview } from "@/types/usage";
-import { blockedModels, usageLabels, getLocaleFromLanguage } from "./format";
+import { type BlockedCaller, type UsageFilters, type UsageOverview } from "@/types/usage";
+import { disabledTools, blockedModels, usageLabels, getLocaleFromLanguage } from "./format";
 
 export function FailureReasons({ overview, onRecords }: {
   overview: UsageOverview;
@@ -11,7 +11,7 @@ export function FailureReasons({ overview, onRecords }: {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [blocksExpanded, setBlocksExpanded] = useState(false);
-  const { edit, serviceFor } = useFailureServices();
+  const { edit, serviceFor, canEditTools } = useFailureServices();
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language);
   const { serviceFailures: rows, omittedServiceFailureCount, blockedCallers = [], omittedBlockedCallerCount = 0, metrics } = overview;
   const serviceLabel = usageLabels(t, rows);
@@ -22,13 +22,16 @@ export function FailureReasons({ overview, onRecords }: {
     ["rejected", metrics.rejectedCount],
     ["unknown", metrics.unknownFailureCount],
   ] as const).filter(([, count]) => count > 0);
-  function actions(lastAtMs: number, filters: UsageFilters, app?: UsageFilters["app"]) {
+  function actions(lastAtMs: number, filters: UsageFilters, caller?: BlockedCaller) {
+    const app = caller?.reason === "model_not_allowed" || caller?.reason === "capability_disabled" ? caller.app : undefined;
+    const tools = caller?.reason === "capability_disabled";
+    const target = tools && caller.operation ? { email: caller.userEmail, operation: caller.operation } : undefined;
     const bundle = serviceFor({ ...filters, app });
     return <>
       <span className="text-xs text-muted-foreground">{t("usage.lastFailure")} {new Date(lastAtMs).toLocaleString(locale)}</span>
       <button type="button" className="text-primary hover:underline" onClick={() => onRecords(filters)}>{t("usage.viewRecords")}</button>
-      {bundle && (
-        <button type="button" className="text-primary hover:underline" onClick={() => edit(bundle, filters.failure === "model_not_allowed" ? "model" : undefined)}>{t("usage.openService")}</button>
+      {bundle && (!tools || canEditTools(caller.shareId, caller.userEmail)) && (
+        <button type="button" className="text-primary hover:underline" onClick={() => edit(bundle, filters.failure === "model_not_allowed" ? "model" : target)}>{t(tools ? "usage.openTool" : "usage.openService")}</button>
       )}
     </>;
   }
@@ -58,13 +61,15 @@ export function FailureReasons({ overview, onRecords }: {
       {(blocksExpanded ? blockedCallers : blockedCallers.slice(0, 5)).map(caller => {
         const { shareId, shareName, userEmail, reason, active, count, lastAtMs } = caller;
         return (
-          <div key={`${shareId}:${reason}:${userEmail}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div key={`${shareId}:${reason}:${userEmail}:${caller.operation ?? ""}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
-              <strong>{shareLabel({ shareId, shareName }).text}</strong> · {t(`usage.blockReason.${reason}`, t("usage.otherReason"))} · {userEmail}
+              <strong>{shareLabel({ shareId, shareName }).text}</strong> · {reason === "capability_disabled"
+                ? caller.operation ? t("usage.toolDisabled", { tool: disabledTools(t, [caller.operation]) }) : t("usage.builtInDisabled")
+                : t(`usage.blockReason.${reason}`, t("usage.otherReason"))} · {userEmail}
               {reason === "model_not_allowed" && <> · {blockedModels(t, caller)}</>} · {t("usage.blockTimes", { count })}
               {active === false && <span className="ml-2 text-xs text-muted-foreground">{t("usage.blockResolved")}</span>}
             </div>
-            {actions(lastAtMs, { shareId, userEmail, failure: reason }, reason === "model_not_allowed" ? caller.app : undefined)}
+            {actions(lastAtMs, { shareId, userEmail, failure: reason }, caller)}
           </div>
         );
       })}

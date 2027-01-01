@@ -117,9 +117,16 @@ export function requestServiceReason(row: RecentShareRequest) {
   }
 }
 
+export function disabledTools(t: TFunction, operations?: import("@/lib/share-capabilities").ShareOperation[]) {
+  return operations?.length
+    ? operations.map(op => t("share.grantMedia.operations." + op.replace(".", "_"))).join(t("connection.fileSeparator"))
+    : t("usage.builtInTools");
+}
+
 export function outcomeLabelKey(row: RecentShareRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
+  if (row.failureKind === "SHARE_CAPABILITY_DISABLED" && !row.shareBlock) return "usage.builtInDisabled";
   if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";
   if (row.shareBlock) return `usage.blockReason.${row.shareBlock.reason}`;
   const reason = requestServiceReason(row);

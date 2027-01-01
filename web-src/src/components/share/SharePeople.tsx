@@ -11,6 +11,8 @@ import { ShareTokenLimitField } from "@/components/providers/ShareTokenLimitFiel
 import { DEFAULT_USER_PARALLEL_LIMIT } from "@/components/providers/share-user-policy-batch";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import type { ShareRecord, ShareUserPolicy } from "@/lib/api/share";
+import { previewSearch } from "@/lib/webSearchGrant";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { shareKeys } from "@/lib/query/share";
 import { valueLimitLabel } from "@/lib/share-value-quota";
 import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
@@ -20,7 +22,7 @@ import { formatShareExpiry } from "@/utils/shareUtils";
 import { matchesPerson, updatePerson, type ChangeResult, type Person } from "./sharePeopleModel";
 
 type Action = { kind: "assign" | "add" | "remove" | "removeAll" | "invite"; email: string; shares: ShareRecord[] };
-type Request = { email: string; shares: ShareRecord[]; policy: ShareUserPolicy | null };
+type Request = { search?: Record<string, string>; email: string; shares: ShareRecord[]; policy: ShareUserPolicy | null };
 type Batch = Request & { results: ChangeResult[]; busy: boolean };
 type NameOf = (share: ShareRecord) => string;
 
@@ -97,7 +99,8 @@ function PersonRow({ person, resolveService, open, busy }: {
   );
 }
 
-function Assignment({ shares, fixed, nameOf, submit }: {
+function Assignment({ shares, fixed, nameOf, submit, resolveService }: {
+  resolveService?: ResolveShareService;
   shares: ShareRecord[]; fixed: string; nameOf: NameOf; submit: (request: Request) => void;
 }) {
   const { t } = useTranslation();
@@ -120,12 +123,35 @@ function Assignment({ shares, fixed, nameOf, submit }: {
   };
   const existing = (share: ShareRecord) => share.freeAccess || !!share.userGrants[email]?.active;
   const selected = choices.filter(s => !existing(s) && !unavailable(s) && checked.includes(s.id));
+  const { role, commands } = useWorkspaceScope();
+  const [allowSearch, setAllowSearch] = useState(false);
+  const [support, setSupport] = useState<{ key: string; bundles: Record<string, string> }>();
+  const candidates = !invalid && role !== "tenant" && (!commands || commands.has("save_provider_bundle_share"))
+    ? selected.filter(s => s.grantCapabilityPolicy && resolveService?.(s)?.bundle.id) : [];
+  const key = JSON.stringify([email, candidates.map(s => [s.id, s.configRevision])]);
+  const bundles = support?.key === key ? support.bundles : undefined;
+  useEffect(() => {
+    if (!candidates.length) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      const bundles: Record<string, string> = {};
+      for (const share of candidates) {
+        if (controller.signal.aborted) return;
+        const row = await previewSearch(share, email, controller.signal).catch(() => undefined);
+        const bundle = resolveService?.(share)?.bundle.id;
+        if (row && bundle) bundles[share.id] = bundle;
+      }
+      if (!controller.signal.aborted) setSupport({ key, bundles });
+    }, 180);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [key]);
+  const canSearch = bundles && Object.keys(bundles).length > 0;
   return (
     <>
       <div className="min-h-0 space-y-4 overflow-y-auto p-4 text-sm">
         <div className="space-y-1">
           <label htmlFor="person-email">{t("share.userLimit.email")}</label>
-          <Input id="person-email" type="email" value={input} readOnly={!!fixed} onChange={e => setInput(e.target.value)}
+          <Input id="person-email" type="email" value={input} readOnly={!!fixed} onChange={e => { setInput(e.target.value); setAllowSearch(false); }}
             aria-invalid={!!input && !!invalid} aria-describedby="person-email-error" />
           <p id="person-email-error" className="text-xs text-destructive">{input && invalid && t(invalid)}</p>
         </div>
@@ -149,6 +175,11 @@ function Assignment({ shares, fixed, nameOf, submit }: {
             );
           })}
         </fieldset>
+        {!!candidates.length && !bundles && <p role="status" className="text-xs text-muted-foreground">{t("common.loading")}</p>}
+        {canSearch && <div className="flex items-center gap-2">
+          <Checkbox id="person-search" checked={allowSearch} onCheckedChange={on => setAllowSearch(on === true)} />
+          <label htmlFor="person-search">{t("share.people.allowSearch")}</label>
+        </div>}
         <div className="space-y-2">
           <label htmlFor="person-limit">{t("share.tokenLimit")}</label>
           <ShareTokenLimitField id="person-limit" value={limit} onChange={setLimit} />
@@ -162,8 +193,8 @@ function Assignment({ shares, fixed, nameOf, submit }: {
         </div>
       </div>
       <DialogFooter>
-        <Button disabled={!!invalid || expired || !selected.length || amount === "invalid" || amount === "legacy"}
-          onClick={() => submit({ email, shares: selected, policy: {
+        <Button disabled={!!invalid || expired || (allowSearch && !!candidates.length && !bundles) || !selected.length || amount === "invalid" || amount === "legacy"}
+          onClick={() => submit({ email, search: allowSearch && canSearch ? bundles : undefined, shares: selected, policy: {
             tokenLimit: typeof amount === "number" ? amount : undefined, tokenPeriod: "lifetime",
             parallelLimit: DEFAULT_USER_PARALLEL_LIMIT, expiresAt,
           } })}>{t("common.save")}</Button>
@@ -260,7 +291,7 @@ export function SharePeople({ people, shares, resolveService, nameOf, search, se
     try {
       for (const share of request.shares) {
         if (results.some(result => result.share.id === share.id)) continue;
-        const result = await updatePerson(share, email, policy);
+        const result = await updatePerson(share, email, policy, request.search?.[share.id]);
         results.push(result);
         setBatch({ ...request, results: [...results], busy: true });
         if (result.problem) continue;
@@ -335,7 +366,7 @@ export function SharePeople({ people, shares, resolveService, nameOf, search, se
               </DialogDescription>
             </DialogHeader>
             {!batch && !remove && !invite ? (
-              <Assignment shares={shares} fixed={action.email} nameOf={nameOf} submit={submit} />
+              <Assignment resolveService={resolveService} shares={shares} fixed={action.email} nameOf={nameOf} submit={submit} />
             ) : (
               <>
                 <div className="min-h-0 space-y-3 overflow-y-auto p-4 text-sm">
@@ -345,6 +376,7 @@ export function SharePeople({ people, shares, resolveService, nameOf, search, se
                       {batch.results.map(({ share, problem }) => (
                         <p key={share.id} className={problem ? "text-destructive" : "text-foreground"}>
                           {nameOf(share)} · {t("share.people." + (problem ?? (remove ? "removed" : "saved")))}
+                          {!problem && batch.search && !batch.search[share.id] && <> · {t("share.people.noSearch")}</>}
                         </p>
                       ))}
                       {!busy && invites.length > 0 && <Invitation shares={invites} nameOf={nameOf} email={batch.email} />}

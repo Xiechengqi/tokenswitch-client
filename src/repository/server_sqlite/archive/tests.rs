@@ -84,6 +84,7 @@ fn local_share_block_survives_archive_and_legacy_payload_reads() {
     row.status_code = 409;
     row.outcome = crate::domain::usage::store::UsageOutcome::ClientError;
     row.share_block = Some(ShareBlock {
+        operations: vec![],
         reason: BlockReason::ShareParallelLimit,
         limit: Some(8),
     });
