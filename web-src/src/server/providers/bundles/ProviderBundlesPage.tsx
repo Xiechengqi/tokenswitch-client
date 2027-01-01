@@ -1,3 +1,4 @@
+import type { EditorTarget, ServerNavigation } from "@/hooks/useServerNavigation";
 import { SavedChecks } from "./SavedChecks";
 import type { CoreProviderApp } from "@/server/providerRegistry";
 import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose,DialogFooter } from "@/components/ui/dialog";
@@ -7,6 +8,7 @@ import { canConnect } from "@/lib/shareConnection";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -112,6 +114,7 @@ export interface ShareService {
 export type ResolveShareService = (share: ShareRecord) => ShareService | undefined;
 
 interface ProviderBundlesPageProps {
+  navigation: ServerNavigation;
   renderOverview?: (resolve: ResolveShareService, edit: EditAccountService, troubleCount: number, showTrouble: () => void) => ReactNode;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
@@ -119,11 +122,6 @@ interface ProviderBundlesPageProps {
   toolbarActions?: ReactNode;
   backToTop?: ReactNode;
 }
-
-type BundleEditorRequest =
-  | { mode: "create"; familyId?: string }
-  | { mode: "edit"; bundle: ProviderBundleView; repairAccountId?: string; initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey" }
-  | { mode: "duplicate"; bundle: ProviderBundleView };
 
 function SortableProviderBundleCard(
   props: ComponentProps<typeof ProviderBundleCard>,
@@ -152,6 +150,7 @@ function SortableProviderBundleCard(
 }
 
 export function ProviderBundlesPage({
+  navigation,
   renderOverview,
   onOpenUsage,
   onOpenShareSettings,
@@ -173,7 +172,8 @@ export function ProviderBundlesPage({
     return () => desktopQuery.removeEventListener("change", update);
   }, [desktopQuery]);
   const [invitation, setInvitation] = useState<ShareInvitation>();
-  const [dialog, setDialog] = useState<{ id: string; diagnose?: boolean }>();
+  const { page, open, close, leaveRef, framed } = navigation;
+  const { dialog, editor, popup } = page;
   // Keep the complete collection for optimistic sorting and rollback. Archived
   // bundles retain their positions even though their cards cannot be dragged.
   const allBundles = bundlesQuery.data ?? [];
@@ -191,7 +191,14 @@ export function ProviderBundlesPage({
   const [awaitingBundle, setAwaitingBundle] = useState<string>();
   const [publishError, setPublishError] = useState<{ id: string; detail: string }>();
   const accountsQuery = useManagedAccountsQuery();
-  const [editing, setEditing] = useState<BundleEditorRequest | null>(null);
+  // Pin the selected revision while editing. A query refresh must never
+  // replace a draft or change the revision used by its save.
+  const [selection, setSelection] = useState<{ target: typeof editor; bundle: ProviderBundleView }>();
+  const selectedBundle = editor && editor.mode !== "create"
+    ? selection?.target === editor ? selection.bundle : bundles.find(item => item.id === editor.id)
+    : undefined;
+  const editing = editor?.mode === "create" ? editor :
+    editor && selectedBundle ? { ...editor, bundle: selectedBundle } : null;
   const [deleting, setDeleting] = useState<{bundle: ProviderBundleView; share?: ShareRecord} | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [sortPending, setSortPending] = useState(false);
@@ -202,7 +209,7 @@ export function ProviderBundlesPage({
   const tenant = role === "tenant";
   const recoveryButton = useRef<HTMLButtonElement>(null);
   const refreshButton = useRef<HTMLButtonElement>(null);
-  const [confirmOverwrite, setConfirmOverwrite] = useState(false);
+  const confirmOverwrite = popup === "overwrite";
   const [overwriting, setOverwriting] = useState(false);
   const [overwriteError, setOverwriteError] = useState<string>();
   const rejected = sharesQuery.data?.filter(share =>
@@ -211,10 +218,10 @@ export function ProviderBundlesPage({
     !!rejected?.length;
   useEffect(() => {
     if (!showRecovery && !overwriting) {
-      setConfirmOverwrite(false);
+      if (confirmOverwrite) close();
       setOverwriteError(undefined);
     }
-  }, [showRecovery, overwriting]);
+  }, [showRecovery, overwriting, confirmOverwrite, close]);
   const overwrite = async () => {
     if (overwriting || !showRecovery) return;
     setOverwriting(true);
@@ -227,7 +234,7 @@ export function ProviderBundlesPage({
       setOverwriteError("shareRecovery.requestFailed");
     } finally {
       setOverwriting(false);
-      setConfirmOverwrite(false);
+      if (confirmOverwrite) close();
     }
   };
   const homeUsage = {
@@ -239,21 +246,52 @@ export function ProviderBundlesPage({
   const denied = usage.error instanceof HttpResponseError && [401, 403, 404].includes(usage.error.status);
   const byBundle = useMemo(() => new Map(usage.data?.data?.map(row => [row.bundleId, row])), [usage.data]);
   useEffect(() => {
-    if (!bundlesQuery.isSuccess) return;
-    const url = new URL(window.location.href);
-    if (tenant && url.searchParams.get("add") === "1") {
-      url.searchParams.delete("add");
-      window.history.replaceState(window.history.state, "", url);
-      if (!bundles.length) setEditing({ mode: "create" });
+    setSelection(selectedBundle ? { target: editor, bundle: selectedBundle } : undefined);
+    if (!selectedBundle && bundlesQuery.isSuccess && ((editor && editor.mode !== "create") || (dialog && !active))) {
+      open({}, true);
     }
-    const id = url.searchParams.get("editBundle");
-    if (!id) return;
-    const bundle = bundles.find((item) => item.id === id);
-    if (!bundle) return;
-    setEditing({ mode: "edit", bundle, initialSection: "model" });
-    url.searchParams.delete("editBundle");
-    window.history.replaceState(window.history.state, "", url);
-  }, [bundlesQuery.isSuccess, bundles, tenant]);
+  }, [editor, selectedBundle, bundlesQuery.isSuccess, dialog, active, open]);
+
+  // Router's tenant setup link is a one-time hint for an empty workspace.
+  useEffect(() => {
+    if (!framed || !tenant || !bundlesQuery.isSuccess) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("add") !== "1") return;
+    url.searchParams.delete("add");
+    history.replaceState(history.state, "", url);
+    if (!bundles.length && !editor) open({ editor: { mode: "create" } });
+  }, [framed, tenant, bundlesQuery.isSuccess, bundles, editor, open]);
+
+  const home = useRef<{ main: HTMLElement; scroll: number; button: number }>();
+  const openEditor = (target: EditorTarget) => {
+    const main = refreshButton.current?.closest("main");
+    if (main) {
+      home.current = {
+        main, scroll: main.scrollTop,
+        button: Array.from(main.querySelectorAll("button")).findIndex(button => button === document.activeElement),
+      };
+    }
+    open({ editor: target });
+  };
+  useLayoutEffect(() => {
+    if (!home.current) return;
+    const { main, scroll, button } = home.current;
+    main.scrollTop = editor ? 0 : scroll;
+    if (!editor) main.querySelectorAll("button")[button]?.focus({ preventScroll: true });
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor || page.panel) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+          document.querySelector('[role="dialog"], [role="listbox"], [role="menu"]')) return;
+      if (leaveRef.current) leaveRef.current(close);
+      else close();
+    };
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [editor, page.panel, close, leaveRef]);
+
   // The Router tracks the first usable Provider independently of Share setup.
   useEffect(() => {
     if (role === "tenant" && leaseId && bundlesQuery.isSuccess &&
@@ -408,10 +446,10 @@ export function ProviderBundlesPage({
   // Only a user-initiated transition can open the dialog. Wait for the
   // authoritative list so a pending or rejected save never looks connected.
   useEffect(() => {
-    if (!awaitingBundle || editing) return;
+    if (!awaitingBundle || editor || page.panel || dialog || popup) return;
     const share = shareForBundle(sharesQuery.data, awaitingBundle);
     if (share && canConnect(share)) {
-      setDialog({id:awaitingBundle});
+      open({ dialog: { id: awaitingBundle } });
       setAwaitingBundle(undefined);
       return;
     }
@@ -419,23 +457,17 @@ export function ProviderBundlesPage({
       setAwaitingBundle(undefined);
       if (!tenant) toast.error(t("connection.unavailable"));
     }
-  }, [awaitingBundle, editing, sharesQuery.data, t, tenant]);
+  }, [awaitingBundle, editor, page.panel, dialog, popup, open, sharesQuery.data, t, tenant]);
   useEffect(() => {
     if (!awaitingBundle) return;
     const timer = setTimeout(() => setAwaitingBundle(undefined), 30000);
     return () => clearTimeout(timer);
   }, [awaitingBundle]);
 
-  const leaveRef = useRef<(leave: () => void) => void>(null);
-  const [editorVersion, setEditorVersion] = useState(0);
   const editService = (bundle: ProviderBundleView, initialSection?: "share" | ShareFocus | "repair", repairAccountId?: string) => {
-    const open = () => {
-      // Reopen even the same service at the requested section after discard.
-      if (editing) setEditorVersion(version => version + 1);
-      setEditing({ mode: "edit", bundle, initialSection, repairAccountId });
-    };
-    if (leaveRef.current) leaveRef.current(open);
-    else open();
+    const edit = () => openEditor({ mode: "edit", id: bundle.id, initialSection, repairAccountId });
+    if (leaveRef.current) leaveRef.current(edit);
+    else edit();
   };
   const editAccountService: EditAccountService = (bundle, repair) =>
     editService(bundle, repair ? "repair" : undefined, repair?.id);
@@ -454,7 +486,7 @@ export function ProviderBundlesPage({
     };
   }, editAccountService, troubled.size, () => {
     const show = () => {
-      setEditing(null);
+      open({});
       setSelectedFamilies([]);
       setTroubleOnly(true);
     };
@@ -467,26 +499,29 @@ export function ProviderBundlesPage({
       <OpenAccountService.Provider value={editAccountService}>
       {overview}
       <ProviderBundleEditor
-        key={editorVersion}
+        key={navigation.index}
         leaveRef={leaveRef}
         repairAccountId={editing.mode === "edit" ? editing.repairAccountId : undefined}
         bundle={editing.mode === "create" ? undefined : editing.bundle}
         duplicate={editing.mode === "duplicate"}
         initialFamilyId={editing.mode === "create" ? editing.familyId : undefined}
-        onCreateGrok={() => setEditing({ mode: "create", familyId: "family.grok_oauth" })}
+        onCreateGrok={() => openEditor({ mode: "create", familyId: "family.grok_oauth" })}
         initialSection={
           editing.mode === "edit" ? editing.initialSection : undefined
         }
-        onCancel={() => setEditing(null)}
+        onCancel={close}
         onSaved={(saved, opened, invites) => {
-          setEditing(null);
           if (selected.length && !selected.includes(saved.familyId)) {
             setSelectedFamilies([...selected, saved.familyId]);
           }
           if (invites) {
             setAwaitingBundle(undefined);
             setInvitation(invites);
-          } else if (opened) setAwaitingBundle(saved.id);
+            open({ popup: "invitation" }, navigation.index > 0 || framed);
+          } else {
+            close();
+            if (opened) setAwaitingBundle(saved.id);
+          }
         }}
         onOpenShareSettings={onOpenShareSettings}
       />
@@ -508,7 +543,7 @@ export function ProviderBundlesPage({
       await providersApi.deleteBundle(bundle.id, bundle.revision,
         share ? [share.id, share.configRevision ?? 0] : undefined);
       await queryClient.invalidateQueries({ queryKey: providerBundleKeys.all });
-      setDeleting(null);
+      close();
       toast.success(
         t("providerBundle.deleted", { defaultValue: "供应商已删除" }),
       );
@@ -574,7 +609,7 @@ export function ProviderBundlesPage({
               variant={bundles.length ? "default" : "outline"}
               className={cn("size-11 shrink-0 rounded-full md:h-9 md:w-auto md:px-3 md:text-xs lg:text-sm", bundles.length ? "bg-orange-500 text-white shadow-lg shadow-orange-500/30 hover:bg-orange-600 dark:bg-orange-500 dark:shadow-orange-500/40 dark:hover:bg-orange-600" : "focus-visible:ring-inset")}
               aria-label={addLabel}
-              onClick={() => setEditing({ mode: "create" })}
+              onClick={() => openEditor({ mode: "create" })}
             >
               <Plus className="size-5 md:size-4" />
               <span className="hidden md:inline">{addLabel}</span>
@@ -655,10 +690,10 @@ export function ProviderBundlesPage({
             )}
           </div>
           <Button ref={recoveryButton} type="button" variant="outline" className="h-auto min-h-9 max-w-full whitespace-normal"
-            onClick={() => setConfirmOverwrite(true)}>{t("shareRecovery.useLocal")}</Button>
+            onClick={() => open({ popup: "overwrite" })}>{t("shareRecovery.useLocal")}</Button>
         </div>
       )}
-      <Dialog open={confirmOverwrite && !tenant} onOpenChange={open => !overwriting && setConfirmOverwrite(open)}>
+      <Dialog open={confirmOverwrite && !tenant} onOpenChange={shown => !shown && !overwriting && close()}>
         <DialogContent className="max-w-sm overflow-y-auto" onCloseAutoFocus={event => {
           event.preventDefault();
           (recoveryButton.current ?? refreshButton.current)?.focus();
@@ -690,7 +725,7 @@ export function ProviderBundlesPage({
           </Button>
         </div>
       ) : tenant && !bundles.length ? (
-        <TenantAccounts add={familyId => setEditing({ mode: "create", familyId })} />
+        <TenantAccounts add={familyId => openEditor({ mode: "create", familyId })} />
       ) : bundles.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center rounded-lg border border-dashed border-border p-10 text-center">
           <div className="mb-4 flex items-center gap-3 opacity-70">
@@ -702,7 +737,7 @@ export function ProviderBundlesPage({
           <p className="mt-2 max-w-lg text-sm text-muted-foreground">
             {t("provider.noProvidersDescription")}
           </p>
-          <Button variant="outline" className="mt-6 focus-visible:ring-inset" onClick={() => setEditing({ mode: "create" })}>
+          <Button variant="outline" className="mt-6 focus-visible:ring-inset" onClick={() => openEditor({ mode: "create" })}>
             <Plus className="mr-2 h-4 w-4" />
             {t("providers.addProvider", { defaultValue: "添加供应商" })}
           </Button>
@@ -726,22 +761,27 @@ export function ProviderBundlesPage({
                   share={sharesByBundle.get(bundle.id)}
                   accounts={accountsQuery.data ?? []}
                   onConnect={
-                    canConnect(sharesByBundle.get(bundle.id)) ? () => setDialog({ id: bundle.id }) : undefined
+                    canConnect(sharesByBundle.get(bundle.id)) ? () => open({ dialog: { id: bundle.id } }) : undefined
                   }
-                  onDiagnose={() => setDialog({ id: bundle.id, diagnose: true })}
-                  onRepair={() => setEditing({ mode: "edit", bundle, initialSection: "repair" })}
-                  onClients={() => setEditing({ mode: "edit", bundle, initialSection: "clients" })}
-                  onEdit={() => setEditing({ mode: "edit", bundle })}
-                  onEditUsageKey={() => setEditing({ mode: "edit", bundle, initialSection: "usageKey" })}
+                  onDiagnose={() => open({ dialog: { id: bundle.id, diagnose: true } })}
+                  onRepair={() => openEditor({ mode: "edit", id: bundle.id, initialSection: "repair" })}
+                  onClients={() => openEditor({ mode: "edit", id: bundle.id, initialSection: "clients" })}
+                  onEdit={() => openEditor({ mode: "edit", id: bundle.id })}
+                  onEditUsageKey={() => openEditor({ mode: "edit", id: bundle.id, initialSection: "usageKey" })}
                   onEditShare={(field) => editService(bundle, field ?? "share")}
-                  onDuplicate={() => setEditing({ mode: "duplicate", bundle })}
+                  onDuplicate={() => openEditor({ mode: "duplicate", id: bundle.id })}
                   sharePending={sharePendingBundleId === bundle.id}
                   publishError={publishError?.id === bundle.id ? publishError.detail : undefined}
                   shareActionDisabled={
                     sharesQuery.isLoading || sharesQuery.isError || sharePendingBundleId !== null
                   }
                   onPrepareAccess={() => void handlePrepareAccess(bundle)}
-                  onDelete={() => setDeleting({ bundle, share: sharesByBundle.get(bundle.id) })}
+                  menuOpen={typeof popup === "object" && popup.menu === bundle.id}
+                  onMenuChange={shown => shown ? open({ popup: { menu: bundle.id } }) : close()}
+                  onDelete={() => {
+                    setDeleting({ bundle, share: sharesByBundle.get(bundle.id) });
+                    open({ popup: "delete" });
+                  }}
                 />
               ))}
             </div>
@@ -750,8 +790,8 @@ export function ProviderBundlesPage({
       )}
 
       {backToTop}
-      {invitation && !tenant && (
-        <ShareInvitationDialog invitation={invitation} close={() => setInvitation(undefined)}
+      {popup === "invitation" && invitation && !tenant && (
+        <ShareInvitationDialog invitation={invitation} close={close}
           restoreFocus={() => refreshButton.current?.focus()} />
       )}
       {active &&
@@ -762,13 +802,13 @@ export function ProviderBundlesPage({
             bundle={active}
             diagnostics={upstreamChecks}
             diagnose={dialog?.diagnose}
-            close={() => setDialog(undefined)}
+            close={close}
           />
         ) : (
           <Dialog
             open
             onOpenChange={(open) => {
-              if (!open) setDialog(undefined);
+              if (!open) close();
             }}
           >
             <DialogContent className="overflow-y-auto rounded-lg p-4">
@@ -782,7 +822,7 @@ export function ProviderBundlesPage({
           </Dialog>
         ))}
       <ConfirmDialog
-        isOpen={deleting !== null}
+        isOpen={popup === "delete" && deleting !== null}
         title={t("confirm.deleteProvider", { defaultValue: "删除供应商" })}
         message={t(deleting?.share ? "bundleActions.deleteAccess" : "confirm.deleteProviderMessage", {
           defaultValue: "确定删除 {{name}}？此操作无法撤销。",
@@ -794,7 +834,7 @@ export function ProviderBundlesPage({
         confirmDisabled={deletePending}
         onConfirm={confirmDelete}
         onCancel={() => {
-          if (!deletePending) setDeleting(null);
+          if (!deletePending) close();
         }}
       />
     </div>

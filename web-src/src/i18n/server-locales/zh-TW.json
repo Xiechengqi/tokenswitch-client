@@ -2088,13 +2088,11 @@
     },
     "share": {
       "clientTunnel": {
-        "description": "網頁網址和所有分享都需要對外連線。",
         "failed": "連線失敗：{{error}}",
         "ownerEmail": "擁有者信箱",
         "running": "運行中",
         "stopped": "已停止",
         "subdomain": "子網域",
-        "title": "對外連線",
         "url": "網頁網址",
         "reconnect": "重新連線",
         "waiting": "等待對外連線恢復",
@@ -2103,10 +2101,9 @@
         "errorDetails": "錯誤詳情",
         "recheckRecovery": "重新檢查",
         "recoveryRequired": "需要恢復 Client 身分或網域",
-        "recoveryHint": "請聯絡 Router 管理員核對原本的 Client 身分和網域。修復後按「重新檢查」，無須重新設定或清除資料。"
-      },
-      "defaultRouter": {
-        "description": "新建 share 時預設使用此路由節點。已建立的 share 仍綁定建立時的節點。"
+        "recoveryHint": "請聯絡 Router 管理員核對原本的 Client 身分和網域。修復後按「重新檢查」，無須重新設定或清除資料。",
+        "router": "Router",
+        "routerHint": "Router 在安裝時選定，無法在這裡更換。若要使用其他 Router，請另裝一個 Client 並選擇新的 Router。還原備份會沿用原來的 Router。"
       },
       "health": {
         "chainTitle": "連線詳情",
@@ -2175,10 +2172,6 @@
         "health": {
           "descriptionLoading": "正在檢查連線…",
           "title": "連線狀態"
-        },
-        "router": {
-          "description": "Default router node for new shares. Current: {{value}}",
-          "title": "Router"
         }
       }
     },
@@ -2420,19 +2413,22 @@
     "listCount": "{{count}} 個服務分享中",
     "openShareSettings": "前往分享設定",
     "ownerChange": {
+      "signInHelp": "目前登入的信箱已無法管理這台 Client。請用新信箱登入。若 Router 仍登入舊信箱，請先在 Router 登出舊信箱。",
+      "signIn": "用新信箱登入",
+      "denied": "{{email}} 無法管理這台 Client。請用擁有者信箱登入。",
+      "deniedUnknown": "目前的帳號無法管理這台 Client。請用擁有者信箱登入。",
+      "switchAccount": "換個信箱登入",
       "action": "換綁擁有者信箱",
-      "confirmMessage": "確認將 server owner 換綁為以下信箱？本機 share 將同步綁定到新 owner。",
-      "currentOwner": "目前 owner",
-      "description": "請選擇路由節點並使用新信箱驗證碼確認變更。",
-      "emailStep": "新 owner",
-      "failed": "換綁 share owner 失敗：{{error}}",
-      "newEmailLabel": "新 owner 信箱",
-      "routerStep": "路由",
-      "sameEmailHint": "新 owner 信箱必須不同於目前 owner。",
-      "selectedRouter": "已選擇路由：{{router}}",
+      "codeRejected": "驗證碼不正確或已過期。請核對，或重新發送。",
+      "codeExhausted": "嘗試次數過多。請重新發送驗證碼。",
+      "currentOwner": "目前的擁有者信箱：{{email}}",
+      "description": "請輸入新信箱收到的驗證碼，確認換綁。",
+      "failed": "換綁失敗：{{error}}",
+      "newEmailLabel": "新擁有者信箱",
+      "sameEmailHint": "新信箱必須與目前的信箱不同。",
       "submit": "確認換綁",
-      "success": "Share owner 已換綁為 {{email}}",
-      "title": "換綁 Owner 信箱"
+      "success": "擁有者信箱已改為 {{email}}",
+      "title": "換綁擁有者信箱"
     },
     "ownerEmail": "擁有者信箱",
     "parallelLimit": "並行上限",
@@ -2461,12 +2457,11 @@
       "signedInReadOnly": "目前登入 {{email}}，只有 Owner {{owner}} 可以編輯設定",
       "verify": "驗證"
     },
-    "settingsSetupHint": "請先在分享設定中設定連線。",
+    "settingsSetupHint": "請在分享設定中檢查對外連線。",
     "shareSlug": "地址前綴",
     "subdomain": "介面位址",
     "title": "分享",
     "toast": {
-      "configureTunnelError": "儲存隧道設定失敗：{{error}}",
       "copyUrl": "已複製 URL",
       "createError": "建立分享失敗：{{error}}",
       "createSuccess": "分享已建立",
@@ -2501,12 +2496,11 @@
     "tokensUsed": "已用 Token",
     "transportState": "傳輸階段",
     "tunnel": {
-      "configSaved": "隧道設定已儲存",
       "customRouter": "自訂 Router",
       "customRouterDomain": "Router 網域",
       "customRouterHint": "使用自訂 tokenswitch-router 網域。不要包含路徑或查詢參數。",
       "region": "區域",
-      "selectRegion": "選擇路由節點"
+      "selectRegion": "選擇 Router"
     },
     "tunnelGeneration": "隧道代際",
     "tunnelHealth": "隧道狀態",

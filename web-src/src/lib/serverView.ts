@@ -18,6 +18,7 @@ export const SERVICE_ALERTS_SETTINGS_SECTION: ServerSettingsSection =
 
 export const SERVER_VIEWS = [
   "providers",
+  "auth",
   "shares",
   "usage",
   "settings",
@@ -29,6 +30,7 @@ export type ServerView = (typeof SERVER_VIEWS)[number];
 export function isServerView(value: string | null | undefined): value is ServerView {
   return (
     value === "providers" ||
+    value === "auth" ||
     value === "shares" ||
     value === "usage" ||
     value === "settings" ||
@@ -62,6 +64,16 @@ export function requestedSettingsSection(
   return isServerSettingsSection(section) ? section : null;
 }
 
+/** Reset only Client navigation parameters. Keep Router and launch context. */
+export function serverBaseUrl(href: string): URL {
+  const url = new URL(href);
+  for (const key of [SERVER_VIEW_QUERY_PARAM, SERVER_SETTINGS_SECTION_PARAM, "tab", "add",
+    "editBundle", "duplicateBundle", "diagnoseBundle", "connectBundle"]) {
+    url.searchParams.delete(key);
+  }
+  return url;
+}
+
 /**
  * This page's URL opened on one settings section. Other query parameters are
  * kept; an embed flag and any hash are dropped.
@@ -71,7 +83,7 @@ export function serverSettingsSectionUrl(
   href: string,
 ): string {
   try {
-    const url = new URL(href);
+    const url = serverBaseUrl(href);
     url.searchParams.set(SERVER_VIEW_QUERY_PARAM, "settings");
     url.searchParams.set(SERVER_SETTINGS_SECTION_PARAM, section);
     url.searchParams.delete(SERVER_VIEW_EMBED_PARAM);
@@ -99,7 +111,7 @@ export function clientWebTerminalUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim();
   if (!trimmed) return trimmed;
   try {
-    const url = new URL(trimmed);
+    const url = serverBaseUrl(trimmed);
     url.searchParams.set(SERVER_VIEW_QUERY_PARAM, "terminal");
     url.searchParams.set(SERVER_VIEW_EMBED_PARAM, "1");
     return url.toString();

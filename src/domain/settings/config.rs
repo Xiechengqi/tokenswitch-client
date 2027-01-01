@@ -869,15 +869,23 @@ impl ServerConfig {
         })
     }
 
-    pub fn update_router(&mut self, input: UpdateRouterConfigInput) -> anyhow::Result<()> {
-        if let Some(url) = input.url {
-            self.router.url = Some(normalize_router_url(&url)?);
-        }
-        if let Some(api_base) = input.api_base {
-            self.router.api_base = Some(normalize_router_url(&api_base)?);
-        }
-        if let Some(domain) = input.domain {
-            self.router.domain = optional_trimmed(domain);
+    pub fn update_router(
+        &mut self,
+        input: UpdateRouterConfigInput,
+    ) -> Result<(), RouterUpdateError> {
+        if self.has_registered_router_identity() {
+            self.check_registered_router(&input)?;
+            // Keep the exact registered spelling, including implicit API base.
+        } else {
+            if let Some(url) = input.url {
+                self.router.url = Some(normalize_router_url(&url)?);
+            }
+            if let Some(api_base) = input.api_base {
+                self.router.api_base = Some(normalize_router_url(&api_base)?);
+            }
+            if let Some(domain) = input.domain {
+                self.router.domain = optional_trimmed(domain);
+            }
         }
         if let Some(region) = input.region {
             self.router.region = optional_trimmed(region);
@@ -890,6 +898,31 @@ impl ServerConfig {
         }
         if let Some(custom) = input.custom {
             self.router.custom = custom;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_registered_router(
+        &self,
+        input: &UpdateRouterConfigInput,
+    ) -> Result<(), RouterUpdateError> {
+        if let Some(value) = input.domain.as_deref() {
+            let fallback = router_domain_from_url(self.router_api_base());
+            let domain = self.router.domain.as_deref().or(fallback.as_deref());
+            if !domain.is_some_and(|current| same_router_domain(current, value)) {
+                return Err(RouterUpdateError::Immutable);
+            }
+        }
+        if input
+            .url
+            .as_deref()
+            .is_some_and(|url| !same_router_url(self.router.url.as_deref(), url))
+            || input
+                .api_base
+                .as_deref()
+                .is_some_and(|url| !same_router_url(self.router_api_base(), url))
+        {
+            return Err(RouterUpdateError::Immutable);
         }
         Ok(())
     }
@@ -931,7 +964,37 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         == 0
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, thiserror::Error)]
+pub enum RouterUpdateError {
+    #[error("The Router is selected during installation. Install a new Client to use a different Router.")]
+    Immutable,
+    #[error(transparent)]
+    Invalid(#[from] anyhow::Error),
+}
+
+fn same_router_domain(current: &str, requested: &str) -> bool {
+    current.trim().eq_ignore_ascii_case(requested.trim())
+        || matches!(
+            (normalize_share_router_domain(current), normalize_share_router_domain(requested)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+fn same_router_url(current: Option<&str>, requested: &str) -> bool {
+    let canonical = |value: &str| {
+        let mut url = reqwest::Url::parse(value.trim().trim_end_matches('/')).ok()?;
+        let host = url.host_str()?;
+        if let Ok(normalized) = normalize_share_router_domain(host) {
+            url.set_host(Some(&normalized)).ok()?;
+        }
+        Some(url)
+    };
+    current
+        .and_then(canonical)
+        .is_some_and(|url| Some(url) == canonical(requested))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRouterConfigInput {
     #[serde(default)]

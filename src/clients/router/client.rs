@@ -751,6 +751,8 @@ struct RenewLeaseResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RenewLeaseError {
+    #[error(transparent)]
+    RouterMismatch(#[from] RouterIdMismatch),
     #[error("{0}")]
     Retryable(String),
     #[error("{0}")]
@@ -1920,6 +1922,41 @@ pub async fn issue_share_lease(
     issue_lease(http, config, requested_subdomain, "http", Some(share)).await
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("routerId does not match this Router; expected {0}")]
+pub struct RouterIdMismatch(pub String);
+
+// Router's ensure_tunnel_router_id returns an uncoded BadRequest. Do not
+// search arbitrary error strings, proxy responses or other API operations.
+fn lease_router_mismatch(status: reqwest::StatusCode, body: &str) -> Option<String> {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection {
+        message: String,
+    }
+    let rejection: Rejection = serde_json::from_str(body).ok()?;
+    let expected = rejection
+        .message
+        .strip_prefix("routerId does not match this Router; expected ")?;
+    (!expected.is_empty() && !expected.contains(char::is_whitespace)).then(|| expected.to_owned())
+}
+
+async fn lease_failure_body(
+    response: reqwest::Response,
+    endpoint: &str,
+) -> Result<String, RouterIdMismatch> {
+    let status = response.status();
+    let direct = reqwest::Url::parse(endpoint).is_ok_and(|url| &url == response.url());
+    let body = response.text().await.unwrap_or_default();
+    if let Some(host) = lease_router_mismatch(status, &body).filter(|_| direct) {
+        return Err(RouterIdMismatch(host));
+    }
+    Ok(body)
+}
+
 pub async fn issue_namespace_lease(
     http: &reqwest::Client,
     config: &ServerConfig,
@@ -1950,15 +1987,20 @@ pub async fn issue_namespace_lease(
         share: raw_share.as_deref(),
     };
     let request = tunnel_signed_request(identity, "tunnel_lease_issue", wire_payload)?;
+    let endpoint = format!("{api_base}/v1/tunnels/lease");
     let response = http
-        .post(format!("{api_base}/v1/tunnels/lease"))
+        .post(&endpoint)
         .json(&request)
         .send()
         .await
         .context("send router namespace tunnel lease")?;
     let status = response.status();
     if !status.is_success() {
-        return Err(tunnel_failure(response, "router namespace tunnel lease").await);
+        let retry = super::tunnel::Retry::http(status.as_u16(), tunnel_retry_after(&response));
+        let body = lease_failure_body(response, &endpoint).await?;
+        return Err(retry.error(format!(
+            "router namespace tunnel lease failed: {status}: {body}"
+        )));
     }
     let mut lease = response
         .json::<NamespaceLeaseResponse>()
@@ -1991,8 +2033,9 @@ pub async fn renew_namespace_lease(
         .ok_or_else(|| RenewLeaseError::Terminal("router installation is not registered".into()))?;
     let request = tunnel_signed_request(identity, "tunnel_lease_renew", payload.clone())
         .map_err(|error| RenewLeaseError::Terminal(error.to_string()))?;
+    let endpoint = format!("{api_base}/v1/tunnels/lease/renew");
     let response = http
-        .post(format!("{api_base}/v1/tunnels/lease/renew"))
+        .post(&endpoint)
         .timeout(ROUTER_LEASE_RENEW_TIMEOUT)
         .json(&request)
         .send()
@@ -2002,7 +2045,7 @@ pub async fn renew_namespace_lease(
         })?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = lease_failure_body(response, &endpoint).await?;
         let message = format!("router namespace lease renewal failed: {status}: {body}");
         return if renew_status_is_retryable(status) {
             Err(RenewLeaseError::Retryable(message))
@@ -3720,6 +3763,25 @@ fn default_tunnel_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_exact_router_lease_rejection_identifies_the_expected_host() {
+        let body = r#"{"message":"routerId does not match this Router; expected router.test"}"#;
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+        assert_eq!(
+            lease_router_mismatch(bad, body).as_deref(),
+            Some("router.test")
+        );
+        assert!(lease_router_mismatch(reqwest::StatusCode::BAD_GATEWAY, body).is_none());
+        for other in [
+            "routerId does not match this Router; expected router.test",
+            r#"{"message":"wrong installation"}"#,
+            r#"{"message":"routerId does not match this Router; expected router.test extra"}"#,
+            r#"{"message":"routerId does not match this Router; expected router.test","code":"other"}"#,
+        ] {
+            assert!(lease_router_mismatch(bad, other).is_none());
+        }
+    }
+
     use axum::body::Body;
     use axum::extract::State;
     use axum::http::StatusCode;

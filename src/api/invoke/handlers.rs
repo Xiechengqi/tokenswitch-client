@@ -1624,7 +1624,7 @@ pub(in crate::api) async fn web_email_auth_change_owner_email(
         &code,
     )
     .await
-    .map_err(map_email_auth_error)?;
+    .map_err(crate::api::error::map_owner_change_error)?;
     if !remote.ok
         || !remote.old_email.eq_ignore_ascii_case(&current_email)
         || !remote.new_email.eq_ignore_ascii_case(&new_email)
@@ -3090,36 +3090,42 @@ pub(in crate::api) async fn web_configure_share_tunnel(
     let value = web_payload(args, &["config", "params", "input"]);
     let domain = web_optional_string_any(value, &["domain"])
         .ok_or_else(|| ApiError::bad_request("domain is required"))?;
+    let _claim = state.lock_client_tunnel_claim().await;
+    let config = state.config_snapshot().await;
+    if config.has_registered_router_identity() {
+        // Cached settings pages may still submit an installation choice.
+        return config
+            .check_registered_router(&UpdateRouterConfigInput {
+                domain: Some(domain),
+                url: web_optional_string_any(value, &["url"]),
+                api_base: web_optional_string_any(value, &["apiBase"]),
+                ..Default::default()
+            })
+            .map_err(|error| router_update_error(error.into()));
+    }
     let domain =
         crate::domain::sharing::share_router_domain::normalize_share_router_domain(&domain)
             .map_err(ApiError::bad_request)?;
-
-    state
-        .apply_ui_settings_patch_immediate(json!({ "shareRouterDomain": domain }))
-        .await
-        .map_err(ApiError::internal)?;
-
     let region =
         crate::domain::sharing::share_router_domain::share_router_region_for_domain(&domain);
-    let mut config = state.config.read().await.clone();
-    config.router.domain = Some(domain.clone());
-    if let Some(region) = region {
-        config.router.region = Some(region.to_string());
-    }
-    if config
+    let needs_url = config
         .router
         .url
         .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty)
-    {
-        config.router.url = Some(format!("https://{domain}"));
-    }
+        .is_none_or(|url| url.trim().is_empty());
     state
-        .replace_config(config)
+        .update_router_config(UpdateRouterConfigInput {
+            domain: Some(domain.clone()),
+            region: region.map(str::to_owned),
+            url: needs_url.then(|| format!("https://{domain}")),
+            ..Default::default()
+        })
         .await
-        .map_err(ApiError::internal)?;
-    Ok(())
+        .map_err(router_update_error)?;
+    state
+        .apply_ui_settings_patch_immediate(json!({ "shareRouterDomain": domain }))
+        .await
+        .map_err(ApiError::internal)
 }
 
 struct ClientTunnelDisplay {

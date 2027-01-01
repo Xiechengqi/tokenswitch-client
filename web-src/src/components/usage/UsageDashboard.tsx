@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2 } from "lucide-react";
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -49,21 +49,31 @@ function decoded(value: string) {
   return value === ALL ? undefined : value.slice(2);
 }
 
-export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
+export interface UsageSelection extends UsageFilters {
+  range: UsageRangeSelection;
+  modelKey?: string;
+  tab: string;
+}
+
+export function UsageDashboard({ initial, selection }: {
+  initial?: UsageEntry;
+  selection?: MutableRefObject<UsageSelection | undefined>;
+}) {
+  const start = selection?.current ?? initial;
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
-  const [range, setRange] = useState<UsageRangeSelection>({ preset: initial ? "1d" : "today" });
-  const [app, setApp] = useState<UsageAppFilter>(initial?.app ?? "all");
-  const [bundleId, setBundleId] = useState(initial?.bundleId);
-  const [shareId, setShareId] = useState(initial?.shareId);
-  const [userEmail, setUserEmail] = useState<string>();
-  const [modelKey, setModelKey] = useState<string>();
-  const [outcome, setOutcome] = useState<UsageFilters["outcome"]>(initial?.outcome);
-  const [failure, setFailure] = useState<UsageFilters["failure"]>(initial?.failure);
-  const [usageState, setUsageState] = useState<UsageFilters["usageState"]>();
-  const [tab, setTab] = useState("requests");
+  const [range, setRange] = useState<UsageRangeSelection>(selection?.current?.range ?? { preset: initial ? "1d" : "today" });
+  const [app, setApp] = useState<UsageAppFilter>(start?.app ?? "all");
+  const [bundleId, setBundleId] = useState(start?.bundleId);
+  const [shareId, setShareId] = useState(start?.shareId);
+  const [userEmail, setUserEmail] = useState(selection?.current?.userEmail);
+  const [modelKey, setModelKey] = useState(selection?.current?.modelKey);
+  const [outcome, setOutcome] = useState<UsageFilters["outcome"]>(start?.outcome);
+  const [failure, setFailure] = useState<UsageFilters["failure"]>(start?.failure);
+  const [usageState, setUsageState] = useState(selection?.current?.usageState);
+  const [tab, setTab] = useState(selection?.current?.tab ?? "requests");
   const [jump, setJump] = useState(0);
-  const [clientFamily, setClientFamily] = useState<string>();
+  const [clientFamily, setClientFamily] = useState(selection?.current?.clientFamily);
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
 
   useUsageEventBridge();
@@ -88,6 +98,10 @@ export function UsageDashboard({ initial }: { initial?: UsageEntry }) {
     usageState,
     clientFamily,
   }), [app, bundleId, clientFamily, failure, outcome, parsedModel, shareId, usageState, userEmail]);
+
+  useEffect(() => {
+    if (selection) selection.current = { ...filters, range, modelKey, tab };
+  }, [filters, range, modelKey, tab, selection]);
 
   const facets = useUsageFacets({
     range,

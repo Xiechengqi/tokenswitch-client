@@ -37,10 +37,6 @@ vi.mock("@/lib/query", async original => ({
   useShareHealthQuery: () => ({ data: health }),
 }));
 vi.mock("@/hooks/useSettings", () => ({ useSettings: () => ({ resetSettings: vi.fn() }) }));
-vi.mock("@/components/share/ShareRouterSelector", () => ({
-  ShareRouterSelector: ({ onChange }: { onChange: (v: string) => void }) =>
-    <button onClick={() => onChange("new.example.org")}>Edit router</button>,
-}));
 
 let root: Root;
 let host: HTMLElement;
@@ -150,7 +146,7 @@ it("ignores cached probes without permission", async () => {
   expect(trouble()?.textContent).toBe("异常 2");
 });
 
-it.each([false, true])("shows service failures alongside connections and guards View (dirty %s)", async dirty => {
+it("shows service failures alongside connections and opens View directly", async () => {
   await update("AC");
   await mount();
   await click(host.querySelector<HTMLButtonElement>('[role="group"] button[title$="(2)"]')!);
@@ -165,18 +161,7 @@ it.each([false, true])("shows service failures alongside connections and guards 
   expect(panel.textContent).toContain("1 个已连上 · 1 个已暂停");
   expect(panel.textContent).not.toMatch(/active|connected|paused|stopped/);
   expect(panel.textContent).toContain("First已连上Second已暂停");
-  if (dirty) {
-    await click(buttons().find(b => b.querySelector("h3")?.textContent === "Router"));
-    await click(button("Edit router"));
-  }
   await click(button("查看"));
-  if (dirty) {
-    await click(button("继续编辑"));
-    expect(main.scrollTop).toBe(400);
-    expect(trouble()?.getAttribute("aria-pressed")).toBe("false");
-    await click(button("查看"));
-    await click(button("放弃更改"));
-  }
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(main.scrollTop).toBe(0);
   expect(cards()).toEqual(["A", "C"]);

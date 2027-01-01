@@ -15,7 +15,6 @@ export interface EmailSessionMeResponse {
 }
 
 async function changeOwnerEmail(params: {
-  routerDomain?: string;
   currentEmail: string;
   newEmail: string;
   code: string;

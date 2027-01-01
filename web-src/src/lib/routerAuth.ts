@@ -376,6 +376,13 @@ function authBearerHeaders(): Record<string, string> {
   return token ? { authorization: `Bearer ${token}` } : {};
 }
 
+/** Only the email saved with the bearer, never the Client's owner metadata. */
+export function routerLoginEmail(): string | undefined {
+  const state = readAuthState();
+  if (embeddedSessionToken() || state.authProvider === "apiToken" || !state.accessToken) return;
+  return state.email?.trim() || undefined;
+}
+
 export function usingApiToken(): boolean {
   return !embeddedSessionToken() && readAuthState().authProvider === "apiToken";
 }

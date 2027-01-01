@@ -24,6 +24,7 @@ import { shareApi } from "@/lib/api/share";
 import { usageKeys } from "@/lib/query/usage";
 import { usageApi } from "@/lib/api/usage";
 import type { ProviderBundleUsage, UsageRequest, UsageResponse } from "@/types/usage";
+import * as settingsHook from "@/hooks/useSettings";
 import App from "./App";
 
 // Keep the real console and pages mounted. A toolbar-only stub would miss
@@ -113,10 +114,17 @@ function exitButtons() {
   );
 }
 
+// A jsdom history traversal queues the popstate notification in a second task.
+async function closeWithHistory(action: () => void) {
+  const change = history.state?.clientDepth
+    ? new Promise(resolve => window.addEventListener("popstate", resolve, { once: true })) : undefined;
+  await act(async () => { action(); await change; });
+  await settle();
+}
+
 async function closeDialog() {
   const close = dialog().querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.close")}"]`)!;
-  await act(async () => close.click());
-  await settle();
+  await closeWithHistory(() => close.click());
   expect(dialog()).toBeNull();
 }
 
@@ -156,6 +164,197 @@ afterEach(async () => {
   window.history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+async function traverse(direction: "back" | "forward", restore = false) {
+  await act(async () => {
+    const changed = () => new Promise(resolve => window.addEventListener("popstate", resolve, { once: true }));
+    window.history[direction]();
+    await changed();
+    if (restore) await changed();
+  });
+  await settle();
+}
+
+describe("Client navigation", () => {
+  const service = { ...bundle, revision: 1, transport: {}, modelPolicyScope: "global" };
+  const control = (key: string) => Array.from(document.querySelectorAll("button"))
+    .find(b => b.textContent === i18n.t(key))!;
+  const param = (key: string) => new URLSearchParams(location.search).get(key);
+  const base = "/?routerOrigin=https%3A%2F%2Frouter.example.test#anchor";
+
+  it.each([["auth", "settings.tabAuth"], ["shares", "share.title"], ["usage", "usage.title"],
+    ["settings", "settings.title"]])("restores %s on forward and refresh", async (view, label) => {
+    history.replaceState(null, "", base);
+    await mount("owner");
+    const trigger = toolbarButton(i18n.t(label))!;
+    trigger.focus();
+    await navigate(i18n.t(label));
+    expect(param("view")).toBe(view);
+    expect(param("routerOrigin")).toBe("https://router.example.test");
+    await traverse("back");
+    expect(dialog()).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    await traverse("forward");
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t(label));
+    await mount("owner");
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t(label));
+    await closeDialog();
+    expect(location.search + location.hash).toBe(base.slice(1));
+  });
+
+  it("leaves no extra steps after five closes and replaces a direct link", async () => {
+    history.replaceState(null, "", "/previous");
+    history.pushState(null, "", "/?view=settings&tab=advanced");
+    await mount("owner");
+    expect(dialog().querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("settings.tabAdvanced"));
+    await closeDialog();
+    for (let i = 0; i < 5; i++) {
+      await navigate(i18n.t("share.title"));
+      await closeDialog();
+    }
+    await traverse("back");
+    expect(location.pathname).toBe("/previous");
+  });
+
+  it("closes the home menu or delete confirmation on Back without deleting", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service]);
+    const more = container.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("bundleActions.more")}"]`)!;
+    for (const confirm of [false, true]) {
+      const push = vi.spyOn(history, "pushState").mockClear();
+      await act(async () => more.click());
+      expect(push).toHaveBeenCalledOnce();
+      if (confirm) await act(async () => control("confirm.deleteProvider").click());
+      expect(dialog()).toBeTruthy();
+      await traverse("back");
+      expect(dialog()).toBeNull();
+      expect(requests.some(path => path.includes("delete_provider"))).toBe(false);
+    }
+  });
+
+  it("keeps the sharing overview under its settings tab", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner");
+    const request = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/get_client_tunnel") ? Promise.resolve(Response.json({})) : request(input, init));
+    await navigate(i18n.t("share.title"));
+    await act(async () => control("share.openShareSettings").click());
+    expect(param("tab")).toBe("share");
+    await traverse("back");
+    expect(param("view")).toBe("shares");
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("share.title"));
+  });
+
+  it.each([true, false])("consumes the Router tenant setup link once (empty=%s)", async empty => {
+    history.replaceState(null, "", "/?embed=1&view=providers&add=1");
+    await mount("tenant", empty ? [] : [service]);
+    await settle();
+    expect(location.search).toBe("?embed=1&view=providers");
+    expect(!!container.querySelector("#bundle-title")).toBe(empty);
+  });
+
+  it("reopens the requested panel after local authentication expires and recovers", async () => {
+    history.replaceState(null, "", "/");
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(false);
+    await mount("local");
+    await navigate(i18n.t("settings.tabAuth"));
+    await act(async () => { window.dispatchEvent(new CustomEvent(routerAuth.SERVER_AUTH_EXPIRED_EVENT)); });
+    expect(dialog()).toBeNull();
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await settle();
+    expect(dialog()?.querySelector("h2")?.textContent).toBe(i18n.t("settings.tabAuth"));
+    await traverse("back");
+    expect(dialog()).toBeNull();
+  });
+
+  it("keeps Router frame history untouched", async () => {
+    const push = vi.spyOn(history, "pushState");
+    const back = vi.spyOn(history, "back");
+    await mount("tenant", [service]);
+    await navigate(i18n.t("settings.tabAuth"));
+    await closeDialog();
+    await act(async () => control("common.edit").click());
+    await act(async () => control("common.cancel").click());
+    expect(push).not.toHaveBeenCalled();
+    expect(back).not.toHaveBeenCalled();
+    expect(location.search).toBe("?embed=1&view=providers");
+  });
+
+  it("opens a fresh add form on forward and handles Escape", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service]);
+    const add = control("providers.addProvider");
+    add.focus();
+    await act(async () => add.click());
+    expect(param("add")).toBe("1");
+    await traverse("back");
+    expect(document.activeElement).toBe(control("providers.addProvider"));
+    await traverse("forward");
+    expect(container.querySelector("#bundle-title")).toBeTruthy();
+    await closeWithHistory(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(document.activeElement).toBe(control("providers.addProvider"));
+    expect(param("add")).toBeNull();
+    expect(container.querySelector("#bundle-title")).toBeNull();
+  });
+
+  it("retains only the edit id across reload and guards each Back until discard", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service]);
+    await act(async () => control("common.edit").click());
+    expect(param("editBundle")).toBe(service.id);
+    await mount("owner", [service]);
+    await settle();
+    expect(container.querySelector("#bundle-title")?.textContent).toBe(service.name);
+    await act(async () => container.querySelector<HTMLButtonElement>("#bundle-nav-connection")!.click());
+    const field = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "Private draft");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    for (const action of ["keepEditing", "discard"]) {
+      await traverse("back", true);
+      expect(param("editBundle")).toBe(service.id);
+      expect(field.value).toBe("Private draft");
+      expect(JSON.stringify([location.href, history.state, localStorage, sessionStorage])).not.toMatch(/Private|Example Provider/);
+      const choose = () => control("provider.unsavedChanges." + action).click();
+      if (action === "discard") await closeWithHistory(choose);
+      else await act(async () => choose());
+    }
+    expect(container.querySelector("#bundle-title")).toBeNull();
+    expect(location.search).toBe("");
+  });
+
+  it("drops an unknown edit id after loading the list", async () => {
+    history.replaceState(null, "", "/?editBundle=gone#keep");
+    await mount("owner", [service]);
+    await settle();
+    expect(location.search + location.hash).toBe("#keep");
+    expect(pageContent().text).toContain(service.name);
+  });
+
+  it.each([false, true])("guards the current settings tab on Back (saving=%s)", async saving => {
+    history.replaceState(null, "", "/");
+    const original = settingsHook.useSettings;
+    vi.spyOn(settingsHook, "useSettings").mockImplementation(() => ({ ...original(), isDirty: true, isSaving: saving }));
+    await mount("owner");
+    await navigate(i18n.t("settings.title"));
+    await act(async () => { control("settings.tabAdvanced").dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+    expect(param("tab")).toBe("advanced");
+    await traverse("back", true);
+    expect(param("tab")).toBe("advanced");
+    expect(dialog()).toBeTruthy();
+    if (saving) {
+      expect(control("settings.unsavedChanges.discard")).toBeUndefined();
+      return;
+    }
+    await act(async () => control("settings.unsavedChanges.keepEditing").click());
+    await traverse("back", true);
+    await closeWithHistory(() => control("settings.unsavedChanges.discard").click());
+    expect(dialog()).toBeNull();
+    expect(location.search).toBe("");
+  });
 });
 
 describe("Client console role parity", () => {
@@ -418,8 +617,7 @@ describe("Client console role parity", () => {
     expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("settings.tabAuth"));
     expect(dialog().querySelector('[role="tablist"]')).toBeNull();
     expect(pageContent().text).toContain(bundle.name);
-    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
-    await settle();
+    await closeWithHistory(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
     expect(dialog()).toBeNull();
   });
 
@@ -588,6 +786,7 @@ describe("Home request history", () => {
 
   it("opens diagnostics from the failure badge and filtered history from the summary", async () => {
     vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    window.history.replaceState(null, "", "/");
     history(summary(bundle.id, 26, 8, true));
     vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue({
       shareId: share.id, subdomain: share.subdomain, routerDomain: "example.test",
@@ -601,7 +800,9 @@ describe("Home request history", () => {
     await settle();
     expect(dialog().querySelector("details[open]")?.textContent).toContain(i18n.t("bundleActions.upstream"));
     expect(requests.some(path => path.startsWith("/web-api/usage/requests?"))).toBe(false);
-    await closeDialog();
+    expect(new URLSearchParams(location.search).get("diagnoseBundle")).toBe(bundle.id);
+    await traverse("back");
+    expect(dialog()).toBeNull();
     const summaryButton = Array.from(container.querySelectorAll("article button")).find(el => el.textContent?.includes("8 failed"))!;
     await act(async () => summaryButton.click());
     await settle();
@@ -971,6 +1172,7 @@ describe("Usage failure diagnostics", () => {
     const scroll = vi.fn();
     HTMLElement.prototype.scrollIntoView = scroll;
     onTestFinished(() => { HTMLElement.prototype.scrollIntoView = previous; });
+    history.replaceState(null, "", "/");
     const pages = await open();
     const view = i18n.t("usage.viewRecords");
     const edit = i18n.t("usage.openService");
@@ -996,6 +1198,11 @@ describe("Usage failure diagnostics", () => {
     await click(edit);
     expect(dialog()).toBeNull();
     expect(container.querySelector("#bundle-title")?.textContent).toBe(service.name);
+    expect(new URLSearchParams(location.search).get("editBundle")).toBe(service.id);
+    await traverse("back");
+    expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("usage.title"));
+    expect(dialog().querySelector("tbody tr")?.textContent).toContain(reason);
+    expect(Array.from(dialog().querySelectorAll('[role="combobox"]'), el => el.textContent)).toContain(reason);
   });
 
   it("asks before leaving an unsaved service and keeps the draft on cancel", async () => {

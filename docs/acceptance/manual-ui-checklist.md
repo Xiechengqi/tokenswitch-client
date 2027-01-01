@@ -33,6 +33,14 @@ Run the checks manually at:
 - No server-only hidden/excluded feature is visible.
 - No browser console or network error is ignored during manual inspection.
 
+## 浏览器返回、前进和刷新
+
+- [ ] 在 390 和 1360 像素宽度下，从另一个网页进入独立 Client。分别打开账号、分享、使用统计、设置、添加与编辑供应商。用浏览器返回、手机侧滑或系统返回键回到来源页，检查焦点和滚动位置。前进应重新打开。再用关闭、取消或 Esc 连续开关五次，按一次返回应回到进入 Client 之前的网页。
+- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|share|advanced` 和 `section=service-alerts|server-storage`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见供应商，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
+- [ ] 从首页失败记录进使用统计，筛选后点「打开服务」，返回时检查统计筛选。再检查分享进入设置、账号进入编辑、首页进入异常通知设置、诊断和连接弹窗。打开更多菜单、删除确认或邀请弹窗后返回，不应离站或触发确认。
+- [ ] 修改供应商或高级设置后返回，选择继续编辑，原值仍在。再次返回并放弃才关闭。保存进行中返回，检查保存结果只处理一次。登录失效后重新登录，核对当前页与返回行为。
+- [ ] 在 Router 的站长、租客和终端 iframe 中核对登录、切换和关闭，Client 不向宿主追加历史记录。保留 `routerOrigin` 和 `embed=1`，租客首次配置的 `add=1` 仅在空工作区打开一次。
+
 ## Providers
 
 - New Custom Bundles default to `Custom Provider` and a neutral sliders icon in both the Family picker and editor. Enabled Apps and authentication defaults come from the Registry. Missing Custom icons use the neutral display fallback; existing explicit names and icons are preserved.
@@ -176,6 +184,9 @@ Run the checks manually at:
 
 - [ ] 站长和租客的设置只显示「通用、分享、高级」。核对保存和未保存时的关闭提醒，取消关闭后草稿保留。验证 `?view=settings`、`?view=shares` 和有权限时的 `?view=terminal`。在设置链接后分别加 `&section=service-alerts` 和 `&section=server-storage`，核对定位、焦点和关闭后的参数清理。
 
+- [ ] 用四种语言在 390 和 1360 像素宽度及深色模式下检查「设置 → 分享」。Client 内显示只读 Router、安装说明和备份提示，长域名可换行。没有单独的 Router 栏或页底保存按钮。换绑归属邮箱直接验证新邮箱。首次安装仍可选择 Router。
+- [ ] 公开地址换绑时，错码或过期只提示一次并回焦验证码框，保留输入和登录。成功后核对结果中的新邮箱，确认旧邮箱不再刷新设置、分享或连接。分别用「用新邮箱登录」、Esc、点击遮罩进入 Router 登录，旧账号仍在线时也能选择其他邮箱。旧邮箱在另一个标签页收到 `client-web-forbidden` 时可换号，页面不显示归属邮箱。仍有效的本机或 API Token 登录应正常刷新、关闭弹窗并显示成功提示。
+- [ ] 用旧页面更换 Router 应看到拒绝原因，网页和已有分享仍可用。用旧版误改域名的测试数据启动，核对自动恢复后的本机网页地址、分享邀请和连接弹窗，以及再次重启后的连接。另检查正常分离部署与 Router 暂时不可达时域名不变。
 - Verify first setup, Router password and email code sign-in, API token access, Router configuration, Client tunnel status and backup/restore.
 - Open an owner console through a Client URL and in a Router frame. Settings → General explains where to sign out on the Router and has no sign-out button. Closing Settings keeps the console open. Signing out on the Router invalidates the window’s access.
 - In a tenant console, Leave workspace clears that window and returns to the tenant sign-in screen. Check the lease and Router session remain active. With independent credentials, Sign out clears the saved credential and does not trigger automatic Router sign-in.

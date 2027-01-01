@@ -8246,6 +8246,10 @@ async fn web_runtime_context(
             .email
             .as_deref()
             .is_some_and(|e| e.eq_ignore_ascii_case(principal.user_email()));
+    // Router owner grants follow the installation email. Local credentials
+    // and Router admin bearers remain valid after a transfer.
+    let owner_change_requires_login =
+        principal.source == session::WebPrincipalSource::Router && principal.role() != "admin";
     let leased_role = tenant.then_some("tenant");
     let language = state.ui_settings.read().await.language().to_owned();
     let commands: Vec<_> = contract
@@ -8255,6 +8259,7 @@ async fn web_runtime_context(
         .collect();
     Ok(Json(json!({
         "mode": "local-admin","workspaceRole":leased_role,"canManageProcess":can_manage_process,
+        "ownerChangeRequiresLogin": owner_change_requires_login,
         "localOwner":principal.source == session::WebPrincipalSource::LocalOwner, "leaseId":grant.as_ref().map(|g|&g.lease_id),
         "marketListed": listed_owner.is_some(), "leaseExpiresAt":grant.as_ref().map(|g|g.expires_at),
         // Only the tenant sees whom the lease signs in; the owner never learns it here.

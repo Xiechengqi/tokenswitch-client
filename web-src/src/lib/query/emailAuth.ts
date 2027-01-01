@@ -2,7 +2,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { emailAuthApi } from "@/lib/api/emailAuth";
+import { HttpResponseError } from "@/lib/runtime";
 import { extractErrorMessage } from "@/utils/errorUtils";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { shareKeys } from "./share";
 
 export const emailAuthKeys = {
@@ -11,18 +13,24 @@ export const emailAuthKeys = {
   session: () => [...emailAuthKeys.all, "session"] as const,
 };
 
-export function useEmailAuthChangeOwnerEmailMutation() {
+export function useEmailAuthChangeOwnerEmailMutation(
+  onCodeError: (message: string) => void,
+  onRefreshed: () => void,
+) {
+  const { onOwnerTransferred } = useWorkspaceScope();
   const queryClient = useQueryClient();
   const { t } = useTranslation();
 
   return useMutation({
+    retry: false,
     mutationFn: (params: {
-      routerDomain?: string;
       currentEmail: string;
       newEmail: string;
       code: string;
     }) => emailAuthApi.changeOwnerEmail(params),
-    onSuccess: async (status) => {
+    onSuccess: async (status, params) => {
+      const email = status.email || params.newEmail;
+      if (onOwnerTransferred) return onOwnerTransferred(email);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: emailAuthKeys.status() }),
         queryClient.invalidateQueries({ queryKey: emailAuthKeys.session() }),
@@ -30,17 +38,20 @@ export function useEmailAuthChangeOwnerEmailMutation() {
         queryClient.invalidateQueries({ queryKey: shareKeys.clientTunnel() }),
         queryClient.invalidateQueries({ queryKey: ["settings"] }),
       ]);
-      toast.success(
-        t("share.ownerChange.success", {
-          defaultValue: "Owner 已换绑为 {{email}}",
-          email: status.email ?? "",
-        }),
-      );
+      toast.success(t("share.ownerChange.success", { email }));
+      onRefreshed();
     },
     onError: (error: Error) => {
+      if (error instanceof HttpResponseError) {
+        if (error.code === "owner_change_code_rejected") {
+          return onCodeError(t("share.ownerChange.codeRejected"));
+        }
+        if (error.code === "owner_change_code_exhausted") {
+          return onCodeError(t("share.ownerChange.codeExhausted"));
+        }
+      }
       toast.error(
         t("share.ownerChange.failed", {
-          defaultValue: "换绑 owner 失败：{{error}}",
           error: extractErrorMessage(error),
         }),
       );

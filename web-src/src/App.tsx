@@ -7,8 +7,11 @@ import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundl
 import ServerApp from "@/ServerApp";
 import i18n, { normalizeLanguage } from "@/i18n";
 import { routerHome } from "@/lib/serverView";
-import { ClientWebLoginPage } from "@/components/ClientWebLoginPage";
+import { ClientWebLoginPage, ROUTER_SIGN_IN_PATH } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
+import {
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
+} from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import { getWebRuntimeContext, readToken, WebRuntimeContext, writeToken } from "@/lib/runtime";
@@ -88,6 +91,7 @@ function ClientConsole() {
   const queryClient = useQueryClient();
   const [policyTarget] = useState(policyEmbedTarget);
   const [context, setContext] = useState<WebRuntimeContext | null>(null);
+  const [transferredTo, setTransferredTo] = useState("");
   const [signedOut, setSignedOut] = useState(false);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -190,6 +194,21 @@ function ClientConsole() {
     // automatic sign-in through the Router's still-active parent session.
     window.dispatchEvent(new CustomEvent(SERVER_AUTH_EXPIRED_EVENT));
   }, [tenant]);
+  const ownerTransferred = useCallback((email: string) => {
+    // Stop background reads even if the settings page has already unmounted.
+    generation.current++;
+    backgroundRefresh.current = null;
+    queryClient.clear();
+    setContext(null);
+    setTransferredTo(email);
+  }, [queryClient]);
+  function switchAccount() {
+    setTransferredTo("");
+    signOut();
+    // Keep the signed-out page as a fallback if navigation is blocked.
+    if (window.top === window) window.location.replace(ROUTER_SIGN_IN_PATH);
+    else window.open(ROUTER_SIGN_IN_PATH, "_blank", "noopener,noreferrer");
+  }
   // Both roles get the same console; panels read the scope to switch to the
   // tenant endpoints or to lock host-only controls in place.
   const scope = useMemo<WorkspaceScopeValue>(() => {
@@ -205,12 +224,14 @@ function ClientConsole() {
       };
     return {
       ...OWNER_SCOPE,
+      onOwnerTransferred: (context?.ownerChangeRequiresLogin ?? (isRemoteWebMode() && !context?.localOwner))
+        ? ownerTransferred : undefined,
       canManageProcess: context?.canManageProcess === true && (!isRemoteWebMode() || !usingApiToken()),
       routerHome: routerHome(context?.router),
       marketListed: context?.marketListed,
       configDir: context?.runtime?.configDir,
     };
-  }, [context]);
+  }, [context, ownerTransferred]);
   useEffect(() => {
     if (!error && !policyTarget && context?.mode === "local-admin" &&
         context.workspaceRole === "tenant" && context.leaseId && context.status !== "workspace_leased")
@@ -223,6 +244,23 @@ function ClientConsole() {
         authorized={!error && context?.mode === "local-admin" && context.status !== "workspace_leased"} />
     </WorkspaceScope.Provider>;
   }
+  if (transferredTo) {
+    return (
+      <Dialog open onOpenChange={(open) => { if (!open) switchAccount(); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="[overflow-wrap:anywhere]">
+              {t("share.ownerChange.success", { email: transferredTo })}
+            </DialogTitle>
+            <DialogDescription>{t("share.ownerChange.signInHelp")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button onClick={switchAccount}>{t("share.ownerChange.signIn")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+  }
   if (error)
     return (
       <EmptyState title={t("common.error")} value={error}>
@@ -230,6 +268,19 @@ function ClientConsole() {
       </EmptyState>
     );
   if (!context) return <EmptyState title={t("common.loading")} value={t("server.common.runtime")} />;
+  if (context.status === "client-web-forbidden" && !tenant) {
+    return (
+      <EmptyState
+        title={t("server.auth.clientWeb.loginTitle")}
+        value={context.loginEmail
+          ? t("share.ownerChange.denied", { email: context.loginEmail })
+          : t("share.ownerChange.deniedUnknown")}
+        className="p-6 text-center [overflow-wrap:anywhere]"
+      >
+        <Button onClick={switchAccount}>{t("share.ownerChange.switchAccount")}</Button>
+      </EmptyState>
+    );
+  }
   if (context.status === "workspace_leased") {
     return <EmptyState title={t("lease.title")} value={t("lease.ownerLocked")}>
       <Button variant="outline" onClick={() => void refreshContext().catch(() => {})}>{t("lease.retry")}</Button>

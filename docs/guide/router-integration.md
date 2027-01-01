@@ -72,6 +72,8 @@
 
 ## 4. 排障
 
+- 旧版换过 Router 后，若网页报 502 且所有分享离线，升级并启动 Client。申请或续订连接时，只有已登记的 Router 明确返回 HTTP 400、提示 `routerId does not match this Router`，且指定的主机名与 `url` 或 `apiBase` 的主机名核对一致、与当前域名不同时，Client 才会修正域名、地区和界面设置。每次启动最多修复一次。日志出现 `restored the registered Router domain` 后，网页和已开启的分享会自动重新申请连接。核对本机页面、邀请和连接弹窗的地址。
+- API 地址和公开域名可以不同。仅地址不同、Router 不通或返回其他错误时均不会改域名。若日志提示 `unlist Client before changing installation identity or transport`，须先在 Router 处理租约和结算并下架，再让 Client 重试。无法下架时联系 Router 管理员核对原登记，不要清空身份或重新初始化。
 - Router 不可达：setup 仍可完成，健康状态会提示隧道未注册；检查 `GET /api/router/status` 与 `GET /api/router/diagnostics`。
 - 子域名冲突：初始化阶段直接报错，改用留空让 server 自动生成。
 - ingress 验签失败：Server 返回空正文 `401`，并通过 `x-tokenswitch-internal-ingress-*` 头向 Router 提供原因码与时间诊断。**这些内部响应头必须由 Router 剥离，不得传给公网调用方**；普通业务 `401` 不附该诊断头。

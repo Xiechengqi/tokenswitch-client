@@ -1,56 +1,27 @@
 import { publicConnectionLabel } from "@/utils/publicConnection";
 import { Button } from "@/components/ui/button";
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useState,
-  type ReactNode,
-} from "react";
-import { Activity, Laptop, Network } from "lucide-react";
+import type { ReactNode } from "react";
+import { Activity, Laptop } from "lucide-react";
 import { motion } from "framer-motion";
 import { useTranslation } from "react-i18next";
-import { Label } from "@/components/ui/label";
 import {
   Accordion,
   AccordionContent,
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
-import {
-  ClientTunnelSettingsPanel,
-  type ClientTunnelFormState,
-} from "@/components/settings/ClientTunnelSettingsPanel";
+import { ClientTunnelSettingsPanel } from "@/components/settings/ClientTunnelSettingsPanel";
 import {
   formatShareHealthOverview,
   ShareHealthStatusPanel,
 } from "@/components/settings/ShareHealthStatusPanel";
-import { ShareRouterSelector } from "@/components/share/ShareRouterSelector";
-import {
-  useConfigureTunnelMutation,
-  useClientTunnelQuery,
-  useSettingsQuery,
-  useShareHealthQuery,
-} from "@/lib/query";
-import {
-  formatShareRouterDisplay,
-  normalizeShareRouterDomain,
-} from "@/utils/shareRouter";
-import { getTunnelConfigFromSettings } from "@/utils/shareUtils";
+import { useClientTunnelQuery, useShareHealthQuery } from "@/lib/query";
 import { HOST_LOCKED_KEY, HostLockedNotice } from "@/components/settings/HostLocked";
 import { useIsTenant } from "@/lib/workspaceScope";
-
-export interface ShareSettingsSaveState {
-  dirty: boolean;
-  canSave: boolean;
-  isSaving: boolean;
-  save: () => Promise<void>;
-}
 
 interface ShareSettingsTabProps {
   troubleCount?: number;
   onViewTrouble?: () => void;
-  onSaveStateChange?: (state: ShareSettingsSaveState | null) => void;
 }
 
 interface ShareSettingsAccordionItemProps {
@@ -93,86 +64,17 @@ function ShareSettingsAccordionItem({
   );
 }
 
-export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTrouble }: ShareSettingsTabProps) {
+export function ShareSettingsTab({ troubleCount = 0, onViewTrouble }: ShareSettingsTabProps) {
   const { t } = useTranslation();
-  // The Client tunnel and the default Router belong to the host. A tenant sees
-  // both sections locked in place; their queries and mutations never run.
   const tenant = useIsTenant();
-  const { data: settings } = useSettingsQuery();
   const { data: clientTunnel } = useClientTunnelQuery(!tenant);
   const health = useShareHealthQuery();
-  const { mutateAsync: configureTunnel, isPending } = useConfigureTunnelMutation();
-
-  const tunnelConfig = useMemo(
-    () => getTunnelConfigFromSettings(settings),
-    [settings],
-  );
-
-  const [routerDomain, setRouterDomain] = useState(tunnelConfig.domain);
-  const [routerDomainError, setRouterDomainError] = useState<string | null>(
-    null,
-  );
-  const [clientFormState, setClientFormState] =
-    useState<ClientTunnelFormState | null>(null);
-
-  useEffect(() => {
-    setRouterDomain(tunnelConfig.domain);
-  }, [tunnelConfig.domain]);
-
-  const routerDisplay = formatShareRouterDisplay(tunnelConfig.domain);
-  const routerDirty =
-    !tenant && routerDomain.trim() !== tunnelConfig.domain.trim();
   const healthOverview = [
     formatShareHealthOverview(health.data, t),
     troubleCount > 0 && t("settings.share.health.serviceCount", { count: troubleCount }),
   ].filter(Boolean).join(" · ");
 
   const clientStatusLabel = publicConnectionLabel(clientTunnel?.status, t);
-
-  const handleSaveRouter = useCallback(async () => {
-    const normalized = normalizeShareRouterDomain(routerDomain);
-    setRouterDomainError(null);
-    await configureTunnel({ domain: normalized });
-    setRouterDomain(normalized);
-  }, [configureTunnel, routerDomain]);
-
-  const saveAll = useCallback(async () => {
-    const tasks: Promise<void>[] = [];
-    if (routerDirty) {
-      tasks.push(
-        handleSaveRouter().catch((error) => {
-          const key =
-            error instanceof Error
-              ? error.message
-              : "share.validation.invalidRouterDomain";
-          setRouterDomainError(t(key, { defaultValue: "Router 域名无效" }));
-          throw error;
-        }),
-      );
-    }
-    if (!tenant && clientFormState?.dirty && clientFormState.canSave) {
-      tasks.push(clientFormState.save());
-    }
-    await Promise.all(tasks);
-  }, [clientFormState, handleSaveRouter, routerDirty, t, tenant]);
-
-  const clientDirty = !tenant && clientFormState?.dirty === true;
-  const dirty = routerDirty || clientDirty;
-  const canSave = routerDirty || (clientDirty && clientFormState.canSave);
-
-  const isSaving =
-    isPending || clientFormState?.isSaving === true;
-
-  useEffect(() => {
-    if (!onSaveStateChange) return;
-    onSaveStateChange({
-      dirty,
-      canSave,
-      isSaving,
-      save: saveAll,
-    });
-    return () => onSaveStateChange(null);
-  }, [dirty, canSave, isSaving, onSaveStateChange, saveAll]);
 
   return (
     <motion.div
@@ -199,54 +101,7 @@ export function ShareSettingsTab({ onSaveStateChange, troubleCount = 0, onViewTr
           {tenant ? (
             <HostLockedNotice />
           ) : (
-            <ClientTunnelSettingsPanel
-              embedded
-              hideSaveButton
-              onFormStateChange={setClientFormState}
-            />
-          )}
-        </ShareSettingsAccordionItem>
-
-        <ShareSettingsAccordionItem
-          value="router"
-          icon={<Network className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />}
-          title={t("settings.share.sections.router.title", {
-            defaultValue: "Router",
-          })}
-          description={t("settings.share.sections.router.description", {
-            defaultValue:
-              "配置新建 share 时使用的默认路由节点。当前：{{value}}",
-            value: routerDisplay,
-          })}
-        >
-          {tenant ? (
-            <HostLockedNotice />
-          ) : (
-            <div className="space-y-4">
-              <p className="text-sm text-muted-foreground">
-                {t("settings.share.defaultRouter.description", {
-                  defaultValue:
-                    "新建 share 时默认使用此路由节点。已创建的 share 仍绑定创建时的节点。",
-                })}
-              </p>
-
-              <div className="space-y-2">
-                <Label htmlFor="settings-share-router">
-                  {t("share.tunnel.region", { defaultValue: "路由节点" })}
-                </Label>
-                <ShareRouterSelector
-                  value={routerDomain}
-                  onChange={(value) => {
-                    setRouterDomain(value);
-                    setRouterDomainError(null);
-                  }}
-                  selectId="settings-share-router"
-                  customInputId="settings-share-router-custom"
-                  disabled={isPending}
-                  error={routerDomainError}
-                />
-              </div>
-            </div>
+            <ClientTunnelSettingsPanel />
           )}
         </ShareSettingsAccordionItem>
 

@@ -2094,7 +2094,6 @@
     "share": {
       "clientTunnel": {
         "connecting": "Connecting to Router",
-        "description": "The web address and all shares use this connection.",
         "errorDetails": "Error details",
         "failed": "Failed: {{error}}",
         "ownerEmail": "Owner email",
@@ -2104,16 +2103,14 @@
         "recheckRecovery": "Recheck",
         "stopped": "Stopped",
         "subdomain": "Subdomain",
-        "title": "Public connection",
         "url": "Web address",
         "reconnect": "Reconnect",
         "waiting": "Waiting for the public connection to recover",
         "waitingStart": "Waiting for the public connection to start",
         "stopShares_one": "One share will stop working immediately.",
-        "stoppedNotice_one": "Public connection stopped. The web address and one share are unavailable."
-      },
-      "defaultRouter": {
-        "description": "New shares use this router by default. Existing shares stay bound to the router used at creation."
+        "stoppedNotice_one": "Public connection stopped. The web address and one share are unavailable.",
+        "router": "Router",
+        "routerHint": "The Router is selected during installation and cannot be changed here. To use a different Router, install another Client and select it during setup. Restoring a backup brings back the original Router."
       },
       "health": {
         "chainTitle": "Connection details",
@@ -2184,10 +2181,6 @@
         "health": {
           "descriptionLoading": "Checking connections…",
           "title": "Connection status"
-        },
-        "router": {
-          "description": "Default router node for new shares. Current: {{value}}",
-          "title": "Router"
         }
       }
     },
@@ -2434,18 +2427,21 @@
     "listCount": "Services being shared · {{count}}",
     "openShareSettings": "Open share settings",
     "ownerChange": {
+      "signInHelp": "Your current email can no longer manage this Client. Sign in with the new email. If you’re still signed in to the Router with the old email, sign out there first.",
+      "signIn": "Sign in with the new email",
+      "denied": "{{email}} cannot manage this Client. Sign in with the owner email.",
+      "deniedUnknown": "This account cannot manage this Client. Sign in with the owner email.",
+      "switchAccount": "Sign in with another email",
       "action": "Change owner email",
-      "confirmMessage": "Change the server owner to the email below? Local shares will rebind to the new owner.",
-      "currentOwner": "Current owner",
-      "description": "Choose a Router and verify the new owner email before transferring this Client.",
-      "emailStep": "New owner",
-      "failed": "Failed to change share owner: {{error}}",
+      "codeRejected": "The verification code is incorrect or has expired. Check it or request a new code.",
+      "codeExhausted": "Too many incorrect attempts. Request a new verification code.",
+      "currentOwner": "Current owner email: {{email}}",
+      "description": "Enter the verification code sent to the new email address to confirm the change.",
+      "failed": "Failed to change owner email: {{error}}",
       "newEmailLabel": "New owner email",
-      "routerStep": "Router",
       "sameEmailHint": "The new owner email must be different from the current owner.",
-      "selectedRouter": "Selected router: {{router}}",
       "submit": "Change Owner",
-      "success": "Share owner changed to {{email}}",
+      "success": "Owner email changed to {{email}}",
       "title": "Change Owner Email"
     },
     "ownerEmail": "Owner email",
@@ -2475,12 +2471,11 @@
       "signedInReadOnly": "Signed in as {{email}}; only owner {{owner}} can edit configuration",
       "verify": "Verify"
     },
-    "settingsSetupHint": "Set up your connection in sharing settings first.",
+    "settingsSetupHint": "Check the public connection in share settings.",
     "shareSlug": "Address prefix",
     "subdomain": "API endpoint",
     "title": "Sharing",
     "toast": {
-      "configureTunnelError": "Failed to save tunnel config: {{error}}",
       "copyUrl": "URL copied",
       "createError": "Failed to create share: {{error}}",
       "createSuccess": "Share created",
@@ -2515,7 +2510,6 @@
     "tokensUsed": "Tokens used",
     "transportState": "Transport State",
     "tunnel": {
-      "configSaved": "Tunnel config saved",
       "customRouter": "Custom router",
       "customRouterDomain": "Router domain",
       "customRouterHint": "Use a custom tokenswitch-router domain. Do not include paths or query strings.",
