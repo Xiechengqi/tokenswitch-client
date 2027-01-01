@@ -896,6 +896,14 @@ impl ServerStateInner {
                 let _workspace = self.codex_workspace_rebind_transactions.lock().await;
                 let _commit = self.usage_persistence.gate.lock().await;
                 anyhow::ensure!(self.usage_recovery.current(p), "usage generation changed");
+                {
+                    // The check below refuses a request whose Share counters
+                    // still wait for the next batch. Write them first.
+                    let _shares = self.shares_persistence.gate.lock().await;
+                    if let Err(error) = self.flush_share_counters_locked().await {
+                        tracing::warn!(%error, "Share counters still wait for the next batch");
+                    }
+                }
                 let dir = self.config_dir.clone();
                 let issue = p.clone();
                 let require_value = issue.kind == Fault::Conversion
