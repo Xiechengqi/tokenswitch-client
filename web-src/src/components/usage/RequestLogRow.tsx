@@ -3,7 +3,7 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { hasObservedUsage, requestProcessedTokens, type UsageApp, type UsageRequest } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage, outcomeLabelKey, usageModel, usageService } from "./format";
+import { fmtInt, getLocaleFromLanguage, outcomeLabelKey, usageModel, type UsageLabel } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
@@ -21,17 +21,17 @@ export function RequestOutcome({ row }: { row: UsageRequest }) {
   );
 }
 
-export function RequestLogRow({ row, compact = false, onSelect }: {
+export function RequestLogRow({ row, service, compact = false, onSelect }: {
   row: UsageRequest;
+  service: UsageLabel;
   compact?: boolean;
   onSelect?: (requestId: string, trigger: HTMLTableRowElement) => void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language);
   const time = new Date(row.startedAtMs).toLocaleString(locale);
-  const service = usageService(t, row);
   const model = usageModel(t, row.actualModel || row.requestedModel || row.model);
-  const user = row.userEmail || (!compact && row.accountDisplay) || "-";
+  const user = row.userEmail || (!compact && row.accountDisplay !== row.accountRef && row.accountDisplay) || "-";
   const tokens = hasObservedUsage(row) ? fmtInt(requestProcessedTokens(row), locale)
     : row.outcome === "success" && row.usageState ? t(`usage.usageState.${row.usageState}`, "-") : "-";
   const duration = row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-";
@@ -58,13 +58,13 @@ export function RequestLogRow({ row, compact = false, onSelect }: {
         <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={17} /><span className="text-xs">{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
         <TableCell className="max-w-[210px]">
           <div className="truncate text-sm" title={service.name}>{service.name}</div>
-          <div className="truncate font-mono text-[11px] text-muted-foreground" title={service.id}>{service.id}</div>
+          {service.shortId && <div className="font-mono text-[11px] text-muted-foreground">{service.shortId}</div>}
         </TableCell>
       </>}
       {compact && <TableCell className="truncate" title={user}>{user}</TableCell>}
       <TableCell className={cn("font-mono text-xs", !compact && "max-w-[220px] truncate")} title={model}>
         <div className="truncate">{model}</div>
-        {compact && onSelect && <div className="truncate font-sans text-muted-foreground" title={service.name}>{service.name}</div>}
+        {compact && onSelect && <div className="truncate font-sans text-muted-foreground" title={service.text}>{service.text}</div>}
       </TableCell>
       {!compact && <TableCell className="max-w-[180px] truncate font-mono text-xs" title={user}>{user}</TableCell>}
       <TableCell className="tabular-nums lg:text-right">

@@ -41,7 +41,7 @@ const CopilotQuotaFooter: React.FC<CopilotQuotaFooterProps> = ({
   const { t } = useTranslation();
   const intervalMs = React.useContext(QuotaIntervalContext);
   const refreshTitle = t(PROVIDER_REFRESH_TITLE_KEY, {
-    defaultValue: "供应商信息刷新",
+    defaultValue: "服务信息刷新",
   });
   const [lastManualRefreshAt, setLastManualRefreshAt] = React.useState<
     number | null

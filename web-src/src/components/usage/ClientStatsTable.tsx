@@ -11,7 +11,7 @@ import {
 import { AgentClientName } from "@/components/AgentClientName";
 import { agentClientLabel } from "@/lib/agentClients";
 import { useClientUsage } from "@/lib/query/usage";
-import type { ClientUsage, UsageFilters, UsageRangeSelection } from "@/types/usage";
+import { SERVICE_FAILURE_REASONS, type ClientUsage, type UsageFilters, type UsageRangeSelection } from "@/types/usage";
 import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
 
 interface ClientStatsTableProps {
@@ -77,15 +77,19 @@ export function ClientStatsTable({ range, filters, refreshIntervalMs, compact = 
 
 function FailureSummary({ row, locale }: { row: ClientUsage; locale: string }) {
   const { t } = useTranslation();
-  if (row.failureOutcomes.length === 0) return <>-</>;
-  const outcomes = row.failureOutcomes
-    .map((item) => `${t(`usage.outcomeValue.${item.value}`, item.value)} ${fmtInt(item.requestCount, locale)}`)
-    .join(" · ");
-  const kinds = row.failureKinds.map((item) => `${item.value} ${fmtInt(item.requestCount, locale)}`).join(" · ");
-  return (
-    <span className="block truncate" title={kinds ? `${outcomes}\n${kinds}` : outcomes}>
-      {outcomes}
-      {kinds ? <span className="block truncate font-mono">{kinds}</span> : null}
-    </span>
-  );
+  const counts = new Map<string, number>();
+  if (row.failureReasons) {
+    for (const [reason, count] of Object.entries(row.failureReasons)) {
+      if (!count) continue;
+      const group = SERVICE_FAILURE_REASONS.some(key => key === reason) ? "serviceFailure" : "failureClass";
+      const label = t(`usage.${group}.${reason}`, t("usage.failureClass.unknown"));
+      counts.set(label, (counts.get(label) ?? 0) + count);
+    }
+  } else if (row.metrics.failureCount) {
+    counts.set(t("usage.otherReason"), row.metrics.failureCount);
+  }
+  return <span className="block min-w-32 whitespace-normal">
+    {[...counts].sort((a, b) => b[1] - a[1])
+      .map(([label, count]) => `${label} ${fmtInt(count, locale)}`).join(" · ") || "-"}
+  </span>;
 }

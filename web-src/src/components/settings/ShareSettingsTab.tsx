@@ -83,13 +83,11 @@ export function ShareSettingsTab({ troubleCount = 0, onViewTrouble }: ShareSetti
       transition={{ duration: 0.3 }}
       className="space-y-4"
     >
-      <Accordion type="multiple" defaultValue={[]} className="w-full space-y-4">
+      <Accordion type="multiple" defaultValue={["client"]} className="w-full space-y-4">
         <ShareSettingsAccordionItem
           value="client"
           icon={<Laptop className="h-5 w-5 text-sky-600 dark:text-sky-400" />}
-          title={t("settings.share.sections.client.title", {
-            defaultValue: "Client",
-          })}
+          title={t("settings.share.sections.client.title")}
           description={
             tenant
               ? t(HOST_LOCKED_KEY)

@@ -2,15 +2,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HttpResponseError } from "@/lib/runtime";
 import i18n from "@/i18n";
 import { WorkspaceScope } from "@/lib/workspaceScope";
 import { ServerUpgradePolicySettings } from "./ServerUpgradePolicySettings";
 import { ServerVersionSettings } from "./ServerVersionSettings";
 
-const version = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/server-legacy-api", () => ({ loadAdminRuntimeVersionInfo: version }));
+const [version, check, fallback] = vi.hoisted(() => [vi.fn(), vi.fn(), vi.fn()]);
+vi.mock("@/lib/server-legacy-api", () => ({ loadAdminRuntimeVersionInfo: version, loadAdminVersionInfo: check, loadBuildInfo: fallback }));
 vi.mock("@/lib/query/upgradePolicy", () => ({
-  useUpgradePolicyQuery: () => ({ policy: { autoUpgradeEnabled: true } }),
+  useUpgradePolicyQuery: () => ({ policy: { autoUpgradeEnabled: auto, autoUpgradeCheckIntervalMinutes: 60 } }),
   useSaveUpgradePolicyMutation: () => ({}),
 }));
 vi.mock("@/lib/query/marketWorkspace", () => ({
@@ -19,6 +20,7 @@ vi.mock("@/lib/query/marketWorkspace", () => ({
 }));
 vi.mock("@/lib/api", () => ({ settingsApi: {} }));
 
+let auto = true;
 const build = {
   commitId: "1234567", rollbackAvailable: true, processInstanceId: "instance",
   uptimeSecs: 30, latest: {}, activeRequests: 99,
@@ -29,6 +31,8 @@ let queries: QueryClient;
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   await i18n.changeLanguage("zh");
+  auto = true;
+  check.mockReset();
   version.mockReset().mockResolvedValue(build);
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -69,7 +73,7 @@ describe("upgrade policy", () => {
 
   it("uses the version card response and updates the count while collapsed", async () => {
     version.mockResolvedValueOnce({ ...build, autoUpgrade: waiting, activeRequests: 2 });
-    await render(<><ServerVersionSettings /><ServerUpgradePolicySettings /></>);
+    await render(<ServerVersionSettings />);
     const trigger = host.querySelector("h3 button")!;
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -119,6 +123,7 @@ describe("upgrade policy", () => {
 
 describe.each(["restart", "upgrade", "rollback"])("%s confirmation", (action) => {
   it.each(["active", "idle", "failed", "missing"])("uses only the fresh count when %s", async (result) => {
+    version.mockResolvedValueOnce({ ...build, latest: newer });
     await render(<ServerVersionSettings />);
     const button = Array.from(host.querySelectorAll("button")).find(
       (button) => button.textContent === i18n.t("settings.serverVersion." + action),
@@ -138,5 +143,124 @@ describe.each(["restart", "upgrade", "rollback"])("%s confirmation", (action) =>
       expect(dialog.textContent).not.toContain("40 秒");
     }
     expect(dialog.textContent).not.toContain("99 个请求");
+  });
+});
+
+const newer = { commitId: "abcdef123456", available: true, updateAvailable: true };
+const buttonFor = (key: string) => Array.from(host.querySelectorAll("button")).find(b => b.textContent === i18n.t(key));
+
+describe("version display", () => {
+  it("makes restart primary only when an update is waiting", async () => {
+    version.mockResolvedValueOnce({ ...build, restartPending: true });
+    await render(<ServerVersionSettings />);
+    expect(buttonFor("settings.serverVersion.restart")?.classList.contains("bg-primary")).toBe(true);
+    expect(buttonFor("settings.serverVersion.rollback")?.classList.contains("bg-primary")).toBe(false);
+  });
+
+  it.each([false, true])("offers only a local retry after a failed read (cached=%s)", async cached => {
+    if (cached) queries.setQueryData(["adminVersion"], { ...build, latest: newer });
+    version.mockRejectedValueOnce(new Error("unavailable"));
+    await render(<ServerVersionSettings />);
+    expect(host.textContent).toContain("没读到版本");
+    expect(host.textContent).not.toContain("--");
+    for (const key of ["checkForUpdates", "serverVersion.restart", "serverVersion.rollback", "serverVersion.upgrade"]) {
+      expect(buttonFor("settings." + key)).toBeUndefined();
+    }
+    expect(Array.from(host.querySelectorAll("button")).filter(b => b.textContent === "重试")).toHaveLength(1);
+    await act(async () => buttonFor("common.retry")!.click());
+    expect(buttonFor("settings.checkForUpdates")).toBeTruthy();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("uses the GitHub network code independent of diagnostic text (network=%s)", async network => {
+    await render(<ServerVersionSettings />);
+    const error = network ? "diagnostic" : "fetch latest release commit failed: error sending request";
+    check.mockResolvedValueOnce({ ...build, latest: {
+      available: false, error, errorCode: network ? "github_network" : undefined,
+    } });
+    await act(async () => buttonFor("settings.checkForUpdates")!.click());
+    const alert = host.querySelector('[role="alert"]')!.textContent!;
+    expect(alert.includes("连不上 GitHub。请检查这台机器的网络后重试。")).toBe(network);
+    expect(alert).not.toContain(error);
+    expect(buttonFor("common.retry")).toBeTruthy();
+    await act(async () => buttonFor("settings.technicalInfo")!.click());
+    expect(host.querySelector("pre")?.textContent).toContain(error);
+  });
+
+  it("uses local dates, hides details, and offers upgrade after a successful retry", async () => {
+    const commitTime = new Date(2027, 0, 1, 0, 5).toISOString();
+    version.mockResolvedValueOnce({ ...build, commitId: "123456789abc", commitTime });
+    await render(<ServerVersionSettings />);
+    expect(host.textContent).toContain("2027-01-01 的版本（12345678）");
+    expect(host.textContent).not.toMatch(/PID|rustc/);
+    expect(buttonFor("settings.serverVersion.upgrade")).toBeUndefined();
+    check.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ ...build, latest: newer });
+    await act(async () => buttonFor("settings.checkForUpdates")!.click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("检查更新失败");
+    await act(async () => buttonFor("common.retry")!.click());
+    expect(host.textContent).toContain("有新版：abcdef12");
+    expect(buttonFor("settings.serverVersion.upgrade")).toBeTruthy();
+    expect(buttonFor("settings.serverVersion.rollback")).toBeTruthy();
+    await act(async () => buttonFor("settings.technicalInfo")!.click());
+    expect(host.textContent).toContain("rustc");
+    expect(buttonFor("common.copy")).toBeTruthy();
+  });
+
+  it.each([
+    [{ latest: { ...newer, updateAvailable: false } }, "已经是最新版"],
+    [{ latest: newer, restartPending: true }, "重启"],
+    [{ latest: newer, upgradeCapable: false }, "无法"],
+    [{ latest: { ...newer, error: "failed" } }, "检查更新失败"],
+  ] as const)("honors cached state %o", async (state, label) => {
+    version.mockResolvedValueOnce({ ...build, ...state });
+    await render(<ServerVersionSettings />);
+    expect(host.textContent).toContain(label);
+    expect(buttonFor("settings.serverVersion.upgrade")).toBeUndefined();
+    expect(buttonFor("settings.serverVersion.rollback")).toBeTruthy();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("keeps tenant upgrade available and delegates only to the host", async () => {
+    version.mockResolvedValueOnce({ ...build, latest: newer });
+    await render(<WorkspaceScope.Provider value={{ role: "tenant", commands: new Set() }}>
+      <ServerVersionSettings />
+    </WorkspaceScope.Provider>);
+    expect(buttonFor("settings.serverVersion.upgrade")?.disabled).toBe(false);
+    await act(async () => host.querySelector<HTMLButtonElement>("h3 button")!.click());
+    expect(host.querySelector<HTMLButtonElement>('[role="switch"]')?.disabled).toBe(true);
+  });
+
+  it("offers a confirmed upgrade when a lease only returns nested build data", async () => {
+    const lease = { build: { commitId: "abcd12345678" }, activeRequests: 0 };
+    version.mockResolvedValueOnce(lease);
+    check.mockResolvedValueOnce(lease);
+    await render(<WorkspaceScope.Provider value={{ role: "tenant", commands: new Set() }}>
+      <ServerVersionSettings />
+    </WorkspaceScope.Provider>);
+    expect(host.textContent).toContain("abcd1234");
+    expect(buttonFor("settings.serverVersion.upgrade")).toBeUndefined();
+    await act(async () => buttonFor("settings.checkForUpdates")!.click());
+    expect(buttonFor("settings.serverVersion.upgrade")?.disabled).toBe(false);
+    expect(host.textContent).not.toContain("已经是最新版");
+  });
+
+  it("can still check for updates from basic build information", async () => {
+    version.mockRejectedValueOnce(new HttpResponseError("unsupported", 501));
+    fallback.mockResolvedValueOnce(build);
+    await render(<ServerVersionSettings />);
+    expect(host.textContent).toContain(i18n.t("settings.serverVersion.adminFallbackHint"));
+    check.mockResolvedValueOnce({ ...build, latest: newer, upgradeCapable: true });
+    await act(async () => buttonFor("settings.checkForUpdates")!.click());
+    expect(buttonFor("settings.serverVersion.upgrade")?.disabled).toBe(false);
+  });
+
+  it("only shows the interval with automatic upgrades enabled", async () => {
+    auto = false;
+    await render(<ServerUpgradePolicySettings />);
+    await act(async () => host.querySelector<HTMLButtonElement>("h3 button")!.click());
+    expect(host.querySelector("input[type=number]")).toBeNull();
+    auto = true;
+    await render(<ServerUpgradePolicySettings />);
+    expect(host.querySelector("input[type=number]")).toBeTruthy();
   });
 });

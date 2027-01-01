@@ -13,6 +13,7 @@ import { SettingsPage, type SettingsTab } from "./SettingsPage";
 // Host-only panels record every mount: in tenant scope none may mount, which
 // is what keeps their host endpoints from being fetched at all.
 const mocks = vi.hoisted(() => ({
+  store: vi.fn(),
   hostMounted: [] as string[],
   clientTunnelQuery: vi.fn(),
   signOut: vi.fn(),
@@ -21,8 +22,7 @@ const mocks = vi.hoisted(() => ({
     isSaving: false,
     configDir: "/host/config",
     updateSettings: vi.fn(),
-    saveSettings: vi.fn(async () => null),
-    autoSaveSettings: vi.fn(async () => null),
+    autoSaveSettings: vi.fn(async () => true),
     resetSettings: vi.fn(),
   },
   emptyQuery: { data: undefined },
@@ -71,8 +71,9 @@ vi.mock("@/lib/query", async (original) => {
 vi.mock("@/components/settings/ServerSecuritySettings", () => ({
   ServerSecuritySettings: hostPanel("security"),
 }));
-vi.mock("@/components/settings/ServerStorageSettings", () => ({
-  ServerStorageSettings: hostPanel("storage"),
+vi.mock("@/lib/server-legacy-api", async (original) => ({
+  ...(await original<object>()),
+  loadServerStoreAuthority: mocks.store,
 }));
 vi.mock("@/components/settings/ServiceAlertSettings", () => ({
   ServiceAlertSettings: hostPanel("serviceAlerts"),
@@ -102,9 +103,6 @@ vi.mock("@/components/settings/ThemeSettings", () => ({
 }));
 vi.mock("@/components/settings/ServerVersionSettings", () => ({
   ServerVersionSettings: sharedPanel("version"),
-}));
-vi.mock("@/components/settings/ServerUpgradePolicySettings", () => ({
-  ServerUpgradePolicySettings: sharedPanel("upgradePolicy"),
 }));
 vi.mock("@/components/settings/ProviderRuntimeDefaultsPanel", () => ({
   ProviderRuntimeDefaultsPanel: sharedPanel("providerDefaults"),
@@ -136,7 +134,7 @@ async function settle() {
   });
 }
 
-async function mount(scope: WorkspaceScopeValue, defaultTab: SettingsTab = "general") {
+async function mount(scope: WorkspaceScopeValue, defaultTab: SettingsTab | "share" = "general") {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
@@ -149,7 +147,7 @@ async function mount(scope: WorkspaceScopeValue, defaultTab: SettingsTab = "gene
   await settle();
 }
 
-async function remount(scope: WorkspaceScopeValue, defaultTab: SettingsTab = "general") {
+async function remount(scope: WorkspaceScopeValue, defaultTab: SettingsTab | "share" = "general") {
   await act(async () => root.unmount());
   root = createRoot(container);
   await mount(scope, defaultTab);
@@ -182,6 +180,7 @@ function fetchedPaths() {
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   mocks.hostMounted = [];
+  mocks.store.mockReset().mockResolvedValue({ authority: "committed", counts: {} });
   mocks.clientTunnelQuery.mockReset();
   mocks.clientTunnelQuery.mockReturnValue(mocks.emptyQuery);
   mocks.signOut.mockReset();
@@ -215,7 +214,7 @@ describe("SettingsPage in tenant scope", () => {
     await mount(OWNER_SCOPE);
     const owner = tabLabels();
     await remount(TENANT_SCOPE);
-    expect(owner).toEqual([i18n.t("settings.tabGeneral"), i18n.t("settings.tabShare"), i18n.t("settings.tabAdvanced")]);
+    expect(owner).toEqual([i18n.t("settings.tabGeneral"), i18n.t("settings.tabConnection"), i18n.t("settings.tabBackup"), i18n.t("settings.tabAdvanced")]);
     expect(tabLabels()).toEqual(owner);
   });
 
@@ -223,18 +222,17 @@ describe("SettingsPage in tenant scope", () => {
     await mount(OWNER_SCOPE, "advanced");
     const owner = accordionTitles();
     await remount(TENANT_SCOPE, "advanced");
-    expect(owner).toHaveLength(6);
-    expect(accordionTitles()).toEqual(owner);
+    expect(owner).toHaveLength(5);
+    expect(accordionTitles()).toEqual([...owner.slice(0, 3), i18n.t("lease.tokenTitle"), owner[4]]);
   });
 
-  it("swaps the password card for the lease session and locks storage and alerts in place", async () => {
+  it("shows the lease session and locked alerts above version details", async () => {
     await mount(TENANT_SCOPE);
     expect(mocks.hostMounted).toEqual([]);
     expect(container.querySelector('[data-shared-panel="version"]')).not.toBeNull();
-    expect(container.querySelector('[data-shared-panel="upgradePolicy"]')).not.toBeNull();
     expect(container.textContent).toContain(i18n.t("lease.sessionTitle"));
     expect(container.textContent).toContain(i18n.t("lease.hostManaged"));
-    expect(container.textContent).toContain(i18n.t("settings.serverStorage.title"));
+    expect(container.textContent).not.toContain(i18n.t("settings.serverStorage.title"));
     expect(container.textContent).toContain(i18n.t("settings.serviceAlerts.title"));
 
     const signOut = Array.from(container.querySelectorAll("button")).filter(
@@ -251,23 +249,30 @@ describe("SettingsPage in tenant scope", () => {
     await openAllAccordionItems();
 
     expect(mocks.hostMounted).toEqual([]);
-    // Directory and log config are locked; backup also locks its schedule.
+    expect(mocks.store).not.toHaveBeenCalled();
+    // Directory and log config are locked.
     const locked = Array.from(container.querySelectorAll('[role="note"]')).filter(
       (note) => note.textContent === i18n.t("lease.hostManaged"),
     );
-    expect(locked.length).toBeGreaterThanOrEqual(3);
+    expect(locked.length).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).toContain(i18n.t("lease.rotate"));
+    expect(container.querySelector('[data-shared-panel="providerDefaults"]')).not.toBeNull();
+    expect(container.querySelector('[data-shared-panel="modelTest"]')).not.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shows workspace backups directly", async () => {
+    await mount(TENANT_SCOPE, "backup");
+    expect(mocks.hostMounted).toEqual([]);
     // Only the tenant workspace endpoints are reached.
     expect(fetchedPaths().length).toBeGreaterThan(0);
     for (const path of fetchedPaths()) {
       expect(path.startsWith("/web-api/market/")).toBe(true);
     }
     expect(container.textContent).toContain("snapshot-1");
-    expect(container.textContent).toContain(i18n.t("lease.rotate"));
-    expect(container.querySelector('[data-shared-panel="providerDefaults"]')).not.toBeNull();
-    expect(container.querySelector('[data-shared-panel="modelTest"]')).not.toBeNull();
   });
 
-  it("locks the Client section of the share tab but keeps health", async () => {
+  it("locks Client on the legacy share link but keeps connection health", async () => {
     await mount(TENANT_SCOPE, "share");
     await openAllAccordionItems();
 
@@ -287,10 +292,13 @@ describe("SettingsPage in tenant scope", () => {
 });
 
 describe("SettingsPage in owner scope", () => {
-  it.each(["zh", "zh-TW", "en", "ja"])("shows a read-only Router in Client without a share save button (%s)", async (language) => {
+  it.each(["zh", "zh-TW", "en", "ja"])("opens owner and address with a read-only Router and collapsed health (%s)", async (language) => {
     await i18n.changeLanguage(language);
     await mount(OWNER_SCOPE, "share");
-    await openAllAccordionItems();
+    const headers = container.querySelectorAll('[role="tabpanel"] button[aria-expanded]');
+    expect(headers[0].getAttribute("aria-expanded")).toBe("true");
+    expect(headers[1].getAttribute("aria-expanded")).toBe("false");
+    expect(accordionTitles()[0]).not.toBe("Client");
     expect(accordionTitles()).toEqual([
       i18n.t("settings.share.sections.client.title"),
       i18n.t("settings.share.sections.health.title"),
@@ -314,11 +322,41 @@ describe("SettingsPage in owner scope", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("shows backup directly and no global save in advanced", async () => {
+    await mount(OWNER_SCOPE, "backup");
+    expect(mocks.hostMounted).toContain("backup");
+    await remount(OWNER_SCOPE, "advanced");
+    expect(Array.from(container.querySelectorAll("button")).map(button => button.textContent))
+      .not.toContain(i18n.t("common.save"));
+  });
+
+  it.each(["legacy", "shadow_verified", "prepared", "unknown", "pending", "failed", "committed"])(
+    "draws attention to storage unless committed (%s)", async authority => {
+      const activationRequest = ["pending", "failed"].includes(authority) ? { status: authority } : null;
+      mocks.store.mockResolvedValue({ authority: activationRequest ? "legacy" : authority, activationRequest,
+        counts: { providers: 1, accounts: 2, shares: 3, usageRecords: 4 }, legacyBackupDir: "migration-backups/data" });
+      await mount(OWNER_SCOPE, "advanced");
+      const storage = container.querySelector("#server-storage")!;
+      const trigger = storage.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+      expect(trigger.getAttribute("aria-expanded")).toBe(String(authority !== "committed"));
+      if (authority === "committed") {
+        await act(async () => trigger.click());
+        expect(storage.textContent).not.toMatch(/SQLite|migration-backups/);
+        const details = Array.from(storage.querySelectorAll("button")).find(b => b.textContent === i18n.t("settings.technicalInfo"));
+        await act(async () => details!.click());
+        expect(storage.textContent).toContain("migration-backups/data");
+      } else {
+        expect(trigger.textContent).toContain(i18n.t("settings.serverStorage.attention"));
+        expect(storage.querySelectorAll("button").length).toBeGreaterThan(1);
+      }
+    },
+  );
+
   it("mounts the host panels", async () => {
     await mount(OWNER_SCOPE, "advanced");
     await openAllAccordionItems();
     expect(mocks.hostMounted).toEqual(
-      expect.arrayContaining(["configDir", "backup", "logConfig", "apiManagement"]),
+      expect.arrayContaining(["configDir", "logConfig", "apiManagement"]),
     );
   });
 
@@ -327,6 +365,6 @@ describe("SettingsPage in owner scope", () => {
     expect(container.textContent).not.toContain(i18n.t("lease.listed"));
     await remount({ ...OWNER_SCOPE, marketListed: true });
     expect(container.textContent).toContain(i18n.t("lease.listed"));
-    expect(mocks.hostMounted).toEqual(expect.arrayContaining(["security", "storage", "serviceAlerts"]));
+    expect(mocks.hostMounted).toEqual(expect.arrayContaining(["security", "serviceAlerts"]));
   });
 });

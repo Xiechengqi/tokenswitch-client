@@ -36,7 +36,7 @@ it("renders the debit, owner loss and estimated portion alongside historical pic
     panel.dispatchEvent(new Event("toggle"));
   });
   for (const label of ["Debited from USD quota $0.000000000001", "Debited from USD quota $0.03",
-    "Gross usage $0.20", "Covered by Share owner $0.17", "$0.01"]) {
+    "Gross usage $0.20", "Covered by share owner $0.17", "$0.01"]) {
     expect(container.textContent).toContain(label);
   }
 });

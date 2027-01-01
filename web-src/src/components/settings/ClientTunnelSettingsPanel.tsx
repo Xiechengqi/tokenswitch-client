@@ -53,7 +53,7 @@ export function ClientTunnelSettingsPanel() {
               onClick={() => setOwnerChangeOpen(true)}
             >
               {t("share.ownerChange.action", {
-                defaultValue: "Change owner email",
+                defaultValue: "换绑归属邮箱",
               })}
             </Button>
           </div>

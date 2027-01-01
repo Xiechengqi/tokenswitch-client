@@ -2,9 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
-  ChevronDown,
-  Clock3,
-  Cpu,
   Github,
   Globe,
   Loader2,
@@ -19,11 +16,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
+import { CopyButton, TechnicalInfo } from "./TechnicalInfo";
+import { ServerUpgradePolicySettings } from "./ServerUpgradePolicySettings";
+import { withErrorDetail } from "@/lib/providerErrors";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import {
   Dialog,
   DialogContent,
@@ -52,6 +48,7 @@ import {
   rollbackServerService,
   startServerUpgrade,
   type AdminVersionInfo,
+  type BuildInfo,
 } from "@/lib/server-legacy-api";
 import { HttpResponseError, jsonFetch } from "@/lib/runtime";
 import {
@@ -121,7 +118,7 @@ function buildUpgradeStreamParams(taskId: string): string {
   return new URLSearchParams({ taskId }).toString();
 }
 
-function formatVersionDetails(info: AdminVersionInfo): string {
+function formatVersionDetails(info: BuildInfo): string {
   return [
     `${info.name} ${info.version}`,
     `commit id: ${info.commitId}`,
@@ -269,52 +266,16 @@ function UpgradeLogRow({ entry }: { entry: UpgradeLogEntry }) {
   );
 }
 
-function formatBytes(bytes?: number | null): string {
-  if (!bytes) return "--";
-  const mib = bytes / 1024 / 1024;
-  return mib >= 1
-    ? `${mib.toFixed(1)} MiB`
-    : `${(bytes / 1024).toFixed(1)} KiB`;
+function shortId(info: { commitId?: string | null; commitShort?: string | null }) {
+  return (info.commitId?.trim() || info.commitShort?.trim() || "--").slice(0, 8);
 }
 
-function formatCommitLabel(
-  commitId?: string | null,
-  commitShort?: string | null,
-): string {
-  return commitShort?.trim() || commitId?.trim() || "--";
-}
-
-function buildVersionCardSubtitle(
-  info: AdminVersionInfo | null,
-  t: (key: string, options?: Record<string, string>) => string,
-): string {
-  if (!info?.commitId) {
-    return "--";
-  }
-  const current = formatCommitLabel(info.commitId, info.commitShort);
-  const latest = formatCommitLabel(
-    info.latest?.commitId,
-    info.latest?.commitShort,
-  );
-
-  if (!info.latest?.commitId) {
-    return t("settings.serverVersion.currentVersionOnly", {
-      current,
-      defaultValue: "当前 {{current}}",
-    });
-  }
-
-  if (info.latest.updateAvailable && latest !== "--") {
-    return t("settings.serverVersion.versionCardUpdateAvailable", {
-      current,
-      latest,
-      defaultValue: "当前版本 {{current}} -> 最新版本 {{latest}}",
-    });
-  }
-  return t("settings.serverVersion.versionCardUpToDate", {
-    current,
-    defaultValue: "已是最新版本 {{current}}",
-  });
+function localDate(time?: string) {
+  if (!time) return "";
+  const date = new Date(time);
+  if (!Number.isFinite(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /**
@@ -329,10 +290,15 @@ export function ServerVersionSettings() {
   const mounted = useRef(false);
   const workspace = useMarketWorkspaceQuery(tenant);
   const tenantUpgradeRunning = workspace.data?.upgrade?.status === "running";
-  const [open, setOpen] = useState(false);
-  const [info, setInfo] = useState<AdminVersionInfo | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [leaseChecked, setLeaseChecked] = useState(false);
+  const [loadedVersion, setVersion] = useState<AdminVersionInfo | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const readFailed = refreshError !== null;
+  const version = readFailed ? null : loadedVersion;
+  const info = version && !("build" in version) ? version : null;
+  const build = version && "build" in version ? version.build : info;
   const [loading, setLoading] = useState(true);
-  const [refreshError, setRefreshError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<{
     action: "upgrade" | "restart" | "rollback";
@@ -356,11 +322,11 @@ export function ServerVersionSettings() {
   const applyVersionInfo = useCallback((next: AdminVersionInfo) => {
     const capturedAtMs = Date.now();
     uptimeAnchorRef.current = {
-      uptimeSecs: next.uptimeSecs,
+      uptimeSecs: "uptimeSecs" in next ? next.uptimeSecs : 0,
       capturedAtMs,
     };
     setRuntimeTickMs(capturedAtMs);
-    setInfo(next);
+    setVersion(next);
   }, []);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
@@ -368,28 +334,17 @@ export function ServerVersionSettings() {
     try {
       const localInfo = await loadAdminRuntimeVersionInfo(signal);
       if (signal?.aborted) return;
-      setRefreshError("");
-      setInfo((previous) => {
-        const localCommitChanged = Boolean(
-          previous?.commitId &&
-            localInfo.commitId &&
-            previous.commitId !== localInfo.commitId,
-        );
-        const next: AdminVersionInfo = {
-          ...localInfo,
-          latest:
-            !localCommitChanged && previous?.latest?.commitId != null
-              ? previous.latest
-              : localInfo.latest,
-        };
-        const capturedAtMs = Date.now();
-        uptimeAnchorRef.current = {
-          uptimeSecs: next.uptimeSecs,
-          capturedAtMs,
-        };
-        setRuntimeTickMs(capturedAtMs);
-        return next;
-      });
+      setRefreshError(null);
+      const cached = queries.getQueryData<AdminVersionInfo>(["adminVersion"]);
+      // A local refresh normally has no release data. Keep a completed check
+      // only for the same running build and prefer any newer server result.
+      if (!("build" in localInfo) && cached && !("build" in cached) &&
+          localInfo.commitId === cached.commitId && cached.latest?.commitId &&
+          !localInfo.latest?.commitId && !localInfo.latest?.error && !localInfo.latest?.errorCode) {
+        applyVersionInfo({ ...localInfo, latest: cached.latest });
+      } else {
+        applyVersionInfo(localInfo);
+      }
       setUsingBuildInfoFallback(false);
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) return;
@@ -397,13 +352,13 @@ export function ServerVersionSettings() {
       // another endpoint over the very same tunnel.
       if (!(error instanceof HttpResponseError &&
           (error.status === 501 || error.code === "tokenswitch_web_invoke_unknown"))) {
-        setRefreshError(error instanceof Error ? error.message : String(error));
+        setRefreshError(extractErrorMessage(error));
         return;
       }
       try {
         const build = await loadBuildInfo();
         if (signal?.aborted) return;
-        setRefreshError("");
+        setRefreshError(null);
         applyVersionInfo({
           ...build,
           binaryPath: "",
@@ -428,12 +383,12 @@ export function ServerVersionSettings() {
         });
         setUsingBuildInfoFallback(true);
       } catch (reason) {
-        if (!signal?.aborted) setRefreshError(reason instanceof Error ? reason.message : String(reason));
+        if (!signal?.aborted) setRefreshError(extractErrorMessage(reason));
       }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [applyVersionInfo]);
+  }, [applyVersionInfo, queries]);
 
   useEffect(() => {
     mounted.current = true;
@@ -453,20 +408,16 @@ export function ServerVersionSettings() {
   }, [applyVersionInfo, queries, refresh]);
 
   useEffect(() => {
-    if (!info) return;
-    queries.setQueryData(["adminVersion"], info);
+    if (!version) return;
+    queries.setQueryData(["adminVersion"], version);
+    if (!info?.processId) return;
     const timer = window.setInterval(() => setRuntimeTickMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [info, queries]);
+  }, [info, queries, version]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [upgradeLogs, upgradeOutcome]);
-
-  const versionDetails = useMemo(
-    () => (info ? formatVersionDetails(info) : ""),
-    [info],
-  );
 
   const processUptimeSecs = info
     ? uptimeAnchorRef.current.uptimeSecs +
@@ -493,7 +444,6 @@ export function ServerVersionSettings() {
     return t("settings.serverVersion.upgradeStep", {
       step: latest.step,
       total: latest.totalSteps,
-      defaultValue: "步骤 {{step}} / {{total}}",
     });
   }, [upgradeLogs, t]);
 
@@ -858,23 +808,48 @@ export function ServerVersionSettings() {
 
   const restartPending = info?.restartPending ?? false;
   const rollbackAvailable = info?.rollbackAvailable ?? false;
-  const upgradeDisabled =
-    busy !== null ||
-    loading ||
-    restartPending ||
-    tenantUpgradeRunning ||
-    info?.upgradeCapable === false;
-
-  const showUpdateCompareSubtitle = Boolean(
-    info?.latest?.commitId && info?.latest?.updateAvailable,
+  const current = build ? shortId(build) : t("settings.serverVersion.empty");
+  const date = localDate(build?.commitTime);
+  const latest = info?.latest;
+  const running = tenantUpgradeRunning || upgradeActive;
+  const failed = !readFailed && !restartPending && !running && (
+    checkError !== null || !!latest?.error || !!latest?.errorCode || (!!latest?.commitId && !latest.available)
   );
+  const canUpgrade = !restartPending && !running && !failed &&
+    info?.upgradeCapable !== false && ((latest?.available && latest.updateAvailable) || leaseChecked);
+  let status = "";
+  if (upgradeOutcome === "restarting") {
+    status = t("settings.serverVersion.upgradeRestarting");
+  } else if (running) {
+    status = t("settings.serverVersion.upgradeRunning");
+  } else if (restartPending) {
+    status = t("settings.serverVersion.upgradePendingRestart");
+  } else if (failed) {
+    status = checkError === null && latest?.errorCode === "github_network"
+      ? t("settings.serverVersion.githubNetwork")
+      : t("settings.checkUpdateFailed");
+  } else if (leaseChecked) {
+    status = t("settings.serverVersion.leaseCheck");
+  } else if (latest?.commitId) {
+    status = latest.updateAvailable
+      ? t("settings.serverVersion.versionCardUpdateAvailable", { latest: shortId(latest) })
+      : t("settings.serverVersion.versionCardUpToDate");
+  }
 
-  const cardSubtitle = useMemo(() => {
-    if (loading && !info) {
-      return t("common.loading");
+  const details: string[] = [];
+  if (readFailed) {
+    details.push(withErrorDetail(t("settings.serverVersion.empty"), refreshError));
+  } else if (build) {
+    if (info?.processId) {
+      details.push(
+        `${t("settings.serverVersion.processId")}: ${info.processId}`,
+        `${t("settings.serverVersion.processUptime")}: ${formatProcessUptime(processUptimeSecs)}`,
+      );
     }
-    return buildVersionCardSubtitle(info, t);
-  }, [info, loading, t]);
+    details.push(formatVersionDetails(build));
+    if (failed) details.push(withErrorDetail(status, checkError ?? latest?.error ?? ""));
+  }
+  const versionDetails = details.join("\n");
 
   const upgradeStatusVisual = useMemo(() => {
     if (upgradeOutcome === "restarting") {
@@ -927,246 +902,103 @@ export function ServerVersionSettings() {
       if (!mounted.current) return;
       applyVersionInfo(adminInfo);
       setUsingBuildInfoFallback(false);
-      setRefreshError("");
+      setRefreshError(null);
 
-      const { latest } = adminInfo;
-      const currentCommit = formatCommitLabel(
-        adminInfo.commitId,
-        adminInfo.commitShort,
-      );
-      const latestCommit = formatCommitLabel(
-        latest.commitId,
-        latest.commitShort,
-      );
-
-      if (latest.error) {
-        toast.error(
-          t("settings.serverVersion.checkUpdateFailed", {
-            error: latest.error,
-            defaultValue: "检查更新失败：{{error}}",
-          }),
-        );
-        return;
+      const latest = "latest" in adminInfo ? adminInfo.latest : null;
+      if (tenant && !latest) {
+        setLeaseChecked(true);
+        setCheckError(null);
+      } else {
+        setLeaseChecked(false);
+        // Keep returned diagnostics on latest. An empty reply is a failed check too.
+        const hasResult = latest?.error || latest?.errorCode || (latest?.commitId && latest.available);
+        setCheckError(hasResult ? null : "");
       }
-      if (!latest.commitId) {
-        toast.error(t("settings.checkUpdateFailed"));
-        return;
-      }
-      if (!latest.updateAvailable) {
-        toast.success(
-          t("settings.serverVersion.checkUpdateUpToDate", {
-            current: currentCommit,
-            defaultValue: "当前已是最新版本（{{current}}）",
-          }),
-        );
-        return;
-      }
-      if (!latest.available) {
-        toast.error(t("settings.checkUpdateFailed"));
-        return;
-      }
-      if (!adminInfo.upgradeCapable) {
-        toast.info(
-          t("settings.serverVersion.checkUpdateReachableButUnavailable", {
-            current: currentCommit,
-            latest: latestCommit,
-            defaultValue:
-              "检测到新版本（当前 {{current}}，最新 {{latest}}），但当前环境无法就地升级",
-          }),
-        );
-        return;
-      }
-      toast.success(
-        t("settings.serverVersion.checkUpdateAvailable", {
-          current: currentCommit,
-          latest: latestCommit,
-          size: formatBytes(latest.contentLength),
-          defaultValue:
-            "当前版本是 {{current}}，最新版本是 {{latest}}，可点击「升级」安装",
-        }),
-      );
     } catch (reason) {
-      toast.error(
-        reason instanceof Error
-          ? reason.message
-          : t("settings.checkUpdateFailed"),
-      );
+      if (mounted.current) setCheckError(extractErrorMessage(reason));
     } finally {
       setCheckingUpdate(false);
     }
-  }, [applyVersionInfo, busy, checkingUpdate, t]);
+  }, [applyVersionInfo, busy, checkingUpdate, tenant]);
 
   return (
     <>
-      {refreshError && (
-        <div role="alert" className="flex items-center justify-between gap-2 text-sm">
-          <span>{refreshError}</span>
-          <Button variant="outline" disabled={loading} onClick={() => void refresh()}>{t("lease.retry")}</Button>
+      <section className="min-w-0 space-y-4 rounded-xl border border-border bg-card/50 p-4 [overflow-wrap:anywhere]">
+        <div className="flex items-center gap-3">
+          <Package className="h-5 w-5 shrink-0 text-sky-700 dark:text-sky-400" />
+          <div className="min-w-0 space-y-1">
+            <h3 className="text-sm font-medium">{t("settings.serverVersion.title")}</h3>
+            <p role={readFailed ? "alert" : undefined} className="text-xs text-muted-foreground">
+              {loading && !build && !readFailed ? t("common.loading") : date
+                ? t("settings.serverVersion.currentDated", { date, current })
+                : current}
+            </p>
+          </div>
         </div>
-      )}
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <div className="rounded-xl border border-border bg-card/50 transition-colors hover:bg-muted/50">
-          <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <CollapsibleTrigger asChild>
-              <button
-                type="button"
-                className="flex min-w-0 flex-1 items-center gap-3 text-left"
-              >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-                  <Package className="h-4 w-4 text-sky-700 dark:text-sky-400" />
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <p className="text-sm font-medium leading-none">
-                    {t("settings.serverVersion.title")}
-                  </p>
-                  <p
-                    className={cn(
-                      "truncate text-xs",
-                      showUpdateCompareSubtitle
-                        ? "font-medium text-primary"
-                        : "text-muted-foreground",
-                    )}
-                  >
-                    {cardSubtitle}
-                  </p>
-                </div>
-                <ChevronDown
-                  className={cn(
-                    "h-4 w-4 shrink-0 text-muted-foreground transition-transform",
-                    open && "rotate-180",
-                  )}
-                />
-              </button>
-            </CollapsibleTrigger>
-
-            <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:shrink-0 sm:flex-wrap sm:items-center sm:justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-9 gap-1.5 text-xs"
-                onClick={() =>
-                  void settingsApi.openExternal(SERVER_OFFICIAL_WEBSITE)
-                }
-              >
-                <Globe className="h-3.5 w-3.5" />
-                {t("settings.officialWebsite")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-9 gap-1.5 text-xs"
-                onClick={() => void settingsApi.openExternal(SERVER_GITHUB_URL)}
-              >
-                <Github className="h-3.5 w-3.5" />
-                {t("settings.github")}
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-9 gap-1.5 text-xs"
-                disabled={loading || busy !== null || checkingUpdate}
-                onClick={() => void handleCheckUpdate()}
-              >
-                {checkingUpdate ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
-                )}
-                {checkingUpdate
-                  ? t("settings.checking")
-                  : t("settings.checkForUpdates")}
-              </Button>
-              {rollbackAvailable ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-9"
-                  disabled={busy !== null || tenantUpgradeRunning}
-                  onClick={() => void openConfirmation("rollback")}
-                >
-                  {busy === "rollback" ? (
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  ) : (
-                    <RotateCcw className="mr-2 h-4 w-4" />
-                  )}
-                  {t("settings.serverVersion.rollback")}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                className="h-9"
-                disabled={upgradeDisabled}
-                onClick={() => void openConfirmation("upgrade")}
-              >
-                {busy === "upgrade" ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <Rocket className="mr-2 h-4 w-4" />
-                )}
+        {!readFailed && status && (
+          <p role={failed ? "alert" : "status"} className={cn("text-sm", failed && "text-destructive")}>
+            {status}
+          </p>
+        )}
+        {info?.upgradeCapable === false && (
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            {usingBuildInfoFallback
+              ? t("settings.serverVersion.adminFallbackHint")
+              : t("settings.serverVersion.upgradeUnavailable")}
+          </p>
+        )}
+        {readFailed ? (
+          <Button size="sm" disabled={loading} onClick={() => void refresh()}>
+            {t("common.retry")}
+          </Button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            {canUpgrade && (
+              <Button size="sm" disabled={busy !== null || loading || checkingUpdate}
+                onClick={() => void openConfirmation("upgrade")}>
+                <Rocket className="h-4 w-4" />
                 {t("settings.serverVersion.upgrade")}
               </Button>
-              <Button
-                type="button"
-                variant={restartPending ? "default" : "outline"}
-                size="sm"
-                className="h-9"
-                disabled={
-                  busy !== null ||
-                  loading ||
-                  tenantUpgradeRunning ||
-                  !info?.processInstanceId
-                }
-                onClick={() => void openConfirmation("restart")}
-              >
-                {busy === "restart" ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <RotateCcw className="mr-2 h-4 w-4" />
-                )}
-                {restartPending
-                  ? t("settings.serverVersion.pendingRestart")
-                  : t("settings.serverVersion.restart")}
+            )}
+            {!restartPending && !running && (
+              <Button size="sm" variant={canUpgrade ? "outline" : "default"}
+                disabled={loading || busy !== null || checkingUpdate} onClick={() => void handleCheckUpdate()}>
+                {checkingUpdate ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+                {checkingUpdate ? t("settings.checking") : failed ? t("common.retry") : t("settings.checkForUpdates")}
               </Button>
-            </div>
+            )}
+            {info?.processInstanceId && (
+              <Button variant={restartPending ? "default" : "outline"} size="sm" disabled={busy !== null || loading || running}
+                onClick={() => void openConfirmation("restart")}>
+                {busy === "restart" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                {t("settings.serverVersion.restart")}
+              </Button>
+            )}
+            {rollbackAvailable && (
+              <Button variant="outline" size="sm" disabled={busy !== null || running}
+                onClick={() => void openConfirmation("rollback")}>
+                {busy === "rollback" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                {t("settings.serverVersion.rollback")}
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={() => void settingsApi.openExternal(SERVER_OFFICIAL_WEBSITE)}>
+              <Globe className="h-4 w-4" />
+              {t("settings.officialWebsite")}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void settingsApi.openExternal(SERVER_GITHUB_URL)}>
+              <Github className="h-4 w-4" />
+              {t("settings.github")}
+            </Button>
           </div>
-
-          <CollapsibleContent>
-            <div className="border-t border-border/50 px-4 pb-4 pt-3 space-y-3">
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5" />
-                  {t("settings.serverVersion.processId")}
-                  <code className="font-mono text-foreground">
-                    {info?.processId || "--"}
-                  </code>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <Clock3 className="h-3.5 w-3.5" />
-                  {t("settings.serverVersion.processUptime")}
-                  <code className="font-mono tabular-nums text-foreground">
-                    {info ? formatProcessUptime(processUptimeSecs) : "--"}
-                  </code>
-                </span>
-              </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-3 font-mono text-xs leading-relaxed text-foreground">
-                {versionDetails || t("settings.serverVersion.empty")}
-              </pre>
-              {info && !info.upgradeCapable ? (
-                <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-                  {usingBuildInfoFallback
-                    ? t("settings.serverVersion.adminFallbackHint")
-                    : t("settings.serverVersion.upgradeUnavailable")}
-                </p>
-              ) : null}
-            </div>
-          </CollapsibleContent>
-        </div>
-      </Collapsible>
+        )}
+        <ServerUpgradePolicySettings />
+        <TechnicalInfo>
+          <pre className="whitespace-pre-wrap break-all rounded-lg bg-muted/40 p-3 font-mono leading-relaxed text-foreground">
+            {versionDetails || t("settings.serverVersion.empty")}
+          </pre>
+          {versionDetails && <CopyButton text={versionDetails} />}
+        </TechnicalInfo>
+      </section>
 
       <ConfirmDialog
         isOpen={confirmation?.action === "upgrade"}

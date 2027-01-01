@@ -18,7 +18,7 @@ import { jsonFetch } from "@/lib/runtime";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
 /**
- * Tenant scope of Settings → Advanced → API management: rotate the lease API
+ * Tenant scope of Settings → Advanced → Lease key: rotate the lease API
  * token (`/web-api/market/token`). The host's debug-token capabilities are not
  * reachable by a tenant, so only the lease token is offered here.
  */

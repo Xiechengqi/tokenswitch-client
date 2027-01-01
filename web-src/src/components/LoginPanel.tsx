@@ -276,13 +276,13 @@ export function LoginPanel({
               <div>
                 <strong>{t("server.common.server")}</strong>
                 <span>
-                  {t("server.auth.setupTitle", { defaultValue: "初始化 Server" })}
+                  {t("server.auth.setupTitle", { defaultValue: "初始化 Client" })}
                 </span>
               </div>
             </div>
             <p className="auth-panel-subtitle">
               {t("server.auth.setupSubtitle", {
-                defaultValue: "设置 Owner 邮箱、Router 和 Client 子域名，启动后验证邮箱。",
+                defaultValue: "填写自己的邮箱，选择 Router 和 Client 子域名。安装后请打开 Client 地址登录。",
               })}
             </p>
           </div>

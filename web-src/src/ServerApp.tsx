@@ -142,7 +142,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         {panel.kind === "shares" && (
           <SharePage
             resolveService={resolveService}
-            onOpenShareSettings={() => openPanel({ kind: "settings", tab: "share" })}
+            onOpenShareSettings={() => openPanel({ kind: "settings", tab: "connection" })}
           />
         )}
         {panel.kind === "usage" && (
@@ -186,7 +186,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
             navigation={navigation}
             renderOverview={panel ? renderPanel : undefined}
             onOpenUsage={initial => openPanel({ kind: "usage", initial })}
-            onOpenShareSettings={() => openPanel({ kind: "settings", tab: "share" })}
+            onOpenShareSettings={() => openPanel({ kind: "settings", tab: "connection" })}
             onOpenAlertSettings={() => openPanel({ kind: "settings", section: SERVICE_ALERTS_SETTINGS_SECTION })}
             backToTop={showBackToTop && !panel && (
               <Button

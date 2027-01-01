@@ -40,7 +40,7 @@ describe("serverView", () => {
     expect(requestedSettingsSection("?view=settings&section=toString")).toBeNull();
     expect(requestedSettingsSection("?view=settings")).toBeNull();
     expect(requestedSettingsSection("")).toBeNull();
-    expect(SERVER_SETTINGS_SECTIONS[SERVER_STORAGE_SETTINGS_SECTION]).toBe("general");
+    expect(SERVER_SETTINGS_SECTIONS[SERVER_STORAGE_SETTINGS_SECTION]).toBe("advanced");
     expect(requestedSettingsSection("?view=settings&section=service-alerts")).toBe(
       SERVICE_ALERTS_SETTINGS_SECTION,
     );

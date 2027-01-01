@@ -316,6 +316,26 @@ struct Registry {
     active: BTreeMap<String, Problem>,
 }
 
+impl Registry {
+    fn due(&self, share: Option<&str>, now: i64) -> Vec<(String, Problem)> {
+        let due = self.active.iter().filter(|(_, p)| match share {
+            Some(id) => {
+                p.matches(id, None)
+                    && !matches!(p.kind, Fault::Store | Fault::Provenance | Fault::Market)
+            }
+            None => p.next.is_some_and(|at| at <= now),
+        });
+        // After a restart the receipts are only in SQLite. Replay them before
+        // checking terminal evidence, even across the batch boundary.
+        due.clone()
+            .filter(|(_, p)| p.kind == Fault::Counters)
+            .chain(due.filter(|(_, p)| p.kind != Fault::Counters))
+            .take(32)
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CounterWrite {
     Batch,
@@ -953,21 +973,7 @@ impl ServerStateInner {
         self.save_waiting_problems().await;
         self.flush_deferred_usage().await;
         let now = now_ms_i64();
-        let due: Vec<_> = self
-            .usage_recovery
-            .registry()
-            .active
-            .iter()
-            .filter(|(_, p)| match share {
-                Some(id) => {
-                    p.matches(id, None)
-                        && !matches!(p.kind, Fault::Store | Fault::Provenance | Fault::Market)
-                }
-                None => p.next.is_some_and(|at| at <= now),
-            })
-            .take(32)
-            .map(|(k, p)| (k.clone(), p.clone()))
-            .collect();
+        let due = self.usage_recovery.registry().due(share, now);
         for (key, p) in due {
             let failure = self.verify_problem(&p).await.err().map(|error| {
                 tracing::warn!(fault=?p.kind,%error,"quota check deferred");
@@ -987,6 +993,37 @@ impl ServerStateInner {
 mod tests {
     use super::*;
     use crate::domain::sharing::quota_cycle::{AccountQuotaCycle, QuotaTimeBasis};
+
+    #[test]
+    fn usage_recovery_prioritizes_counters_before_the_batch_limit() {
+        // Control BTreeMap order directly, independent of the incident digests.
+        for (counter_key, write_key) in [("a", "z"), ("z", "a")] {
+            let mut registry = Registry::default();
+            for (key, kind) in [(counter_key, Fault::Counters), (write_key, Fault::Write)] {
+                registry.active.insert(
+                    key.into(),
+                    Problem::new(kind, Some("share"), None, Some("request")),
+                );
+            }
+            let due = registry.due(Some("share"), 0);
+            assert_eq!(
+                (due[0].1.kind, due[1].1.kind),
+                (Fault::Counters, Fault::Write)
+            );
+
+            // The later key now lies just outside the first 32 in key order.
+            for i in 0..31 {
+                let id = format!("middle-{i}");
+                registry.active.insert(
+                    id.clone(),
+                    Problem::new(Fault::Write, Some("share"), None, Some(&id)),
+                );
+            }
+            let due = registry.due(None, i64::MAX);
+            assert_eq!(due.len(), 32);
+            assert_eq!(due[0].1.kind, Fault::Counters);
+        }
+    }
 
     #[test]
     fn stale_recheck_cannot_clear_a_new_report_or_reloaded_generation() {

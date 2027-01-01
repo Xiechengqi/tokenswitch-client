@@ -91,7 +91,7 @@ tokenswitch-client --config-dir /path/to/data resume
 
 ## CLI 初始化
 
-Router 引导安装仅需要 Router URL 和 Owner 邮箱。请确认 Router 可信且邮箱正确。控制台会按账号的所有权和租约授权。安装不会验证你能否接收该邮箱的邮件。切勿复制他人的邮箱。
+Router 引导安装仅需要 Router URL 和归属邮箱。请确认 Router 可信且邮箱正确。控制台会按账号的所有权和租约授权。安装不会验证你能否接收该邮箱的邮件。切勿复制他人的邮箱。
 
 服务首次启动前，以服务账号使用实际数据目录执行以下命令。省略密码与显式 `--no-password` 等效。Client 没有本机密码。启动后可在本机页面查看并打开 Client 地址，刷新后地址仍会显示。
 
@@ -128,7 +128,7 @@ tokenswitch-client owner-email --set seller@example.test
 
 命令沿用原 Router，重新登记安装身份。原子域名被占用时会自动换一个。按原方式启动服务，打开命令输出的 **Client URL**，用正确邮箱登录激活。如果之前手动停止过对外连接，再执行 `tokenswitch-client resume`。旧身份不会重新连接，Client 也不会重试旧安装通知。
 
-- 已激活、已挂售、出租中、有服务、账号、分享或用量数据时不能用这条命令。请登录后在「设置 → 分享 → Client」换绑，并验证新邮箱。若陌生人已激活，先保持服务停止，联系 Router 管理员处理。
+- 已激活、已挂售、出租中、有服务、账号、分享或用量数据时不能用这条命令。请登录后在「设置 → 连接 → 归属和地址」换绑，并验证新邮箱。若陌生人已激活，先保持服务停止，联系 Router 管理员处理。
 - 无法确认激活状态时会拒绝修改。先检查网络、Router 和安装登记，再重新查询。不要删除数据目录。
 - 登记和地址申领成功后，命令会在数据目录备份原始 `server.json` 到 `server.before-owner-<UUID>.json`，再原子替换配置。备份含旧身份密钥，须保密。失败时保留原配置。若文件系统故障导致自动回退失败，保持停机，按命令提示从备份恢复原文件并检查归属和权限。恢复旧身份也会恢复旧邮箱和通知状态，重新启动前请先核实归属。
 
@@ -222,15 +222,15 @@ SHARE_ID=share-id \
 scripts/smoke/router-share-smoke.sh
 ```
 
-脚本只通过 Server/Router HTTP API 探测，不修改 Router、Server 或其他仓库代码。
+脚本只通过 Client/Router HTTP API 探测，不修改 Router、Client 或其他仓库代码。
 
-## TLS/反代
+## TLS/转发
 
-建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再反代到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。本地 API Token 请按密钥保管。
+建议外层使用 Caddy/Nginx/Cloudflare Tunnel 终止 TLS，再转发到 `127.0.0.1:15721` 或内网地址。`router` tunnel 暴露的 public URL 与本机管理入口可以并存，请尽量将本机管理入口限制在回环地址。本地 API Token 请按密钥保管。
 
 Client 默认等待首个流式业务事件 300 秒，与非流式请求的默认总时限一致。全局首字时限为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。后续空闲时限默认仍为 300 秒。升级时，Client 会一次性把旧配置中恰好为 120 秒的全局首字时限改为 300 秒，保留其他值和单个供应商的设置。详情见[转发运行时](configuration.md#5-转发运行时)。
 
-Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，反代必须流式透传源站 Body 并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于首字和空闲两项时限。不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
+Codex OAuth 的普通 Responses SSE 和 Images 穿过 Nginx/Cloudflare 时，必须流式透传源站 Body 并关闭响应缓冲。Nginx 至少应对这些路径设置 `proxy_buffering off`、`proxy_cache off`，并让 `proxy_read_timeout` 高于首字和空闲两项时限。不要依赖把超时设得很短来发现断流。Cloudflare Worker 不能调用 `.text()`、`.json()` 或 `.arrayBuffer()`，必须直接返回上游 `ReadableStream`，并确认约 15 秒一次的 SSE comment/JSON 空白能立即 flush。普通文本 keepalive 只在首个业务或终态事件已提交后启动，不会掩盖首包前真实错误，也不会延长 Server 对上游的 first-event/idle deadline。Server 会固定 Responses 下游的 `Content-Type`、`Cache-Control: no-store, no-cache, must-revalidate, no-transform`、`X-Accel-Buffering: no` 与 `X-Content-Type-Options: nosniff`，中间层不得覆盖或重新压缩/聚合这些小帧。
 
 `TOKENSWITCH_OUTBOUND_HTTP2_KEEPALIVE_ENABLED=1` 只适合在已确认 OpenAI 出站协商 HTTP/2、且真实长链路存在中间网络静默回收时灰度启用。协议级 PING 默认关闭，不能用来放宽 `STREAM_FIRST_BYTE_TIMEOUT_MS`、`STREAM_IDLE_TIMEOUT_MS` 或终态检查；HTTP/1.1 链路也不会从该开关获益。启用前后都应通过同一 Share 做超过 60 秒的真实流，并观察 transport/protocol error 指标。
 
@@ -296,9 +296,9 @@ sudo -u tokenswitch-client tokenswitch-client --config-dir /var/lib/tokenswitch-
 
 在至少两个稳定 bridge release 且不少于 14 天的观察窗口完成前，不清理降级快照，也不删除 S1/name/URL reader 或旧 Provider compatibility endpoint。当前门禁记录在 `assets/contract/provider-compatibility-window.json`。
 
-S2 只降低 `providers.json` 或不含根密钥的单个快照泄露风险。Provider 列表和详情接口保持脱敏，但已登录的 Server 管理员可在供应商编辑页查看或复制单个已分类凭据。攻击者若取得管理员会话、完整数据目录、`accounts.key`、环境根密钥或 Server OS 用户权限，仍可获得 Provider 和 Account 凭据。
+S2 只降低 `providers.json` 或不含根密钥的单个快照泄露风险。Provider 列表和详情接口保持脱敏，但已登录的 Client 管理员可在服务编辑页查看或复制单个已分类凭据。攻击者若取得管理员会话、完整数据目录、`accounts.key`、环境根密钥或 Server OS 用户权限，仍可获得 Provider 和 Account 凭据。
 
-日常备份、下载和换机器用 Web 的「设置 → 高级 → 备份与恢复」，见 [`data-migration.md`](data-migration.md)。自动备份成功后，若可用空间低于 2 GiB 和磁盘容量 10% 中的较大值，Client 会从最旧的未改名自动备份开始清理，直到空间足够或仅剩最新一份。空间不足以创建新备份时会报错并保留旧备份。
+日常备份、下载和换机器用 Web 的「设置 → 备份」，见 [`data-migration.md`](data-migration.md)。自动备份成功后，若可用空间低于 2 GiB 和磁盘容量 10% 中的较大值，Client 会从最旧的未改名自动备份开始清理，直到空间足够或仅剩最新一份。空间不足以创建新备份时会报错并保留旧备份。
 
 如需整目录归档，请按以下步骤操作。
 

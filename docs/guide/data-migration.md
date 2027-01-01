@@ -11,7 +11,7 @@ A backup belongs to one installation. Restoring it elsewhere does not merge two
 Clients, it replaces the target.
 
 1. On the old machine, sign in through the Router as the owner. Open
-   **Settings → Advanced → Backup & Restore**, choose **Backup Now**, then
+   **Settings → Backup**, choose **Backup Now**, then
    **Download** on that entry and set a password of at least 10 characters. The
    `.tsbackup` file holds accounts and keys, encrypted with this password.
    Nobody can open it without the password.
@@ -132,7 +132,7 @@ After startup, verify all of the following before deleting the source copy:
   error.
 - The owner can sign in at the original URL and the owner identity is unchanged.
 - OAuth accounts load without `needs relogin`; an explicit subscription refresh
-  and a Provider model test succeed.
+  and a service model test succeed.
 - The existing Client URL reconnects in Router without creating a second Client.
 - Every Share URL reconnects with the same binding, owner, ShareTo ACL, limits,
   and market state.
@@ -154,7 +154,7 @@ installation, run the read-only preflight first:
 tokenswitch-client --config-dir "$CONFIG_DIR" config migrate-provider-store
 ```
 
-Stop the Server before every write action. `--apply` creates and validates an
+Stop the Client before every write action. `--apply` creates and validates an
 S1 snapshot before replacing `providers.json`; `--rollback` restores that
 snapshot; `--cleanup-snapshot` is the only supported deletion path:
 
@@ -164,7 +164,7 @@ tokenswitch-client --config-dir "$CONFIG_DIR" config migrate-provider-store --ro
 tokenswitch-client --config-dir "$CONFIG_DIR" config migrate-provider-store --cleanup-snapshot
 ```
 
-The data-directory lock rejects these actions while another Server process is
+The data-directory lock rejects these actions while another Client process is
 running. Keep `provider-migrations/s1-to-s2/` through the compatibility window.
 S1 and older-Web readers cannot be removed until two stable bridge releases and
 at least 14 observation days have been recorded.
@@ -182,10 +182,12 @@ existing installation keeps its legacy JSON files authoritative until the
 administrator migrates it; USD-equivalent Share quotas stay unavailable until
 then.
 
-The usual path is the Web admin: **Settings → General → Data storage →
+The usual path is the Web admin: **Settings → Advanced → Data storage →
 Migrate and restart** (deep link `?view=settings&section=server-storage`).
-It records a one-shot request in `server-store-activation-request.json` and
-restarts the Server. The next start, holding the data-directory lock, rebuilds
+The section opens automatically when migration needs attention. Once complete, expand **Technical details** for the migration time and backup path.
+
+Choosing **Migrate and restart** records a one-shot request in `server-store-activation-request.json` and
+restarts the Client. The next start, holding the data-directory lock, rebuilds
 or verifies the shadow, writes the read-only legacy backup under
 `migration-backups/` and commits. If that fails before the `prepared` step, the
 Server starts on the legacy files as before and the card shows the error, with
@@ -193,7 +195,7 @@ retry and cancel. The transition is one-way; use the rollback export below to
 go back.
 
 Offline alternative: Provider S1 -> S2 conversion must be complete before a
-non-empty Provider store can enter SQLite. Keep the Server stopped and run the
+non-empty Provider store can enter SQLite. Keep the Client stopped and run the
 read-only preflight first:
 
 ```bash
@@ -214,7 +216,7 @@ root-level Provider, Account, Share, and Usage legacy files are retired into a
 read-only migration backup and are never imported again.
 
 For a one-release-window downgrade, export the current committed state to a new
-directory while the Server is stopped:
+directory while the Client is stopped:
 
 ```bash
 tokenswitch-client --config-dir "$CONFIG_DIR" config migrate-server-store \

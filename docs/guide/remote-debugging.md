@@ -1,12 +1,12 @@
 # Remote Debugging
 
-Remote debugging is intended for diagnosing a Server through its Router Client Tunnel without SSH access to the host. It does not make administrative APIs anonymous.
+Remote debugging is intended for diagnosing a Client through its Router tunnel without SSH access to the host. It does not make administrative APIs anonymous.
 
 ## Access model
 
-1. Sign in to the Web admin once and open Settings → Advanced → API Management.
-2. Generate a debug token with a 1-24 hour lifetime.
-3. Enable only the required capabilities: runtime diagnostics, redacted logs, restart, or upgrade.
+1. Sign in to the Web admin once and open Settings → Advanced → Remote support.
+2. Choose a lifetime of 1 to 24 hours and select **Create temporary key**. This key is the debug token.
+3. Enable only the permissions you need. Expand **Request examples** for sample commands.
 4. Send the token as `Authorization: Bearer <debug-token>`.
 5. Revoke the token and disable state-changing capabilities after the investigation.
 
@@ -25,7 +25,7 @@ GET  /web-api/debug/upgrade/status?taskId={taskId}
 GET  /web-api/debug/upgrade/stream?taskId={taskId}
 ```
 
-Router allows only these exact paths to bypass its Web login check and forwards the debug bearer token to Server for capability and expiration validation. Generic invoke/admin paths remain private.
+Router allows only these exact paths to bypass its Web login check and forwards the debug bearer token to Client for capability and expiration validation. Generic invoke/admin paths remain private.
 
 ## Restart evidence
 

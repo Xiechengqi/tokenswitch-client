@@ -65,7 +65,11 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
           runtime: { language: "en", enableWebTerminal },
         });
       case "/web-api/invoke/get_provider_bundles": return Response.json(bundles);
-      case "/web-api/invoke/get_provider_health_check_config": return Response.json({ testModels: {} });
+      case "/web-api/invoke/get_provider_request_defaults":
+        return Response.json({ requestTimeoutSeconds: 300, streamFirstByteTimeoutSeconds: 300, streamIdleTimeoutSeconds: 300 });
+      case "/web-api/invoke/get_provider_health_check_config":
+        return Response.json({ timeoutSeconds: 10, maxRetries: 2, degradedThresholdSeconds: 5,
+          testModels: { claude: "a", codex: "b", gemini: "c" } });
       case "/web-api/invoke/get_provider_bundle_share_preflight": return Response.json({ canShare: true });
       case "/web-api/invoke/overwrite_rejected_shares":
         if (requests.filter(path => path.endsWith("/overwrite_rejected_shares")).length === 1) {
@@ -75,6 +79,7 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
         return Response.json({ ok: true });
       case "/web-api/invoke/list_shares":
         return shares === null ? Response.json({ message: "Busy" }, { status: 429 }) : Response.json(shares);
+      case "/web-api/invoke/get_log_config": return Response.json({ enabled: true, level: "debug" });
       case "/web-api/invoke/get_settings": return Response.json({ ...SERVER_DEFAULT_SETTINGS, language: "en" });
       case "/web-api/invoke/get_server_store_authority":
         return Response.json({ authority: "committed", counts: { providers: 0, accounts: 0, shares: 0, usageRecords: 0 } });
@@ -149,6 +154,7 @@ beforeEach(async () => {
   window.history.replaceState(null, "", "/?embed=1&view=providers");
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   vi.spyOn(embeddedAuth, "reportTenantProvider");
   vi.spyOn(clientBinding, "initializeClientBinding").mockResolvedValue(undefined);
   container = document.createElement("div");
@@ -241,7 +247,7 @@ describe("Client navigation", () => {
       String(input).endsWith("/get_client_tunnel") ? Promise.resolve(Response.json({})) : request(input, init));
     await navigate(i18n.t("share.title"));
     await act(async () => control("share.openShareSettings").click());
-    expect(param("tab")).toBe("share");
+    expect(param("tab")).toBe("connection");
     await traverse("back");
     expect(param("view")).toBe("shares");
     expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("share.title"));
@@ -334,6 +340,147 @@ describe("Client navigation", () => {
     expect(pageContent().text).toContain(service.name);
   });
 
+  it("keeps the disk space notice above long lists on the backup tab", async () => {
+    history.replaceState(null, "", "/?view=settings&tab=backup");
+    await mount("owner");
+    await act(async () => {
+      client.setQueryData(["db-backups"], {
+        backups: Array.from({ length: 20 }, (_, i) => ({
+          filename: "snapshot-" + i, kind: "manual", createdAt: "1700000000000", sizeBytes: 100,
+        })),
+        status: { automaticSpaceLimit: 2, nextAutomaticAtMs: 1800000000000 },
+      });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    expect(dialog().textContent).toContain(i18n.t("settings.backupManager.lowSpace", { count: 2 }));
+    expect(dialog().textContent).toContain("Show all (20)");
+  });
+
+  it("uses a localized expiry line for a configured temporary key", async () => {
+    history.replaceState(null, "", "/?view=settings&tab=advanced");
+    await mount("owner");
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/get_api_management")
+        ? Promise.resolve(Response.json({ tokenConfigured: true, tokenExpiresAtMs: 1800000000000 }))
+        : original(input, init));
+    await act(async () => Array.from(dialog().querySelectorAll("button")).find(b =>
+      b.textContent?.includes(i18n.t("settings.advanced.apiManagement.title")))!.click());
+    await act(async () => { await i18n.changeLanguage("zh"); });
+    expect(dialog().textContent).toContain("过期时间：" + new Date(1800000000000).toLocaleString());
+  });
+
+  it("explains unavailable log sharing and hides remote examples", async () => {
+    history.replaceState(null, "", "/?view=settings&tab=advanced");
+    await mount("owner");
+    for (const key of ["logConfig", "apiManagement"]) {
+      await act(async () => Array.from(dialog().querySelectorAll("button")).find(b =>
+        b.textContent?.includes(i18n.t("settings.advanced." + key + ".title")))!.click());
+    }
+    expect(dialog().textContent).toContain(i18n.t("settings.advanced.logConfig.collectionDisabled"));
+    expect(dialog().textContent).toContain(i18n.t("settings.advanced.logConfig.levelDesc.debug"));
+    expect(dialog().textContent).not.toContain(i18n.t("settings.advanced.logConfig.levelDesc.trace"));
+    expect(dialog().textContent).toContain("No temporary key yet");
+    expect(dialog().textContent).not.toContain("Expires at");
+    expect(dialog().querySelector("details:not([open]) pre")?.textContent).toContain("/web-api/debug");
+  });
+
+  it.each([["share", "tabConnection"], ["connection", "tabConnection"], ["backup", "tabBackup"]])(
+    "reads settings tab %s and replaces the URL with current names", async (tab, key) => {
+      history.replaceState(null, "", "/?view=settings&tab=" + tab);
+      await mount("owner");
+      expect(dialog().querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("settings." + key));
+      const depth = history.length;
+      for (const [label, name] of [["tabGeneral", "general"], ["tabConnection", "connection"], ["tabBackup", "backup"]]) {
+        await act(async () => { control("settings." + label).dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
+        expect(param("tab")).toBe(name);
+        expect(history.length).toBe(depth);
+      }
+    },
+  );
+
+  it.each([["server-storage", "tabAdvanced"], ["service-alerts", "tabGeneral"]])(
+    "opens and focuses %s", async (section, tab) => {
+      const scroll = vi.fn();
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scroll });
+      try {
+        history.replaceState(null, "", "/?view=settings&section=" + section);
+        await mount("owner");
+        await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+        expect(dialog().querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("settings." + tab));
+        expect(document.activeElement?.id).toBe(section);
+        expect(scroll).toHaveBeenCalledWith({ block: "start" });
+        expect(document.getElementById(section)?.querySelector('[aria-expanded="true"]')).toBeTruthy();
+      } finally {
+        Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+      }
+    },
+  );
+
+  it.each([
+    ["providerDefaults", "server-default-requestTimeoutSeconds", "3601", "301"],
+    ["modelTest", "health-max-retries", "", "0"],
+    ["modelTest", "health-claude-model", " ", "new-model"],
+  ])("keeps the %s draft in %s until saved or discarded", async (panel, id, invalid, valid) => {
+    history.replaceState(null, "", "/");
+    await mount("owner");
+    await navigate(i18n.t("settings.title"));
+    const select = (key: string) => act(async () => {
+      control("settings." + key).dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    await select("tabAdvanced");
+    const toggle = () => act(async () => {
+      Array.from(dialog().querySelectorAll("button")).find(b =>
+        b.textContent?.includes(i18n.t("settings.advanced." + panel + ".title")))!.click();
+    });
+    const input = () => document.getElementById(id) as HTMLInputElement;
+    const edit = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), value);
+      input().dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const unload = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+    await toggle();
+    const save = () => control("common.save");
+    expect(save().disabled).toBe(true);
+    await edit(invalid);
+    await act(async () => save().click());
+    expect(document.activeElement).toBe(input());
+    expect(input().getAttribute("aria-invalid")).toBe("true");
+    const error = () => input().parentElement?.querySelector('[role="alert"]')?.textContent;
+    if (input().max) {
+      expect(error()).toContain(input().max);
+    } else {
+      expect(error()).toBe("Enter a model name.");
+      await edit("模".repeat(86));
+      expect(error()).toBe("The model name is too long.");
+    }
+    await edit(valid);
+    if (!input().max) expect(input().parentElement?.querySelector("p")).toBeNull();
+    expect(unload()).toBe(true);
+    await toggle();
+    await toggle();
+    expect(input().value).toBe(valid);
+    await select("tabBackup");
+    await act(async () => control("settings.unsavedChanges.keepEditing").click());
+    await act(async () => dialog().querySelector<HTMLButtonElement>('button[aria-label="' + i18n.t("common.close") + '"]')!.click());
+    await act(async () => control("settings.unsavedChanges.keepEditing").click());
+    await traverse("back", true);
+    await act(async () => control("settings.unsavedChanges.keepEditing").click());
+    expect(input().value).toBe(valid);
+    await act(async () => save().click());
+    expect(save().disabled).toBe(true);
+    expect(unload()).toBe(false);
+    await edit(invalid);
+    await act(async () => control("settings.advanced.restore").click());
+    expect(input().value).toBe(valid);
+    expect(unload()).toBe(false);
+    await edit(invalid);
+    await select("tabBackup");
+    await act(async () => control("settings.unsavedChanges.discard").click());
+    expect(param("tab")).toBe("backup");
+    expect(unload()).toBe(false);
+  });
+
   it.each([false, true])("guards the current settings tab on Back (saving=%s)", async saving => {
     history.replaceState(null, "", "/");
     const original = settingsHook.useSettings;
@@ -372,8 +519,8 @@ describe("Client console role parity", () => {
       expect(button.hasAttribute("title") || button.hasAttribute("aria-label")).toBe(false);
     }
     const refresh = container.querySelector('button[aria-label="Refresh"]');
-    const add = container.querySelector('button[aria-label="Add provider"]');
-    expect(add?.textContent).toBe("Add provider");
+    const add = container.querySelector('button[aria-label="Add service"]');
+    expect(add?.textContent).toBe("Add service");
     const controls = Array.from(container.querySelectorAll("main a, main button")).slice(1, 8);
     expect(controls).toEqual(desktop ? [...buttons, refresh, add] : [refresh, add, ...buttons]);
     const terminal = nav!.querySelector<HTMLButtonElement>("[data-terminal-launch]")!;
@@ -635,10 +782,10 @@ describe("Client console role parity", () => {
       await mount(role);
       await navigate(i18n.t("common.settings"));
       const currentTabs = Array.from(dialog().querySelectorAll('[role="tab"]'), tab => tab.textContent);
-      expect(currentTabs).toHaveLength(3);
+      expect(currentTabs).toHaveLength(4);
       expect(currentTabs).not.toContain(i18n.t("settings.tabAuth"));
       tabs.push(currentTabs);
-      expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(role === "owner");
+      expect(requests.includes("/web-api/invoke/get_server_store_authority")).toBe(false);
       expect(requests.includes("/web-api/market/workspace")).toBe(role === "tenant");
       if (role === "tenant") {
         expect(dialog().querySelector('input[type="password"]')).toBeNull();

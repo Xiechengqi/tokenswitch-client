@@ -1,6 +1,6 @@
 <h1 align="center">tokenswitch-client</h1>
 
-<p align="center"><strong>无桌面依赖的 code-agent token server：Web 管理、Provider 反代、Share/Router 联通。</strong></p>
+<p align="center"><strong>无桌面依赖的 code-agent token server：Web 管理、请求转发、分享与 Router 联通。</strong></p>
 
 <p align="center"><strong>中文</strong> · <a href="docs/README.en.md">English</a></p>
 
@@ -22,7 +22,7 @@
 
 ## 这是什么
 
-`tokenswitch-client` 是独立 server 产品。它持有 Provider 账号与凭据，把 Claude Code、Codex CLI 和 Gemini 格式请求经 Router Share URL 转发到上游供应商，并提供 Web 管理面、usage 计量、备份和 Router tunnel。
+`tokenswitch-client` 是独立 server 产品。它持有供应商账号与凭据，把 Claude Code、Codex CLI 和 Gemini 格式请求经 Router 分享地址 转发到上游供应商，并提供 Web 管理面、usage 计量、备份和 Router tunnel。
 
 它不是桌面仓库的运行模式。构建、测试和运行都不读取外部 Provider 项目。Tauri 桌面、Claude Desktop profile 写入、MCP、skills、session manager 和桌面安装资产不在产品边界内。
 
@@ -48,20 +48,20 @@ cargo run -- --host 0.0.0.0 --port 15721
 | 能力 | 说明 |
 | --- | --- |
 | 管理面 | 初始化、Router 账号登录与 API Token；Web UI 管理 provider、account、share、usage、router、backup、diagnostics |
-| 多协议反代 | Claude Messages、Codex Responses/Chat/WebSocket、Gemini `/v1beta/*`、OpenAI-compatible models |
+| 多协议转发 | Claude Messages、Codex Responses/Chat/WebSocket、Gemini `/v1beta/*`、OpenAI-compatible models |
 | Server-native OAuth | Claude、Codex、Copilot、Kiro、Grok、Kimi、Qoder、Buddy、Trae、Devin 等账号生命周期 |
-| 固定绑定 | Share 精确绑定 Provider 与账号；不做账号池或跨账号 failover |
+| 固定绑定 | 分享精确绑定服务与账号；不做账号池或跨账号 failover |
 | Router 集成 | installation register、client/share tunnel、descriptor sync、pending edit、usage/log sync |
-| 站内 Token Market | 只在绑定 Router 的「挂售」选择 Share、API、模型和接单时段。Client 复核卖家授权和每笔签名订单，普通授权表中只读 |
+| 站内 Token 市场 | 只在绑定 Router 的「挂售」选择分享、API、模型和接单时段。Client 复核卖家授权和每笔签名订单，普通授权表中只读 |
 | 用量计量 | 记录 request lifecycle、surface、share/user、实际模型、重试、延迟与 token 观测 |
 | 安全持久化 | SQLite 权威库、JSON 原子写入、XChaCha20-Poly1305 凭据加密、备份恢复前快照 |
 | 可观测 | 认证 SSE、`/metrics`、`/version`、request audit 与 release readiness 脚本 |
 
 ## Code Agent 入口
 
-在 Client Web 添加供应商后点击「保存并连接」。服务端自动分配 API 地址，Router 确认同步后即可在「连接」查看接入配置。已有供应商未创建 Share 时，首次点击「连接」会创建。默认仅本人可调用。租用 Client 时以当前租户为所有者。可在「接入与授权」管理公开展示、免费开放和授权用户。请先升级 Router，再升级 Client。
+在 Client Web 点击「添加服务」，选择供应商并填写连接信息，点击「保存并连接」。Client 自动分配 API 地址，Router 确认同步后即可在「连接」查看接入配置。已有服务未创建分享时，首次点击「连接」会创建。默认仅本人可调用。租用 Client 时以当前租户为所有者。可在「接入与授权」管理公开展示、免费开放和授权用户。请先升级 Router，再升级 Client。
 
-所有路径都相对于同一个 Router Share URL。`:15721` 不对外提供推理 API。
+所有路径都相对于同一个 Router 分享地址。`:15721` 不对外提供推理 API。
 
 | 入口 | 路径 | 说明 |
 | --- | --- | --- |
@@ -84,7 +84,7 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 ## 供应商文档
 
-每个供应商一个单页，统一说明反代功能、请求路径、实现架构、协议原理、参考项目和未采纳行为。
+每个供应商一个单页，统一说明转发功能、请求路径、实现架构、协议原理、参考项目和未采纳行为。
 
 - [供应商单页导读](docs/provider/vendors/README.md)
 - [Provider 文档导读](docs/provider/README.md)
@@ -95,7 +95,7 @@ cargo run -- --host 0.0.0.0 --port 15721
 
 ## 架构一眼看
 
-![Provider 反代运行时](docs/assets/provider-runtime.svg)
+![服务转发运行时](docs/assets/provider-runtime.svg)
 
 关键不变量：
 

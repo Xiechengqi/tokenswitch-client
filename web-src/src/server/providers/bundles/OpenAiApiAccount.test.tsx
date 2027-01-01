@@ -70,7 +70,7 @@ describe("OpenAI API account", () => {
     const controls = () => container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(controls()).toHaveLength(4);
     await act(async () => controls()[0].click());
-    const users = container.querySelector<HTMLSelectElement>('select[aria-label="Share 高级功能授权"]')!;
+    const users = container.querySelector<HTMLSelectElement>('select[aria-label="分享高级功能授权"]')!;
     await act(async () => {
       users.value = "1";
       users.dispatchEvent(new Event("change", { bubbles: true }));

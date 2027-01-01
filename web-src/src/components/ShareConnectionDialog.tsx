@@ -164,7 +164,7 @@ export function ShareConnectionDialog({
             <div className="pt-4">
               <div
                 role="group"
-                aria-label="App"
+                aria-label={t("usage.surface")}
                 className="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
               >
                 {info.snippets.map((s) => {

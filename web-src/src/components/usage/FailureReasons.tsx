@@ -2,7 +2,7 @@ import { Fragment, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFailureServices } from "./useFailureServices";
 import { type UsageFilters, type UsageOverview } from "@/types/usage";
-import { getLocaleFromLanguage } from "./format";
+import { usageLabels, getLocaleFromLanguage } from "./format";
 
 export function FailureReasons({ overview, onRecords }: {
   overview: UsageOverview;
@@ -14,6 +14,8 @@ export function FailureReasons({ overview, onRecords }: {
   const { edit, serviceFor } = useFailureServices();
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language);
   const { serviceFailures: rows, omittedServiceFailureCount, blockedCallers = [], omittedBlockedCallerCount = 0, metrics } = overview;
+  const serviceLabel = usageLabels(t, rows);
+  const shareLabel = usageLabels(t, blockedCallers);
   const others = ([
     ["stopped", metrics.stoppedCount],
     ["blocked", metrics.blockedCount],
@@ -43,7 +45,7 @@ export function FailureReasons({ overview, onRecords }: {
       {(expanded ? rows : rows.slice(0, 5)).map(row => (
         <div key={`${row.bundleId}:${row.reason}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
-            <strong>{row.providerName || row.bundleId}</strong> · {t(`usage.serviceFailure.${row.reason}`)} · {t("usage.failureTimes", { count: row.count })}
+            <strong>{serviceLabel(row).text}</strong> · {t(`usage.serviceFailure.${row.reason}`, t("usage.otherReason"))} · {t("usage.failureTimes", { count: row.count })}
           </div>
           {actions(row.lastAtMs, { bundleId: row.bundleId, failure: row.reason })}
         </div>
@@ -57,7 +59,7 @@ export function FailureReasons({ overview, onRecords }: {
         return (
           <div key={`${shareId}:${reason}:${userEmail}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
-              <strong>{shareName || shareId}</strong> · {t(`usage.blockReason.${reason}`)} · {userEmail} · {t("usage.blockTimes", { count })}
+              <strong>{shareLabel({ shareId, shareName }).text}</strong> · {t(`usage.blockReason.${reason}`, t("usage.otherReason"))} · {userEmail} · {t("usage.blockTimes", { count })}
               {active === false && <span className="ml-2 text-xs text-muted-foreground">{t("usage.blockResolved")}</span>}
             </div>
             {actions(lastAtMs, { shareId, userEmail, failure: reason })}

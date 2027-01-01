@@ -121,7 +121,7 @@ it("scopes every check to the App shown by the connection dialog", async () => {
     i18n.t("upstreamChecks.networkTitle") + " · Claude",
     i18n.t("upstreamChecks.modelTitle") + " · Claude",
   ]);
-  expect(container.querySelector('[aria-label="App"]')).toBeNull();
+  expect(container.querySelector(`[aria-label="${i18n.t("usage.surface")}"]`)).toBeNull();
   await act(async () => runButtons()[0].click());
   await act(async () => runButtons()[1].click());
   expect(mocks.network.mock.calls[0][0]).toBe("p-claude");
@@ -138,7 +138,7 @@ it("lets standalone diagnostics pick an App and defaults to the automatic probe 
   expect(runButtons().every((b) => b.getAttribute("aria-label")!.endsWith(" · Codex"))).toBe(true);
   expect(container.textContent).toContain("gpt-test");
   await act(async () =>
-    Array.from(container.querySelectorAll<HTMLButtonElement>('[aria-label="App"] button'))
+    Array.from(container.querySelectorAll<HTMLButtonElement>(`[aria-label="${i18n.t("usage.surface")}"] button`))
       .find((b) => b.textContent === "Gemini")!
       .click(),
   );
@@ -174,7 +174,7 @@ it("shows the saved check and selectable error for the selected interface only",
   }
   expect(detail()?.querySelector("pre")?.classList.contains("select-text")).toBe(true);
   for (const app of ["Claude", "Gemini"]) {
-    await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>('[aria-label="App"] button'))
+    await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(`[aria-label="${i18n.t("usage.surface")}"] button`))
       .find(b => b.textContent === app)!.click());
     expect(container.textContent).not.toContain(last.last_error);
     if (app === "Claude") {

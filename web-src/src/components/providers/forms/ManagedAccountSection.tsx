@@ -100,7 +100,7 @@ export function ManagedAccountSection({
         <span className="flex min-w-0 items-center gap-2">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           {t("settings.authCenter.capabilityLoadFailed", {
-            defaultValue: "无法加载账号能力，供应商账号绑定已暂停。",
+            defaultValue: "无法加载账号能力，认证入口已暂停。",
           })}
         </span>
         <Button

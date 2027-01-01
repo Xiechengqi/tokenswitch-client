@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   Database,
@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { cn } from "@/lib/utils";
 import { HttpResponseError } from "@/lib/runtime";
-import { SERVER_STORAGE_SETTINGS_SECTION } from "@/lib/serverView";
+import { TechnicalInfo } from "./TechnicalInfo";
 import {
   serverStoreAuthorityKey,
   serverStorePhase,
@@ -42,9 +42,8 @@ const errorText = (reason: unknown) =>
  * the page reloads once a new process answers, like Settings → Version.
  * Linkable as `?view=settings&section=server-storage`.
  */
-export function ServerStorageSettings() {
+export function ServerStorageSettings({ onAttention }: { onAttention: (needed: boolean) => void }) {
   const { t, i18n } = useTranslation();
-  const titleId = useId();
   const [store, setStore] = useState<ServerStoreAuthority | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -195,14 +194,11 @@ export function ServerStorageSettings() {
               value: store.authority,
             })
           : "";
-  const dotClass =
-    phase === "committed"
-      ? "bg-success"
-      : phase === "failed"
-        ? "bg-danger"
-        : phase
-          ? "bg-warning"
-          : "bg-muted-foreground";
+  useEffect(() => {
+    if (phase || loadError) onAttention(phase !== "committed");
+  }, [phase, loadError, onAttention]);
+
+  const dotClass = phase === "failed" ? "bg-danger" : phase ? "bg-warning" : "bg-muted-foreground";
 
   const spinnerOr = (action: typeof busy, Icon: typeof RotateCcw) =>
     busy === action ? (
@@ -211,33 +207,32 @@ export function ServerStorageSettings() {
       <Icon className="mr-2 h-4 w-4" />
     );
 
+  if (phase === "committed" && store) {
+    return (
+      <TechnicalInfo>
+        <p>{subtitle}</p>
+        <dl className="grid gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+          <dt>{t(p + "committedAt")}</dt>
+          <dd className="font-mono text-foreground">{formatTime(store.committedAtMs)}</dd>
+          {store.legacyBackupDir && (
+            <>
+              <dt>{t(p + "backupDir")}</dt>
+              <dd className="break-all font-mono text-foreground">{store.legacyBackupDir}</dd>
+            </>
+          )}
+        </dl>
+      </TechnicalInfo>
+    );
+  }
+
   return (
     <>
-      <section
-        id={SERVER_STORAGE_SETTINGS_SECTION}
-        tabIndex={-1}
-        aria-labelledby={titleId}
-        className="scroll-mt-4 rounded-xl border border-border bg-card/50 outline-none transition-colors"
-      >
-        <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
-              <Database className="h-4 w-4 text-sky-600 dark:text-sky-400" aria-hidden="true" />
-            </div>
-            <div className="min-w-0 space-y-1">
-              <h3 id={titleId} className="text-sm font-medium leading-none">
-                {t(p + "title")}
-              </h3>
-              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <span
-                  aria-hidden="true"
-                  className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotClass)}
-                />
-                <span className="min-w-0 truncate">{subtitle}</span>
-              </p>
-            </div>
-          </div>
-
+      <section className="space-y-3 [overflow-wrap:anywhere]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotClass)} />
+            {subtitle}
+          </p>
           <div className="flex w-full flex-col gap-2 sm:w-auto sm:shrink-0 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end">
             {loadError && !store ? (
               <Button
@@ -298,81 +293,62 @@ export function ServerStorageSettings() {
 
         {store ? (
           <div className="space-y-2 border-t border-border/50 px-4 pb-4 pt-3 text-xs leading-5 text-muted-foreground">
-            {phase === "committed" ? (
-              <dl className="grid gap-x-3 gap-y-1 sm:grid-cols-[auto_1fr]">
-                <dt>{t(p + "committedAt")}</dt>
-                <dd className="font-mono text-foreground">
-                  {formatTime(store.committedAtMs)}
-                </dd>
-                {store.legacyBackupDir ? (
-                  <>
-                    <dt>{t(p + "backupDir")}</dt>
-                    <dd className="break-all font-mono text-foreground">
-                      {store.legacyBackupDir}
-                    </dd>
-                  </>
-                ) : null}
-              </dl>
-            ) : (
-              <>
-                <p>{t(p + "why")}</p>
-                <p>{t(p + "what")}</p>
-                <p className="font-mono">
-                  {t(p + "counts", {
-                    providers: formatCount(store.counts.providers),
-                    accounts: formatCount(store.counts.accounts),
-                    shares: formatCount(store.counts.shares),
-                    usageRecords: formatCount(store.counts.usageRecords),
+            <p>{t(p + "why")}</p>
+            <p>{t(p + "what")}</p>
+            <p className="font-mono">
+              {t(p + "counts", {
+                providers: formatCount(store.counts.providers),
+                accounts: formatCount(store.counts.accounts),
+                shares: formatCount(store.counts.shares),
+                usageRecords: formatCount(store.counts.usageRecords),
+              })}
+            </p>
+            {serverStoreShadowStale(store) ? (
+              <p className="text-amber-700 dark:text-amber-400">
+                {t(p + "shadowStale")}
+              </p>
+            ) : null}
+            {store.shadowError ? (
+              <p className="break-words">
+                {t(p + "shadowError", { error: store.shadowError })}
+              </p>
+            ) : null}
+            {phase === "migrating" ? (
+              <p className="text-foreground" role="status">
+                {t(p + "migrating")}
+              </p>
+            ) : null}
+            {phase === "pending" && request ? (
+              <p className="text-foreground" role="status">
+                {t(p + "pending", {
+                  time: formatTime(request.requestedAtMs),
+                  by: request.requestedBy || "—",
+                })}
+              </p>
+            ) : null}
+            {phase === "failed" && request ? (
+              <div
+                className="space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-destructive"
+                role="alert"
+              >
+                <p className="flex items-start gap-1.5 font-medium">
+                  <AlertTriangle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                    aria-hidden="true"
+                  />
+                  {t(p + "failed", {
+                    time: formatTime(
+                      request.failedAtMs ?? request.requestedAtMs,
+                    ),
                   })}
                 </p>
-                {serverStoreShadowStale(store) ? (
-                  <p className="text-amber-700 dark:text-amber-400">
-                    {t(p + "shadowStale")}
-                  </p>
+                {request.error ? (
+                  <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+                    {request.error}
+                  </pre>
                 ) : null}
-                {store.shadowError ? (
-                  <p className="break-words">
-                    {t(p + "shadowError", { error: store.shadowError })}
-                  </p>
-                ) : null}
-                {phase === "migrating" ? (
-                  <p className="text-foreground" role="status">
-                    {t(p + "migrating")}
-                  </p>
-                ) : null}
-                {phase === "pending" && request ? (
-                  <p className="text-foreground" role="status">
-                    {t(p + "pending", {
-                      time: formatTime(request.requestedAtMs),
-                      by: request.requestedBy || "—",
-                    })}
-                  </p>
-                ) : null}
-                {phase === "failed" && request ? (
-                  <div
-                    className="space-y-1 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-destructive"
-                    role="alert"
-                  >
-                    <p className="flex items-start gap-1.5 font-medium">
-                      <AlertTriangle
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                        aria-hidden="true"
-                      />
-                      {t(p + "failed", {
-                        time: formatTime(
-                          request.failedAtMs ?? request.requestedAtMs,
-                        ),
-                      })}
-                    </p>
-                    {request.error ? (
-                      <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
-                        {request.error}
-                      </pre>
-                    ) : null}
-                  </div>
-                ) : null}
-              </>
-            )}
+              </div>
+            ) : null}
             {restarting ? (
               <p
                 className="inline-flex items-center gap-1.5 text-foreground"

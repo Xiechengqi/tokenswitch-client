@@ -1,0 +1,76 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeAll, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
+import { ClientStatsTable } from "./ClientStatsTable";
+import { ProviderStatsTable } from "./ProviderStatsTable";
+import { ShareUsageTable } from "./ShareUsageTable";
+import { RequestLogTable } from "./RequestLogTable";
+
+const uuid = "12345678-1234-4567-89ab-123456789abc";
+const deleted = "abcdef01-1234-4567-89ab-123456789abc";
+const props = { range: { preset: "7d" }, filters: {}, refreshIntervalMs: 0 } as const;
+const metrics = { failureCount: 14, requestCount: 14, successCount: 0, serviceFailureCount: 14, unknownFailureCount: 0 };
+const services = [
+  ["svc-7", "Unique"], ["svc-7", "Unique"], ["svc-8", "Twin"], [uuid, "Twin"], [deleted, deleted],
+].map(([bundleId, providerName], index) => ({
+  accountRef: "account_0123456789abcdef",
+  accountDisplay: index === 1 ? "user@example.com" : "account_0123456789abcdef",
+  bundleId, providerName, requestId: String(index), metrics, app: "claude", supportedApps: [],
+  surfaces: ["claude", "codex", "gemini"].map((app, i) => ({ app, metrics: { requestCount: [2, 51, 120][i] } })),
+}));
+const client = {
+  metrics: { ...metrics, serviceFailureCount: 8, stoppedCount: 1, blockedCount: 2, rejectedCount: 1, unknownFailureCount: 2 },
+  clientFamily: "codex",
+  failureOutcomes: [{ value: "upstream_error", requestCount: 14 }],
+  failureKinds: [
+    { value: "upstream_error", requestCount: 6 },
+    { value: "tokenswitch_forward_failed", requestCount: 2 },
+  ],
+};
+const classified = {
+  ...client,
+  failureReasons: { stopped: 1, timeout: 3, upstream: 5, unknown: 2, blocked: 2, rejected: 1, auth: 0 },
+};
+vi.mock("./RequestDetailPanel", () => ({ useRequestDetail: () => ({}) }));
+vi.mock("@/lib/query/usage", () => ({
+  useClientUsage: () => ({ data: { data: [classified, { ...client, clientFamily: "workbuddy" }] } }),
+  useProviderBundles: () => ({ data: { data: services.slice(1) } }),
+  useUsageRequests: () => ({ data: { data: services } }),
+  useShareUsage: () => ({ data: { data: services.slice(1).map(row => ({
+    shareId: row.bundleId, shareName: row.providerName, users: [], metrics,
+  })) } }),
+}));
+
+beforeAll(() => i18n.changeLanguage("zh"));
+
+it.each([true, false])("shows the full backend breakdown and uses a single total for old rows, compact=%s", compact => {
+  const html = renderToStaticMarkup(<ClientStatsTable {...props} compact={compact} />);
+  expect(html).not.toMatch(/upstream_error|tokenswitch_forward_failed/);
+  const table = document.createElement("div");
+  table.innerHTML = html;
+  const [current, legacy] = table.querySelectorAll<HTMLTableRowElement>("tbody tr");
+  expect.soft(current.cells[3].textContent).toBe(
+    "对方服务出错 5 · 请求超时 3 · 未查明 2 · 被分享限制挡住 2 · 调用方停止 1 · 请求没被接受 1",
+  );
+  expect.soft(legacy.cells[3].textContent).toBe("其他原因 14");
+});
+
+it.each([
+  ["服务", <ProviderStatsTable {...props} />],
+  ["请求记录", <RequestLogTable {...props} />],
+  ["分享", <ShareUsageTable {...props} onRecords={() => {}} />],
+] as const)("only disambiguates distinct IDs and missing names in %s", (name, table) => {
+  const html = renderToStaticMarkup(table);
+  if (name === "请求记录") {
+    expect(html).not.toContain("account_0123456789abcdef");
+    expect(html).toContain("user@example.com");
+  }
+  expect(html).not.toContain("svc-7");
+  expect(html).not.toContain(uuid);
+  expect(html).not.toContain(deleted);
+  expect(html).toContain("svc-8");
+  expect(html).toContain("12345678");
+  expect(html).toContain(name === "分享" ? "已删除的分享" : "已删除的服务");
+  expect(html).toContain("abcdef01");
+  if (name === "服务") expect(html).toContain("Claude 2 · Codex 51 · Gemini 120");
+});

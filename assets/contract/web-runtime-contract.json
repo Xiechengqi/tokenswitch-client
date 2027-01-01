@@ -292,7 +292,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Aggregates user inference requests by self-reported agent client family and version, with failure outcome and failure kind breakdowns; observation only."
+      "notes": "Groups user inference requests by self-reported agent client family and version for observation only. failureReasons maps overview reasons (auth, quota, rate_limit, timeout, network, upstream, response, local, stopped, blocked, rejected, unknown) to counts. Missing reasons count as zero. Counts are not truncated and sum to metrics.failureCount. Retains failureOutcomes and the top five failureKinds for compatibility."
     },
     {
       "method": "GET",
@@ -1466,7 +1466,7 @@
       "implemented": true,
       "feature": "settings",
       "endpoint": "GET /api/admin/version",
-      "notes": "Local version info by default. Owners may pass checkRemote=true to query GitHub Releases. Optional activeRequests counts active model requests, excluding idle WebSockets. Optional autoUpgrade contains status=waiting with commitId and deadline, or status=skipped with commitId, reason (failed or rolledBack) and at. Times are RFC 3339. Tenant responses retain build and only add these summaries. Restart, upgrade and rollback confirmations read a fresh local count on open and show the 40-second warning only for a positive count."
+      "notes": "Local version info by default. Owners may pass checkRemote=true to query GitHub Releases. On GitHub transport failures, latest.errorCode is github_network alongside the existing latest.error diagnostic. Optional activeRequests counts active model requests, excluding idle WebSockets. Optional autoUpgrade contains status=waiting with commitId and deadline, or status=skipped with commitId, reason (failed or rolledBack) and at. Times are RFC 3339. Tenant responses retain build and only add these summaries. Restart, upgrade and rollback confirmations read a fresh local count on open and show the 40-second warning only for a positive count."
     },
     {
       "name": "restart_server_service",

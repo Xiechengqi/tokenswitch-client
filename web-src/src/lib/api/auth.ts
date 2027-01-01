@@ -358,7 +358,7 @@ export function shouldBlockLocalCallbackAuthInClientWeb(
 }
 
 export function localCallbackAuthBlockedMessage(): string {
-  return "当前通过 Client URL 访问，无法添加需要 localhost 回调的 OAuth 账号。请通过 Server 的本地管理地址完成该账号登录，再回到 Client URL 使用。Codex、Copilot、Kiro 等非 localhost 回调登录不受影响。";
+  return "当前通过 Client URL 访问，无法添加需要 localhost 回调的 OAuth 账号。请通过 Client 的本地管理地址完成该账号登录，再回到 Client URL 使用。Codex、Copilot、Kiro 等非 localhost 回调登录不受影响。";
 }
 
 export interface KiroIdcSettings {

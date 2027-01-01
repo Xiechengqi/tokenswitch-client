@@ -103,16 +103,14 @@ export function ServerUpgradePolicySettings() {
     <Accordion type="multiple" defaultValue={[]} className="w-full">
       <AccordionItem
         value="upgradePolicy"
-        className="rounded-xl glass-card overflow-hidden"
+        className="border-t border-b-0 border-border/50"
       >
-        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+        <AccordionTrigger className="min-w-0 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
           <div className="flex min-w-0 flex-1 items-center gap-3">
             <Shield className="h-5 w-5 shrink-0 text-violet-500" />
             <div className="min-w-0 space-y-1 text-left">
               <h3 className="text-sm font-medium leading-none">
-                {t("settings.upgradePolicy.title", {
-                  defaultValue: "升级策略",
-                })}
+                {t("settings.upgradePolicy.title")}
               </h3>
               <p className="whitespace-normal [overflow-wrap:anywhere] text-xs font-normal text-muted-foreground">
                 {summary || t("settings.upgradePolicy.description")}
@@ -120,30 +118,26 @@ export function ServerUpgradePolicySettings() {
             </div>
           </div>
         </AccordionTrigger>
-        <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
+        <AccordionContent className="pb-4 pt-2">
           {isLoading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
-              {t("common.loading", { defaultValue: "加载中" })}
+              {t("common.loading")}
             </div>
           ) : null}
           <div className="space-y-6">
             <div className="flex items-center justify-between gap-4">
               <div className="space-y-1">
-                <Label>
-                  {t("settings.upgradePolicy.delegateTitle", {
-                    defaultValue: "授权 Router Owner 代升级",
-                  })}
+                <Label htmlFor="upgrade-delegate">
+                  {t("settings.upgradePolicy.delegateTitle")}
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  {t("settings.upgradePolicy.delegateDescription", {
-                    defaultValue:
-                      "开启后，Router Web 中 Router owner 可对这台 server 执行强制升级。",
-                  })}
+                  {t("settings.upgradePolicy.delegateDescription")}
                 </p>
                 {delegateLock.hint}
               </div>
               <Switch
+                id="upgrade-delegate"
                 checked={policy.delegateUpgradeToRouterOwner}
                 disabled={controlsDisabled || delegateLock.locked}
                 {...delegateLock.lockProps}
@@ -155,19 +149,15 @@ export function ServerUpgradePolicySettings() {
 
             <div className="flex items-center justify-between gap-4">
               <div className="space-y-1">
-                <Label>
-                  {t("settings.upgradePolicy.autoUpgradeTitle", {
-                    defaultValue: "自动升级",
-                  })}
+                <Label htmlFor="upgrade-auto">
+                  {t("settings.upgradePolicy.autoUpgradeTitle")}
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  {t("settings.upgradePolicy.autoUpgradeDescription", {
-                    defaultValue:
-                      "有新版时先下载，等没有请求时再重启，最多等 6 小时。",
-                  })}
+                  {t("settings.upgradePolicy.autoUpgradeDescription")}
                 </p>
               </div>
               <Switch
+                id="upgrade-auto"
                 checked={policy.autoUpgradeEnabled}
                 disabled={controlsDisabled}
                 onCheckedChange={(checked) =>
@@ -176,45 +166,44 @@ export function ServerUpgradePolicySettings() {
               />
             </div>
 
-            <div className="flex items-center justify-between gap-4">
-              <div className="space-y-1">
-                <Label>
-                  {t("settings.upgradePolicy.intervalTitle", {
-                    defaultValue: "自动检查间隔（分钟）",
-                  })}
-                </Label>
-                <p className="text-xs text-muted-foreground">
-                  {t("settings.upgradePolicy.intervalDescription", {
-                    defaultValue: "默认 60 分钟，最小 5 分钟。",
-                  })}
-                </p>
+            {policy.autoUpgradeEnabled && (
+              <div className="flex items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <Label htmlFor="upgrade-interval">
+                    {t("settings.upgradePolicy.intervalTitle")}
+                  </Label>
+                  <p className="text-xs text-muted-foreground">
+                    {t("settings.upgradePolicy.intervalDescription")}
+                  </p>
+                </div>
+                <Input
+                  id="upgrade-interval"
+                  type="number"
+                  min={5}
+                  max={1440}
+                  className="w-28 shrink-0"
+                  disabled={controlsDisabled}
+                  value={intervalDraft}
+                  onChange={(event) => {
+                    const value = Number.parseInt(event.target.value, 10);
+                    if (!Number.isFinite(value)) return;
+                    setIntervalDraft(value);
+                  }}
+                  onBlur={() => {
+                    const minutes = Math.min(
+                      1440,
+                      Math.max(5, intervalDraft || 60),
+                    );
+                    setIntervalDraft(minutes);
+                    if (minutes !== policy.autoUpgradeCheckIntervalMinutes) {
+                      void updatePolicy({
+                        autoUpgradeCheckIntervalMinutes: minutes,
+                      });
+                    }
+                  }}
+                />
               </div>
-              <Input
-                type="number"
-                min={5}
-                max={1440}
-                className="w-28"
-                disabled={controlsDisabled || !policy.autoUpgradeEnabled}
-                value={intervalDraft}
-                onChange={(event) => {
-                  const value = Number.parseInt(event.target.value, 10);
-                  if (!Number.isFinite(value)) return;
-                  setIntervalDraft(value);
-                }}
-                onBlur={() => {
-                  const minutes = Math.min(
-                    1440,
-                    Math.max(5, intervalDraft || 60),
-                  );
-                  setIntervalDraft(minutes);
-                  if (minutes !== policy.autoUpgradeCheckIntervalMinutes) {
-                    void updatePolicy({
-                      autoUpgradeCheckIntervalMinutes: minutes,
-                    });
-                  }
-                }}
-              />
-            </div>
+            )}
           </div>
         </AccordionContent>
       </AccordionItem>

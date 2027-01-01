@@ -159,8 +159,8 @@ describe("i18n resources", () => {
       }
     }
   });
-  it("uses the Server Provider creation wording", () => {
-    expect(serverZh.providerBundle.stepFamily).toBe("选择类型");
+  it("uses service creation wording", () => {
+    expect(serverZh.providerBundle.stepFamily).toBe("选择供应商");
     expect(serverZh.providerBundle.stepSupply).toBe("配置");
     expect(serverZh.providerBundle.stepShare).toBe("接入与授权");
     expect(serverZh.providerBundle.categorySubscription).toBe("登录账号");

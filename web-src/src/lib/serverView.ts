@@ -2,12 +2,32 @@ export const SERVER_VIEW_QUERY_PARAM = "view";
 export const SERVER_VIEW_EMBED_PARAM = "embed";
 export const SERVER_SETTINGS_SECTION_PARAM = "section";
 
+export type SettingsTab = "general" | "connection" | "backup" | "advanced";
+
+export function settingsTab(value?: string | null): SettingsTab {
+  switch (value) {
+    case "share":
+    case "router":
+    case "diagnostics":
+    case "tunnel":
+    case "connection":
+      return "connection";
+    case "proxy":
+    case "advanced":
+      return "advanced";
+    case "backup":
+      return "backup";
+    default:
+      return "general";
+  }
+}
+
 /**
  * Settings sections other UI may link to, as `?view=settings&section=<id>`.
  * Each id is also the section's DOM id; the value is the tab that holds it.
  */
 export const SERVER_SETTINGS_SECTIONS = {
-  "server-storage": "general",
+  "server-storage": "advanced",
   "service-alerts": "general",
 } as const;
 export type ServerSettingsSection = keyof typeof SERVER_SETTINGS_SECTIONS;

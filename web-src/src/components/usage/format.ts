@@ -1,11 +1,45 @@
 import type { TFunction } from "i18next";
-import type { UsageMetrics, UsageRequest } from "@/types/usage";
+import type { ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
 export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName" | "shareName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
     return { name: row.shareName || t("usage.noService", "未选定服务"), id: undefined };
   }
   return { name: row.providerName, id: row.bundleId };
+}
+
+type ServiceRow = Pick<UsageRequest, "bundleId" | "providerName" | "shareName"> & { providerId?: string };
+type UsageName = ServiceRow | Omit<ShareFacet, "requestCount">;
+
+function usageName(t: TFunction, row: UsageName) {
+  if ("bundleId" in row) {
+    const { name, id } = usageService(t, row);
+    if (!id) return { name, id };
+    const label = name?.trim();
+    return { name: label === id || label === row.providerId ? undefined : label, id };
+  }
+  const name = [row.shareName, row.shareSlug].find(value => value?.trim() && value !== row.shareId);
+  return { name: name?.trim(), id: row.shareId };
+}
+
+export interface UsageLabel { name: string; shortId?: string; text: string }
+
+// Count distinct IDs within this view. Repeated requests for one service are not a name collision.
+export function usageLabels(t: TFunction, rows: readonly UsageName[]) {
+  const first = new Map<string, string>();
+  const duplicates = new Set<string>();
+  for (const row of rows) {
+    const { name, id } = usageName(t, row);
+    if (!name || !id) continue;
+    if (first.has(name) && first.get(name) !== id) duplicates.add(name);
+    first.set(name, id);
+  }
+  return (row: UsageName): UsageLabel => {
+    const { name, id } = usageName(t, row);
+    const label = name || ("bundleId" in row ? t("usage.deletedService") : t("usage.deletedShare"));
+    const shortId = !name || duplicates.has(name) ? id?.slice(0, 8) : undefined;
+    return { name: label, shortId, text: shortId ? `${label} · ${shortId}` : label };
+  };
 }
 
 export function usageModel(t: TFunction, model?: string | null) {

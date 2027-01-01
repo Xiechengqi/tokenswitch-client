@@ -59,24 +59,25 @@ export function LogConfigPanel() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-4">
         <div className="space-y-0.5">
-          <Label>{t("settings.advanced.logConfig.enabled")}</Label>
+          <Label htmlFor="log-enabled">{t("settings.advanced.logConfig.enabled")}</Label>
           <p className="text-xs text-muted-foreground">
             {t("settings.advanced.logConfig.enabledDescription")}
           </p>
         </div>
         <Switch
+          id="log-enabled"
           checked={config.enabled}
           onCheckedChange={(checked) => handleChange({ enabled: checked })}
         />
       </div>
 
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-4">
         <div className="space-y-0.5">
-          <Label>{t("settings.advanced.logConfig.level")}</Label>
+          <Label htmlFor="log-level">{t("settings.advanced.logConfig.level")}</Label>
           <p className="text-xs text-muted-foreground">
-            {t("settings.advanced.logConfig.levelDescription")}
+            {t(`settings.advanced.logConfig.levelDesc.${config.level}`)}
           </p>
         </div>
         <Select
@@ -89,7 +90,7 @@ export function LogConfigPanel() {
             })
           }
         >
-          <SelectTrigger className="w-[120px]">
+          <SelectTrigger id="log-level" className="w-[120px] shrink-0">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -104,46 +105,24 @@ export function LogConfigPanel() {
 
       <div className="flex items-center justify-between gap-4">
         <div className="space-y-0.5">
-          <Label>{t("settings.advanced.logConfig.collectionEnabled")}</Label>
+          <Label htmlFor="log-collectionEnabled">{t("settings.advanced.logConfig.collectionEnabled")}</Label>
           <p className="text-xs text-muted-foreground">
             {t("settings.advanced.logConfig.collectionEnabledDescription")}
           </p>
+          {(!config.enabled || config.level !== "info") && (
+            <p className="text-xs text-amber-700 dark:text-amber-400">
+              {t("settings.advanced.logConfig.collectionDisabled")}
+            </p>
+          )}
         </div>
         <Switch
+          id="log-collectionEnabled"
           checked={config.collectionEnabled}
           disabled={!config.enabled || config.level !== "info"}
           onCheckedChange={(checked) =>
             handleChange({ collectionEnabled: checked })
           }
         />
-      </div>
-
-      <div className="rounded-lg bg-muted/50 p-4 text-xs space-y-1.5">
-        <p className="font-medium text-muted-foreground mb-2">
-          {t("settings.advanced.logConfig.levelHint")}
-        </p>
-        <div className="grid gap-1 text-muted-foreground">
-          <p>
-            <span className="font-mono text-destructive">error</span> -{" "}
-            {t("settings.advanced.logConfig.levelDesc.error")}
-          </p>
-          <p>
-            <span className="font-mono text-orange-700 dark:text-orange-400">warn</span> -{" "}
-            {t("settings.advanced.logConfig.levelDesc.warn")}
-          </p>
-          <p>
-            <span className="font-mono text-primary">info</span> -{" "}
-            {t("settings.advanced.logConfig.levelDesc.info")}
-          </p>
-          <p>
-            <span className="font-mono text-green-700 dark:text-green-400">debug</span> -{" "}
-            {t("settings.advanced.logConfig.levelDesc.debug")}
-          </p>
-          <p>
-            <span className="font-mono text-muted-foreground">trace</span> -{" "}
-            {t("settings.advanced.logConfig.levelDesc.trace")}
-          </p>
-        </div>
       </div>
     </div>
   );

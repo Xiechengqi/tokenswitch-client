@@ -24,19 +24,19 @@ const OPTIONS = [
     "grokImageGenerationEnabled",
     "image_generation",
     "图片生成",
-    "允许该 Grok OAuth Provider 处理图片生成请求。",
+    "允许该 Grok OAuth 服务处理图片生成请求。",
   ],
   [
     "grokImageEditEnabled",
     "image_edit",
     "图片编辑",
-    "允许该 Grok OAuth Provider 处理图片编辑请求。",
+    "允许该 Grok OAuth 服务处理图片编辑请求。",
   ],
   [
     "grokVideoGenerationEnabled",
     "video_generation",
     "视频生成",
-    "允许该 Grok OAuth Provider 创建并查询视频任务。",
+    "允许该 Grok OAuth 服务创建并查询视频任务。",
   ],
 ] as const satisfies ReadonlyArray<
   readonly [

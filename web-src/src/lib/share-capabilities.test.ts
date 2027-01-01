@@ -223,7 +223,7 @@ test("display facts filter unimplemented operations and separate Provider setup 
   );
   assert.equal(
     capabilityStatus(preview.rows.find((r) => r.operation === image)!, 0),
-    "需先在供应商设置中开启",
+    "需先在服务设置中开启",
   );
   assert.equal(
     capabilityStatus(preview.rows.find((r) => r.operation === search)!, 0),

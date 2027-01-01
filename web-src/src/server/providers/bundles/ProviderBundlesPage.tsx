@@ -572,7 +572,7 @@ export function ProviderBundlesPage({
       await queryClient.invalidateQueries({ queryKey: providerBundleKeys.all });
       close();
       toast.success(
-        t("providerBundle.deleted", { defaultValue: "供应商已删除" }),
+        t("providerBundle.deleted", { defaultValue: "服务已删除" }),
       );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -766,7 +766,7 @@ export function ProviderBundlesPage({
           </p>
           <Button variant="outline" className="mt-6 focus-visible:ring-inset" onClick={() => openEditor({ mode: "create" })}>
             <Plus className="mr-2 h-4 w-4" />
-            {t("providers.addProvider", { defaultValue: "添加供应商" })}
+            {t("providers.addProvider", { defaultValue: "添加服务" })}
           </Button>
         </div>
       ) : (
@@ -850,7 +850,7 @@ export function ProviderBundlesPage({
         ))}
       <ConfirmDialog
         isOpen={popup === "delete" && deleting !== null}
-        title={t("confirm.deleteProvider", { defaultValue: "删除供应商" })}
+        title={t("confirm.deleteProvider", { defaultValue: "删除服务" })}
         message={t(deleting?.share ? "bundleActions.deleteAccess" : "confirm.deleteProviderMessage", {
           defaultValue: "确定删除 {{name}}？此操作无法撤销。",
           name: deleting?.bundle.name ?? "",

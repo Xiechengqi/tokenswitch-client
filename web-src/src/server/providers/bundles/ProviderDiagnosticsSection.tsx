@@ -104,7 +104,7 @@ export function ProviderDiagnosticsSection({
         <div className="space-y-1.5">
           <Label htmlFor="provider-bundle-test-model">
             {t("providerBundle.providerTestModel", {
-              defaultValue: "供应商默认测试模型",
+              defaultValue: "服务测试模型覆盖",
             })}
           </Label>
           <UpstreamModelInput
@@ -151,7 +151,7 @@ export function ProviderDiagnosticsSection({
             <Button type="button" variant="ghost" size="sm" className="h-8 px-2 text-xs">
               <ChevronDown className="mr-1.5 h-3.5 w-3.5" />
               {t("providerBundle.surfaceTestModelOverrides", {
-                defaultValue: "App 特例",
+                defaultValue: "按接口测试模型特例",
               })}
               {surfaceTestModelOverrides ? (
                 <Badge variant="secondary" className="ml-1.5">

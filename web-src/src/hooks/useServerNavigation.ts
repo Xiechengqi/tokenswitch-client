@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { SettingsPageHandle, SettingsTab } from "@/components/settings/SettingsPage";
 import {
-  isEmbeddedServerView, requestedServerView, requestedSettingsSection, serverBaseUrl,
+  isEmbeddedServerView, requestedServerView, requestedSettingsSection, serverBaseUrl, settingsTab,
   type ServerSettingsSection,
 } from "@/lib/serverView";
 import type { ShareFocus } from "@/server/providers/bundles/bundleShare";
@@ -32,7 +32,7 @@ function readPage(framed = false): Page {
   const page: Page = {};
   if (view === "settings") {
     page.panel = { kind: view, section: requestedSettingsSection(search),
-      tab: tab === "share" || tab === "advanced" ? tab : "general" };
+      tab: settingsTab(tab) };
   } else if (view === "auth" || view === "usage" || view === "shares") {
     page.panel = { kind: view };
   }

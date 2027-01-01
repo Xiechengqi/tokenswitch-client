@@ -904,11 +904,17 @@ export interface RuntimeVersionInfo extends BuildInfo {
   processInstanceId: string;
 }
 
-export interface AdminVersionInfo extends BuildInfo {
+// Tenants receive only a nested build and the same activity summaries.
+export type AdminVersionInfo = VersionActivity & (OwnerVersionInfo | { build: BuildInfo });
+
+interface VersionActivity {
   activeRequests?: number;
   autoUpgrade?:
     | { status: "waiting"; commitId: string; deadline: string }
     | { status: "skipped"; commitId: string; reason: "failed" | "rolledBack"; at: string };
+}
+
+interface OwnerVersionInfo extends BuildInfo {
   binaryPath: string;
   rollbackPath: string;
   rollbackAvailable: boolean;
@@ -933,6 +939,7 @@ export interface AdminVersionInfo extends BuildInfo {
     etag?: string | null;
     contentLength?: number | null;
     error?: string | null;
+    errorCode?: string | null;
   };
 }
 
