@@ -23,7 +23,7 @@ function Bundles() {
 }
 
 const mocks = vi.hoisted(() => ({
-  overview: vi.fn(), connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
+  requests: vi.fn(), overview: vi.fn(), connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
   getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
@@ -35,7 +35,7 @@ const mocks = vi.hoisted(() => ({
   streamFirstByteTimeoutSeconds: 300,
   accounts: [] as ManagedAuthAccount[],
 }));
-vi.mock("@/lib/api/usage", () => ({ usageApi: { overview: mocks.overview } }));
+vi.mock("@/lib/api/usage", () => ({ usageApi: { overview: mocks.overview, requests: mocks.requests } }));
 vi.mock("@/lib/query/providerHealth", () => ({ useProviderHealth: () => ({}), useProviderHealthMap: () => ({}) }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
@@ -204,6 +204,77 @@ describe("Provider editor disclosures", () => {
   };
   const control = (key: string, root: ParentNode = document) =>
     Array.from(root.querySelectorAll("button")).find((b) => b.textContent === i18n.t(key))!;
+
+  it.each(["card", "editor"])("preserves the open %s connection and its watch across temporary Router sync loss", async entry => {
+    const bundle = fixture();
+    const share = normalizeShareRecord({
+      id: "resuming", bindings: { codex: bundle.id, claude: bundle.id }, status: "active",
+      subdomain: "resuming--client", configRevision: 3, routerSync: { status: "synced" },
+    })!;
+    mocks.shares = [share];
+    mocks.getBundles.mockResolvedValue([bundle]);
+    mocks.connectInfo.mockResolvedValue({ shareId: share.id, subdomain: share.subdomain,
+      routerDomain: "example.test", tunnelUrl: "https://example.test", note: "",
+      snippets: [{ app: "claude", env: {} }, { app: "codex", env: {} }] });
+    mocks.requests.mockResolvedValue({ data: [], meta: { generatedAtMs: 100000, fromMs: 0 } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const render = () => act(async () => root.render(<QueryClientProvider client={client}>
+      <Bundles />
+    </QueryClientProvider>));
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await render();
+      if (entry === "editor") {
+        const edit = () => container.querySelector<HTMLButtonElement>('article button[title="' + i18n.t("providerBundle.editShare") + '"]');
+        await vi.waitFor(() => expect(edit()).toBeTruthy());
+        await act(async () => edit()!.click());
+      }
+      await vi.waitFor(() => expect(control("connection.connect", container)).toBeTruthy());
+      await act(async () => control("connection.connect", container).click());
+      await vi.waitFor(() => expect(control("Codex", dialog())).toBeTruthy());
+      await act(async () => control("Codex", dialog()).click());
+      await act(async () => control("connection.once", dialog()).click());
+      const os = dialog().querySelector("select")!;
+      await act(async () => {
+        os.value = "windows";
+        os.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const original = dialog();
+      const scroll = () => dialog().querySelector<HTMLElement>(".overflow-y-auto")!;
+      scroll().scrollTop = 141;
+      scroll().dispatchEvent(new Event("scroll"));
+      const baseline = mocks.requests.mock.calls.filter(([q]) => q.app === "codex").length;
+      expect(baseline).toBeGreaterThan(0);
+      mocks.shares = [{ ...share, routerSync: { status: "pending" } }];
+      await render();
+      expect(dialog() === original).toBe(true);
+      expect(dialog().textContent).toContain(i18n.t("connection.unavailable"));
+      expect(dialog().querySelector("pre")).toBeNull();
+      clock.mockReturnValue(Date.now() + 30000);
+      mocks.requests.mockResolvedValue({ data: [], meta: { generatedAtMs: 130000, fromMs: 0 } });
+      mocks.shares = [share];
+      await render();
+      expect(control("Codex", dialog()).getAttribute("aria-pressed")).toBe("true");
+      expect(control("connection.once", dialog()).getAttribute("aria-pressed")).toBe("true");
+      expect(dialog().querySelector("select")?.value).toBe("windows");
+      expect(scroll().scrollTop).toBe(141);
+      expect(mocks.requests.mock.calls.at(-1)?.[0]).toMatchObject({ app: "codex", fromMs: 100000 });
+      if (entry === "card") {
+        mocks.shares = [{ ...share, status: "paused", routerSync: { status: "pending" } }];
+        await render();
+        expect(dialog() === original).toBe(false);
+        expect(dialog().querySelector("pre")).toBeNull();
+      }
+    } finally {
+      clock.mockRestore();
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
 
   function stoppedShare(bundle: ProviderBundleView, expiresAt?: string) {
     const share = normalizeShareRecord({

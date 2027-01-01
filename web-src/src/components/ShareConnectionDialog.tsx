@@ -2,11 +2,14 @@ import { EditableModelInput } from "@/server/providers/bundles/EditableModelInpu
 import { useConnectionModels } from "./useConnectionModels";
 import { runtimeModelSummary } from "@/server/providers/bundles/modelPolicySummary";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
-import { connectionBaseline, findConnectionFailure } from "./connectionHistory";
+import { ToolConnectionBar, ToolConnectionStep } from "./ToolConnectionStep";
+import { useToolConnection } from "./useToolConnection";
+import { routerLoginEmail } from "@/lib/routerAuth";
+import { connectionBaseline, findConnectionFailure, rememberWebTest } from "./connectionHistory";
 import { ConnectionFailure, ConnectionRoute, RouterAdvice, type TestResult } from "./ConnectionDiagnosis";
-import type { ReactNode } from "react";
+import type { MutableRefObject, ReactNode } from "react";
 import type { ProviderBundleView } from "@/lib/api/providers";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -48,11 +51,12 @@ import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { useShareConnectInfoQuery } from "@/lib/query/share";
 import { isRemoteWebMode } from "@/lib/api/auth";
-import { useIsTenant } from "@/lib/workspaceScope";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import type { ConnectInfo, ShareRecord } from "@/lib/api/share";
 import {
   allowsModel,
   canConnect,
+  isConnectionPending,
   configuration,
   connectionAction,
   ConnectionActionError,
@@ -103,18 +107,21 @@ export function ShareConnectionDialog({
   close: () => void;
 }) {
   const { t } = useTranslation();
-  const tenant = useIsTenant();
+  const scope = useWorkspaceScope();
+  const tenant = scope.role === "tenant";
   const remote = isRemoteWebMode() && !tenant;
+  const email = ((remote && routerLoginEmail()) || scope.ownerEmail)?.trim().toLowerCase() || undefined;
   const enabled = canConnect(share);
   const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
   const info = query.data;
-  const [selected, setSelected] = useState<string | undefined>(diagnose ? bundle?.testApp : undefined);
+  const [selected, setSelected] = useState(() => ({ app: diagnose ? bundle?.testApp : undefined, opened: Date.now() }));
   const [windows, setWindows] = useState(() => /Windows|^Win/i.test(navigator.platform || navigator.userAgent));
   const [once, setOnce] = useState(false);
   const content = useRef<HTMLDivElement>(null);
-  const snippet = info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
+  const snippet = info?.snippets.find((s) => s.app === selected.app) ?? info?.snippets[0];
+  const pending = !!info && !!snippet && isConnectionPending(share);
   const unavailable =
-    !enabled ||
+    (!enabled && !pending) ||
     query.isError ||
     (info && (info.shareId !== share.id || info.subdomain !== share.subdomain || !snippet));
   return (
@@ -175,7 +182,7 @@ export function ShareConnectionDialog({
               <X className="size-4" />
             </Button>
           </DialogClose>
-          {!unavailable && info && snippet && info.snippets.length > 0 && (
+          {enabled && !unavailable && info && snippet && info.snippets.length > 0 && (
             <div className="pt-4">
               <div
                 role="group"
@@ -190,7 +197,7 @@ export function ShareConnectionDialog({
                       type="button"
                       aria-pressed={active}
                       disabled={info.snippets.length === 1}
-                      onClick={() => setSelected(s.app)}
+                      onClick={() => { if (!active) setSelected({ app: s.app, opened: Date.now() }); }}
                       className={cn(
                         "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default",
                         active
@@ -208,12 +215,7 @@ export function ShareConnectionDialog({
           )}
         </DialogHeader>
         {unavailable ? (
-          <div className="min-w-0 space-y-4 overflow-y-auto border-t border-border px-5 py-5 text-sm sm:px-6">
-            <Callout tone="danger" icon={AlertTriangle} role="alert">
-              {t("connection.unavailable")}
-            </Callout>
-            {renderDiagnostics(diagnostics)}
-          </div>
+          <Unavailable diagnostics={diagnostics} />
         ) : !info || !snippet ? (
           <div
             role="status"
@@ -224,7 +226,10 @@ export function ShareConnectionDialog({
           </div>
         ) : (
           <ConnectionSession
-            key={JSON.stringify([share.id, share.configRevision, info.subdomain, bundle?.revision, tenant, remote])}
+            key={JSON.stringify([share.id, share.configRevision, info.subdomain, bundle?.revision, tenant, remote, email])}
+            pending={pending}
+            opened={selected.opened}
+            email={email}
             windows={windows}
             setWindows={setWindows}
             once={once}
@@ -284,7 +289,22 @@ function FieldLabel({ children }: { children: ReactNode }) {
   return <div className="mb-1.5 text-xs font-medium text-muted-foreground">{children}</div>;
 }
 
+function Unavailable({ diagnostics }: { diagnostics?: ConnectionDiagnostics }) {
+  const { t } = useTranslation();
+  return (
+    <div className="min-w-0 space-y-4 overflow-y-auto border-t border-border px-5 py-5 text-sm sm:px-6">
+      <Callout tone="danger" icon={AlertTriangle} role="alert">
+        {t("connection.unavailable")}
+      </Callout>
+      {renderDiagnostics(diagnostics)}
+    </div>
+  );
+}
+
 type PanelProps = {
+  pending: boolean;
+  opened: number;
+  email?: string;
   windows: boolean;
   setWindows: (value: boolean) => void;
   once: boolean;
@@ -306,10 +326,30 @@ type PanelProps = {
 function ConnectionSession(props: PanelProps) {
   const { info, snippet, remote, bundle } = props;
   const selection = useConnectionModels(info, snippet.app, remote, bundle);
-  return <ConnectionPanel key={snippet.app} {...props} selection={selection} />;
+  return <ConnectionTool key={snippet.app} {...props} selection={selection} />;
+}
+
+type ToolProps = PanelProps & { selection: ReturnType<typeof useConnectionModels> };
+type ConnectionTab = "setup" | "test" | "models";
+
+// While sync retries, unmount the controls (including keys and in-flight
+// actions), but retain this tool's watch, tab and reading position.
+function ConnectionTool(props: ToolProps) {
+  const { remote, diagnose, info, snippet, email, opened, pending, tenant, bundle } = props;
+  const [tab, setTab] = useState<ConnectionTab>(remote && diagnose ? "test" : "setup");
+  const scrollTop = useRef(0);
+  const track = !tenant && bundle?.familyId !== "family.opencode_zen" && tab === "setup";
+  const watch = useToolConnection(info.shareId, snippet.app, email, opened, track && !pending);
+  if (pending) return <Unavailable diagnostics={props.diagnostics} />;
+  return <ConnectionPanel {...props} watch={watch} tab={tab} setTab={setTab} scrollTop={scrollTop} />;
 }
 
 function ConnectionPanel({
+  watch,
+  tab,
+  setTab,
+  scrollTop,
+  email,
   windows,
   setWindows,
   once,
@@ -326,7 +366,12 @@ function ConnectionPanel({
   snippet,
   close,
   selection,
-}: PanelProps & { selection: ReturnType<typeof useConnectionModels> }) {
+}: ToolProps & {
+  watch: ReturnType<typeof useToolConnection>;
+  tab: ConnectionTab;
+  setTab: (tab: ConnectionTab) => void;
+  scrollTop: MutableRefObject<number>;
+}) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [key, setKey] = useState("");
@@ -336,9 +381,14 @@ function ConnectionPanel({
   const [test, setTest] = useState<TestResult>();
   const zen = bundle?.familyId === "family.opencode_zen";
   const [zenCatalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
-  const [tab, setTab] = useState<"setup" | "test" | "models">(remote && diagnose ? "test" : "setup");
+  const step = useRef<HTMLDivElement>(null);
   const setupTab = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = panel.current!;
+    node.scrollTop = scrollTop.current;
+    return () => { scrollTop.current = node.scrollTop; };
+  }, [scrollTop]);
   const [search, setSearch] = useState("");
   const filter = search.trim().toLowerCase();
   const resource = bundle?.surfaces[snippet.app];
@@ -473,11 +523,17 @@ function ConnectionPanel({
     request.current = controller;
     try {
       const action = next === "models" || next === "refresh" || next === "test" ? next : "key";
+      const start = Date.now();
       const baseline = action === "test" && !zen
         ? await connectionBaseline(info.shareId, snippet.app, controller.signal) : undefined;
       if (controller.signal.aborted) return;
-      const data = await connectionAction(info, snippet.app, action, controller.signal,
-        action === "test" && manualZen ? choice?.id : undefined);
+      let data: ConnectionResult | undefined;
+      try {
+        data = await connectionAction(info, snippet.app, action, controller.signal,
+          action === "test" && manualZen ? choice?.id : undefined);
+      } finally {
+        if (action === "test" && !zen) rememberWebTest(info.shareId, snippet.app, baseline?.since, start, data);
+      }
       if (action === "key") setShareScoped(data.shareScoped === true);
       if (action === "test") {
         const record = baseline && !data.success
@@ -790,6 +846,10 @@ function ConnectionPanel({
                 </p>
               )}
               {!showModel && config.modelHint && <p className="text-xs text-muted-foreground">{t("connection.modelHint")}</p>}
+              {!tenant && !zen && (
+                <ToolConnectionStep step={step} watch={watch} steps={config.steps} tool={TOOL_NAMES[snippet.app]}
+                  personal={!!email} navigation={navigation} />
+              )}
             </div>
             <details className="group rounded-lg border border-border">
               <summary className="flex cursor-pointer list-none items-center gap-2 p-3 font-medium [&::-webkit-details-marker]:hidden">
@@ -1015,6 +1075,9 @@ function ConnectionPanel({
           </div>
         )}
       </div>
+      {tab === "setup" && !tenant && !zen && !watch.hidden && (
+        <ToolConnectionBar panel={panel} step={step} watch={watch} tool={TOOL_NAMES[snippet.app]} personal={!!email} />
+      )}
       <DialogFooter className="flex-row flex-wrap items-center justify-between gap-2 px-5 py-3 sm:justify-between sm:px-6">
         <div className="min-w-0 flex-1 basis-52">
           {shareLinkButton}

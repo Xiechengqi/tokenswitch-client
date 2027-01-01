@@ -5,7 +5,7 @@ import { isFailedRequest } from "./usage/format";
 
 // Bound each phase even if a session refresh or a response body stalls.
 // Cancelling the history read must never cancel the actual connection test.
-async function readHistory<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>, timeout: T) {
+export async function readHistory<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>, timeout: T) {
   if (signal.aborted) return undefined;
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -52,4 +52,38 @@ export async function findConnectionFailure(baseline: Baseline, status: number |
     }
     return null;
   }, null);
+}
+
+// Router strips the dashboard-test header. The usage log retains only the
+// generic client family, and the test result has no request ID. Keep a short
+// in-memory list across dialog reopens, without storing keys or user data.
+interface WebTest {
+  shareId: string;
+  app: UsageApp;
+  since?: number;
+  start: number;
+  duration: number;
+  status?: number;
+  success?: boolean;
+}
+
+const webTests: WebTest[] = [];
+
+export function rememberWebTest(shareId: string, app: UsageApp, since: number | undefined, start: number,
+  result?: { durationMs?: number; status?: number; success?: boolean }) {
+  webTests.push({
+    shareId, app, since, start, status: result?.status, success: result?.success,
+    duration: Math.max(Date.now() - start, result?.durationMs ?? 0),
+  });
+  if (webTests.length > 100) webTests.shift();
+}
+
+export function isWebTest(row: UsageRequest, serverOffset: number) {
+  if (row.clientFamily && row.clientFamily !== "other") return false;
+  return webTests.some(test => {
+    const since = test.since ?? test.start + serverOffset;
+    return test.shareId === row.shareId && test.app === row.app &&
+      row.startedAtMs >= since && row.startedAtMs <= since + test.duration &&
+      (test.status ? row.statusCode === test.status : test.success == null || test.success === (row.outcome === "success"));
+  });
 }

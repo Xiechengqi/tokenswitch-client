@@ -29,6 +29,12 @@ export function canConnect(share?: ShareRecord): boolean {
   );
 }
 
+// Only an existing connection may wait for a retry. A rejection or a
+// missing Router registration is not an in-progress sync.
+export function isConnectionPending(share: ShareRecord) {
+  return share.routerSync?.status === "pending" && canConnect({ ...share, routerSync: undefined });
+}
+
 export function shareLink(info: ConnectInfo) {
   const url = new URL("https://" + info.routerDomain);
   url.searchParams.set("focusKind", "share");

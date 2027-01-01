@@ -964,3 +964,339 @@ it("keeps a replacement catalog request pending when its cancelled predecessor s
   await act(async () => finishNew(catalog("new")));
   expect(selection.catalog?.models).toEqual([{ id: "new" }]);
 });
+
+const serverNow = new Date(2026, 8, 15, 14, 30).getTime();
+const caller = "me@example.test";
+const toolRequest: UsageRequest = {
+  ...failed, recordKind: "user_inference", userEmail: caller, clientFamily: "claude-code",
+  clientVersion: "2.1.0", requestedModel: "relay-model", startedAtMs: serverNow + 1000,
+  statusCode: 200, outcome: "success", failureClass: null, serviceFailureReason: null,
+};
+
+function historyPage(...rows: UsageRequest[]) {
+  return { data: rows, meta: { generatedAtMs: serverNow, fromMs: serverNow - 86400000, toMs: serverNow + 1, total: rows.length } };
+}
+
+async function setupWatch({ email = caller, tenant = false, zen = false } = {}) {
+  vi.useFakeTimers();
+  client.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } });
+  client.setQueryData([...shareKeys.connectInfo(share.id), share.configRevision], {
+    ...info, snippets: [...info.snippets, { app: "gemini", title: "Gemini", env: {} }],
+  });
+  client.setQueryData(providerBundleKeys.all, [{ id: "b", familyId: "family.custom_http", surfaces: {} }]);
+  client.setQueryData(shareKeys.list(), [{ ...share, bindings: { codex: "b" } }]);
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <WorkspaceScope.Provider value={{ role: tenant ? "tenant" : "owner", ownerEmail: email, commands: null }}>
+        <ShareConnectionDialog share={share} close={() => root.render(null)}
+          bundle={zen ? { familyId: "family.opencode_zen", surfaces: {} } as ProviderBundleView : undefined} />
+      </WorkspaceScope.Provider>
+    </QueryClientProvider>,
+  ));
+}
+
+const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const watchText = () => document.querySelector('[role="status"]')?.textContent;
+const waiting = "No requests from Codex yet";
+
+it("watches only new user inference on this share and interface, then stops on success from another tool", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch({ email: " ME@Example.test " });
+  expect(watchText()).toContain(waiting);
+  const focus = document.activeElement;
+  requests.mockResolvedValue(historyPage(
+    { ...toolRequest, userEmail: "another@example.test" }, { ...toolRequest, userEmail: null },
+    { ...toolRequest, app: "claude" }, { ...toolRequest, shareId: "other" },
+    { ...toolRequest, startedAtMs: serverNow - 1 }, { ...toolRequest, outcome: "pending" },
+    { ...toolRequest, recordKind: "health_probe" }, { ...toolRequest, recordKind: "internal_supplemental" },
+  ));
+  await tick(3000);
+  expect(requests.mock.calls.at(-1)?.[0]).toMatchObject({ app: "codex", shareId: share.id, userEmail: caller, fromMs: serverNow });
+  expect(watchText()).toContain(waiting);
+  requests.mockResolvedValue(historyPage(toolRequest));
+  await tick(3000);
+  expect(watchText()).toContain("Connected · Just now · Claude Code 2.1.0 · relay-model");
+  expect(document.activeElement).toBe(focus);
+  const count = requests.mock.calls.length;
+  await tick(30000);
+  expect(requests).toHaveBeenCalledTimes(count);
+});
+
+it("shows only this person's last seven days of success and continues through a failed request to success", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  const previous = { ...toolRequest, startedAtMs: serverNow - 600000 };
+  requests.mockImplementation(async q => q.outcome === "success" ? historyPage(
+    { ...previous, userEmail: "someone@example.test", clientFamily: "codex" }, previous,
+  ) : historyPage());
+  await setupWatch();
+  expect(watchText()).toContain("Last success: Today 14:20 · Claude Code");
+  expect(watchText()).toContain(waiting);
+  requests.mockResolvedValue(historyPage({ ...toolRequest, ...failed, startedAtMs: serverNow + 1 }));
+  await tick(3000);
+  expect(watchText()).toContain("Claude Code 2.1.0");
+  expect(watchText()).toContain(i18n.t("usage.serviceFailure.network"));
+  expect(watchText()).toContain(i18n.t("health.advice.address"));
+  expect(button(i18n.t("usage.openService"))).toBeTruthy();
+  expect(button("View this request")).toBeTruthy();
+  requests.mockResolvedValue(historyPage(toolRequest));
+  await tick(3000);
+  expect(watchText()).toContain("Connected");
+  expect(watchText()).not.toContain(i18n.t("usage.serviceFailure.network"));
+});
+
+it("looks beyond the default day without treating a week-old success as new", async () => {
+  const week = 7 * 86400000;
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  requests.mockImplementation(async q => q.fromMs === serverNow - week
+    ? historyPage({ ...toolRequest, startedAtMs: serverNow - week - 1 }) : historyPage());
+  await setupWatch();
+  expect(requests.mock.calls.some(([q]) => q.fromMs === serverNow - week && q.outcome === "success")).toBe(true);
+  expect(watchText()).not.toContain("Last success");
+  expect(watchText()).toContain(waiting);
+});
+
+it("never claims a personal connection or invents a tool name without an identity", async () => {
+  auth.remote = false;
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch({ email: "" });
+  requests.mockResolvedValue(historyPage({ ...toolRequest, clientFamily: "other" }));
+  await tick(3000);
+  expect(requests.mock.calls.at(-1)?.[0].userEmail).toBeUndefined();
+  expect(watchText()).toContain("Received a request · Success · Just now · relay-model");
+  expect(watchText()).not.toContain("Connected");
+});
+
+it.each([true, false])("excludes the dialog's own test after switching back to setup (success=%s)", async success => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  const status = success ? 200 : 502;
+  const test: UsageRequest = { ...toolRequest, clientFamily: "other", startedAtMs: serverNow + 10,
+    statusCode: status, outcome: success ? "success" : "upstream_error" };
+  auth.send.mockResolvedValueOnce(Response.json({ success, status, durationMs: 90 }));
+  requests.mockResolvedValueOnce(historyPage()).mockResolvedValue(historyPage(test));
+  await clickLabel(i18n.t("connection.test"));
+  await clickLabel(i18n.t("connection.setup"));
+  await tick(3000);
+  expect(watchText()).toContain(waiting);
+  requests.mockResolvedValue(historyPage(test, { ...toolRequest, startedAtMs: serverNow + 12 }));
+  await tick(3000);
+  expect(watchText()).toContain("Connected");
+});
+
+it("uses exactly the generated setup paths and step count in all twelve troubleshooting variants", async () => {
+  vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  for (const [app, title] of [["codex", "Codex"], ["claude", "Claude Code"], ["gemini", "Gemini CLI"]] as const) {
+    await clickLabel(title);
+    await tick(119999);
+    expect(watchText()).not.toContain("Copy the entire key");
+    await tick(1);
+    for (const once of [false, true]) {
+      await clickLabel(i18n.t(once ? "connection.once" : "connection.saved"));
+      for (const windows of [false, true]) {
+        const os = document.querySelector("select")!;
+        await act(async () => {
+          os.value = windows ? "windows" : "unix";
+          os.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        const { steps } = configuration(info, { app, title, env: {} }, { once, windows });
+        expect(document.body.textContent).toContain((steps.length + 1) + ". Send a message in the tool");
+        const tips = Array.from(document.querySelectorAll('[role="status"] li'), item => item.textContent);
+        expect(tips).toHaveLength(3);
+        expect(tips[0]).toContain(title);
+        expect(tips[1]).toBe(once ? "Run the tool in the same terminal where you pasted the commands."
+          : "Check that you edited " + steps.flatMap(step => step.path ?? []).join(" and ") + ".");
+        expect(tips[2]).toContain("Copy the entire key");
+      }
+    }
+  }
+});
+
+it.each(["tool", "tab", "close"])("cancels an in-flight setup lookup on %s and ignores late results", async action => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  let finish!: (page: ReturnType<typeof historyPage>) => void;
+  requests.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await tick(3000);
+  const signal = requests.mock.calls.at(-1)?.[3];
+  await clickLabel(action === "tool" ? "Claude Code" : i18n.t(action === "tab" ? "bundleActions.diagnostics" : "common.close"));
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish(historyPage(toolRequest)));
+  expect(document.body.textContent).not.toContain("relay-model");
+  if (action === "tool") expect(watchText()).toContain("No requests from Claude Code yet");
+});
+
+it("pauses while hidden, slows down after five minutes and lets the owner resume after fifteen", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  await setupWatch();
+  requests.mockClear();
+  await tick(3000);
+  expect(requests).toHaveBeenCalledOnce();
+  visibility.mockReturnValue("hidden");
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await tick(297000);
+  expect(requests).toHaveBeenCalledOnce();
+  visibility.mockReturnValue("visible");
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  requests.mockClear();
+  await tick(14999);
+  expect(requests).not.toHaveBeenCalled();
+  await tick(1);
+  expect(requests).toHaveBeenCalledOnce();
+  await tick(585000);
+  const count = requests.mock.calls.length;
+  await tick(30000);
+  expect(requests).toHaveBeenCalledTimes(count);
+  await clickLabel("Keep waiting");
+  await tick(3000);
+  expect(requests.mock.calls.length).toBeGreaterThan(count);
+});
+
+it("silently retries history, explains three consecutive failures and recovers", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  requests.mockRejectedValue(new Error("private detail"));
+  await tick(6000);
+  expect(watchText()).toContain(waiting);
+  await tick(3000);
+  expect(watchText()).toContain("Request history is temporarily unavailable");
+  expect(document.body.textContent).not.toContain("private detail");
+  requests.mockResolvedValue(historyPage());
+  await tick(3000);
+  expect(watchText()).toContain(waiting);
+});
+
+it.each(["tenant", "zen", "forbidden"])("omits the entire setup check for %s", async mode => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  if (mode === "forbidden") requests.mockRejectedValue(Object.assign(new Error(), { status: 403 }));
+  await setupWatch({ tenant: mode === "tenant", zen: mode === "zen" });
+  await tick(9000);
+  expect(requests).toHaveBeenCalledTimes(mode === "forbidden" ? 1 : 0);
+  expect(document.body.textContent).not.toContain("Send a message in the tool");
+});
+
+it("keeps the failure details open until dismissed even when a new success arrives", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  const failure = { ...toolRequest, ...failed, startedAtMs: serverNow + 1 };
+  requests.mockResolvedValue(historyPage(failure));
+  vi.spyOn(usageApi, "request").mockResolvedValue({ data: failure, meta: historyPage().meta });
+  await tick(3000);
+  await clickLabel("View this request");
+  expect(usageApi.request).toHaveBeenCalledWith(failure.requestId);
+  requests.mockResolvedValue(historyPage(toolRequest));
+  await tick(3000);
+  const dialogs = document.querySelectorAll('[role="dialog"]');
+  expect(dialogs).toHaveLength(2);
+  await act(async () => dialogs[1].querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click());
+  await tick(3000);
+  expect(watchText()).toContain("Connected");
+});
+
+it("counts from opening even when the setup instructions take time to load", async () => {
+  vi.useFakeTimers();
+  let resolve!: (value: ConnectInfo) => void;
+  vi.mocked(shareApi.getConnectInfo).mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <ShareConnectionDialog share={share} close={close} />
+    </QueryClientProvider>,
+  ));
+  await tick(5000);
+  await act(async () => resolve(info));
+  await tick(10);
+  requests.mockResolvedValue(historyPage({ ...toolRequest, startedAtMs: serverNow - 2000 }));
+  await tick(3000);
+  expect(watchText()).toContain("Received a request");
+});
+
+it("keeps checking live traffic when the optional older history is unavailable", async () => {
+  vi.mocked(usageApi.requests).mockImplementation(async q => {
+    if (q.toMs) throw new Error("older requests unavailable");
+    return q.fromMs === serverNow ? historyPage(toolRequest) : historyPage();
+  });
+  await setupWatch();
+  await tick(3000);
+  expect(watchText()).toContain("Connected");
+});
+
+function observeSetupStep() {
+  let notify!: IntersectionObserverCallback;
+  let target!: HTMLElement;
+  let panel: Element | Document | null | undefined;
+  const disconnect = vi.fn();
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+      notify = callback;
+      panel = options?.root;
+    }
+    observe(element: HTMLElement) { target = element; }
+    disconnect = disconnect;
+  });
+  return {
+    get step() { return target; },
+    get panel() { return panel; },
+    disconnect,
+    visible: (isIntersecting: boolean) => act(async () => {
+      notify([{ target, isIntersecting } as IntersectionObserverEntry], {} as IntersectionObserver);
+    }),
+  };
+}
+
+it("offers one fixed shortcut only while the setup result is outside the scrolling panel", async () => {
+  const observer = observeSetupStep();
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  expect(observer.step?.textContent).toContain(waiting);
+  expect(observer.panel).toBe(observer.step.closest(".overflow-y-auto"));
+  const label = "Waiting for the first request from Codex";
+  await observer.visible(true);
+  expect(document.body.textContent).not.toContain(label);
+  await observer.visible(false);
+  const link = button(label);
+  expect(observer.panel!.contains(link)).toBe(false);
+  expect(link.querySelector(".truncate")).toBeTruthy();
+  expect(document.querySelectorAll('[role="status"]')).toHaveLength(1);
+  observer.step.scrollIntoView = vi.fn();
+  await act(async () => link.click());
+  expect(observer.step.scrollIntoView).toHaveBeenCalledOnce();
+  await observer.visible(true);
+  expect(link.isConnected).toBe(false);
+  await observer.visible(false);
+  requests.mockRejectedValue(new Error("offline"));
+  await tick(9000);
+  expect(button(i18n.t("connection.historyUnavailable"))).toBeTruthy();
+  requests.mockResolvedValue(historyPage({ ...toolRequest, ...failed, startedAtMs: serverNow + 1 }));
+  await tick(3000);
+  expect(button("Received a failed request")).toBeTruthy();
+  requests.mockResolvedValue(historyPage(toolRequest));
+  await tick(3000);
+  const connected = button("Connected · Claude Code 2.1.0");
+  expect(connected.className).toContain("emerald");
+  expect(document.querySelectorAll('[role="status"]')).toHaveLength(1);
+  await clickLabel(i18n.t("bundleActions.diagnostics"));
+  expect(connected.isConnected).toBe(false);
+  expect(observer.disconnect).toHaveBeenCalled();
+});
+
+it("avoids a personal claim in the shortcut without an email", async () => {
+  const observer = observeSetupStep();
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch({ email: "" });
+  expect(observer.step).toBeTruthy();
+  await observer.visible(false);
+  requests.mockResolvedValue(historyPage({ ...toolRequest, clientFamily: "other" }));
+  await tick(3000);
+  expect(button("Received a request · Success")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("Connected");
+});
+
+it.each(["tenant", "zen", "forbidden"])("does not observe or offer a setup shortcut for %s", async mode => {
+  const observer = observeSetupStep();
+  if (mode === "forbidden") vi.mocked(usageApi.requests).mockRejectedValue({ status: 403 });
+  await setupWatch({ tenant: mode === "tenant", zen: mode === "zen" });
+  expect(observer.step).toBeUndefined();
+  expect(document.body.textContent).not.toContain("Waiting for the first request");
+});

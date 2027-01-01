@@ -4,7 +4,7 @@ import type { CoreProviderApp } from "@/server/providerRegistry";
 import { Dialog,DialogContent,DialogTitle,DialogHeader,DialogDescription,DialogClose,DialogFooter } from "@/components/ui/dialog";
 import { ShareInvitationDialog, type ShareInvitation } from "./ShareInvitation";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
-import { canConnect } from "@/lib/shareConnection";
+import { canConnect, isConnectionPending } from "@/lib/shareConnection";
 import {
   useCallback,
   useEffect,
@@ -202,6 +202,17 @@ export function ProviderBundlesPage({
   );
   const active = bundles.find((item) => item.id === dialog?.id);
   const connection = active && shareForBundle(sharesQuery.data, active.id);
+  // Keep a mounted dialog through a sync retry, without opening a new one
+  // from diagnostics or a deep link while the share is still pending.
+  const mountedConnection = useRef<string>();
+  const connectionKey = active && connection && JSON.stringify([
+    active.id, active.revision, connection.id, connection.configRevision, connection.subdomain,
+  ]);
+  const showConnection = connection && (canConnect(connection) ||
+    (mountedConnection.current === connectionKey && isConnectionPending(connection)));
+  useLayoutEffect(() => {
+    mountedConnection.current = showConnection ? connectionKey : undefined;
+  }, [connectionKey, showConnection]);
   const upstreamChecks = (app?: CoreProviderApp) =>
     active && (
       <SavedChecks key={active.id + ":" + active.revision} bundle={active} dirty={false} app={app} />
@@ -854,7 +865,7 @@ export function ProviderBundlesPage({
           restoreFocus={() => refreshButton.current?.focus()} />
       )}
       {active &&
-        (connection && canConnect(connection) ? (
+        (connection && showConnection ? (
           <OpenAccountService.Provider value={editAccountService}>
             <ShareConnectionDialog
               navigation={navigation}

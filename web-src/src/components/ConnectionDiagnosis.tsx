@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowRight, CheckCircle2, Circle, Loader2, XCircle } from "lucide-react";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
@@ -77,13 +77,22 @@ export function RouterAdvice({ status, noRecord = false, onOpenShareSettings }: 
   );
 }
 
-export function ConnectionFailure({ request, navigation }: { request: UsageRequest; navigation?: ServerNavigation }) {
+export function ConnectionFailure({ request, navigation, onDetailChange }: {
+  request: UsageRequest;
+  navigation?: ServerNavigation;
+  onDetailChange?: (open: boolean) => void;
+}) {
   const { t } = useTranslation();
   const trigger = useRef<HTMLButtonElement>(null);
   // Embedded consoles share the Router's history and keep dialogs local.
   const [local, setLocal] = useState(false);
   const history = navigation?.framed ? undefined : navigation;
   const open = history ? history.page.connectionRequest === request.requestId : local;
+  useEffect(() => {
+    if (!open || !onDetailChange) return;
+    onDetailChange(true);
+    return () => onDetailChange(false);
+  }, [open, onDetailChange]);
   return (
     <>
       <p className="font-medium"><RequestOutcome row={request} showStatus={false} /></p>
