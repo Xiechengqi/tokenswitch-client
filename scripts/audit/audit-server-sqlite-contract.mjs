@@ -61,12 +61,15 @@ assert(
     wal.includes("SQLite WAL checksum mismatch"),
   "SQLite WAL envelope validation is missing",
 );
+const pool = read("src/repository/server_sqlite/pool.rs");
 assert(
-  wal.includes("super::open_database(&super::database_path(dir), true)") &&
-    wal.includes("db.is_autocommit()") && state.includes("self.runtime_wal.release()") &&
+  wal.includes("super::open_unpooled(") && wal.includes("db.is_autocommit()") &&
+    wal.includes("super::pool::drain(&self.path)") &&
+    pool.includes("if !h.db.is_autocommit()") && pool.includes("pool: Weak<Mutex<Pool>>") &&
+    state.includes("self.runtime_wal.release()") &&
     state.includes("self.runtime_wal.retain(&self.config_dir)") &&
     read("src/api/mod.rs").includes("state.runtime_wal.retain(&state.config_dir)"),
-  "only an idle read-only handle may remain in service, and restore must detach it",
+  "only idle handles outside a transaction may remain in service, and restore must drop all of them",
 );
 
 assert(
