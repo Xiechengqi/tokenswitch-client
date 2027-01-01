@@ -201,7 +201,7 @@ config → providers → accounts → usage → shares → ui_settings → servi
 - `usage_start_exceptions_idx` 仅保存开始和创建时间不一致的记录，用于缩小报表查询的读取范围。首次创建会读取旧记录。它与 Provider 统计索引都由 SQLite 在原写入事务中维护，无需修改已校验的迁移。
 - 新建及低版本迁移时为非探测记录增加 `usage_provider_statistics_idx_v2` 表达式索引。保留原有扩展校验值与旧索引。已有 v14 库核对已安装索引的 SQL 定义，缺少时沿用旧索引，测试检查 SQLite 指令是否直接读取索引中的字段。
 - `quota_usage_entries` 按request/revision保存精简账项、唯一watermark、来源/用户/开始毫秒索引与payload SHA256；metadata digest及完整水位连续性另校验，详情replace不删除精简账；
-- v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金；
+- v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金。没有任何请求用过的价目快照保留 7 天和每个 Router 最新 3 份，每次整理最多删 8 份；
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；
 - v11 `evidence_based_value_settlement` 给 `value_quota_attempts` 增加 `settlement_version/evidence_due_ms`，并新增 `value_quota_legacy_credits`、`value_quota_receipt_corrections`，用于基于证据的额度结算与回执更正；
 - v12 `value_quota_tool_charges` 按 request/attempt 保存软限额的原窗口、额度、计量与实扣上限，以及工具估价、独立回执和缺失部分。主账本与检查点的 `usage_picos` 仍表示实扣；

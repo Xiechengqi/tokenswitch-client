@@ -18,6 +18,11 @@ const ALIAS_TRIM_CURSOR_KEY: &str = "value_alias_trim_cursor";
 const ALIAS_TRIM_DONE: &str = "done";
 const PAGE_ROWS: usize = 100;
 const KEEP_NEWEST_SNAPSHOTS: usize = 3;
+/// A tariff that no attempt used serves nobody. At one or two 3 MB tariffs a
+/// day, keeping them for the full retention made idle databases hundreds of MB.
+const UNUSED_SNAPSHOT_DAYS: i64 = 7;
+/// Freeing a tariff reads all its pages under the write lock.
+pub(super) const SNAPSHOTS_PER_PASS: usize = 8;
 const META_ARCHIVE_PREFIX: &str = "zstd-v1:";
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 
@@ -48,12 +53,16 @@ pub(crate) fn maintain(dir: &Path, now: i64) -> anyhow::Result<RetentionReport> 
         .and_then(|s| s.parse::<i64>().ok())
         .is_none_or(|at| now.saturating_sub(at) >= DAY_MS)
     {
-        let deleted = collect_snapshots(&mut conn, cutoff)?;
-        conn.execute(
-            "INSERT INTO meta(key,value) VALUES('value_snapshot_gc_at',?1)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [now.to_string()],
-        )?;
+        let unused = now.saturating_sub(UNUSED_SNAPSHOT_DAYS * DAY_MS);
+        let deleted = collect_snapshots(&mut conn, unused)?;
+        // A full batch leaves the rest to the next pass instead of tomorrow.
+        if deleted < SNAPSHOTS_PER_PASS {
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES('value_snapshot_gc_at',?1)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [now.to_string()],
+            )?;
+        }
         deleted
     } else {
         0
@@ -309,6 +318,7 @@ pub(super) fn collect_snapshots(conn: &mut Connection, cutoff: i64) -> anyhow::R
         (referenced_revisions(&tx, -1)?, last)
     };
     candidates.retain(|(_, _, revision, _)| !referenced.contains(revision));
+    candidates.truncate(SNAPSHOTS_PER_PASS);
     if candidates.is_empty() {
         return Ok(0);
     }

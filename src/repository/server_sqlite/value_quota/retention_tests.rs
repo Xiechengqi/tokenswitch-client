@@ -194,6 +194,54 @@ fn value_quota_snapshot_collection_pins_conversion_preparations() {
 }
 
 #[test]
+fn value_quota_unused_snapshots_go_after_a_week_a_batch_at_a_time() {
+    let (mut conn, scope, _, _, revision) = setup();
+    let batch = retention::SNAPSHOTS_PER_PASS as i64;
+    let tx = conn.transaction().unwrap();
+    let base: PricingSnapshot = serde_json::from_str(
+        &tx.query_row(
+            "SELECT payload_json FROM value_pricing_snapshots WHERE revision=?1",
+            [revision],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Two batches and one more, next to the three newest that always stay.
+    for n in 1..=batch * 2 + 4 {
+        let mut snapshot = base.clone();
+        let model = snapshot.models.get_mut("model").unwrap();
+        model.rates.get_mut("standard/base").unwrap().input = Some((1_000_000 + n).to_string());
+        let revision = snapshot.revision().unwrap();
+        install_in_tx(&tx, &scope, &revision, &snapshot, DAY_MS + n).unwrap();
+    }
+    tx.commit().unwrap();
+    let left = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM value_pricing_snapshots WHERE installed_at_ms>=?1",
+            [DAY_MS],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let all = left(&conn);
+    // Nothing from the last week goes, only what `setup` installed long ago.
+    retention::collect_snapshots(&mut conn, DAY_MS).unwrap();
+    assert_eq!(left(&conn), all);
+    let mut removed = 0;
+    loop {
+        let deleted = retention::collect_snapshots(&mut conn, 8 * DAY_MS).unwrap();
+        assert!(deleted <= retention::SNAPSHOTS_PER_PASS);
+        removed += deleted;
+        if deleted < retention::SNAPSHOTS_PER_PASS {
+            break;
+        }
+    }
+    assert!(removed > retention::SNAPSHOTS_PER_PASS * 2);
+    assert_eq!(left(&conn), 3);
+}
+
+#[test]
 fn value_quota_attempt_aliases_keep_only_the_effective_models_family() {
     let aliases = BTreeMap::from([
         ("model-latest".to_string(), "model".to_string()),
