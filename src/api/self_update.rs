@@ -338,7 +338,7 @@ pub(in crate::api) async fn control_process_shutdown(
         return Err(ApiError::conflict("Client update in progress"));
     }
     let _backup = state
-        .check_lifecycle()
+        .check_shutdown_lifecycle()
         .await
         .map_err(|e| ApiError::conflict(e.to_string()))?;
     let latch = map_self_update_error(shutdown::write_latch(

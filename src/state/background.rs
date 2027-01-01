@@ -214,7 +214,7 @@ pub fn spawn_periodic_backups(state: ServerState) {
     spawn_quota_retention(state.clone());
     spawn_usage_retention(state.clone());
     tokio::spawn(async move {
-        loop {
+        while !state.lifecycle_stopping() {
             let policy = match state.prune_backups_to_configured_retention().await {
                 Ok((policy, removed)) => {
                     if removed > 0 {
@@ -259,26 +259,28 @@ pub fn spawn_periodic_backups(state: ServerState) {
             }
 
             let _background = crate::infra::resources::background().await;
-            match state
-                .create_consistent_backup_if_policy_current(
-                    Some("periodic".to_string()),
-                    Some(policy),
-                )
-                .await
-            {
-                Ok(Some(manifest)) => {
-                    state.record_periodic_backup(Ok(manifest.created_at_ms));
-                    state.emit_event(
-                        ServerEvent::new("backup.created", "backup")
-                            .id(manifest.id)
-                            .message("periodic"),
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => state.record_periodic_backup(Err(error)),
-            }
+            run_periodic_backup(&state, policy).await;
         }
     });
+}
+
+pub(super) async fn run_periodic_backup(state: &ServerState, policy: ui_settings::BackupPolicy) {
+    match state
+        .create_consistent_backup_if_policy_current(Some("periodic".to_string()), Some(policy))
+        .await
+    {
+        Ok(Some(manifest)) => {
+            state.record_periodic_backup(Ok(manifest.created_at_ms));
+            state.emit_event(
+                ServerEvent::new("backup.created", "backup")
+                    .id(manifest.id)
+                    .message("periodic"),
+            );
+        }
+        Ok(None) => {}
+        Err(_) if state.lifecycle_stopping() => {}
+        Err(error) => state.record_periodic_backup(Err(error)),
+    }
 }
 
 pub fn spawn_auto_upgrade_scheduler(state: ServerState) {

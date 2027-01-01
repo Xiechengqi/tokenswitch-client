@@ -48,7 +48,7 @@ use payload::{
 };
 use schema::initialize_schema;
 use wal::validate_wal_if_present;
-pub(crate) use wal::RuntimeWal;
+pub(crate) use wal::{BackupSnapshot, RuntimeWal};
 
 pub(crate) const DATABASE_FILE_NAME: &str = "server-store.sqlite3";
 pub(crate) const MARKER_FILE_NAME: &str = "server-store-migration.json";
@@ -2082,8 +2082,16 @@ pub(crate) fn write_marker(config_dir: &Path, marker: &MigrationMarker) -> anyho
 /// Create a transactionally consistent standalone SQLite backup.
 #[allow(dead_code)]
 pub(crate) fn online_backup(config_dir: &Path, destination: &Path) -> anyhow::Result<()> {
-    let source_path = database_path(config_dir);
-    let source = open_unpooled(&source_path, true)?;
+    let source = open_unpooled(&database_path(config_dir), true)?;
+    online_backup_until(&source, destination, &|| Ok(()))
+}
+
+/// Copies the read transaction `source` is in, if any.
+pub(crate) fn online_backup_until(
+    source: &Connection,
+    destination: &Path,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     if destination.exists() {
         anyhow::bail!(
             "SQLite backup destination already exists: {}",
@@ -2095,11 +2103,16 @@ pub(crate) fn online_backup(config_dir: &Path, destination: &Path) -> anyhow::Re
             .with_context(|| format!("create SQLite backup directory {}", parent.display()))?;
     }
     let mut target = open_unpooled(destination, false)?;
-    let backup = rusqlite::backup::Backup::new(&source, &mut target)
-        .context("start SQLite online backup")?;
-    backup
-        .run_to_completion(128, Duration::from_millis(5), None)
-        .context("complete SQLite online backup")?;
+    let backup =
+        rusqlite::backup::Backup::new(source, &mut target).context("start SQLite online backup")?;
+    loop {
+        check()?;
+        match backup.step(256).context("complete SQLite online backup")? {
+            rusqlite::backup::StepResult::Done => break,
+            rusqlite::backup::StepResult::More => continue,
+            _ => anyhow::bail!("SQLite backup is busy"),
+        }
+    }
     drop(backup);
     drop(target);
     sync_file(destination)?;

@@ -71,9 +71,9 @@ pub enum BackupKind {
     Other,
 }
 
-impl BackupManifest {
-    pub fn kind(&self) -> BackupKind {
-        match self.reason.as_deref() {
+impl BackupKind {
+    pub(crate) fn from_reason(reason: Option<&str>) -> Self {
+        match reason {
             Some("periodic") => BackupKind::Automatic,
             None | Some("manual") => BackupKind::Manual,
             Some(reason) if reason.starts_with("label:") => BackupKind::Manual,
@@ -81,6 +81,12 @@ impl BackupManifest {
             Some(IMPORT_REASON) => BackupKind::Import,
             _ => BackupKind::Other,
         }
+    }
+}
+
+impl BackupManifest {
+    pub fn kind(&self) -> BackupKind {
+        BackupKind::from_reason(self.reason.as_deref())
     }
 
     pub fn name(&self) -> Option<&str> {
@@ -144,35 +150,9 @@ pub fn create_backup(
     reason: Option<String>,
     retain_count: usize,
 ) -> anyhow::Result<BackupManifest> {
-    create_backup_with_status(config_dir, targets, reason, retain_count).map(|(backup, _)| backup)
-}
-
-pub(crate) fn create_backup_with_status(
-    config_dir: &Path,
-    targets: &[PathBuf],
-    reason: Option<String>,
-    retain_count: usize,
-) -> anyhow::Result<(BackupManifest, Option<usize>)> {
-    anyhow::ensure!(
-        retain_count > 0,
-        "backup retention must keep at least one backup"
-    );
-    anyhow::ensure!(
-        !restore_pending(config_dir),
-        "backup restore requires startup recovery"
-    );
-    let manifest = create_backup_inner(config_dir, targets, reason)?;
-    // Only a fully synced new backup may trigger space-based removal.
-    let limited_to = if manifest.kind() == BackupKind::Automatic {
-        prune_automatic(config_dir, &manifest.id, retain_count, |dir| {
-            let stats = fs2::statvfs(dir)?;
-            Ok((stats.available_space(), stats.total_space()))
-        })?
-    } else {
-        prune_backups(config_dir, retain_count)?;
-        None
-    };
-    Ok((manifest, limited_to))
+    BackupStage::prepare(config_dir, targets, reason, false)?
+        .finish(retain_count, None, &|| Ok(()))
+        .map(|(backup, _)| backup)
 }
 
 fn create_backup_inner(
@@ -180,28 +160,84 @@ fn create_backup_inner(
     targets: &[PathBuf],
     reason: Option<String>,
 ) -> anyhow::Result<BackupManifest> {
-    let backups_dir = backups_dir(config_dir);
-    fs::create_dir_all(&backups_dir)
-        .with_context(|| format!("create backups dir {}", backups_dir.display()))?;
-    set_private_directory_permissions(&backups_dir)?;
-    let id = generate_backup_id();
-    let backup_dir = backup_dir(config_dir, &id)?;
-    let staging_dir = backups_dir.join(format!(".{id}.creating"));
-    anyhow::ensure!(
-        !backup_dir.exists() && !staging_dir.exists(),
-        "backup destination already exists: {}",
-        backup_dir.display()
-    );
-    fs::create_dir(&staging_dir)
-        .with_context(|| format!("create backup staging dir {}", staging_dir.display()))?;
-    if let Err(error) = set_private_directory_permissions(&staging_dir) {
-        cleanup_incomplete_backup_dir(&staging_dir);
-        return Err(error);
+    // Restore already owns all writers and must not prune its rollback set.
+    BackupStage::stage_files(config_dir, targets, reason, false)?.commit(None, &|| Ok(()))
+}
+
+struct StagingDirectory(PathBuf);
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        cleanup_incomplete_backup_dir(&self.0);
+    }
+}
+
+/// Only the database may still refer to the live tree after preparation.
+/// The caller keeps either the snapshot reader or all writer gates until finish.
+pub(crate) struct BackupStage<'a> {
+    config_dir: &'a Path,
+    stage: StagingDirectory,
+    manifest: BackupManifest,
+    database_at: Option<usize>,
+}
+
+impl<'a> BackupStage<'a> {
+    pub(crate) fn prepare(
+        config_dir: &'a Path,
+        targets: &[PathBuf],
+        reason: Option<String>,
+        online: bool,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !restore_pending(config_dir),
+            "backup restore requires startup recovery"
+        );
+        Self::stage_files(config_dir, targets, reason, online)
     }
 
-    let staged = (|| -> anyhow::Result<BackupManifest> {
-        let sources = expand_backup_sources(targets)?;
-        check_space(&staging_dir, &sources, &[])?;
+    fn stage_files(
+        config_dir: &'a Path,
+        targets: &[PathBuf],
+        reason: Option<String>,
+        online: bool,
+    ) -> anyhow::Result<Self> {
+        let root = backups_dir(config_dir);
+        fs::create_dir_all(&root)
+            .with_context(|| format!("create backups dir {}", root.display()))?;
+        set_private_directory_permissions(&root)?;
+        let id = generate_backup_id();
+        let backup_dir = backup_dir(config_dir, &id)?;
+        let staging_dir = root.join(format!(".{id}.creating"));
+        anyhow::ensure!(
+            !backup_dir.exists() && !staging_dir.exists(),
+            "backup destination already exists: {}",
+            backup_dir.display()
+        );
+        fs::create_dir(&staging_dir)
+            .with_context(|| format!("create backup staging dir {}", staging_dir.display()))?;
+        let stage = StagingDirectory(staging_dir);
+        set_private_directory_permissions(&stage.0)?;
+
+        let mut sources = expand_backup_sources(targets)?;
+        let database = config_dir.join(DATABASE_FILE_NAME);
+        let has_database = sources.contains(&database);
+        if online {
+            // A pre-existing reader prevented TRUNCATE. Budget for a private
+            // standalone image as well as its compressed copy. Never read the
+            // raw live file in this mode.
+            let size = live_database_size(config_dir)?;
+            sources.retain(|path| *path != database);
+            check_space(
+                &stage.0,
+                &sources,
+                &[BackupFile::plain(
+                    DATABASE_FILE_NAME,
+                    size.saturating_add(database_backup_bound(size)),
+                )],
+            )?;
+        } else {
+            check_space(&stage.0, &sources, &[])?;
+        }
         let mut files = Vec::new();
         for source in sources {
             let relative = source.strip_prefix(config_dir).with_context(|| {
@@ -218,54 +254,109 @@ fn create_backup_inner(
             if is_legacy_token_market_archive_path(relative) {
                 continue;
             }
-            let destination = staging_dir.join(relative);
+            if file_name == DATABASE_FILE_NAME {
+                continue;
+            }
+            let destination = stage.0.join(relative);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("create backup directory {}", parent.display()))?;
                 set_private_directory_permissions(parent)?;
             }
-            let entry = file_copy::backup(&source, &destination, file_name)
+            files.push(
+                file_copy::backup(&source, &destination, file_name, &|| Ok(()))
+                    .with_context(|| format!("copy backup file {}", source.display()))?,
+            );
+        }
+        let database_at = has_database
+            .then(|| files.partition_point(|file| file.file_name.as_str() < DATABASE_FILE_NAME));
+        Ok(Self {
+            config_dir,
+            stage,
+            database_at,
+            manifest: BackupManifest {
+                id,
+                created_at_ms: now_ms(),
+                display_name: None,
+                reason: reason.filter(|value| !value.trim().is_empty()),
+                files,
+            },
+        })
+    }
+
+    /// `reader` copies its own snapshot when the main file alone is not one.
+    fn commit(
+        mut self,
+        reader: Option<&rusqlite::Connection>,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<BackupManifest> {
+        let dir = &self.stage.0;
+        if let Some(at) = self.database_at {
+            let destination = dir.join(DATABASE_FILE_NAME);
+            let source = if let Some(reader) = reader {
+                crate::repository::server_sqlite::online_backup_until(reader, &destination, check)?;
+                ensure_sqlite_quiescent(dir)?;
+                destination.clone()
+            } else {
+                self.config_dir.join(DATABASE_FILE_NAME)
+            };
+            let entry = file_copy::backup(&source, &destination, DATABASE_FILE_NAME, check)
                 .with_context(|| format!("copy backup file {}", source.display()))?;
-            for parent in destination
-                .ancestors()
-                .skip(1)
-                .take_while(|p| *p != staging_dir)
-            {
+            if reader.is_some() {
+                fs::remove_file(source)?;
+            }
+            self.manifest.files.insert(at, entry);
+        }
+        for entry in &self.manifest.files {
+            if entry.file_name == DATABASE_FILE_NAME {
+                continue;
+            }
+            check()?;
+            let destination = dir.join(&entry.file_name);
+            file_copy::flush(&fs::File::open(&destination)?)?;
+            for parent in destination.ancestors().skip(1).take_while(|p| *p != dir) {
                 crate::infra::storage::sync_directory(parent)?;
             }
-            files.push(entry);
         }
-
-        let manifest = BackupManifest {
-            id,
-            created_at_ms: now_ms(),
-            display_name: None,
-            reason: reason.filter(|value| !value.trim().is_empty()),
-            files,
-        };
+        check()?;
         crate::infra::storage::write_json_pretty(
-            &staging_dir.join(BACKUP_MANIFEST_FILE_NAME),
-            &manifest,
+            &dir.join(BACKUP_MANIFEST_FILE_NAME),
+            &self.manifest,
         )
-        .with_context(|| format!("write backup manifest {}", manifest.id))?;
-        crate::infra::storage::sync_directory(&staging_dir)?;
-        Ok(manifest)
-    })();
-    let manifest = match staged {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            cleanup_incomplete_backup_dir(&staging_dir);
-            return Err(error);
-        }
-    };
-    if let Err(error) = fs::rename(&staging_dir, &backup_dir)
-        .with_context(|| format!("commit backup directory {}", backup_dir.display()))
-    {
-        cleanup_incomplete_backup_dir(&staging_dir);
-        return Err(error);
+        .with_context(|| format!("write backup manifest {}", self.manifest.id))?;
+        crate::infra::storage::sync_directory(dir)?;
+        check()?;
+        let destination = backup_dir(self.config_dir, &self.manifest.id)?;
+        fs::rename(dir, &destination)
+            .with_context(|| format!("commit backup directory {}", destination.display()))?;
+        crate::infra::storage::sync_directory(&backups_dir(self.config_dir))?;
+        Ok(self.manifest)
     }
-    crate::infra::storage::sync_directory(&backups_dir)?;
-    Ok(manifest)
+
+    pub(crate) fn finish(
+        self,
+        retain_count: usize,
+        reader: Option<&rusqlite::Connection>,
+        check: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<(BackupManifest, Option<usize>)> {
+        anyhow::ensure!(
+            retain_count > 0,
+            "backup retention must keep at least one backup"
+        );
+        let config_dir = self.config_dir;
+        let manifest = self.commit(reader, check)?;
+        // Only a fully synced new backup may trigger space-based removal.
+        let limited_to = if manifest.kind() == BackupKind::Automatic {
+            prune_automatic(config_dir, &manifest.id, retain_count, |dir| {
+                let stats = fs2::statvfs(dir)?;
+                Ok((stats.available_space(), stats.total_space()))
+            })?
+        } else {
+            prune_backups(config_dir, retain_count)?;
+            None
+        };
+        Ok((manifest, limited_to))
+    }
 }
 
 pub fn list_backups(config_dir: &Path) -> anyhow::Result<Vec<BackupManifest>> {
@@ -341,12 +432,8 @@ pub(crate) fn preflight_restore(
         .iter()
         .find(|file| file.file_name == DATABASE_FILE_NAME)
         .cloned();
-    if let Some(path) = extra {
-        let mut size = fs::metadata(path)?.len();
-        let wal = config_dir.join("server-store.sqlite3-wal");
-        if wal.try_exists()? {
-            size = size.saturating_add(fs::metadata(wal)?.len());
-        }
+    if extra.is_some() {
+        let size = live_database_size(config_dir)?;
         incoming.push(BackupFile::plain(
             DATABASE_FILE_NAME,
             database_backup_bound(size),
@@ -369,6 +456,15 @@ fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
         .files
         .retain(|file| !is_legacy_token_market_archive_path(Path::new(&file.file_name)));
     manifest
+}
+
+fn live_database_size(config_dir: &Path) -> anyhow::Result<u64> {
+    let mut size = fs::metadata(config_dir.join(DATABASE_FILE_NAME))?.len();
+    let wal = config_dir.join("server-store.sqlite3-wal");
+    if wal.try_exists()? {
+        size = size.saturating_add(fs::metadata(wal)?.len());
+    }
+    Ok(size)
 }
 
 // Incompressible data can take slightly more than its original size.

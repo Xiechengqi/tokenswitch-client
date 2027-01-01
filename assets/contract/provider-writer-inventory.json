@@ -41,7 +41,7 @@
     },
     {
       "path": "src/infra/backup.rs",
-      "sha256": "06477a861f04120e431906f5b3788a36b9d14bb1d187293f76e2b4891bd33117"
+      "sha256": "cf080282abcf8ade70bdaddec562e4554aa5b237819fddbf87be8763523e0ea5"
     },
     {
       "path": "src/infra/credentials.rs",
@@ -49,11 +49,11 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "7eef219871a47ae68bef422fcddb32f5618e1f78df2ebc66a439537956b75ff9"
+      "sha256": "a9c1e1a1455a99f0795aaa942f45c7448b4063a281bab2aaa6d40e621c83dbbf"
     },
     {
       "path": "src/state.rs",
-      "sha256": "31476cbc3d90757d2e483733fcb2ae3cc450a256a5e5deac3c17f62ea942c6ae"
+      "sha256": "27f60aaa4cc01f460a586ca04bc32b418a0bb5218fa7bb7337c4b71fb9e9f9b3"
     },
     {
       "path": "src/state/antigravity_retirement.rs",
