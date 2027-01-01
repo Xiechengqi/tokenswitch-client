@@ -228,6 +228,8 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
         }
         state.drain_usage_finalizers().await;
         state.flush_deferred_usage().await;
+        state.flush_share_counters().await;
+        state.runtime_wal.release();
         flush_kiro_prompt_cache().await;
         return result.context("serve http");
     }
@@ -241,6 +243,8 @@ pub async fn serve(state: ServerState) -> anyhow::Result<()> {
     }
     state.drain_usage_finalizers().await;
     state.flush_deferred_usage().await;
+    state.flush_share_counters().await;
+    state.runtime_wal.release();
     flush_kiro_prompt_cache().await;
     match server_result {
         Ok(result) => result.context("serve http"),

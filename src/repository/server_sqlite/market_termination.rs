@@ -16,7 +16,15 @@ pub(crate) fn archive_since(dir: &Path) -> anyhow::Result<Option<i64>> {
         .transpose()
 }
 
-pub(super) fn archive_in(conn: &Connection, store: &ShareStore) -> anyhow::Result<()> {
+#[cfg(test)]
+fn archive_in(conn: &Connection, store: &ShareStore) -> anyhow::Result<()> {
+    archive_shares(conn, &store.shares)
+}
+
+pub(super) fn archive_shares<'a>(
+    conn: &Connection,
+    shares: impl IntoIterator<Item = &'a crate::domain::sharing::shares::Share>,
+) -> anyhow::Result<()> {
     let mut insert = conn.prepare("INSERT INTO market_settlement_requests
         (request_id,share_id,entitlement_id,email,phase,started_at_ms,revision,tokens,value_picos,payload_json)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -30,7 +38,7 @@ pub(super) fn archive_in(conn: &Connection, store: &ShareStore) -> anyhow::Resul
           AND market_settlement_requests.phase=excluded.phase
           AND market_settlement_requests.started_at_ms=excluded.started_at_ms
           AND excluded.revision>=market_settlement_requests.revision")?;
-    for share in &store.shares {
+    for share in shares {
         for (id, r) in &share.market_requests {
             let previous:Option<(String,String,String,String,i64,i64,String)>=conn.query_row("SELECT share_id,entitlement_id,email,phase,started_at_ms,revision,tokens FROM market_settlement_requests WHERE request_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
             if let Some((s, e, email, phase, start, revision, tokens)) = previous {

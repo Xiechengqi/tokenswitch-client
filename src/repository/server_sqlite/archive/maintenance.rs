@@ -346,14 +346,14 @@ pub(crate) fn maintain(dir: &Path, cursor: &mut Cursor) -> anyhow::Result<Report
     }
     assert_committed(dir)?;
     let path = database_path(dir);
-    let mut c = open_database(&path, false)?;
+    let mut c = open_unpooled(&path, false)?;
     c.busy_timeout(Duration::from_millis(25))?;
     let mut report = page(&mut c, cursor, now_ms(), &Policy::current(available))?;
     if !resources::constrained() {
         report.reclaimed_pages = reclaim(&c)?;
     }
     if report.archived > 0 || report.reclaimed_pages > 0 {
-        if let Err(error) = wal::checkpoint_after_share(c, dir) {
+        if let Err(error) = wal::checkpoint_after_share(&c, dir) {
             tracing::debug!(%error, "Usage archive checkpoint deferred");
         }
     }

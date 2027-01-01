@@ -98,27 +98,41 @@ impl ServerStateInner {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut idle: Option<(ledger::Scope, Option<i64>)> = None;
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = state.value_tariff_dirty.notified() => idle = None,
+                }
                 if state.is_shutting_down() {
                     return;
                 }
                 let config = state.config_snapshot().await;
                 let Ok(identity) = scope(&config, "pricing", "pricing@local.invalid") else {
+                    idle = None;
                     continue;
                 };
+                if idle.as_ref().is_some_and(|(scope, next)| {
+                    scope == &identity && next.is_none_or(|at| now_ms_i64() < at)
+                }) {
+                    continue;
+                }
+                // Only a successful, idle read can suppress a future poll.
+                idle = None;
                 let dir = state.config_dir.clone();
                 let activation = identity.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     if !server_sqlite::is_committed(&dir)? {
-                        return Ok(false);
+                        return Ok(None);
                     }
-                    ledger::activate_due_tariff(&dir, &activation, now_ms_i64())?;
-                    ledger::reprice_due(&dir, &activation)
+                    ledger::tariff_work(&dir, &activation, now_ms_i64()).map(Some)
                 })
                 .await;
                 match result {
-                    Ok(Ok(true)) => state.reprice_unpriced_value_usage(&config, identity).await,
+                    Ok(Ok(Some((_, true)))) => {
+                        state.reprice_unpriced_value_usage(&config, identity).await
+                    }
+                    Ok(Ok(Some((next, false)))) => idle = Some((identity, next)),
                     Ok(Err(error)) => {
                         tracing::debug!(%error,"local value tariff activation pending")
                     }

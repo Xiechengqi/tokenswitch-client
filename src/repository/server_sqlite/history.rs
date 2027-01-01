@@ -7,7 +7,7 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, OptionalExtension};
 #[derive(Debug)]
 struct SqliteUsageHistory {
     config_dir: PathBuf,
-    connection: Option<Arc<Mutex<Connection>>>,
+    connection: Option<Arc<Mutex<pool::Database>>>,
     retention_cutoff_ms: u128,
     statistics: Mutex<
         BTreeMap<(crate::domain::providers::model::AppKind, String), ProviderUsageStatistics>,
@@ -84,8 +84,8 @@ fn delivery_in_connection(
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut applied = Vec::new();
     {
-        let mut read=tx.prepare("SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
-        let mut write=tx.prepare("UPDATE usage_records SET payload_json=?3,payload_sha256=?4 WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
+        let mut read=tx.prepare_cached("SELECT payload_json,payload_sha256 FROM usage_records WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
+        let mut write=tx.prepare_cached("UPDATE usage_records SET payload_json=?3,payload_sha256=?4 WHERE request_id=?1 AND usage_revision=?2 AND router_last_synced_at_ms IS NULL AND archive_id IS NULL")?;
         for (id, revision) in revisions {
             let rev = to_sql_u64(*revision)?;
             let Some((payload, digest)) = read

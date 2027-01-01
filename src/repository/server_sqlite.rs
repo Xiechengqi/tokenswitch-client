@@ -33,8 +33,11 @@ mod recovery;
 pub(crate) use history::persist_router_delivery;
 pub(crate) mod market_termination;
 mod payload;
+mod pool;
+use pool::{assert_committed, open_database};
 pub(crate) mod quota;
 mod schema;
+mod share_rows;
 pub(crate) mod usage_repair;
 pub(crate) mod value_quota;
 mod wal;
@@ -207,7 +210,7 @@ pub(crate) fn refresh_shadow_with_hook(
     let source_digest = aggregate_source_digest(&sources);
     let temporary = temporary_database_path(config_dir);
     let result: anyhow::Result<ShadowImportReport> = (|| {
-        let mut connection = open_database(&temporary, false)?;
+        let mut connection = open_unpooled(&temporary, false)?;
         initialize_schema(&connection)?;
         hook(ShadowImportStage::DatabaseCreated)?;
         let transaction = connection
@@ -230,6 +233,7 @@ pub(crate) fn refresh_shadow_with_hook(
         sync_file(&temporary)?;
         set_private_file_permissions(&temporary)?;
         hook(ShadowImportStage::BeforeReplace)?;
+        pool::drain(&database_path(config_dir));
         fs::rename(&temporary, database_path(config_dir)).with_context(|| {
             format!(
                 "replace Server SQLite shadow database {}",
@@ -284,7 +288,7 @@ pub(crate) fn verify_shadow(
         marker.source_digest == source_digest,
         "legacy stores changed after the SQLite shadow was built"
     );
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     verify_connection(&connection, &input, &source_digest)?;
     Ok(ShadowImportReport {
         source_digest,
@@ -332,7 +336,7 @@ pub(crate) fn upgrade_schema(config_dir: &Path) -> anyhow::Result<()> {
     crate::infra::startup::advance("database_wal", 0);
     validate_wal_if_present(&database)?;
     crate::infra::startup::advance("database_schema", 0);
-    let connection = open_database(&database, false)?;
+    let connection = open_unpooled(&database, false)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         i64::from(marker.schema_version) <= version,
@@ -386,7 +390,7 @@ pub(crate) fn validate_backup_pair_with_reference_validation(
         "SQLite backup is missing {DATABASE_FILE_NAME}"
     );
     validate_wal_if_present(&database)?;
-    let connection = open_database(&database, true)?;
+    let connection = open_unpooled(&database, true)?;
     let integrity: String = connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     ensure!(
         integrity == "ok",
@@ -816,7 +820,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
     );
     let recovery =
         if runtime && !upgrading && !integrity::requires_check(config_dir).unwrap_or(false) {
-            let mut connection = open_database(&database_path(config_dir), false)?;
+            let mut connection = open_unpooled(&database_path(config_dir), false)?;
             verify_identity(&connection, &marker)?;
             validate_core(&connection)?;
             recovery::prepare(&mut connection)?
@@ -825,7 +829,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
             if runtime {
                 // Rebuild derived data after repair, even if a restored store
                 // happens to have the same generation number.
-                let mut connection = open_database(&database_path(config_dir), false)?;
+                let mut connection = open_unpooled(&database_path(config_dir), false)?;
                 let tx = connection.transaction()?;
                 recovery::invalidate(&tx)?;
                 tx.commit()?;
@@ -848,7 +852,7 @@ fn load_stores(config_dir: &Path, runtime: bool) -> anyhow::Result<Authoritative
     crate::infra::startup::advance("usage_recovery", 0);
     history::recover_interrupted(config_dir, &recovery)?;
     retire_legacy_sources(config_dir)?;
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let temporary = temporary_materialization_dir(config_dir);
     fs::create_dir_all(&temporary)
         .with_context(|| format!("create SQLite materialization {}", temporary.display()))?;
@@ -951,7 +955,7 @@ pub(crate) fn persist_providers(
     let root: Value =
         serde_json::from_slice(&bytes).context("parse encrypted Provider persistence payload")?;
     let payloads = encrypted_provider_payloads(Some(&root), providers)?;
-    let mut connection = open_database(&database_path(config_dir), false)?;
+    let mut connection = open_unpooled(&database_path(config_dir), false)?;
     let transaction = connection
         .transaction()
         .context("begin Provider SQLite commit")?;
@@ -1003,7 +1007,7 @@ pub(crate) fn persist_providers(
     transaction
         .commit()
         .context("commit Provider SQLite transaction")?;
-    wal::try_checkpoint(connection)?;
+    wal::try_checkpoint(&connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1023,7 +1027,7 @@ fn persist_accounts_with_hook(
     let root: Value =
         serde_json::from_slice(&bytes).context("parse encrypted Account persistence payload")?;
     let payloads = encrypted_account_payloads(Some(&root), accounts)?;
-    let mut connection = open_database(&database_path(config_dir), false)?;
+    let mut connection = open_unpooled(&database_path(config_dir), false)?;
     let transaction = connection
         .transaction()
         .context("begin Account SQLite commit")?;
@@ -1069,7 +1073,7 @@ fn persist_accounts_with_hook(
     transaction
         .commit()
         .context("commit Account SQLite transaction")?;
-    wal::try_checkpoint(connection)?;
+    wal::try_checkpoint(&connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1080,7 +1084,6 @@ pub(crate) fn persist_shares(config_dir: &Path, shares: &ShareStore) -> anyhow::
 
 #[derive(Clone, Default)]
 pub(crate) struct ShareValueEdits {
-    pub counter_receipt: Option<counters::Receipt>,
     pub initializations: Vec<value_quota::Initialization>,
     pub conversions: Vec<value_quota::conversion::Conversion>,
     pub actor: String,
@@ -1098,17 +1101,25 @@ pub(crate) fn persist_shares_with_value_initializations(
     assert_committed(config_dir)?;
     value_quota::ensure_initializations_unfenced(config_dir, &edits.initializations)?;
     value_quota::conversion::ensure_unfenced(config_dir, &edits.conversions)?;
-    let bytes = serde_json::to_vec_pretty(shares).context("encode Share SQLite payload")?;
-    let root: Value = serde_json::from_slice(&bytes)?;
-    let payloads = share_payloads(Some(&root), shares)?;
+    let rows = share_rows::Snapshot::encode(shares)?;
     let mut connection = open_database(&database_path(config_dir), false)?;
+    if shares.counters.len() == 0
+        && edits.settings_receipt.is_none()
+        && edits.initializations.is_empty()
+        && edits.conversions.is_empty()
+        && edits.reviewed_values.is_empty()
+        && rows.unchanged(&connection, shares)?
+    {
+        observation.succeed();
+        return Ok(());
+    }
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .context("begin Share SQLite commit")?;
     for reviewed in &edits.reviewed_values {
         reviewed.verify(&transaction, config_dir)?;
     }
-    validate_share_revision_transition(&transaction, shares)?;
+    let previous = validate_share_revision_transition(&transaction, shares)?;
     value_quota::conversion::apply_in_tx(&transaction, &edits.conversions)?;
     if !edits.initializations.is_empty() {
         value_quota::initialize_in_tx(
@@ -1122,21 +1133,16 @@ pub(crate) fn persist_shares_with_value_initializations(
     if let Some(receipt) = &edits.settings_receipt {
         capability_context::persist_settings_receipt(&transaction, receipt)?;
     }
-    if let Some(receipt) = &edits.counter_receipt {
-        counters::acknowledge(&transaction, receipt)?;
-    }
-    transaction.execute("DELETE FROM share_bindings", [])?;
-    transaction.execute("DELETE FROM shares", [])?;
-    import_share_rows(&transaction, shares, &payloads)?;
-    upsert_legacy_blob(&transaction, "shares.json", &bytes)?;
+    rows.apply(&transaction, shares, previous)?;
     bump_repository_generation(&transaction)?;
     transaction
         .commit()
         .context("commit Share SQLite transaction")?;
+    shares.counters.committed();
     observation.succeed();
     // The transaction is durable. Maintenance must not make a caller retry
     // a committed Share update or value conversion.
-    if let Err(error) = wal::checkpoint_after_share(connection, config_dir) {
+    if let Err(error) = wal::checkpoint_after_share(&connection, config_dir) {
         tracing::warn!(%error, "could not trim Share WAL after commit");
     }
     Ok(())
@@ -1155,21 +1161,17 @@ pub(crate) fn persist_reference_graph(
     assert_committed(config_dir)?;
     let provider_bytes = serialize_provider_store(config_dir, providers)?;
     let account_bytes = serialize_account_store(config_dir, accounts)?;
-    let share_bytes = serde_json::to_vec_pretty(shares).context("encode Share SQLite payload")?;
+    let rows = share_rows::Snapshot::encode(shares)?;
     let provider_root: Value = serde_json::from_slice(&provider_bytes)?;
     let account_root: Value = serde_json::from_slice(&account_bytes)?;
-    let share_root: Value = serde_json::from_slice(&share_bytes)?;
     let provider_payloads = encrypted_provider_payloads(Some(&provider_root), providers)?;
     let account_payloads = encrypted_account_payloads(Some(&account_root), accounts)?;
-    let share_payloads = share_payloads(Some(&share_root), shares)?;
 
-    let mut connection = open_database(&database_path(config_dir), false)?;
+    let mut connection = open_unpooled(&database_path(config_dir), false)?;
     let transaction = connection
         .transaction()
         .context("begin reference graph SQLite commit")?;
-    validate_share_revision_transition(&transaction, shares)?;
-    transaction.execute("DELETE FROM share_bindings", [])?;
-    transaction.execute("DELETE FROM shares", [])?;
+    let previous = validate_share_revision_transition(&transaction, shares)?;
     transaction.execute("DELETE FROM provider_accounts", [])?;
 
     for account in &accounts.accounts {
@@ -1218,6 +1220,8 @@ pub(crate) fn persist_reference_graph(
             "stale Provider graph revision SQLite commit rejected"
         );
     }
+    // Move Share references after inserting new Providers and before retiring old ones.
+    rows.apply(&transaction, shares, previous)?;
     delete_missing_composite_keys(
         &transaction,
         "providers",
@@ -1248,15 +1252,14 @@ pub(crate) fn persist_reference_graph(
             )?;
         }
     }
-    import_share_rows(&transaction, shares, &share_payloads)?;
     upsert_legacy_blob(&transaction, "providers.json", &provider_bytes)?;
     upsert_legacy_blob(&transaction, "accounts.json", &account_bytes)?;
-    upsert_legacy_blob(&transaction, "shares.json", &share_bytes)?;
     bump_repository_generation(&transaction)?;
     transaction
         .commit()
         .context("commit reference graph SQLite transaction")?;
-    wal::try_checkpoint(connection)?;
+    shares.counters.committed();
+    wal::try_checkpoint(&connection)?;
     observation.succeed();
     Ok(())
 }
@@ -1363,16 +1366,16 @@ pub(crate) fn upsert_usage_log(
 pub(crate) fn replace_usage_records(config_dir: &Path, usage: &UsageStore) -> anyhow::Result<()> {
     let mut observation = CommitObservation::start("usage_replace");
     assert_committed(config_dir)?;
-    let connection = open_database(&database_path(config_dir), false)?;
+    let connection = open_unpooled(&database_path(config_dir), false)?;
     replace_usage_records_in_connection(&connection, usage)?;
-    wal::try_checkpoint(connection)?;
+    wal::try_checkpoint(&connection)?;
     observation.succeed();
     Ok(())
 }
 
 pub(crate) fn checkpoint_authority(config_dir: &Path) -> anyhow::Result<()> {
     assert_committed(config_dir)?;
-    let connection = open_database(&database_path(config_dir), false)?;
+    let connection = open_unpooled(&database_path(config_dir), false)?;
     checkpoint_database(&connection)
 }
 
@@ -1480,7 +1483,7 @@ fn verify_committed_database(
     marker: &MigrationMarker,
 ) -> anyhow::Result<UsageRecovery> {
     let database = database_path(config_dir);
-    let connection = open_database(&database, true)?;
+    let connection = open_unpooled(&database, true)?;
     // integrity_check probes every index. Keep the baseline cache on this
     // single short-lived verifier, then close it before recovery and prewarm.
     connection.pragma_update(None, "cache_size", -4096)?;
@@ -1579,13 +1582,13 @@ fn validate_payload_digests(connection: &Connection) -> anyhow::Result<UsageReco
     Ok(recovery)
 }
 
-fn assert_committed(config_dir: &Path) -> anyhow::Result<MigrationMarker> {
+fn verify_committed(config_dir: &Path) -> anyhow::Result<MigrationMarker> {
     let marker = read_marker(config_dir)?.context("SQLite migration marker is missing")?;
     ensure!(
         marker.authority == AuthorityState::Committed,
         "SQLite authority is not committed"
     );
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         version == SCHEMA_VERSION,
@@ -1611,7 +1614,7 @@ fn assert_committed_readable(config_dir: &Path) -> anyhow::Result<()> {
         marker.authority == AuthorityState::Committed,
         "SQLite authority is not committed"
     );
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     ensure!(
         (1..=SCHEMA_VERSION).contains(&version) && i64::from(marker.schema_version) <= version,
@@ -1647,7 +1650,7 @@ fn database_meta_value(config_dir: &Path, key: &str) -> anyhow::Result<Option<St
 }
 
 fn set_database_authority(config_dir: &Path, authority: AuthorityState) -> anyhow::Result<()> {
-    let mut connection = open_database(&database_path(config_dir), false)?;
+    let mut connection = open_unpooled(&database_path(config_dir), false)?;
     let transaction = connection
         .transaction()
         .context("begin SQLite authority transition")?;
@@ -1803,7 +1806,7 @@ fn read_core_blob<T>(
     load: impl FnOnce(&Path) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     assert_committed_readable(config_dir)?;
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let temporary = temporary_materialization_dir(config_dir);
     fs::create_dir_all(&temporary)?;
     set_private_directory_permissions(&temporary)?;
@@ -1848,7 +1851,7 @@ pub(crate) fn read_shares(config_dir: &Path) -> anyhow::Result<ShareStore> {
 }
 
 pub(crate) fn usage_record_count(config_dir: &Path) -> anyhow::Result<usize> {
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let count: i64 =
         connection.query_row("SELECT count(*) FROM usage_records", [], |row| row.get(0))?;
     Ok(usize::try_from(count)?)
@@ -1925,7 +1928,7 @@ fn delete_missing_composite_keys<'a>(
 fn validate_share_revision_transition(
     transaction: &Transaction<'_>,
     incoming: &ShareStore,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeMap<String, String>> {
     let incoming_revisions = incoming
         .shares
         .iter()
@@ -1940,12 +1943,18 @@ fn validate_share_revision_transition(
         .iter()
         .map(|tombstone| tombstone.share_id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
-    let mut statement = transaction.prepare("SELECT share_id,config_revision FROM shares")?;
+    let mut previous = BTreeMap::new();
+    let mut statement =
+        transaction.prepare_cached("SELECT share_id,config_revision,payload_sha256 FROM shares")?;
     let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     })?;
     for row in rows {
-        let (share_id, current_revision) = row?;
+        let (share_id, current_revision, digest) = row?;
         let current_revision = u64::try_from(current_revision)
             .context("stored Share revision must be non-negative")?;
         match incoming_revisions.get(share_id.as_str()) {
@@ -1958,46 +1967,9 @@ fn validate_share_revision_transition(
                 "stale Share snapshot attempted deletion without a tombstone"
             ),
         }
+        previous.insert(share_id, digest);
     }
-    Ok(())
-}
-
-fn import_share_rows(
-    transaction: &Transaction<'_>,
-    shares: &ShareStore,
-    payloads: &BTreeMap<String, Value>,
-) -> anyhow::Result<()> {
-    market_termination::archive_in(transaction, shares)?;
-    for share in &shares.shares {
-        let payload = payloads
-            .get(&share.id)
-            .context("Share persistence record is missing")?;
-        let payload_json = serde_json::to_string(payload)?;
-        transaction.execute(
-            "INSERT INTO shares(share_id,app,provider_id,provider_type,config_revision,payload_json,payload_sha256)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![share.id, share.app.as_str(), share.provider_id, share.provider_type.as_str(),
-                to_sql_u64(share.config_revision)?, payload_json, sha256_hex(payload_json.as_bytes())],
-        )?;
-        let mut bindings = BTreeMap::new();
-        bindings.insert(
-            share.app.as_str(),
-            (share.provider_id.as_str(), share.provider_type.as_str()),
-        );
-        for binding in &share.bindings {
-            bindings.insert(
-                binding.app.as_str(),
-                (binding.provider_id.as_str(), binding.provider_type.as_str()),
-            );
-        }
-        for (app, (provider_id, provider_type)) in bindings {
-            transaction.execute(
-                "INSERT INTO share_bindings(share_id,app,provider_id,provider_type) VALUES(?1,?2,?3,?4)",
-                params![share.id, app, provider_id, provider_type],
-            )?;
-        }
-    }
-    Ok(())
+    Ok(previous)
 }
 
 fn upsert_usage_row(transaction: &Transaction<'_>, log: &UsageLog) -> anyhow::Result<()> {
@@ -2111,7 +2083,7 @@ pub(crate) fn write_marker(config_dir: &Path, marker: &MigrationMarker) -> anyho
 #[allow(dead_code)]
 pub(crate) fn online_backup(config_dir: &Path, destination: &Path) -> anyhow::Result<()> {
     let source_path = database_path(config_dir);
-    let source = open_database(&source_path, true)?;
+    let source = open_unpooled(&source_path, true)?;
     if destination.exists() {
         anyhow::bail!(
             "SQLite backup destination already exists: {}",
@@ -2122,7 +2094,7 @@ pub(crate) fn online_backup(config_dir: &Path, destination: &Path) -> anyhow::Re
         fs::create_dir_all(parent)
             .with_context(|| format!("create SQLite backup directory {}", parent.display()))?;
     }
-    let mut target = open_database(destination, false)?;
+    let mut target = open_unpooled(destination, false)?;
     let backup = rusqlite::backup::Backup::new(&source, &mut target)
         .context("start SQLite online backup")?;
     backup
@@ -2146,7 +2118,7 @@ pub(crate) fn export_legacy(config_dir: &Path, destination_dir: &Path) -> anyhow
     );
     fs::create_dir_all(destination_dir)
         .with_context(|| format!("create legacy export {}", destination_dir.display()))?;
-    let connection = open_database(&database_path(config_dir), true)?;
+    let connection = open_unpooled(&database_path(config_dir), true)?;
     let committed = connection
         .query_row("SELECT value FROM meta WHERE key='authority'", [], |row| {
             row.get::<_, String>(0)
@@ -2216,7 +2188,7 @@ pub(crate) fn export_legacy(config_dir: &Path, destination_dir: &Path) -> anyhow
 /// Rewrite a committed test store to the released v12 or v13 layout.
 #[cfg(test)]
 pub(crate) fn downgrade_committed_for_test(config_dir: &Path, version: i64) {
-    let connection = open_database(&database_path(config_dir), false).unwrap();
+    let connection = open_unpooled(&database_path(config_dir), false).unwrap();
     match version {
         12 => schema::remove_archive_for_legacy_fixture(&connection),
         13 => schema::remove_quota_archive_for_legacy_fixture(&connection),
@@ -2228,7 +2200,7 @@ pub(crate) fn downgrade_committed_for_test(config_dir: &Path, version: i64) {
     write_marker(config_dir, &marker).unwrap();
 }
 
-fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
+fn open_unpooled(path: &Path, read_only: bool) -> anyhow::Result<Connection> {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
     } else {

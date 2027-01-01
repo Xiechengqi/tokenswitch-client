@@ -674,6 +674,7 @@ fn backup_transfer_reminds_after_a_finished_download_only() {
 async fn repeated_restore_advances_shares_but_replaying_the_fence_does_not() {
     // Complete the fixture's legacy permission migration before measuring revisions.
     let state = start_again(capability_test_state().await).await;
+    state.runtime_wal.retain(&state.config_dir);
     state
         .mutate_shares_immediate(|store| {
             let share = &mut store.shares[0];

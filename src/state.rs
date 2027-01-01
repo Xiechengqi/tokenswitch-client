@@ -508,7 +508,7 @@ struct PreparedProviderIdentityChange {
 }
 
 struct ShareCommitContext {
-    counter_receipt: Option<crate::repository::server_sqlite::counters::Receipt>,
+    counter_write: Option<usage_recovery::CounterWrite>,
     reviewed_values: Vec<crate::repository::server_sqlite::value_quota::ReviewedWindow>,
     value_config: ServerConfig,
     value_capable: bool,
@@ -700,13 +700,13 @@ async fn persist_state_snapshot<T: PersistedStateSnapshot>(
     config_dir: &Path,
     snapshot: T,
 ) -> anyhow::Result<()> {
-    let expected = snapshot.reconciliation_value();
     let save_dir = config_dir.to_path_buf();
     let persisted = snapshot.clone();
     let result = tokio::task::spawn_blocking(move || persisted.save_snapshot(&save_dir))
         .await
         .with_context(|| format!("{} persistence task panicked", T::NAME))?;
     if let Err(error) = result {
+        let expected = snapshot.reconciliation_value();
         let load_dir = config_dir.to_path_buf();
         let disk_matches =
             tokio::task::spawn_blocking(move || T::load_reconciliation_value(&load_dir))
@@ -1361,6 +1361,7 @@ pub struct ServerStateInner {
     /// Signalled after a USD settlement changes a projection; the push loop
     /// syncs the changed grants within seconds instead of the next heartbeat.
     value_watermark_dirty: tokio::sync::Notify,
+    value_tariff_dirty: Notify,
 }
 
 #[derive(Debug)]
@@ -6976,6 +6977,7 @@ impl ServerStateInner {
         let _accounts_commit = self.accounts_persistence.gate.lock().await;
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
+        self.flush_share_counters_locked().await?;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
         let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let backup_policy = {
@@ -8497,6 +8499,7 @@ impl ServerStateInner {
             market_sales: RwLock::new(None),
             value_watermark_sync: tokio::sync::Mutex::new(()),
             value_watermark_dirty: tokio::sync::Notify::new(),
+            value_tariff_dirty: Notify::new(),
         }))
     }
 
@@ -9765,6 +9768,7 @@ impl ServerStateInner {
         let _accounts_commit = self.accounts_persistence.gate.lock().await;
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
+        self.flush_share_counters_locked().await?;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
         let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let _grok_media_task_commit = self.grok_media_task_persistence.lock().await;
@@ -9968,6 +9972,7 @@ impl ServerStateInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = grok_media_tasks;
         self.usage_recovery.replace_from(recovery, restored_backup);
+        self.value_tariff_dirty.notify_one();
         finish_step("publish_usage_shares");
         self.config_persistence.mark_published();
         self.accounts_persistence.mark_published();
@@ -10018,6 +10023,7 @@ impl ServerStateInner {
         let _accounts_commit = self.accounts_persistence.gate.lock().await;
         let _usage_commit = self.usage_persistence.gate.lock().await;
         let _shares_commit = self.shares_persistence.gate.lock().await;
+        self.flush_share_counters_locked().await?;
         let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
         let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
         let _media_commit = self.grok_media_task_persistence.lock().await;
@@ -15396,6 +15402,8 @@ impl ServerStateInner {
         let late_receipt = self.needs_late_market_receipt(&expected_log).await;
         let has_market_receipt = has_market_receipt || late_receipt;
         if has_market_receipt {
+            // finalize_log_in below checks the archived revision and tokens.
+            // Persist this receipt first, including any earlier counter batch.
             let result = self
                 .try_mutate_shares_in_workspace_transaction(|store| {
                     for share in &mut store.shares {
@@ -15478,6 +15486,7 @@ impl ServerStateInner {
                 // A Share request may have settled a USD attempt: push the
                 // changed projection instead of waiting for the heartbeat.
                 self.value_watermark_dirty.notify_one();
+                self.value_tariff_dirty.notify_one();
             }
             if has_market_receipt
                 || expected_log.operation
@@ -22148,7 +22157,7 @@ impl ServerStateInner {
 
     async fn share_commit_context(&self) -> ShareCommitContext {
         ShareCommitContext {
-            counter_receipt: None,
+            counter_write: None,
             reviewed_values: Vec::new(),
             value_config: self.config_snapshot().await,
             value_capable: self.router_supports_value_quotas().await,
@@ -22169,14 +22178,14 @@ impl ServerStateInner {
         commit: Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> anyhow::Result<()> {
         let ShareCommitContext {
-            counter_receipt,
+            counter_write,
             reviewed_values,
             value_config,
             value_capable,
             value_providers,
             account_reset_capable,
         } = context;
-        if counter_receipt.is_none() {
+        if counter_write.is_none() {
             self.usage_recovery
                 .validate_changes(&value_previous, &candidate)?;
         }
@@ -22296,7 +22305,27 @@ impl ServerStateInner {
         candidate = candidate_next;
         #[cfg(test)]
         self.shares_persistence.apply_test_persist_delay().await;
-        if initializations.is_some() || !reviewed_values.is_empty() || counter_receipt.is_some() {
+        if let Some(write) = counter_write {
+            let changes = candidate.counters.len();
+            let immediate =
+                matches!(write, usage_recovery::CounterWrite::Replay) || changes >= 32 || {
+                    let current = self.shares.read().await;
+                    candidate.shares.iter().any(|s| {
+                        current.get(&s.id).is_none_or(|old| {
+                            old.config_revision != s.config_revision || old.enabled != s.enabled
+                        })
+                    })
+                };
+            *self.shares.write().await = candidate;
+            self.shares_persistence.mark_published();
+            if immediate {
+                self.flush_share_counters_locked().await?;
+            } else if changes == 1 {
+                self.schedule_counter_flush();
+            }
+            return Ok(());
+        }
+        if initializations.is_some() || !reviewed_values.is_empty() {
             let now = now_ms_i64();
             let settings_receipt = initializations.as_ref().and_then(|request| {
                 let receipt = candidate
@@ -22318,7 +22347,6 @@ impl ServerStateInner {
                 share_value_quota::InitializedShareSnapshot {
                     shares: candidate.clone(),
                     edits: crate::repository::server_sqlite::ShareValueEdits {
-                        counter_receipt,
                         initializations: prepared_initializations.unwrap_or_default(),
                         conversions: prepared_conversions,
                         reviewed_values,
@@ -22365,7 +22393,7 @@ impl ServerStateInner {
     async fn try_commit_reviewed_shares<R: Send + 'static, E: Send + 'static>(
         &self,
         initializations: Option<ValueUsageInitializationRequest>,
-        counter_receipt: Option<crate::repository::server_sqlite::counters::Receipt>,
+        counter_write: Option<usage_recovery::CounterWrite>,
         mutate: impl FnOnce(
                 &mut ShareStore,
                 &UsageStore,
@@ -22375,7 +22403,7 @@ impl ServerStateInner {
             + 'static,
     ) -> anyhow::Result<Result<R, E>> {
         let mut context = self.share_commit_context().await;
-        context.counter_receipt = counter_receipt;
+        context.counter_write = counter_write;
         let usage = self.usage.read().await.read_snapshot();
         let commit = Arc::new(self.shares_persistence.gate.clone().lock_owned().await);
         let mut candidate = self.shares.read().await.clone();

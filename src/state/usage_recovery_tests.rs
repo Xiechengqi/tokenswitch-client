@@ -40,6 +40,8 @@ async fn usage_recovery_counters_only_apply_new_contributions_once() {
     assert_eq!((share.tokens_used, share.requests_count), (42 + 16, 1));
     let u = &share.user_grants["owner@example.com"].usage.lifetime;
     assert_eq!((u.tokens_used, u.requests_count), (16, 1));
+    drop(shares);
+    state.flush_share_counters().await;
     assert!(
         crate::repository::server_sqlite::counters::pending(&state.config_dir)
             .unwrap()
@@ -63,6 +65,15 @@ async fn usage_recovery_counter_commit_failure_replays_latest_delta_after_restar
         })
         .await
         .unwrap();
+    state.flush_share_counters().await;
+    assert_eq!(
+        sqlite::read_shares(&dir)
+            .unwrap()
+            .get("cap-share")
+            .unwrap()
+            .tokens_used,
+        42
+    );
     assert_eq!(
         state
             .shares
@@ -71,7 +82,7 @@ async fn usage_recovery_counter_commit_failure_replays_latest_delta_after_restar
             .get("cap-share")
             .unwrap()
             .tokens_used,
-        42
+        60
     );
     assert!(!state.quota_usage_is_degraded());
     assert!(state.usage_recovery.affects("cap-share", None, None, false));
@@ -101,6 +112,96 @@ async fn usage_recovery_counter_commit_failure_replays_latest_delta_after_restar
         state.usage_recovery.diagnostics("cap-share")["status"],
         "healthy"
     );
+}
+
+#[tokio::test]
+async fn counter_batch_crash_replays_unflushed_receipts_once() {
+    use crate::repository::server_sqlite as sqlite;
+    let state = capability_test_state().await;
+    let dir = state.config_dir.clone();
+    for id in ["batch-crash-a", "batch-crash-b"] {
+        state.push_usage_log(metered_log(id)).await.unwrap();
+    }
+    assert_eq!(sqlite::counters::pending(&dir).unwrap().len(), 2);
+    assert_eq!(
+        state
+            .shares
+            .read()
+            .await
+            .get("cap-share")
+            .unwrap()
+            .tokens_used,
+        72
+    );
+    drop(state);
+    for _ in 0..2 {
+        let state = test_state_at(dir.clone());
+        state.recover_usage(None).await;
+        assert!(sqlite::counters::pending(&dir).unwrap().is_empty());
+        let saved = sqlite::read_shares(&dir).unwrap();
+        let s = saved.get("cap-share").unwrap();
+        assert_eq!((s.tokens_used, s.requests_count), (72, 2));
+    }
+}
+
+#[tokio::test]
+async fn counter_batch_settings_and_shutdown_commit_the_latest_snapshot() {
+    use crate::repository::server_sqlite as sqlite;
+    let state = capability_test_state().await;
+    state
+        .push_usage_log(metered_log("before-edit"))
+        .await
+        .unwrap();
+    state
+        .mutate_shares_immediate(|store| {
+            let s = &mut store.shares[0];
+            s.description = Some("new settings".into());
+            s.config_revision += 1;
+        })
+        .await
+        .unwrap();
+    assert!(sqlite::counters::pending(&state.config_dir)
+        .unwrap()
+        .is_empty());
+    state
+        .push_usage_log(metered_log("after-edit"))
+        .await
+        .unwrap();
+    state.begin_shutdown();
+    state.flush_share_counters().await;
+    assert!(sqlite::counters::pending(&state.config_dir)
+        .unwrap()
+        .is_empty());
+    let saved = sqlite::read_shares(&state.config_dir).unwrap();
+    let s = saved.get("cap-share").unwrap();
+    assert_eq!(s.description.as_deref(), Some("new settings"));
+    assert_eq!((s.tokens_used, s.requests_count), (72, 2));
+}
+
+#[tokio::test]
+async fn counter_batch_flushes_at_32_and_on_timeout() {
+    use crate::repository::server_sqlite as sqlite;
+    let state = capability_test_state().await;
+    for i in 0..32 {
+        state
+            .push_usage_log(metered_log(&format!("threshold-{i}")))
+            .await
+            .unwrap();
+    }
+    assert!(sqlite::counters::pending(&state.config_dir)
+        .unwrap()
+        .is_empty());
+    state.push_usage_log(metered_log("timer")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.shares.read().await.counters.len() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved = sqlite::read_shares(&state.config_dir).unwrap();
+    let s = saved.get("cap-share").unwrap();
+    assert_eq!((s.tokens_used, s.requests_count), (42 + 15 * 33, 33));
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@ fn record(id: &str, sequence: u64, created: u128) -> UsageLog {
     log
 }
 
-fn reader(connection: Arc<Mutex<Connection>>) -> SqliteUsageHistory {
+fn reader(connection: Arc<Mutex<pool::Database>>) -> SqliteUsageHistory {
     SqliteUsageHistory {
         config_dir: PathBuf::new(),
         connection: Some(connection),
@@ -161,7 +161,7 @@ fn provider_statistics_use_covering_projection_and_revision_replacement() {
         .unwrap()
         .join(" ");
     assert!(plan.contains("usage_provider_statistics_idx"));
-    let shared = Arc::new(Mutex::new(connection));
+    let shared = Arc::new(Mutex::new(connection.into()));
     let view = reader(shared.clone());
     let stats = view
         .provider_statistics(AppKind::Codex, "provider")
@@ -206,7 +206,7 @@ fn export_cursor_is_applied_before_limit_and_includes_old_revisions() {
         upsert_usage_row(&transaction, &log).unwrap();
     }
     transaction.commit().unwrap();
-    let history = reader(Arc::new(Mutex::new(connection)));
+    let history = reader(Arc::new(Mutex::new(connection.into())));
     let mut ids = Vec::new();
     history
         .visit(
@@ -249,7 +249,7 @@ fn compatible_extension_tracks_legacy_v10_payload_writes() {
             .unwrap(),
         super::super::SCHEMA_VERSION
     );
-    let stats = reader(Arc::new(Mutex::new(connection)))
+    let stats = reader(Arc::new(Mutex::new(connection.into())))
         .provider_statistics(AppKind::Codex, "provider")
         .unwrap();
     assert_eq!((stats.requests, stats.successes, stats.failures), (1, 0, 1));
@@ -261,7 +261,7 @@ fn control_read_snapshot_preserves_health_and_quota_without_recent_details() {
     let connection = Connection::open_in_memory().unwrap();
     schema::initialize_schema(&connection).unwrap();
     let mut usage = UsageStore {
-        history: Some(Arc::new(reader(Arc::new(Mutex::new(connection))))),
+        history: Some(Arc::new(reader(Arc::new(Mutex::new(connection.into()))))),
         ..Default::default()
     };
     usage.logs.push(record("req_recent", 1, 10));
@@ -304,7 +304,7 @@ fn limited_warmup_keeps_cold_history_authoritative_and_checks_digests() {
         upsert_usage_row(&transaction, &log).unwrap();
     }
     transaction.commit().unwrap();
-    let shared = Arc::new(Mutex::new(connection));
+    let shared = Arc::new(Mutex::new(connection.into()));
     let view = Arc::new(reader(shared.clone()));
     let mut usage = UsageStore::default();
     usage
@@ -526,7 +526,7 @@ fn reports_narrow_the_verified_scan_without_losing_skewed_starts() {
         )
         .unwrap();
     assert_eq!(count, 4);
-    let db = Arc::new(Mutex::new(db));
+    let db = Arc::new(Mutex::new(db.into()));
     let history = Arc::new(reader(db.clone()));
     let store = UsageStore {
         history: Some(history.clone()),
@@ -692,7 +692,7 @@ fn codex_image_history_selects_local_and_signed_rows_before_paging() {
         upsert_usage_row(&tx, &log).unwrap();
     }
     tx.commit().unwrap();
-    let history = reader(Arc::new(Mutex::new(c)));
+    let history = reader(Arc::new(Mutex::new(c.into())));
     for (selection, expected) in [
         (
             UsageSelection {
@@ -762,7 +762,7 @@ fn failed_filter_and_surface_streak_match_memory_across_pages() {
     }
     tx.commit().unwrap();
     let sqlite = UsageStore {
-        history: Some(Arc::new(reader(Arc::new(Mutex::new(connection))))),
+        history: Some(Arc::new(reader(Arc::new(Mutex::new(connection.into()))))),
         ..Default::default()
     };
     let query = UsageQuery {

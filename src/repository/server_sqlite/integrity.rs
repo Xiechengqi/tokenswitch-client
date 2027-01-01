@@ -180,7 +180,7 @@ fn step(
     marker: &MigrationMarker,
     stop: impl Fn() -> bool + Clone + Send + 'static,
 ) -> anyhow::Result<Option<Check>> {
-    let c = open_database(&database_path(dir), true)?;
+    let c = open_unpooled(&database_path(dir), true)?;
     c.busy_timeout(Duration::ZERO)?;
     c.pragma_update(None, "cache_size", -512)?;
     let interrupt = stop.clone();
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn tables_resume_by_name_skip_deleted_cursor_then_check_ledger() -> anyhow::Result<()> {
         let dir = fixture(0)?;
-        let db = open_database(&database_path(&dir), false)?;
+        let db = open_unpooled(&database_path(&dir), false)?;
         db.execute_batch(
             r#"CREATE TABLE AA_d(x);
                CREATE TABLE "AA_c""quoted"(x);
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn foreign_keys_are_checked_only_on_the_current_table() -> anyhow::Result<()> {
         let dir = fixture(0)?;
-        let db = open_database(&database_path(&dir), false)?;
+        let db = open_unpooled(&database_path(&dir), false)?;
         db.execute_batch(
             "PRAGMA foreign_keys=OFF;
              CREATE TABLE zz_a(id INTEGER PRIMARY KEY);
@@ -427,7 +427,7 @@ mod tests {
             Arc,
         };
         let dir = fixture(0)?;
-        let db = open_database(&database_path(&dir), false)?;
+        let db = open_unpooled(&database_path(&dir), false)?;
         db.execute_batch(
             "CREATE TABLE zz_scan(n INTEGER NOT NULL UNIQUE);
              WITH RECURSIVE numbers(n) AS (
@@ -506,7 +506,7 @@ mod tests {
             panic!("expected a continuation")
         };
         assert!(after > 0 && through > after);
-        let c = open_database(&database_path(&dir), false)?;
+        let c = open_unpooled(&database_path(&dir), false)?;
         c.execute(
             "UPDATE usage_records SET payload_sha256='bad' WHERE rowid=?",
             [after + 1],

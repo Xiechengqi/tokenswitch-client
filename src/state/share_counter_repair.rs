@@ -192,6 +192,7 @@ impl ServerStateInner {
     ) -> anyhow::Result<Value> {
         let state = self.clone();
         let dir = self.config_dir.clone();
+        self.flush_share_counters().await;
         // Scan retained history on a read snapshot. A busy Client must not
         // hold the global write gates for the duration of a historical audit.
         // Validate both publication sequences under the commit gates below.

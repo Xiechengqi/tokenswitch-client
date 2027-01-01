@@ -20,7 +20,7 @@ use crate::domain::sharing::router_contract::{
     ShareUserUsage, ShareUserUsageBucket, ShareUserUsageEdit, ShareUserUsageEditAction,
 };
 use crate::domain::sharing::token_period::{token_period_window, validate_user_policy};
-use crate::domain::usage::store::UsageStore;
+use crate::domain::usage::store::{ShareCounterChange, ShareCounterReceipt, UsageStore};
 use crate::infra::time::now_ms;
 
 const SHARES_FILE_NAME: &str = "shares.json";
@@ -615,9 +615,56 @@ fn utc_calendar_month_start_ms(now_ms: i64) -> i64 {
         .timestamp_millis()
 }
 
+/// Clones handed to any Share writer carry the exact receipts they include.
+/// A completed transaction retires only that batch, never a later revision.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShareCounterBatch {
+    receipts: BTreeMap<String, ShareCounterReceipt>,
+    changes: usize,
+    committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ShareCounterBatch {
+    pub fn len(&self) -> usize {
+        if self.committed.load(std::sync::atomic::Ordering::Acquire) {
+            0
+        } else {
+            self.changes
+        }
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = &ShareCounterReceipt> {
+        self.receipts.values().take(self.len())
+    }
+
+    pub fn committed(&self) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn stage(&mut self, receipt: ShareCounterReceipt) -> ShareCounterChange {
+        if self.len() == 0 {
+            self.receipts.clear();
+            self.changes = 0;
+        }
+        self.committed = Default::default();
+        self.changes += 1;
+        let mut delta = receipt.change.clone();
+        if let Some(previous) = self.receipts.insert(delta.request_id.clone(), receipt) {
+            // The durable receipt starts at the last disk contribution. In
+            // memory we have already applied all prior revisions in the batch.
+            delta.before = Some(previous.change.after);
+        }
+        delta
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareStore {
+    /// Outbox entries already included in this in-memory snapshot.
+    #[serde(skip)]
+    pub(crate) counters: ShareCounterBatch,
     /// Retry once after restart. Only the user-facing error survives on disk.
     #[serde(skip)]
     pub(crate) paused_router_sync: BTreeMap<String, (u64, u64)>,

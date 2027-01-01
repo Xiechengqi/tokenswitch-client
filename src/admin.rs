@@ -1379,6 +1379,11 @@ mod tests {
             let cli = test_cli(config_dir.clone());
             migrate_server_store_result(&cli, true, None).unwrap();
             server_sqlite::downgrade_committed_for_test(&config_dir, version);
+            let runtime = server_sqlite::RuntimeWal::default();
+            runtime.retain(&config_dir);
+            assert!(server_sqlite::counters::pending(&config_dir)
+                .unwrap()
+                .is_empty());
             let marker = fs::read(server_sqlite::marker_path(&config_dir)).unwrap();
             let database = fs::read(server_sqlite::database_path(&config_dir)).unwrap();
 
@@ -1394,6 +1399,7 @@ mod tests {
                 database
             );
 
+            assert!(runtime.release());
             server_sqlite::upgrade_schema(&config_dir).unwrap();
             doctor_report(&cli, false, true).into_result().unwrap();
             server_sqlite::remove_migrated_test_dir(&config_dir).unwrap();

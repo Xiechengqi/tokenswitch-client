@@ -251,6 +251,13 @@ pub(crate) struct ShareCounterChange {
     pub user_request: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ShareCounterReceipt {
+    pub change: ShareCounterChange,
+    pub share_created_at_ms: u128,
+}
+
 impl ShareCounterChange {
     pub fn same_record(&self, other: &Self) -> bool {
         self.request_id == other.request_id

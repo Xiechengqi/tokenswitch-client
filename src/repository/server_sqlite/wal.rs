@@ -9,7 +9,19 @@ use anyhow::{ensure, Context};
 /// Transactions, automatic checkpoints and backup barriers still belong to
 /// the existing connections. Hold the handle only while serving requests.
 #[derive(Debug, Default)]
-pub(crate) struct RuntimeWal(std::sync::Mutex<Option<rusqlite::Connection>>);
+pub(crate) struct RuntimeWal(std::sync::Mutex<Option<LiveWal>>);
+
+#[derive(Debug)]
+struct LiveWal {
+    path: std::path::PathBuf,
+    _wal: rusqlite::Connection,
+}
+
+impl Drop for LiveWal {
+    fn drop(&mut self) {
+        super::pool::drain(&self.path);
+    }
+}
 
 impl RuntimeWal {
     pub(crate) fn retain(&self, dir: &Path) {
@@ -26,11 +38,12 @@ impl RuntimeWal {
         }
     }
 
-    fn open(dir: &Path) -> anyhow::Result<Option<rusqlite::Connection>> {
+    fn open(dir: &Path) -> anyhow::Result<Option<LiveWal>> {
         if !super::is_committed(dir)? {
             return Ok(None);
         }
-        let db = super::open_database(&super::database_path(dir), true)?;
+        let path = super::database_path(dir);
+        let db = super::open_unpooled(&path, true)?;
         db.pragma_update(None, "cache_size", -64)?;
         // Opening the file alone does not attach the WAL. Finish the read
         // before handing control back so a checkpoint can always advance.
@@ -38,7 +51,8 @@ impl RuntimeWal {
         ensure!(mode == "wal", "expected a committed WAL database");
         db.query_row("SELECT 1 FROM meta LIMIT 1", [], |_| Ok(()))?;
         ensure!(db.is_autocommit(), "unexpected read transaction");
-        Ok(Some(db))
+        super::pool::enable(path.clone());
+        Ok(Some(LiveWal { path, _wal: db }))
     }
 
     pub(crate) fn release(&self) -> bool {
@@ -54,7 +68,7 @@ impl RuntimeWal {
 /// place. A reader can pin pages, and a transaction can cross either
 /// threshold. Keep SQLite's automatic checkpoint as a backstop.
 pub(super) fn checkpoint_after_share(
-    connection: rusqlite::Connection,
+    connection: &rusqlite::Connection,
     dir: &Path,
 ) -> anyhow::Result<()> {
     let wal = super::database_path(dir).with_extension("sqlite3-wal");
@@ -80,7 +94,7 @@ pub(super) fn checkpoint_after_share(
 
 /// Only for finished writers. TRUNCATE with a busy timeout can hold the
 /// writer lock while waiting for a long reader. Backup barriers are separate.
-pub(super) fn try_checkpoint(connection: rusqlite::Connection) -> anyhow::Result<()> {
+pub(super) fn try_checkpoint(connection: &rusqlite::Connection) -> anyhow::Result<()> {
     connection.busy_timeout(std::time::Duration::ZERO)?;
     let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy != 0 {

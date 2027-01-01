@@ -42,9 +42,7 @@ pub(super) fn mark_due(conn: &Connection, scope: &Scope, revision: &str) -> anyh
     Ok(())
 }
 
-pub(crate) fn reprice_due(dir: &Path, scope: &Scope) -> anyhow::Result<bool> {
-    assert_committed(dir)?;
-    let conn = open_database(&database_path(dir), true)?;
+pub(super) fn reprice_due(conn: &Connection, scope: &Scope) -> anyhow::Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
         [reprice_key(scope)],

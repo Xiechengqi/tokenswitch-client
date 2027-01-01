@@ -5,12 +5,7 @@ use super::*;
 use crate::domain::usage::store::ShareCounterChange;
 use rusqlite::OptionalExtension;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Receipt {
-    pub change: ShareCounterChange,
-    pub share_created_at_ms: u128,
-}
+pub(crate) use crate::domain::usage::store::ShareCounterReceipt as Receipt;
 
 fn key(id: &str) -> String {
     format!("share_counter:pending:{}", sha256_hex(id.as_bytes()))
@@ -72,7 +67,7 @@ pub(super) fn get(conn: &Connection, id: &str) -> anyhow::Result<Option<Receipt>
 
 pub(crate) fn outstanding(dir: &Path, id: &str) -> anyhow::Result<Option<Receipt>> {
     ensure!(is_committed(dir)?, "no SQLite counter journal");
-    get(&open_database(&database_path(dir), true)?, id)
+    get(&*open_database(&database_path(dir), true)?, id)
 }
 
 pub(crate) fn pending(dir: &Path) -> anyhow::Result<Vec<Receipt>> {
@@ -154,7 +149,7 @@ pub(crate) fn forget_issue(dir: &Path, key: &str) -> anyhow::Result<()> {
 /// The saved record as it stands, without judging it.
 pub(crate) fn saved_request(dir: &Path, id: &str) -> anyhow::Result<Option<UsageLog>> {
     ensure!(is_committed(dir)?, "accounting authority unavailable");
-    archive::request(&open_database(&database_path(dir), true)?, id)
+    archive::request(&*open_database(&database_path(dir), true)?, id)
 }
 
 pub(crate) fn verify_terminal(

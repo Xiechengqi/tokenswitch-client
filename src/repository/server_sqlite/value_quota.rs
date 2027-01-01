@@ -26,7 +26,7 @@ mod resource_tasks;
 pub(crate) mod retention;
 mod tariff;
 mod tool_charges;
-pub(crate) use reprice::{reprice_due, reprice_page};
+pub(crate) use reprice::reprice_page;
 pub(crate) use resource_tasks::attach_task;
 pub(crate) use retention::compact_terminal_history;
 pub(super) use retention::resolve_frozen_tariff;
@@ -390,7 +390,10 @@ pub(crate) fn redemption_usage(
     } else {
         None
     };
-    let tx = conn.as_mut().map(Connection::transaction).transpose()?;
+    let tx = conn
+        .as_deref_mut()
+        .map(Connection::transaction)
+        .transpose()?;
     let result = redemption_usage_in(tx.as_deref(), dir, window, selected, required)?;
     if let Some(tx) = tx {
         tx.commit()?;
@@ -1245,13 +1248,12 @@ pub(crate) fn set_value_sync_cursor(dir: &Path, scope: &Scope, id: &str) -> anyh
     )?;
     Ok(())
 }
-pub(crate) fn projection_needs_sync(
-    dir: &Path,
+fn projection_needs_sync(
+    conn: &Connection,
     scope: &Scope,
     status: &crate::domain::usage::value_pricing::ValueQuotaStatus,
     now: i64,
 ) -> anyhow::Result<bool> {
-    let conn = open_database(&database_path(dir), true)?;
     let previous: Option<String> = conn
         .query_row(
             "SELECT value FROM meta WHERE key=?1",
@@ -1573,15 +1575,87 @@ pub(super) fn unpriced_summary_in(
         models,
     })
 }
-pub(crate) fn unpriced_summary(
-    config_dir: &Path,
+fn tariff_snapshot<'a>(
+    dir: &Path,
+    db: &'a Connection,
+    scope: &Scope,
+    now: i64,
+) -> anyhow::Result<(Transaction<'a>, Option<i64>)> {
+    let mut tx = db.unchecked_transaction()?;
+    let mut next = tariff::read_pending(&tx, scope)?.map(|p| p.effective_from_ms);
+    if next.is_some_and(|at| at <= now) {
+        tx.commit()?;
+        activate_due_tariff(dir, scope, now)?;
+        tx = db.unchecked_transaction()?;
+        next = tariff::read_pending(&tx, scope)?.map(|p| p.effective_from_ms);
+    }
+    Ok((tx, next))
+}
+
+/// Inspect the next activation and the durable repricing job together so a
+/// racing admission cannot hide an activation between two reads.
+pub(crate) fn tariff_work(
+    dir: &Path,
+    scope: &Scope,
+    now: i64,
+) -> anyhow::Result<(Option<i64>, bool)> {
+    assert_committed(dir)?;
+    let db = open_database(&database_path(dir), true)?;
+    let (tx, next) = tariff_snapshot(dir, &db, scope, now)?;
+    let due = reprice::reprice_due(&tx, scope)?;
+    tx.commit()?;
+    Ok((next, due))
+}
+
+/// Read the price, quota, optional unpriced evidence and Router ACK at the
+/// same revision. Release the read snapshot before activating a due tariff.
+pub(crate) fn read_projection(
+    dir: &Path,
     scope: &Scope,
     window: &Window,
-) -> anyhow::Result<UnpricedSummary> {
-    assert_committed(config_dir)?;
-    let conn = open_database(&database_path(config_dir), true)?;
-    unpriced_summary_in(&conn, scope, window)
+    unpriced: bool,
+    sync_at: Option<i64>,
+    project: impl FnOnce(
+        String,
+        QuotaStatus,
+        Option<UnpricedSummary>,
+    ) -> crate::domain::usage::value_pricing::ValueQuotaStatus,
+) -> anyhow::Result<(crate::domain::usage::value_pricing::ValueQuotaStatus, bool)> {
+    assert_committed(dir)?;
+    let fenced = restore_fence_blocks(dir, scope, window)?;
+    let db = open_database(&database_path(dir), true)?;
+    let (tx, _) = tariff_snapshot(dir, &db, scope, crate::infra::time::now_ms() as i64)?;
+    let revision = tx
+        .prepare_cached("SELECT value FROM meta WHERE key=?1")?
+        .query_row([tariff::active_key(scope)], |r| r.get(0))
+        .optional()?
+        .context("VALUE_QUOTA_SNAPSHOT_UNAVAILABLE")?;
+    let status = fenced_status(&tx, scope, window, fenced)?;
+    let summary = unpriced
+        .then(|| unpriced_summary_in(&tx, scope, window))
+        .transpose()?;
+    let status = project(revision, status, summary);
+    let send = match sync_at {
+        Some(at) => projection_needs_sync(&tx, scope, &status, at)?,
+        None => false,
+    };
+    tx.commit()?;
+    Ok((status, send))
 }
+
+fn fenced_status(
+    conn: &Connection,
+    scope: &Scope,
+    window: &Window,
+    fenced: bool,
+) -> anyhow::Result<QuotaStatus> {
+    let mut status = status_in_tx(conn, scope, window)?;
+    if fenced {
+        status.metering_status = "blocked".into();
+    }
+    Ok(status)
+}
+
 /// Read-only status. A restore fence or a scoped block reports `blocked`
 /// instead of failing, so one user's recovery state never hides others.
 pub(crate) fn status(
@@ -1596,11 +1670,8 @@ pub(crate) fn status(
     // different concurrent revisions and report a spurious corrupt ledger.
     let mut connection = open_database(&database_path(config_dir), true)?;
     let tx = connection.transaction()?;
-    let mut status = status_in_tx(&tx, scope, window)?;
+    let status = fenced_status(&tx, scope, window, fenced)?;
     tx.commit()?;
-    if fenced {
-        status.metering_status = "blocked".into();
-    }
     Ok(status)
 }
 pub(crate) fn admit(config_dir: &Path, input: &Admission<'_>) -> anyhow::Result<Admitted> {
@@ -4233,7 +4304,7 @@ pub(crate) fn settled_request_picos(
     if requests.is_empty() {
         return Ok(BTreeMap::new());
     }
-    settled_request_picos_in(&open_database(&database_path(config_dir), true)?, requests)
+    settled_request_picos_in(&*open_database(&database_path(config_dir), true)?, requests)
 }
 pub(super) fn settled_request_picos_in(
     conn: &Connection,

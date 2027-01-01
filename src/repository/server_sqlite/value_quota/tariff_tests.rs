@@ -269,3 +269,20 @@ fn corrupt_pending_state_is_not_silently_ignored() {
         .to_string()
         .contains("PENDING_TARIFF_CORRUPT"));
 }
+
+#[test]
+fn tariff_snapshot_tracks_next_activation_and_durable_repricing() -> anyhow::Result<()> {
+    let (mut conn, scope, _, _, _, _) = prepared_price_update();
+    let dir = std::path::Path::new("unused");
+    let (tx, next) = tariff_snapshot(dir, &conn, &scope, 99)?;
+    assert_eq!(next, Some(100));
+    assert!(!reprice::reprice_due(&tx, &scope)?);
+    tx.commit()?;
+    let tx = conn.transaction()?;
+    tariff::activate_due_in_tx(&tx, &scope, 100)?;
+    tx.commit()?;
+    let (tx, next) = tariff_snapshot(dir, &conn, &scope, 100)?;
+    assert!(next.is_none());
+    assert!(reprice::reprice_due(&tx, &scope)?);
+    Ok(())
+}

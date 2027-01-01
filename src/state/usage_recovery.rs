@@ -316,6 +316,12 @@ struct Registry {
     active: BTreeMap<String, Problem>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CounterWrite {
+    Batch,
+    Replay,
+}
+
 #[derive(Default)]
 pub(super) struct UsageRecovery {
     registry: Mutex<Registry>,
@@ -782,17 +788,62 @@ impl ServerStateInner {
         }
     }
 
+    // Hold no strong reference or stale Share snapshot across the delay.
+    pub(super) fn schedule_counter_flush(&self) {
+        let state = self.self_weak.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(state) = state.upgrade() {
+                state.flush_share_counters().await;
+            }
+        });
+    }
+
+    pub(crate) async fn flush_share_counters(&self) {
+        let _workspace = self.codex_workspace_rebind_transactions.lock().await;
+        let _commit = self.shares_persistence.gate.lock().await;
+        if let Err(error) = self.flush_share_counters_locked().await {
+            tracing::error!(%error, "Share counter batch remains in the Usage journal");
+            for receipt in self.shares.read().await.counters.pending() {
+                self.usage_recovery.report(Problem::new(
+                    Fault::Counters,
+                    Some(&receipt.change.share_id),
+                    None,
+                    Some(&receipt.change.request_id),
+                ));
+            }
+        }
+    }
+
+    /// The caller holds the Share gate. Every other Share writer also carries
+    /// and acknowledges its snapshot's receipts, including settings edits.
+    pub(super) async fn flush_share_counters_locked(&self) -> anyhow::Result<()> {
+        let snapshot = {
+            let shares = self.shares.read().await;
+            if shares.counters.len() == 0 {
+                return Ok(());
+            }
+            shares.clone()
+        };
+        let dir = self.config_dir.clone();
+        tokio::task::spawn_blocking(move || sqlite::persist_shares(&dir, &snapshot)).await?
+    }
+
     // The workspace gate is already held from before the Usage write. Replay
     // also takes it before loading the outstanding receipt.
-    async fn apply_counter(&self, receipt: Receipt, sqlite: bool) -> anyhow::Result<()> {
-        let ack = sqlite.then(|| receipt.clone());
-        self.try_commit_reviewed_shares(None, ack, move |shares, usage, _| {
-            shares.apply_counter_change(
-                &receipt.change,
-                receipt.share_created_at_ms,
-                usage,
-                now_ms_i64(),
-            )
+    async fn apply_counter(
+        &self,
+        receipt: Receipt,
+        write: Option<CounterWrite>,
+    ) -> anyhow::Result<()> {
+        self.try_commit_reviewed_shares(None, write, move |shares, usage, _| {
+            let created = receipt.share_created_at_ms;
+            let change = if write.is_some() {
+                shares.counters.stage(receipt)
+            } else {
+                receipt.change
+            };
+            shares.apply_counter_change(&change, created, usage, now_ms_i64())
         })
         .await??;
         self.router_share_sync_wakeup.notify_one();
@@ -806,7 +857,10 @@ impl ServerStateInner {
             None,
             Some(&change.request_id),
         );
-        if let Err(error) = self.apply_counter(receipt, sqlite).await {
+        if let Err(error) = self
+            .apply_counter(receipt, sqlite.then_some(CounterWrite::Batch))
+            .await
+        {
             if !sqlite {
                 issue.next = None;
             }
@@ -834,7 +888,8 @@ impl ServerStateInner {
                     tokio::task::spawn_blocking(move || sqlite::counters::outstanding(&dir, &id))
                         .await??;
                 if let Some(receipt) = pending {
-                    self.apply_counter(receipt, true).await?;
+                    self.apply_counter(receipt, Some(CounterWrite::Replay))
+                        .await?;
                 }
             }
             Fault::Write | Fault::Conflict | Fault::Conversion => {

@@ -34,7 +34,7 @@ impl Fixture {
         Ok(Self(dir))
     }
     fn database(&self) -> anyhow::Result<Connection> {
-        let c = open_database(&database_path(&self.0), false)?;
+        let c = open_unpooled(&database_path(&self.0), false)?;
         initialize_schema(&c)?;
         let mut ledger = QuotaUsageLedger::default();
         ledger.begin_collection("opaque", 0);
@@ -405,7 +405,7 @@ fn committed_backup_preserves_cold_baselines_and_progress() -> anyhow::Result<()
         },
     )?;
     activate_authority(&dir.0)?;
-    let mut c = open_database(&database_path(&dir.0), false)?;
+    let mut c = open_unpooled(&database_path(&dir.0), false)?;
     let mut ledger = QuotaUsageLedger::default();
     ledger.begin_collection("opaque", 0);
     let tx = c.transaction()?;
@@ -444,7 +444,7 @@ fn committed_backup_preserves_cold_baselines_and_progress() -> anyhow::Result<()
         ledger.query(&window(), "share", "u@example.com", 2),
         Ok((10, 1))
     );
-    let reopened = open_database(&database_path(&stage.0), true)?;
+    let reopened = open_unpooled(&database_path(&stage.0), true)?;
     assert_eq!(
         latest(&reopened, &item.request_id, true)?
             .unwrap()

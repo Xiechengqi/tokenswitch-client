@@ -306,6 +306,7 @@ fn status_reason_code(error: &anyhow::Error) -> &'static str {
         "storage_unavailable"
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn value_status(
     dir: &std::path::Path,
     config: &ServerConfig,
@@ -314,24 +315,25 @@ fn value_status(
     grant: &ShareUserGrant,
     now: i64,
     unpriced_fields: bool,
-) -> anyhow::Result<ValueQuotaStatus> {
+    check_sync: bool,
+) -> anyhow::Result<(ValueQuotaStatus, ledger::Scope, bool)> {
     let binding = grant
         .value_metering
         .as_ref()
         .context("VALUE_QUOTA_BINDING_UNAVAILABLE")?;
     let identity = grant_scope(config, share_id, email, grant)?;
     let w = window(grant, now)?;
-    let revision =
-        ledger::active_revision(dir, &identity)?.context("VALUE_QUOTA_SNAPSHOT_UNAVAILABLE")?;
-    let status = ledger::status(dir, &identity, &w)?;
-    // Only a Router that advertised `valueQuotaUnpricedV1` accepts these
-    // fields; its older strict reader rejects unknown ones.
-    let unpriced = unpriced_fields
-        .then(|| ledger::unpriced_summary(dir, &identity, &w))
-        .transpose()?;
-    Ok(project_value_status(
-        grant, binding, email, &w, revision, status, unpriced, now,
-    ))
+    let (status, send) = ledger::read_projection(
+        dir,
+        &identity,
+        &w,
+        unpriced_fields,
+        check_sync.then_some(now),
+        |revision, status, unpriced| {
+            project_value_status(grant, binding, email, &w, revision, status, unpriced, now)
+        },
+    )?;
+    Ok((status, identity, send))
 }
 #[allow(clippy::too_many_arguments)]
 fn project_value_status(
@@ -2348,6 +2350,7 @@ impl ServerStateInner {
                     },
                     now_ms_i64(),
                 )?;
+                self.value_tariff_dirty.notify_one();
             }
             return Ok(());
         }
@@ -2377,6 +2380,7 @@ impl ServerStateInner {
             },
             now_ms_i64(),
         )?;
+        self.value_tariff_dirty.notify_one();
         // Admission always prices against the active revision; bindings do
         // not need rewriting, so no Share mutation happens here.
         Ok(())
@@ -3321,7 +3325,8 @@ impl ServerStateInner {
         let dir = self.config_dir.clone();
         let (id, email) = (share_id.to_owned(), email.to_owned());
         tokio::task::spawn_blocking(move || {
-            let status = value_status(&dir, &config, &id, &email, &grant, now, false).ok()?;
+            let (status, _, _) =
+                value_status(&dir, &config, &id, &email, &grant, now, false, false).ok()?;
             match status.metering_status.as_str() {
                 "observed" | "conservative" | "pending" => {
                     Some(status.used_picos.parse::<i128>().ok()? >= limit)
@@ -3372,8 +3377,9 @@ impl ServerStateInner {
                 grant,
                 now,
                 unpriced_fields,
+                false,
             ) {
-                Ok(status) => {
+                Ok((status, _, _)) => {
                     let code = match status.metering_status.as_str() {
                         "blocked" => "blocked_needs_reconcile",
                         "scheduled" => "scheduled_next_window",
@@ -3585,27 +3591,11 @@ impl ServerStateInner {
                 if !batch && pending.len() >= LEGACY_WATERMARK_SENDS {
                     break;
                 }
-                let status = match value_status(
-                    &dir,
-                    &projection_config,
-                    &id,
-                    &email,
-                    &grant,
-                    now,
-                    unpriced_fields,
-                ) {
-                    Ok(status) => status,
+                match value_status(&dir, &projection_config, &id, &email, &grant, now, unpriced_fields, true) {
+                    Ok((status, identity, true)) => pending.push((id, email, identity, status)),
+                    Ok(_) => {}
                     Err(error) => {
                         tracing::debug!(%error,"one value quota projection is unavailable; continuing other users");
-                        continue;
-                    }
-                };
-                let identity_scope = grant_scope(&projection_config, &id, &status.email, &grant)?;
-                match ledger::projection_needs_sync(&dir, &identity_scope, &status, now) {
-                    Ok(true) => pending.push((id, email, identity_scope, status)),
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(%error,"value quota projection retry state unavailable")
                     }
                 }
             }
