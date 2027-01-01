@@ -6,10 +6,14 @@ use crate::infra::storage::write_json_pretty;
 
 thread_local! {
     static INTERRUPT: Cell<usize> = const { Cell::new(0) };
+    static RECREATE_TUNNELS: Cell<bool> = const { Cell::new(false) };
     static IO_FAILURE: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn interrupt_at_rename() -> io::Result<()> {
+pub(super) fn interrupt_at_rename(from: &Path, to: &Path) -> io::Result<()> {
+    if to.ends_with("previous/tunnels.json") && RECREATE_TUNNELS.with(Cell::take) {
+        fs::write(from, b"racing writer")?;
+    }
     INTERRUPT.with(|counter| {
         let remaining = counter.get();
         if remaining != 0 {
@@ -341,4 +345,101 @@ fn share_sync_fence_commits_and_rolls_back_with_the_database() {
             if at == 11 { "73" } else { "42" }
         );
     }
+}
+
+#[test]
+fn tunnels_recreated_during_cutover_do_not_block_install_or_restart() {
+    for crash in [false, true] {
+        let f = Fixture::new();
+        let live = f.dir.join("tunnels.json");
+        fs::write(&live, b"backup").unwrap();
+        let backup = create_backup(&f.dir, std::slice::from_ref(&live), None, 3).unwrap();
+        fs::write(&live, b"original").unwrap();
+        RECREATE_TUNNELS.with(|flag| flag.set(true));
+        let restore = || {
+            restore_backup(&f.dir, &backup.id).unwrap();
+        };
+        if crash {
+            interrupt(2, restore);
+            assert_eq!(fs::read(&live).unwrap(), b"racing writer");
+            recover_interrupted_restore(&f.dir).unwrap();
+            assert_eq!(fs::read(&live).unwrap(), b"original");
+        } else {
+            restore();
+            assert_eq!(fs::read(&live).unwrap(), b"backup");
+        }
+        assert!(!restore_pending(&f.dir));
+    }
+}
+
+fn legacy_tunnel_interruption() -> Fixture {
+    let f = Fixture::new();
+    let pending = backups_dir(&f.dir).join(PENDING);
+    let incoming = pending.join(INCOMING);
+    fs::create_dir_all(&incoming).unwrap();
+    fs::create_dir(pending.join(PREVIOUS)).unwrap();
+    // Frozen pre-upgrade bytes and checksum, independent of today's serializer.
+    fs::write(pending.join(JOURNAL), br#"{"replacements":[{"name":"server-store.sqlite3","existed":true},{"name":"tunnels.json","existed":true}],"sha256":"1f884a5ae7c4158c57b2af674dae60aa35a0bdfe034deb1fbf4df87e267d18be"}"#).unwrap();
+    for name in ["server-store.sqlite3-shm", "server-store.sqlite3-wal"] {
+        fs::write(incoming.join(name), []).unwrap();
+    }
+    for name in ["tunnels.json", DATABASE_FILE_NAME] {
+        fs::write(pending.join(PREVIOUS).join(name), b"original").unwrap();
+        fs::write(f.dir.join(name), b"new").unwrap();
+    }
+    fs::write(incoming.join("tunnels.json"), b"backup").unwrap();
+    f
+}
+
+#[test]
+fn upgrade_recovers_legacy_pending_with_three_tunnel_files_and_sqlite_sidecars() {
+    let f = legacy_tunnel_interruption();
+    let unknown = backups_dir(&f.dir)
+        .join(PENDING)
+        .join(INCOMING)
+        .join("unknown.json");
+    fs::write(&unknown, b"keep").unwrap();
+    assert!(recover_interrupted_restore(&f.dir).is_err());
+    fs::remove_file(unknown).unwrap();
+    recover_interrupted_restore(&f.dir).unwrap();
+    assert_eq!(fs::read(f.dir.join("tunnels.json")).unwrap(), b"original");
+    f.assert_active(false);
+}
+
+#[test]
+fn original_alone_suffices_even_across_a_second_crash() {
+    let f = legacy_tunnel_interruption();
+    fs::remove_file(f.dir.join("tunnels.json")).unwrap();
+    fs::remove_file(
+        backups_dir(&f.dir)
+            .join(PENDING)
+            .join(INCOMING)
+            .join("tunnels.json"),
+    )
+    .unwrap();
+    interrupt(1, || recover_interrupted_restore(&f.dir).unwrap());
+    recover_interrupted_restore(&f.dir).unwrap();
+    assert_eq!(fs::read(f.dir.join("tunnels.json")).unwrap(), b"original");
+    f.assert_active(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_never_overwrites_a_live_symlink() {
+    let f = legacy_tunnel_interruption();
+    let live = f.dir.join("tunnels.json");
+    fs::remove_file(&live).unwrap();
+    std::os::unix::fs::symlink("missing", &live).unwrap();
+    assert!(recover_interrupted_restore(&f.dir).is_err());
+    assert!(live.is_symlink());
+    assert_eq!(
+        fs::read(
+            backups_dir(&f.dir)
+                .join(PENDING)
+                .join(PREVIOUS)
+                .join("tunnels.json")
+        )
+        .unwrap(),
+        b"original"
+    );
 }

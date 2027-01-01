@@ -259,7 +259,12 @@ fn install(config_dir: &Path, pending: &Path, replacements: &[Replacement]) -> a
             rename_synced(&live, &pending.join(PREVIOUS).join(&entry.name))?;
         }
         if !entry.removed {
-            rename_synced(&incoming.join(&entry.name), &live)?;
+            let staged = incoming.join(&entry.name);
+            if entry.existed {
+                replace_live(&staged, &live)?;
+            } else {
+                rename_synced(&staged, &live)?;
+            }
         }
     }
     Ok(())
@@ -271,9 +276,27 @@ fn rename_synced(from: &Path, to: &Path) -> anyhow::Result<()> {
         "restore destination unexpectedly exists: {}",
         to.display()
     );
+    move_synced(from, to)
+}
+
+// Only the live name may be reused, and only after we have the original
+// in previous/. One atomic rename leaves no extra journal state to recover.
+fn replace_live(from: &Path, live: &Path) -> anyhow::Result<()> {
+    if present(live)? {
+        ensure!(
+            fs::symlink_metadata(live)?.is_file() && fs::symlink_metadata(from)?.is_file(),
+            "unexpected non-file at restore destination: {}",
+            live.display()
+        );
+    }
+    move_synced(from, live)
+}
+
+fn move_synced(from: &Path, to: &Path) -> anyhow::Result<()> {
+    ensure!(present(from)?, "missing restore source: {}", from.display());
     fs::rename(from, to).with_context(|| format!("move {} to {}", from.display(), to.display()))?;
     #[cfg(test)]
-    tests::interrupt_at_rename()?;
+    tests::interrupt_at_rename(from, to)?;
     let destination = to.parent().unwrap();
     sync_directory(destination)?;
     if let Some(source) = from.parent().filter(|path| *path != destination) {
@@ -358,21 +381,59 @@ pub fn recover_interrupted_restore(config_dir: &Path) -> anyhow::Result<()> {
                 "untracked rollback file"
             );
         }
+        // Validation can stage current dependencies and SQLite sidecars
+        // without adding them to the replacement list.
+        for item in fs::read_dir(pending.join(INCOMING))? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name.to_str().context("invalid incoming file name")?;
+            let kind = item.file_type()?;
+            let valid = match name {
+                CODEX_REFRESH_CLAIMS_DIR => kind.is_dir(),
+                "usage" => kind.is_dir() && names.contains(name),
+                "server-store.sqlite3-shm" | "server-store.sqlite3-wal" => {
+                    kind.is_file() && names.contains(DATABASE_FILE_NAME)
+                }
+                "providers.json"
+                | "accounts.json"
+                | "accounts.key"
+                | "shares.json"
+                | "data-retirement-audit.json" => kind.is_file(),
+                _ => kind.is_file() && names.contains(name),
+            };
+            ensure!(valid, "untracked incoming file: {name}");
+        }
         for entry in journal.iter().rev() {
             let live = config_dir.join(&entry.name);
             let old = pending.join(PREVIOUS).join(&entry.name);
             let staged = pending.join(INCOMING).join(&entry.name);
+            let has_old = present(&old)?;
+            ensure!(
+                !has_old || entry.existed,
+                "unexpected rollback file for {}",
+                entry.name
+            );
             if !entry.removed && !present(&staged)? {
                 ensure!(
-                    present(&old)? == entry.existed,
+                    has_old == entry.existed,
                     "missing rollback evidence for {}",
                     entry.name
                 );
-                rename_synced(&live, &staged)?;
+                if has_old && !present(&live)? {
+                    // Only the original survived. Preserve evidence for a
+                    // second crash immediately after moving it back.
+                    ensure!(
+                        fs::symlink_metadata(&old)?.is_file(),
+                        "missing restore directory"
+                    );
+                    fs::hard_link(&old, &staged)?;
+                    sync_directory(staged.parent().unwrap())?;
+                } else {
+                    rename_synced(&live, &staged)?;
+                }
             }
-            if present(&old)? {
-                ensure!(entry.existed, "unexpected rollback file for {}", entry.name);
-                rename_synced(&old, &live)?;
+            if has_old {
+                replace_live(&old, &live)?;
             }
             ensure!(
                 present(&live)? == entry.existed,

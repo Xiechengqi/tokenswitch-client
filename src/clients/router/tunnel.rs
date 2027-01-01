@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -236,7 +236,7 @@ pub struct TunnelRuntimeStatus {
 pub struct TunnelSupervisor {
     web_activated: tokio::sync::watch::Sender<()>,
     slots: Mutex<BTreeMap<String, Arc<Mutex<TunnelTaskSlot>>>>,
-    statuses: Arc<RwLock<BTreeMap<String, TunnelRuntimeStatus>>>,
+    statuses: Arc<RwLock<TunnelRuntimeStore>>,
     store_path: PathBuf,
 }
 
@@ -261,9 +261,9 @@ impl TunnelSupervisor {
         let store_path = tunnels_path(config_dir);
         let statuses = if store_path.exists() {
             let content = fs::read_to_string(&store_path)?;
-            serde_json::from_str::<TunnelRuntimeStore>(&content)?.statuses
+            serde_json::from_str::<TunnelRuntimeStore>(&content)?
         } else {
-            BTreeMap::new()
+            TunnelRuntimeStore::default()
         };
         Ok(Arc::new(Self {
             web_activated: tokio::sync::watch::channel(()).0,
@@ -275,6 +275,19 @@ impl TunnelSupervisor {
 
     pub(crate) fn subscribe_web_activated(&self) -> tokio::sync::watch::Receiver<()> {
         self.web_activated.subscribe()
+    }
+
+    // Restore is serialized by backup_operations. Never make the transport
+    // wait for it, even when a status transition holds an actor slot.
+    pub(crate) async fn pause_status_writes(&self) {
+        self.statuses.write().await.deferred = Some(BTreeSet::new());
+    }
+
+    pub(crate) async fn resume_status_writes(&self) {
+        let mut store = self.statuses.write().await;
+        if store.deferred.take().is_some_and(|keys| !keys.is_empty()) {
+            store.persist(&self.store_path);
+        }
     }
 
     pub async fn reload_statuses(&self) -> anyhow::Result<()> {
@@ -294,12 +307,12 @@ impl TunnelSupervisor {
             }
         }
         let mut current = self.statuses.write().await;
-        for key in live {
-            if let Some(status) = current.remove(&key) {
-                statuses.insert(key, status);
+        for key in live.iter().chain(current.deferred.iter().flatten()) {
+            if let Some(status) = current.statuses.get(key) {
+                statuses.insert(key.clone(), status.clone());
             }
         }
-        *current = statuses;
+        current.statuses = statuses;
         Ok(())
     }
 
@@ -520,6 +533,7 @@ impl TunnelSupervisor {
             .statuses
             .read()
             .await
+            .statuses
             .get(key)
             .map(|item| item.kind.clone())
             .unwrap_or_default();
@@ -546,7 +560,7 @@ impl TunnelSupervisor {
     }
 
     pub async fn status(&self, key: &str) -> Option<TunnelRuntimeStatus> {
-        self.statuses.read().await.get(key).cloned()
+        self.statuses.read().await.statuses.get(key).cloned()
     }
 
     pub async fn has_live_actor(&self, key: &str) -> bool {
@@ -579,7 +593,7 @@ impl TunnelSupervisor {
             retiring_handles: vec![],
         }));
         self.slots.lock().await.insert(key.clone(), slot);
-        self.statuses.write().await.insert(
+        self.statuses.write().await.statuses.insert(
             key.clone(),
             TunnelRuntimeStatus {
                 key,
@@ -595,7 +609,13 @@ impl TunnelSupervisor {
     }
 
     pub async fn statuses(&self) -> Vec<TunnelRuntimeStatus> {
-        self.statuses.read().await.values().cloned().collect()
+        self.statuses
+            .read()
+            .await
+            .statuses
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub async fn wait_for_active_generation(
@@ -647,6 +667,7 @@ impl TunnelSupervisor {
             .statuses
             .read()
             .await
+            .statuses
             .get(key)
             .map(|status| status.generation.max(status.desired_generation))
             .unwrap_or_default();
@@ -799,7 +820,7 @@ pub fn local_forward_addr(bind_addr: SocketAddr) -> String {
 #[allow(clippy::too_many_arguments)]
 async fn run_tunnel_actor(
     mut retry: Reconnect,
-    statuses: Arc<RwLock<BTreeMap<String, TunnelRuntimeStatus>>>,
+    statuses: Arc<RwLock<TunnelRuntimeStore>>,
     store_path: PathBuf,
     key: String,
     kind: String,
@@ -1162,41 +1183,40 @@ async fn run_tunnel_actor(
 }
 
 async fn actor_generation_is_stale(
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     key: &str,
     generation: u64,
 ) -> bool {
     statuses
         .read()
         .await
+        .statuses
         .get(key)
         .is_some_and(|status| status.desired_generation != generation)
 }
 
 async fn set_status(
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     store_path: &Path,
     status: TunnelRuntimeStatus,
 ) {
-    let mut statuses = statuses.write().await;
-    statuses.insert(status.key.clone(), status);
-    persist_statuses(store_path, &statuses);
+    statuses.write().await.update(store_path, status);
 }
 
 async fn set_status_for_generation(
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     store_path: &Path,
     status: TunnelRuntimeStatus,
 ) -> bool {
     let mut statuses = statuses.write().await;
     if statuses
+        .statuses
         .get(&status.key)
         .is_some_and(|current| current.desired_generation != status.generation)
     {
         return false;
     }
-    statuses.insert(status.key.clone(), status);
-    persist_statuses(store_path, &statuses);
+    statuses.update(store_path, status);
     true
 }
 
@@ -1244,7 +1264,7 @@ async fn connect_and_forward(
     retry: &mut Reconnect,
     lease: &NamespaceLeaseResponse,
     local_addr: &str,
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     store_path: &Path,
     key: &str,
     kind: &str,
@@ -1479,7 +1499,7 @@ async fn maintain_forward(
     local_addr: &str,
     lease: &NamespaceLeaseResponse,
     remote_port: u16,
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     store_path: &Path,
     key: &str,
     kind: &str,
@@ -1511,7 +1531,7 @@ async fn maintain_forward_with_pump<F>(
     mut accept: Pin<&mut F>,
     lease: &NamespaceLeaseResponse,
     remote_port: u16,
-    statuses: &RwLock<BTreeMap<String, TunnelRuntimeStatus>>,
+    statuses: &RwLock<TunnelRuntimeStore>,
     store_path: &Path,
     key: &str,
     kind: &str,
@@ -1890,6 +1910,8 @@ enum TunnelConnectionEnd {
 struct TunnelRuntimeStore {
     #[serde(default)]
     statuses: BTreeMap<String, TunnelRuntimeStatus>,
+    #[serde(skip)]
+    deferred: Option<BTreeSet<String>>,
 }
 
 pub fn tunnels_path(config_dir: &Path) -> PathBuf {
@@ -1938,12 +1960,21 @@ pub fn renewal_delay(expires_at: &str) -> Option<Duration> {
     })
 }
 
-fn persist_statuses(store_path: &Path, statuses: &BTreeMap<String, TunnelRuntimeStatus>) {
-    let store = TunnelRuntimeStore {
-        statuses: statuses.clone(),
-    };
-    if let Err(error) = crate::infra::storage::write_json_pretty(store_path, &store) {
-        tracing::warn!(error = %error, path = %store_path.display(), "write tunnel runtime store failed");
+impl TunnelRuntimeStore {
+    fn update(&mut self, path: &Path, status: TunnelRuntimeStatus) {
+        let key = status.key.clone();
+        self.statuses.insert(key.clone(), status);
+        if let Some(keys) = &mut self.deferred {
+            keys.insert(key);
+        } else {
+            self.persist(path);
+        }
+    }
+
+    fn persist(&self, path: &Path) {
+        if let Err(error) = crate::infra::storage::write_json_pretty(path, self) {
+            tracing::warn!(%error, path = %path.display(), "write tunnel runtime store failed");
+        }
     }
 }
 
@@ -2210,6 +2241,39 @@ mod tests {
         assert!(tunnel_state_is_active(&state, &lease));
         state.active_generation = Some(lease.generation + 1);
         assert!(!tunnel_state_is_active(&state, &lease));
+    }
+
+    #[tokio::test]
+    async fn restore_defers_only_disk_writes_and_keeps_changes_across_reload() {
+        let dir = temp_config_dir("tunnel-restore");
+        let supervisor = TunnelSupervisor::load_or_default(&dir).unwrap();
+        let status = |key: &str, value: &str| TunnelRuntimeStatus {
+            key: key.into(),
+            status: value.into(),
+            ..Default::default()
+        };
+        supervisor.set_status(status("a", "old")).await;
+        supervisor.pause_status_writes().await;
+        assert!(
+            set_status_for_generation(
+                &supervisor.statuses,
+                &supervisor.store_path,
+                status("a", "renewing")
+            )
+            .await
+        );
+        assert_eq!(supervisor.status("a").await.unwrap().status, "renewing");
+        let backup = TunnelSupervisor::load_or_default(&dir).unwrap();
+        assert_eq!(backup.status("a").await.unwrap().status, "old");
+        backup.set_status(status("b", "restored")).await;
+        supervisor.reload_statuses().await.unwrap();
+        supervisor.set_status(status("c", "stopped")).await;
+        supervisor.resume_status_writes().await;
+        let loaded = TunnelSupervisor::load_or_default(&dir).unwrap();
+        for (key, value) in [("a", "renewing"), ("b", "restored"), ("c", "stopped")] {
+            assert_eq!(loaded.status(key).await.unwrap().status, value);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2625,7 +2689,7 @@ mod tests {
         let dir = temp_config_dir("tunnel-renew-success");
         fs::create_dir_all(&dir).unwrap();
         let store_path = dir.join(TUNNELS_FILE_NAME);
-        let statuses = RwLock::new(BTreeMap::new());
+        let statuses = RwLock::new(TunnelRuntimeStore::default());
         let lease = test_lease((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_renewal = calls.clone();
@@ -2658,7 +2722,13 @@ mod tests {
 
         assert!(result.is_err(), "forward must remain active after renewal");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        let status = statuses.read().await.get("client-web").cloned().unwrap();
+        let status = statuses
+            .read()
+            .await
+            .statuses
+            .get("client-web")
+            .cloned()
+            .unwrap();
         assert_eq!(status.status, "connected");
         assert_eq!(status.connection_id.as_deref(), Some("connection-1"));
         fs::remove_dir_all(dir).unwrap();
@@ -2669,7 +2739,7 @@ mod tests {
         let dir = temp_config_dir("tunnel-renew-retry");
         fs::create_dir_all(&dir).unwrap();
         let store_path = dir.join(TUNNELS_FILE_NAME);
-        let statuses = RwLock::new(BTreeMap::new());
+        let statuses = RwLock::new(TunnelRuntimeStore::default());
         let lease = test_lease((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
         let renew: RenewLeaseFn = Arc::new(|_| {
             Box::pin(async { Err(TunnelRenewalError::Retryable("router unavailable".into())) })
@@ -2699,7 +2769,13 @@ mod tests {
             result.is_err(),
             "transient failure must not end the forward"
         );
-        let status = statuses.read().await.get("client-web").cloned().unwrap();
+        let status = statuses
+            .read()
+            .await
+            .statuses
+            .get("client-web")
+            .cloned()
+            .unwrap();
         assert_eq!(status.status, "renewal_retrying");
         assert_eq!(status.last_error.as_deref(), Some("router unavailable"));
         fs::remove_dir_all(dir).unwrap();
@@ -2710,7 +2786,7 @@ mod tests {
         let dir = temp_config_dir("tunnel-renew-terminal");
         fs::create_dir_all(&dir).unwrap();
         let store_path = dir.join(TUNNELS_FILE_NAME);
-        let statuses = RwLock::new(BTreeMap::new());
+        let statuses = RwLock::new(TunnelRuntimeStore::default());
         let lease = test_lease((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339());
         let renew: RenewLeaseFn = Arc::new(|_| {
             Box::pin(async {

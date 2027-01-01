@@ -193,8 +193,11 @@ async fn run(
     }
     let invalid = |_| rejected("move_invalid");
     let data: Portable = serde_json::from_slice(&body).map_err(|_| rejected("move_invalid"))?;
-    let root = crate::infra::credentials::load_or_create_root_key(&state.config_dir)
-        .map_err(unavailable)?;
+    let root = {
+        let _references = state.lock_reference_mutations().await;
+        crate::infra::credentials::load_or_create_root_key(&state.config_dir)
+            .map_err(unavailable)?
+    };
     let (graph, receipt) = data
         .build(grant, state.shares.read().await.clone(), &root.key)
         .map_err(invalid)?;

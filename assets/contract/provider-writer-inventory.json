@@ -49,11 +49,11 @@
     },
     {
       "path": "src/repository/server_sqlite.rs",
-      "sha256": "48f8316201bb92700599168f610cfbe7a46c7b6fcbc3be81bf4b4194da82b042"
+      "sha256": "e9142e2b8097043cc91a72f0c9560e897e76e1a8ea8874b073e83b127d84c430"
     },
     {
       "path": "src/state.rs",
-      "sha256": "ac4889a3ff180af2424c91b999776787ae63bee6c222c14c5d1aa0eefac2654e"
+      "sha256": "9fc940c3e2ab24a2ef23bfcfd0c20dbb36e99792bab21273c40edbf4333e295f"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

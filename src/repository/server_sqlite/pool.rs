@@ -6,11 +6,28 @@ use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 type FileId = (u64, u64);
 type Shared = Arc<Mutex<Pool>>;
 static LIVE: Mutex<BTreeMap<PathBuf, Shared>> = Mutex::new(BTreeMap::new());
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+// Ledger writers can borrow a connection without taking a domain commit
+// lock. Their gate must outlive draining the pool and also cover a cold pool.
+fn writer_gate(path: &Path) -> Arc<RwLock<()>> {
+    static GATES: Mutex<BTreeMap<PathBuf, Arc<RwLock<()>>>> = Mutex::new(BTreeMap::new());
+    let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gate) = gates.get(path) {
+        return gate.clone();
+    }
+    gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    gates.entry(path.to_owned()).or_default().clone()
+}
+
+pub(crate) async fn pause_database_writers(dir: &Path) -> OwnedRwLockWriteGuard<()> {
+    writer_gate(&database_path(dir)).write_owned().await
+}
 
 fn identity(path: &Path) -> Option<FileId> {
     let meta = fs::metadata(path).ok()?;
@@ -105,6 +122,7 @@ struct Handle {
 pub(super) struct Database {
     handle: Option<Handle>,
     pool: Weak<Mutex<Pool>>,
+    _writer: Option<OwnedRwLockReadGuard<()>>,
 }
 
 impl Deref for Database {
@@ -156,6 +174,16 @@ impl Drop for Database {
 }
 
 pub(super) fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Database> {
+    let writer = if read_only {
+        None
+    } else {
+        Some(writer_gate(path).try_read_owned().map_err(|_| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("backup restore in progress".into()),
+            )
+        })?)
+    };
     let live = lookup(path).and_then(|p| Some((p, identity(path)?)));
     if let Some((pool, file)) = &live {
         let cache_kib = crate::infra::resources::database_cache_kib();
@@ -172,11 +200,13 @@ pub(super) fn open_database(path: &Path, read_only: bool) -> anyhow::Result<Data
                 return Ok(Database {
                     handle: Some(handle),
                     pool: Arc::downgrade(pool),
+                    _writer: writer,
                 });
             }
         }
     }
     let mut db = Database::from(open_unpooled(path, read_only)?);
+    db._writer = writer;
     if let Some((live, id)) = live.filter(|(_, id)| identity(path) == Some(*id)) {
         db.pool = Arc::downgrade(&live);
         let h = db.handle.as_mut().unwrap();
@@ -218,6 +248,7 @@ impl From<Connection> for Database {
                 dirty: Arc::new(AtomicBool::new(false)),
             }),
             pool: Weak::new(),
+            _writer: None,
         }
     }
 }
@@ -225,6 +256,22 @@ impl From<Connection> for Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restore_blocks_even_unpooled_writers_without_recreating_the_database() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let path = database_path(&dir);
+        let pause = pause_database_writers(&dir).await;
+        let error = open_database(&path, false).unwrap_err();
+        assert!(value_quota::is_storage_busy(&error));
+        assert!(!path.exists());
+        drop(pause);
+        let db = open_database(&path, false).unwrap();
+        assert!(writer_gate(&path).try_write().is_err());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn fixture() -> anyhow::Result<(PathBuf, RuntimeWal)> {
         let dir = super::super::tests::temp_dir("pool");
