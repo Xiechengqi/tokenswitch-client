@@ -1760,6 +1760,7 @@ pub(in crate::api) async fn web_email_auth_change_owner_email(
         emit_share_event(state, "share.changed", share, "owner_email_changed");
     }
 
+    let _references = state.lock_reference_mutations().await;
     let email_state = crate::clients::router::email_auth::load_state(&state.config_dir)
         .map_err(ApiError::internal)?;
     if let Some(email_state) = email_state {
@@ -1792,6 +1793,7 @@ pub(in crate::api) async fn web_email_auth_session_me(
 }
 
 pub(in crate::api) async fn web_email_auth_logout(state: &ServerState) -> Result<Value, ApiError> {
+    let _references = state.lock_reference_mutations().await;
     if state
         .shares
         .read()
@@ -1848,6 +1850,7 @@ async fn bind_verified_email_session(
     let email_state =
         crate::clients::router::email_auth::state_from_router_session(config, router_session)
             .map_err(map_email_auth_error)?;
+    let _references = state.lock_reference_mutations().await;
     crate::clients::router::email_auth::save_state(&state.config_dir, &email_state)
         .map_err(ApiError::internal)?;
     Ok(crate::clients::router::email_auth::EmailAuthStatus {

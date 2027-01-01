@@ -10186,6 +10186,16 @@ impl ServerStateInner {
                 "completed a pending Codex workspace rebind transaction before backup restore"
             );
         }
+        self.tunnels.pause_status_writes().await;
+        let result = self.restore_and_reload(backup_id).await;
+        self.tunnels.resume_status_writes().await;
+        result
+    }
+
+    async fn restore_and_reload(
+        self: &Arc<Self>,
+        backup_id: String,
+    ) -> anyhow::Result<crate::infra::backup::BackupRestoreResult> {
         let workspace_only = self.market_workspace.boot_lease.is_some();
         let config_dir = self.config_dir.clone();
         let state = self.clone();
@@ -10201,9 +10211,13 @@ impl ServerStateInner {
         let runtime = tokio::runtime::Handle::current();
         let preflight_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let rejected = preflight_rejected.clone();
+        let database_writers =
+            crate::repository::server_sqlite::pause_database_writers(&config_dir).await;
         // All writer gates are held. No file handle may span replacement.
         let resume_wal = self.runtime_wal.release();
         let restore_result = tokio::task::spawn_blocking(move || {
+            // Reload needs its own writer to recover the new database.
+            let _writers = database_writers;
             if crate::repository::server_sqlite::is_committed(&config_dir)? {
                 crate::repository::server_sqlite::checkpoint_authority(&config_dir)?;
             }

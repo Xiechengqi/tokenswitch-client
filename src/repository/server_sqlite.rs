@@ -34,6 +34,7 @@ pub(crate) use history::persist_router_delivery;
 pub(crate) mod market_termination;
 mod payload;
 mod pool;
+pub(crate) use pool::pause_database_writers;
 use pool::{assert_committed, open_database};
 pub(crate) mod quota;
 mod schema;
