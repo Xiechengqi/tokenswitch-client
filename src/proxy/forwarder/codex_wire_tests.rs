@@ -9,18 +9,7 @@ async fn codex_wire_share_configured(
     app: AppKind,
     configure: fn(&mut crate::domain::providers::model::Provider),
 ) -> ServerState {
-    let state = forwarder_test_state(name);
-    let mut config = state.config_snapshot().await;
-    config.router.domain = Some("router.test".into());
-    config.router.url = Some("http://127.0.0.1:9".into());
-    config.router.identity = Some(crate::domain::settings::config::RouterIdentity {
-        installation_id: "wire-fixture".into(),
-        public_key: "fixture".into(),
-        private_key: "fixture".into(),
-        control_secret: Some("wire-control".into()),
-    });
-    state.replace_config(config).await.unwrap();
-    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
+    let state = signed_wire_test_state(name).await;
     let (state, execution) =
         codex_bridge_test_context_with_state(state, name, endpoint.to_owned()).await;
     let providers = ["wire-a", "wire-b"].map(|share| {
@@ -58,6 +47,22 @@ async fn codex_wire_share_configured(
             .await
             .unwrap();
     }
+    state
+}
+
+async fn signed_wire_test_state(name: &str) -> ServerState {
+    let state = forwarder_test_state(name);
+    let mut config = state.config_snapshot().await;
+    config.router.domain = Some("router.test".into());
+    config.router.url = Some("http://127.0.0.1:9".into());
+    config.router.identity = Some(crate::domain::settings::config::RouterIdentity {
+        installation_id: "wire-fixture".into(),
+        public_key: "fixture".into(),
+        private_key: "fixture".into(),
+        control_secret: Some("wire-control".into()),
+    });
+    state.replace_config(config).await.unwrap();
+    crate::repository::server_sqlite::activate_authority(&state.config_dir).unwrap();
     state
 }
 

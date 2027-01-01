@@ -1131,6 +1131,8 @@ impl ResponseModelEvidence {
 
 #[derive(Debug, Clone, Default)]
 pub struct UsageLogContext {
+    /// Count-only requests retain their audit lifecycle but never write Usage.
+    pub is_token_count: bool,
     pub project_share_usage: bool,
     pub image_summary: Option<Box<super::image::ImageSummary>>,
     /// Authenticated ingress App, retained across internal generations.

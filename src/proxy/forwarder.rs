@@ -330,6 +330,12 @@ fn resolve_responses_text_keepalive_interval(
     }
 }
 
+fn is_token_count(route: ProxyRoute, gemini_path: Option<&str>) -> bool {
+    route == ProxyRoute::ClaudeCountTokens
+        || (route == ProxyRoute::Gemini
+            && gemini_path.and_then(adapters::gemini_action) == Some("countTokens"))
+}
+
 fn forward_timing_surface(route: ProxyRoute, gemini_path: Option<&str>) -> &'static str {
     match route {
         ProxyRoute::ClaudeCountTokens => "anthropic_count_tokens",
@@ -3447,27 +3453,21 @@ async fn forward_with_attempt_inner(
             ))
             .await;
         }
-        if share_invocation_guard.is_some() {
+        // Counting still holds the normal invocation permit, but has no
+        // inference to settle (including trial receipts and USD attempts).
+        request_context.is_token_count = is_token_count(route, gemini_path.as_deref());
+        let value_metering = request_context.share_id.is_some() && !request_context.is_token_count;
+        if value_metering {
             begin_share_quota_usage(&state, app, &mut request_context).await?;
         }
-        // USD enforcement is distinct from durable unit-independent evidence.
-        let value_enforced = if let Some(share_id) = request_context.share_id.as_deref() {
-            state
-                .share_uses_value_quota(share_id, request_context.user_email.as_deref())
-                .await
-        } else {
-            false
-        } && route != ProxyRoute::ClaudeCountTokens
-            && !(route == ProxyRoute::Gemini
-                && gemini_path
-                    .as_deref()
-                    .is_some_and(|path| adapters::gemini_action(path) == Some("countTokens")));
-        let value_metering = request_context.share_id.is_some()
-            && route != ProxyRoute::ClaudeCountTokens
-            && !(route == ProxyRoute::Gemini
-                && gemini_path
-                    .as_deref()
-                    .is_some_and(|path| adapters::gemini_action(path) == Some("countTokens")));
+        let value_enforced = match request_context.share_id.as_deref() {
+            Some(share_id) if value_metering => {
+                state
+                    .share_uses_value_quota(share_id, request_context.user_email.as_deref())
+                    .await
+            }
+            _ => false,
+        };
         let value_text_capable = crate::domain::usage::value_pricing::supports_value_text_runtime(
             execution.plan.profile_id.as_str(),
             execution.plan.driver_id.as_str(),
@@ -9101,8 +9101,8 @@ async fn forward_with_attempt_inner(
             None
         };
         let gemini_count_tokens = adapter_request.is_gemini_count_tokens()
-            || (route == ProxyRoute::Gemini && gemini_action == Some("countTokens"));
-        let is_count_tokens_request = route == ProxyRoute::ClaudeCountTokens || gemini_count_tokens;
+            || (route == ProxyRoute::Gemini && request_context.is_token_count);
+        let is_count_tokens_request = request_context.is_token_count || gemini_count_tokens;
         if status.is_success() && gemini_count_tokens {
             if let (Some(timing), Ok(value)) = (
                 attempt_context.timing.get(),
@@ -25269,7 +25269,7 @@ async fn forward_web_session_metered(
         .await;
     }
 
-    if route != ProxyRoute::ClaudeCountTokens {
+    if !request_context.is_token_count {
         *value_attempt = super::value_metering::admit(
             &state,
             &execution,
@@ -39983,6 +39983,7 @@ pub(crate) mod tests {
     include!("forwarder/ollama_r5_tests.rs");
     include!("forwarder/bedrock_r5_tests.rs");
     include!("forwarder/value_quota_tests.rs");
+    include!("forwarder/share_count_tokens_tests.rs");
     include!("forwarder/copilot_native_tests.rs");
     use serde_json::{json, Value};
 
@@ -41793,14 +41794,17 @@ pub(crate) mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        forwarder_test_state_at(
+            std::env::temp_dir().join(format!("tokenswitch-client-forwarder-{name}-{nanos}")),
+        )
+    }
+
+    fn forwarder_test_state_at(dir: std::path::PathBuf) -> ServerState {
         crate::state::ServerStateInner::load(
             crate::cli::Cli {
                 host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 port: 0,
-                config_dir: Some(
-                    std::env::temp_dir()
-                        .join(format!("tokenswitch-client-forwarder-{name}-{nanos}")),
-                ),
+                config_dir: Some(dir),
                 web_dist_dir: None,
                 log_level: "warn".to_string(),
                 command: None,

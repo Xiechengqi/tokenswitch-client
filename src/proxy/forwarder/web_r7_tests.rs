@@ -514,6 +514,7 @@ async fn r7_web_session_translated_request_budget_and_local_count_tokens() {
                 .unwrap()
                 > 0
         );
+        assert_eq!(share_count_tokens::usage_count(&state).await, 0);
         drop(body);
         assert_eq!(budget.snapshot().used_bytes, 0);
         assert_eq!(seen.load(Ordering::SeqCst), 0);

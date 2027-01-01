@@ -121,6 +121,7 @@ pub(super) async fn log_usage(
     usage: TokenUsage,
     context: UsageLogContext,
 ) -> String {
+    let is_token_count = context.is_token_count;
     let project = context.project_share_usage;
     let mut log = prepare_usage_log(
         state,
@@ -182,6 +183,10 @@ pub(super) async fn log_usage(
             actual_model = log.actual_model.as_deref().or(log.model.as_deref()).unwrap_or("-"),
             "inference route selected"
         );
+    }
+    // Local Web Session estimates and early HTTP errors also pass through here.
+    if is_token_count {
+        return request_id;
     }
     // The caller still owes the client its response: a slow database delays it
     // only briefly while the write goes on.
