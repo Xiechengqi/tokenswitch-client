@@ -251,6 +251,7 @@ interface ProviderBundleCardProps {
   onPrepareAccess: () => void;
   menuOpen?: boolean;
   onMenuChange?: (open: boolean) => void;
+  onSwitch?: () => void;
   onDelete: () => void;
   dragHandleProps?: {
     attributes: DraggableAttributes;
@@ -281,6 +282,7 @@ export function ProviderBundleCard({
   onPrepareAccess,
   menuOpen,
   onMenuChange,
+  onSwitch,
   onDelete,
   dragHandleProps,
 }: ProviderBundleCardProps) {
@@ -526,6 +528,11 @@ export function ProviderBundleCard({
                 {t("accountRepair.stopped")}
               </p>
             )}
+            {onSwitch && (expired || failing.length > 0) && (
+              <button type="button" className="text-sm font-medium text-primary underline underline-offset-2" onClick={onSwitch}>
+                {t("switchService.rescue")}
+              </button>
+            )}
             {((buddy?.provider === "workbuddy_oauth" && buddy.buddy?.site === "cn")
               || (buddy?.provider === "codebuddy_oauth" && buddy.buddy?.site === "intl" && buddy.buddy.checkinSupported)) && (
               <BuddyCheckinControl account={buddy} />
@@ -589,7 +596,8 @@ export function ProviderBundleCard({
               {t("common.edit")}
             </Button>}
             <MoreActions
-              {...{ share, disabled, onEditShare, onDuplicate, onDelete, menuOpen, onMenuChange }}
+              {...{ share, disabled, onEditShare, onDuplicate, onDelete, onSwitch, menuOpen, onMenuChange }}
+              serviceId={bundle.id}
               connected={!!onConnect && !limits.stopped}
             />
           </div>
@@ -642,6 +650,7 @@ function AgentLogos({
 }
 
 function MoreActions({
+  serviceId,
   share,
   disabled,
   connected,
@@ -650,10 +659,11 @@ function MoreActions({
   menuOpen,
   onMenuChange,
   onDelete,
+  onSwitch,
 }: Pick<
   ProviderBundleCardProps,
-  "share" | "onEditShare" | "onDuplicate" | "onDelete" | "menuOpen" | "onMenuChange"
-> & { disabled: boolean; connected: boolean }) {
+  "share" | "onEditShare" | "onDuplicate" | "onDelete" | "onSwitch" | "menuOpen" | "onMenuChange"
+> & { serviceId: string; disabled: boolean; connected: boolean }) {
   const { t } = useTranslation();
   const [localOpen, setLocalOpen] = useState(false);
   const setOpen = onMenuChange ?? setLocalOpen;
@@ -692,6 +702,7 @@ function MoreActions({
           size="icon"
           variant="ghost"
           className="absolute right-0 top-0 size-8 md:static"
+          data-service-menu={serviceId}
           aria-label={t("bundleActions.more")}
         >
           <Ellipsis className="size-4" />
@@ -700,6 +711,7 @@ function MoreActions({
       <PopoverContent align="end" className="w-auto min-w-44 p-1">
         {share && onEditShare && item(t("providerBundle.editShare"), onEditShare, false, disabled)}
         {connected && item(t("connection.link"), copyLink, false, disabled)}
+        {onSwitch && item(t("switchService.title"), onSwitch, false, disabled)}
         {item(t("bundleActions.clone"), onDuplicate)}
         <hr className="my-1" />
         {item(t("confirm.deleteProvider"), onDelete, true, disabled)}

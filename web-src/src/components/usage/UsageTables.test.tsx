@@ -118,3 +118,14 @@ it("removes the global table minimum and cell rules for two-line mobile requests
   expect.soft(row.cells[4].classList.contains("max-sm:col-span-2")).toBe(true);
   expect.soft(row.cells[4].textContent).toContain("Unique");
 });
+
+it("keeps the address beside its current service in per-person usage", () => {
+  const rows = groupShareUsage([{
+    shareId: "stable-id", shareSlug: "walnut-x", shareName: "New service",
+    metrics: metrics as UsageMetrics, users: [{ userEmail: "user@example.test", metrics: metrics as UsageMetrics }],
+  }]);
+  const html = renderToStaticMarkup(<ShareUsageTable report={{ ...report, ...rows }} onRecords={() => {}} />);
+  expect(html).toContain("New service");
+  expect(html).toContain("walnut-x");
+  expect(html).not.toContain("stable-id");
+});

@@ -12552,6 +12552,24 @@ impl ServerStateInner {
         self.reference_mutations.clone().lock_owned().await
     }
 
+    // Even an explicit override must exclude new admissions through
+    // publication. Existing requests keep their own guards and execution.
+    pub(crate) async fn lock_share_switch(
+        &self,
+        ids: &[String],
+        force: bool,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, u32> {
+        let guard = self.share_lifecycle.lock().await;
+        let count = ids.iter().fold(0u32, |n, id| {
+            n.saturating_add(self.share_in_flight.count(id))
+        });
+        if force || count == 0 {
+            Ok(guard)
+        } else {
+            Err(count)
+        }
+    }
+
     pub(crate) async fn lock_share_binding_mutation(
         &self,
         share_id: &str,

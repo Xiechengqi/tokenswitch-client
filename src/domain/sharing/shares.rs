@@ -662,6 +662,10 @@ impl ShareCounterBatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareStore {
+    /// Local only. A move to an unused service leaves no peer address to
+    /// keep its account settings. An immediate return can recover them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) switch_origins: BTreeMap<String, SwitchOrigin>,
     /// Outbox entries already included in this in-memory snapshot.
     #[serde(skip)]
     pub(crate) counters: ShareCounterBatch,
@@ -764,6 +768,16 @@ impl ShareDeleteTombstone {
 pub struct RouterSharePruneMarker {
     pub router_api_base: String,
     pub installation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SwitchOrigin {
+    pub revision: u64,
+    pub provider_id: String,
+    pub capacity_pool_id: String,
+    pub enabled_apps: Option<BTreeSet<AppKind>>,
+    pub unaddressed_policy: Option<SharePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1943,6 +1957,7 @@ impl ShareStore {
         if self.shares.len() == before {
             return None;
         }
+        self.switch_origins.remove(share_id);
         self.quota_cycle_sources.remove(share_id);
         self.pending_router_deletes
             .retain(|pending| pending.share_id != share_id);

@@ -88,7 +88,7 @@ export function requestedSettingsSection(
 export function serverBaseUrl(href: string): URL {
   const url = new URL(href);
   for (const key of [SERVER_VIEW_QUERY_PARAM, SERVER_SETTINGS_SECTION_PARAM, "tab", "add",
-    "editBundle", "duplicateBundle", "diagnoseBundle", "connectBundle"]) {
+    "editBundle", "duplicateBundle", "diagnoseBundle", "connectBundle", "switchBundle"]) {
     url.searchParams.delete(key);
   }
   return url;
