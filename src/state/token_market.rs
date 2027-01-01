@@ -781,6 +781,16 @@ impl MarketSales {
 }
 
 impl ServerStateInner {
+    // An expired card cache cannot authorize moving a listed address.
+    pub(crate) async fn switch_market_sales(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, serde_json::Value>> {
+        Ok(MarketSales::fetch(self)
+            .await?
+            .map(|sales| sales.items)
+            .unwrap_or_default())
+    }
+
     pub(super) async fn refresh_market_sales(&self) {
         match MarketSales::fetch(self).await {
             Ok(fresh) => *self.market_sales.write().await = fresh,

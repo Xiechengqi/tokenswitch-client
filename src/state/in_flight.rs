@@ -51,6 +51,15 @@ pub struct AccountInFlightAcquireError {
 }
 
 impl ShareInFlightTracker {
+    pub(crate) fn count(&self, id: &str) -> u32 {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn has_in_flight(&self, share_id: &str) -> bool {
         self.counts
             .lock()

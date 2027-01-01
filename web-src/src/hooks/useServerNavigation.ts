@@ -22,7 +22,7 @@ interface Page {
   panel?: Panel;
   editor?: EditorTarget;
   connectionRequest?: string;
-  dialog?: { id: string; diagnose?: boolean };
+  dialog?: { id: string; diagnose?: boolean; switching?: boolean };
   popup?: { menu: string } | "delete" | "overwrite" | "invitation" | "sharePeople";
 }
 
@@ -44,10 +44,12 @@ function readPage(framed = false): Page {
   const id = params.get("editBundle");
   const duplicate = params.get("duplicateBundle");
   const diagnose = params.get("diagnoseBundle");
+  const switching = params.get("switchBundle");
   const connect = params.get("connectBundle");
   if (id !== null) page.editor = { mode: "edit", id, initialSection: "model" };
   else if (duplicate) page.editor = { mode: "duplicate", id: duplicate };
   else if (!framed && params.get("add") === "1") page.editor = { mode: "create" };
+  else if (switching) page.dialog = { id: switching, switching: true };
   else if (diagnose) page.dialog = { id: diagnose, diagnose: true };
   else if (connect) page.dialog = { id: connect };
   return page;
@@ -64,7 +66,7 @@ function pageUrl({ panel, editor, dialog }: Page) {
   }
   if (editor?.mode === "create") params.set("add", "1");
   else if (editor) params.set(editor.mode === "edit" ? "editBundle" : "duplicateBundle", editor.id);
-  if (dialog) params.set(dialog.diagnose ? "diagnoseBundle" : "connectBundle", dialog.id);
+  if (dialog) params.set(dialog.switching ? "switchBundle" : dialog.diagnose ? "diagnoseBundle" : "connectBundle", dialog.id);
   return url;
 }
 

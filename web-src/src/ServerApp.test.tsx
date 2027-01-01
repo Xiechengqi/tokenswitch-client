@@ -227,6 +227,298 @@ describe("Client navigation", () => {
     expect(location.pathname).toBe("/previous");
   });
 
+  const alternate = { ...service, id: "alternate", name: "Other", revision: 7 };
+  const listed = { ...share, configRevision: 4, userGrants: { "friend@example.org": { active: true } } };
+  const busyAddress = { ...listed, id: "s2", bindings: { codex: alternate.id } };
+  const openMore = async () => {
+    await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="${i18n.t("bundleActions.more")}"]`)!.click());
+    await settle();
+  };
+  const clickSwitch = async (key: string) => {
+    const button = control("switchService." + key);
+    expect(button).toBeTruthy();
+    await act(async () => button.click());
+    await settle();
+  };
+  const impact = { people: 1, recent: 1, lost: [{ app: "codex", people: 1 }], models: ["old-model"] };
+  const mockSwitch = (save: () => Response) => {
+    const original = fetch;
+    const calls = vi.fn(save);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/preview_bundle_switch")) return Response.json({ from: impact, to: impact });
+      if (String(input).endsWith("/apply_bundle_switch")) return calls();
+      return original(input, init);
+    }));
+    return calls;
+  };
+
+  it("switches from the menu, sorts unused addresses first and previews both directions", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service, alternate, { ...service, id: "empty", name: "Unused" }], [listed, busyAddress]);
+    const reverse = { from: { id: alternate.id, revision: 7, shareId: "s1", configRevision: 5 },
+      to: { id: service.id, revision: 1, shareId: "s2", configRevision: 5 } };
+    mockSwitch(() => Response.json({ ok: true, reverse }));
+    await openMore();
+    await clickSwitch("title");
+    expect(param("switchBundle")).toBe(service.id);
+    const choices = dialog().querySelectorAll<HTMLButtonElement>("button[aria-pressed]");
+    expect(choices[0].textContent).toContain("Unused");
+    await act(async () => choices[1].click());
+    await settle();
+    expect(dialog().textContent).toContain("old-model");
+    expect(dialog().textContent).toContain(i18n.t("switchService.lost", { app: "Codex", count: 1 }));
+    expect(dialog().textContent).toContain(i18n.t("switchService.both", { name: alternate.name, count: 1, source: service.name }));
+    await clickSwitch("swap");
+    expect(dialog().textContent).toContain(i18n.t("switchService.done", { name: alternate.name }));
+    await clickSwitch("undo");
+    const sent = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/preview_bundle_switch"));
+    expect(JSON.parse(String(sent.at(-1)?.[1]?.body))).toEqual(reverse);
+    expect(control("switchService.swap")).toBeTruthy();
+    expect(dialog().querySelector("button[aria-pressed]")).toBeNull();
+    await traverse("back");
+    expect(dialog()).toBeNull();
+  });
+
+  it("switches from deletion without deleting and hides the action for tenants", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service], [listed]);
+    await openMore();
+    await act(async () => control("confirm.deleteProvider").click());
+    expect(dialog().textContent).toContain(i18n.t("switchService.users", { count: 1 }));
+    expect(dialog().textContent).toContain(i18n.t("switchService.keepAccess"));
+    await clickSwitch("title");
+    expect(dialog().textContent).toContain(i18n.t("switchService.empty"));
+    expect(requests.some(path => path.includes("delete_provider"))).toBe(false);
+    await traverse("back");
+    await mount("tenant", [service, alternate], [listed]);
+    await openMore();
+    expect(control("switchService.title")).toBeFalsy();
+  });
+
+  it("retries a busy switch, allows cancellation and keeps a failed confirmation open", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    await mount("owner", [service, alternate], [listed, busyAddress]);
+    const save = mockSwitch(() => Response.json({ inFlight: 2 }));
+    expect(dialog()).toBeTruthy();
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+    await settle();
+    await clickSwitch("swap");
+    expect(dialog().textContent).toContain(i18n.t("switchService.busy", { count: 2 }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 2100)); });
+    expect(save).toHaveBeenCalledTimes(2);
+    await clickSwitch("cancelWait");
+    save.mockReturnValue(Response.json({}, { status: 409 }));
+    await clickSwitch("swap");
+    expect(dialog().querySelector('[role="alert"]')).toBeTruthy();
+    expect(param("switchBundle")).toBe(service.id);
+  });
+
+  it("reviews a one-way switch, disables listed targets and ends busy retries after a minute", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    const rented = { ...service, id: "rented", name: "Listed" };
+    const marketSale = { daily: { status: "active", totalDailyUsd: 10, soldDailyUsd: 0 }, token: { status: "unlisted" },
+      dailyUrl: "https://example.test/day", tokenUrl: "https://example.test/sale", affectedBuyers: 0 };
+    const sale = { ...listed, id: "r", bindings: { codex: rented.id }, marketSale };
+    await mount("owner", [service, rented, alternate], [listed, sale]);
+    const original = fetch;
+    const save = vi.fn(() => Response.json({ inFlight: 1 }));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/preview_bundle_switch")) return Response.json({
+        from: { ...impact, lost: [], models: [], reconfirm: true },
+      });
+      if (String(input).endsWith("/apply_bundle_switch")) return save();
+      return original(input, init);
+    }));
+    expect(dialog()).toBeTruthy();
+    const choices = dialog().querySelectorAll<HTMLButtonElement>("button[aria-pressed]");
+    expect(choices[1].disabled).toBe(true);
+    expect(choices[1].textContent).toContain(i18n.t("switchService.market"));
+    await act(async () => choices[0].click());
+    await settle();
+    expect(dialog().textContent).toContain(i18n.t("switchService.reconfirm"));
+    const label = i18n.t("switchService.apply", { name: alternate.name });
+    const confirm = Array.from(dialog().querySelectorAll("button")).find(b => b.textContent === label)!;
+    vi.useFakeTimers();
+    try {
+      await act(async () => confirm.click());
+      await act(async () => vi.advanceTimersByTimeAsync(61_000));
+      expect(save).toHaveBeenCalledTimes(30);
+      expect(dialog().textContent).toContain(i18n.t("switchService.timeout"));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers a temporary switch on a sign-in warning, but disallows that account as a destination", async () => {
+    history.replaceState(null, "", "/");
+    const account = { id: "expired", provider: "claude_oauth", login: "Expired", authIdentityGeneration: 3,
+      requiresReauthorization: true } as auth.ManagedAuthAccount;
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue([account]);
+    const authBinding = { accountId: account.id, source: "managed_account", authProvider: account.provider, authIdentityGeneration: 3 };
+    const expired = { ...service, familyId: "family.claude_oauth", enabledApps: ["claude"], supportedApps: ["claude"], testApp: "claude",
+      surfaces: { claude: { app: "claude", credentialSlots: [], providerType: account.provider,
+        provider: { id: service.id, name: service.name, settingsConfig: {}, meta: { authBinding, providerType: account.provider } } } } };
+    await mount("owner", [expired, alternate], [listed, busyAddress]);
+    await clickSwitch("rescue");
+    expect(param("switchBundle")).toBe(service.id);
+    await traverse("back");
+    history.replaceState(null, "", "/?switchBundle=alternate");
+    await mount("owner", [expired, alternate], [listed, busyAddress]);
+    const row = dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!;
+    expect(row.disabled).toBe(true);
+    expect(row.textContent).toContain(i18n.t("switchService.login"));
+  });
+
+  it("keeps address prefixes on Sharing and off the home cards", async () => {
+    const left = { ...listed, subdomain: "walnut-x" };
+    const right = { ...busyAddress, subdomain: "almond-y" };
+    await mount("owner", [service, alternate], [left, right]);
+    expect(container.querySelector("article")).toBeTruthy();
+    expect(container.textContent).not.toContain("walnut-x");
+    expect(container.textContent).not.toContain("almond-y");
+    await navigate(i18n.t("share.title"));
+    expect(dialog().textContent).toContain("walnut-x");
+    expect(dialog().textContent).toContain("almond-y");
+  });
+
+  it("distinguishes duplicate services and collapses the choices until reselecting", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    const duplicate = { ...alternate, id: "copy" };
+    await mount("owner", [service, alternate, duplicate], [listed, { ...busyAddress, subdomain: "walnut-x" },
+      { ...busyAddress, id: "s3", bindings: { codex: duplicate.id }, subdomain: "almond-y" }]);
+    mockSwitch(() => Response.json({}));
+    const rows = () => dialog().querySelectorAll<HTMLButtonElement>("button[aria-pressed]");
+    expect(rows()[0].textContent).toContain("Other · walnut-x");
+    expect(rows()[1].textContent).toContain("Other · almond-y");
+    await act(async () => rows()[1].click());
+    await settle();
+    expect(rows()).toHaveLength(0);
+    expect(dialog().textContent).toContain(i18n.t("switchService.selected", { name: "Other · almond-y" }));
+    await clickSwitch("reselect");
+    expect(rows()).toHaveLength(2);
+    await act(async () => rows()[0].click());
+    await closeDialog();
+  });
+
+  it("uses account labels for same-name services without addresses", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    const accounts = ["North", "South"].map(login => ({
+      id: login.toLowerCase(), provider: "claude_oauth", login, authIdentityGeneration: 1,
+    } as auth.ManagedAuthAccount));
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue(accounts);
+    const services = accounts.map(account => ({
+      ...service, id: account.id, name: "Team", familyId: "family.claude_oauth",
+      enabledApps: ["claude"], supportedApps: ["claude"], testApp: "claude",
+      surfaces: { claude: { app: "claude", credentialSlots: [], providerType: account.provider,
+        provider: { id: account.id, name: "Team", settingsConfig: {}, meta: { providerType: account.provider,
+          authBinding: { accountId: account.id, authProvider: account.provider, authIdentityGeneration: 1 } } } } },
+    }));
+    await mount("owner", [service, ...services], [listed]);
+    expect(dialog().textContent).toContain("Team · North");
+    expect(dialog().textContent).toContain("Team · South");
+  });
+
+  it("separates owner use, groups unused interfaces and summarizes an unused peer in one line", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    await mount("owner", [service, alternate], [listed, busyAddress]);
+    const original = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/preview_bundle_switch")) return Response.json({
+        from: { ...impact, ownerUsed: true, lost: [...impact.lost, { app: "claude", people: 0 }, { app: "gemini", people: 0 }] },
+        to: { ...impact, people: 0, models: ["hidden-model"] },
+      });
+      return original(input, init);
+    }));
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+    await settle();
+    const text = dialog().textContent!;
+    const intro = i18n.t("switchService.noChange");
+    expect(text).toContain(intro);
+    expect(text.indexOf(intro)).toBeLessThan(text.indexOf(i18n.t("switchService.people", { count: 1, recent: 1 })));
+    expect(text).toContain(i18n.t("switchService.ownerUsed"));
+    const paragraphs = Array.from(dialog().querySelectorAll("p"));
+    expect(paragraphs.find(p => p.textContent?.includes("Codex"))?.classList.contains("text-destructive")).toBe(true);
+    const unused = paragraphs.find(p => p.textContent?.includes("Claude") && p.textContent.includes("Gemini"));
+    expect(unused).toBeTruthy();
+    expect(unused!.classList.contains("text-destructive")).toBe(false);
+    expect(text).toContain(i18n.t("switchService.unusedAddress", { name: alternate.name }));
+    expect(text).not.toContain("hidden-model");
+    expect(control("switchService.swap")).toBeFalsy();
+  });
+
+  it("offers an explicit override after ten seconds and stops the pending retry", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    await mount("owner", [service, alternate], [listed, busyAddress]);
+    const save = mockSwitch(() => Response.json({ inFlight: 2 }));
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+    await settle();
+    vi.useFakeTimers();
+    try {
+      await act(async () => control("switchService.swap").click());
+      await act(async () => vi.advanceTimersByTimeAsync(9999));
+      expect(control("switchService.force")).toBeFalsy();
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(dialog().textContent).toContain(i18n.t("switchService.forceWarning", { count: 2 }));
+      save.mockReturnValue(Response.json({ ok: true, reverse: { from: { shareId: "s1" } } }));
+      await act(async () => control("switchService.force").click());
+      const sent = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/apply_bundle_switch"));
+      expect(JSON.parse(String(sent.at(-1)?.[1]?.body)).force).toBe(true);
+      expect(JSON.parse(String(sent[0][1]?.body)).force).toBeUndefined();
+      await act(async () => vi.advanceTimersByTimeAsync(6000));
+      expect(save).toHaveBeenCalledTimes(sent.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes a preview without a discard prompt but blocks Back and Close during submission", async () => {
+    history.replaceState(null, "", "/");
+    await mount("owner", [service, alternate], [listed, busyAddress]);
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const original = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/preview_bundle_switch")) return Response.json({ from: impact, to: impact });
+      if (String(input).endsWith("/apply_bundle_switch")) return pending;
+      return original(input, init);
+    }));
+    const choose = async () => {
+      await openMore();
+      await clickSwitch("title");
+      await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+      await settle();
+    };
+    const closeButton = () => dialog().querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.close")}"]`)!;
+    await choose();
+    await closeWithHistory(() => closeButton().click());
+    expect(control("provider.unsavedChanges.discard")).toBeFalsy();
+    expect(dialog()).toBeNull();
+    await choose();
+    await clickSwitch("swap");
+    expect(closeButton().disabled).toBe(true);
+    await traverse("back", true);
+    expect(param("switchBundle")).toBe(service.id);
+    await act(async () => finish(Response.json({ ok: true, reverse: { from: { shareId: "s1" } } })));
+    await settle();
+    await closeDialog();
+  });
+
+  it("opens access settings for the address whose reset cycle prevents switching", async () => {
+    history.replaceState(null, "", "/?switchBundle=example");
+    await mount("owner", [service, alternate], [listed, busyAddress]);
+    const original = fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith("/preview_bundle_switch")
+        ? Response.json({ code: "switch_cycle", details: { side: "to" } }, { status: 409 })
+        : original(input, init)));
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-pressed]")!.click());
+    await settle();
+    expect(dialog().textContent).toContain(i18n.t("switchService.cycle"));
+    await act(async () => control("providerBundle.editShare").click());
+    await settle();
+    expect(param("editBundle")).toBe(alternate.id);
+  });
+
   it("closes the home menu or delete confirmation on Back without deleting", async () => {
     history.replaceState(null, "", "/");
     await mount("owner", [service]);
@@ -1104,6 +1396,11 @@ describe("Home request history", () => {
     });
     await mount("owner", [bundle], [share]);
     await settle();
+    const rescue = Array.from(container.querySelectorAll("article button")).find(b => b.textContent === i18n.t("switchService.rescue"));
+    expect(rescue).toBeTruthy();
+    await act(async () => rescue!.click());
+    expect(location.search).toContain("switchBundle=" + bundle.id);
+    await traverse("back");
     const badge = toolbarButton(i18n.t("bundleActions.diagnostics"))!;
     expect(badge.textContent).toBe(i18n.t("usage.traffic.badge"));
     await act(async () => badge.click());

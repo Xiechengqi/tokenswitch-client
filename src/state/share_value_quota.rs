@@ -1535,6 +1535,23 @@ impl ServerStateInner {
                     && (g.policy.value_quota.is_some() || g.market_web_search())
             })
     }
+    pub(crate) fn switch_value_ready(
+        &self,
+        share: &Share,
+        providers: &ProviderStore,
+        config: &ServerConfig,
+    ) -> anyhow::Result<bool> {
+        if !share.user_grants.values().any(|g| {
+            g.active && (g.policy.value_quota.is_some() || g.pending_value_quota.is_some())
+        }) {
+            return Ok(true);
+        }
+        let coverage = self.value_model_coverage(share, providers, config, now_ms_i64())?;
+        Ok(verified_text_bindings(share, providers)
+            && !coverage.is_empty()
+            && coverage.iter().all(|check| check["ready"] == true))
+    }
+
     /// Market seats bind money to the price: an unpriced model is refused
     /// before send. Owner-managed grants meter it as an explicit $0 attempt.
     pub(crate) async fn share_value_quota_requires_price(
@@ -3320,22 +3337,33 @@ impl ServerStateInner {
         grant: ShareUserGrant,
         now: i64,
     ) -> Option<bool> {
-        let limit = grant.policy.value_quota.as_ref()?.limit_picos().ok()?;
+        grant.policy.value_quota.as_ref()?;
         let config = self.config_snapshot().await;
         let dir = self.config_dir.clone();
         let (id, email) = (share_id.to_owned(), email.to_owned());
         tokio::task::spawn_blocking(move || {
-            let (status, _, _) =
-                value_status(&dir, &config, &id, &email, &grant, now, false, false).ok()?;
-            match status.metering_status.as_str() {
-                "observed" | "conservative" | "pending" => {
-                    Some(status.used_picos.parse::<i128>().ok()? >= limit)
-                }
-                _ => None,
-            }
+            Self::value_quota_exhausted_blocking(&dir, &config, &id, &email, &grant, now)
         })
         .await
         .ok()?
+    }
+
+    pub(crate) fn value_quota_exhausted_blocking(
+        dir: &std::path::Path,
+        config: &ServerConfig,
+        id: &str,
+        email: &str,
+        grant: &ShareUserGrant,
+        now: i64,
+    ) -> Option<bool> {
+        let limit = grant.policy.value_quota.as_ref()?.limit_picos().ok()?;
+        let (status, _, _) = value_status(dir, config, id, email, grant, now, false, false).ok()?;
+        match status.metering_status.as_str() {
+            "observed" | "conservative" | "pending" => {
+                Some(status.used_picos.parse::<i128>().ok()? >= limit)
+            }
+            _ => None,
+        }
     }
 
     /// One user's status error never fails the list: that row reports

@@ -168,6 +168,11 @@ export function ShareCard({
                 />
               </div>
             )}
+            {share.subdomain && (
+              <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                {t("share.shareSlug")} · <bdi>{share.subdomain}</bdi>
+              </p>
+            )}
             <ShareAccess share={share} onShowPeople={onShowPeople} />
           </div>
 

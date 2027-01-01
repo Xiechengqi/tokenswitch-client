@@ -1476,3 +1476,294 @@ async fn web_share_users_rejects_unsafe_and_stale_edits_atomically() {
         assert_eq!(json!(*state.shares.read().await), before);
     }
 }
+
+pub(super) async fn switch_fixture(two: bool) -> (ServerState, Value) {
+    let state = fixture_state("switch").await;
+    let source = create_bundle_share(&state).await;
+    let other = state.upsert_provider_bundle_command(serde_json::from_value(json!({
+        "id":"alternate","familyId":"family.nvidia","name":"Alternate",
+        "modelPolicy":"single","upstreamModel":"moonshotai/kimi-k2.5",
+        "testApp":"claude","testModel":"moonshotai/kimi-k2.5",
+        "surfaces":[{"app":"claude","enabled":true,"profileId":"claude.nvidia"},
+                    {"app":"codex","enabled":false,"profileId":"codex.nvidia"}],
+        "credentialPatches":{"/settingsConfig/apiKey":{"action":"replace","value":"second-fixture-key"}}
+    })).unwrap()).await.unwrap().unwrap();
+    let mut target = json!({"id":other.id,"revision":other.revision});
+    if two {
+        let mut command = bundle_command(None);
+        command["bundleId"] = json!("alternate");
+        command["subdomain"] = json!("alternate");
+        let share = web_save_provider_bundle_share(&state, &command, None)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::state::stop_share_tunnel(&state, &share.id).await;
+        target["shareId"] = json!(share.id);
+        target["configRevision"] = json!(share.config_revision);
+    }
+    let revision = state
+        .provider_bundle_view(BUNDLE)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let args = json!({"from":{"id":BUNDLE,"revision":revision,"shareId":source.id,
+        "configRevision":source.config_revision},"to":target});
+    (state, args)
+}
+
+#[tokio::test]
+async fn switching_moves_routes_and_descriptors_but_not_users_or_accounting() {
+    let (state, args) = switch_fixture(true).await;
+    let id = args["from"]["shareId"].as_str().unwrap();
+    let other = args["to"]["shareId"].as_str().unwrap();
+    let email = "friend@example.test";
+    state
+        .mutate_shares_immediate(|store| {
+            for s in &mut store.shares {
+                if s.id == id {
+                    s.token_limit = Some(300);
+                    s.tokens_used = 17;
+                    let mut grant = ShareUserGrant {
+                        email: email.into(),
+                        role: "shareto".into(),
+                        active: true,
+                        ..Default::default()
+                    };
+                    grant.policy.token_limit = Some(90);
+                    grant.usage.lifetime.tokens_used = 7;
+                    s.user_grants.insert(email.into(), grant);
+                    s.allow_personal_credits = true;
+                } else {
+                    s.enabled = false;
+                    s.status = "paused".into();
+                }
+            }
+        })
+        .await
+        .unwrap();
+    let before = stored_share(&state, id).await;
+    let second = stored_share(&state, other).await;
+    let preview = web_bundle_switch(&state, &args, false).await.unwrap();
+    assert_eq!(preview["from"]["lost"][0]["app"], "codex");
+    assert_eq!(stored_share(&state, id).await.bindings, before.bindings);
+    let result = web_bundle_switch(&state, &args, true).await.unwrap();
+    let a = stored_share(&state, id).await;
+    let b = stored_share(&state, other).await;
+    assert_eq!(a.bindings, second.bindings);
+    assert_eq!(b.bindings, before.bindings);
+    assert_eq!(a.capacity_pool_id, second.capacity_pool_id);
+    assert_eq!(a.tunnel_subdomain, before.tunnel_subdomain);
+    assert!(a.enabled && !b.enabled && !a.allow_personal_credits && b.allow_personal_credits);
+    assert_eq!((a.token_limit, a.tokens_used), (Some(300), 17));
+    assert_eq!(a.user_grants[email].policy.token_limit, Some(90));
+    assert!(!b.user_grants.contains_key(email));
+    let providers = state.providers_snapshot().await;
+    for (s, expected) in [(&a, "alternate"), (&b, BUNDLE)] {
+        let d = crate::domain::sharing::router_contract::descriptor_for_share(s, &providers);
+        assert_eq!(d.provider_id.as_deref(), Some(expected));
+        assert_eq!(d.share_id, s.id);
+        assert_eq!(d.support.codex, expected == BUNDLE);
+        assert!(s.config_revision > s.router_synced_revision);
+        assert_eq!(
+            s.binding_history.last().unwrap().change_kind.as_deref(),
+            Some("bundle_switch")
+        );
+    }
+    let now = crate::infra::time::now_ms() as i64;
+    let mut store = state.shares.read().await.clone();
+    assert!(store
+        .validate_for_invocation(id, AppKind::Claude, Some("other@example.test"), now)
+        .is_err());
+    let call = store
+        .validate_for_invocation(id, AppKind::Claude, Some(email), now)
+        .unwrap();
+    assert_eq!(
+        crate::domain::sharing::shares::callable_bindings(
+            store.get(&call.share_id).unwrap(),
+            &providers
+        )[&AppKind::Claude],
+        "alternate"
+    );
+    store.record_user_invocation_result(id, Some(email), 5, now);
+    assert_eq!(
+        store.get(id).unwrap().user_grants[email]
+            .usage
+            .lifetime
+            .tokens_used,
+        12
+    );
+    assert!(web_bundle_switch(&state, &args, true).await.is_err());
+    web_bundle_switch(&state, &result["reverse"], true)
+        .await
+        .unwrap();
+    let restored = stored_share(&state, id).await;
+    assert_eq!(restored.bindings, before.bindings);
+    assert_eq!(json!(restored.policy), json!(before.policy));
+    assert_eq!(stored_share(&state, other).await.bindings, second.bindings);
+}
+
+#[tokio::test]
+async fn switch_rechecks_versions_market_and_in_flight_before_moving_to_empty_service() {
+    let (state, args) = switch_fixture(false).await;
+    let id = args["from"]["shareId"].as_str().unwrap();
+    let before = json!(*state.shares.read().await);
+    let mut stale = args.clone();
+    stale["to"]["revision"] = json!(99);
+    assert!(web_bundle_switch(&state, &stale, true).await.is_err());
+    let guard = state.share_in_flight.try_acquire(id, None).unwrap();
+    assert_eq!(
+        web_bundle_switch(&state, &args, true).await.unwrap()["inFlight"],
+        1
+    );
+    drop(guard);
+    assert_eq!(json!(*state.shares.read().await), before);
+    let result = web_bundle_switch(&state, &args, true).await.unwrap();
+    assert_eq!(stored_share(&state, id).await.provider_id, "alternate");
+    assert_eq!(state.shares.read().await.shares.len(), 1);
+    web_bundle_switch(&state, &result["reverse"], true)
+        .await
+        .unwrap();
+    assert_eq!(stored_share(&state, id).await.provider_id, BUNDLE);
+    let updated = web_bundle_switch(&state, &args, true).await.unwrap_err();
+    assert_eq!(updated.code, Some("switch_changed"));
+    let mut request = args.clone();
+    request["from"]["configRevision"] = json!(stored_share(&state, id).await.config_revision);
+    state
+        .mutate_shares_immediate(|store| {
+            store.shares[0]
+                .pending_market_termination_acks
+                .insert("seat".into(), "ack".into());
+        })
+        .await
+        .unwrap();
+    let before = json!(*state.shares.read().await);
+    let err = web_bundle_switch(&state, &request, true).await.unwrap_err();
+    assert_eq!(err.code, Some("switch_market"));
+    assert_eq!(json!(*state.shares.read().await), before);
+}
+
+#[tokio::test]
+async fn switch_persistence_failure_cannot_publish_either_route() {
+    let (state, args) = switch_fixture(true).await;
+    let before = json!(*state.shares.read().await);
+    let second = args["to"]["shareId"].as_str().unwrap();
+    let path = crate::repository::server_sqlite::database_path(&state.config_dir);
+    if crate::repository::server_sqlite::is_committed(&state.config_dir).unwrap() {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(&format!("CREATE TRIGGER fail_switch BEFORE UPDATE ON shares WHEN NEW.share_id='{second}' BEGIN SELECT RAISE(ABORT,'switch rollback test'); END")).unwrap();
+        assert!(web_bundle_switch(&state, &args, true).await.is_err());
+        let rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM shares WHERE share_id=?1 AND provider_id=?2",
+                rusqlite::params![args["from"]["shareId"].as_str().unwrap(), BUNDLE],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    } else {
+        let file = state.config_dir.join("shares.json");
+        std::fs::rename(&file, state.config_dir.join("original-shares.json")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(web_bundle_switch(&state, &args, true).await.is_err());
+    }
+    assert_eq!(json!(*state.shares.read().await), before);
+}
+
+#[tokio::test]
+async fn switch_rejects_market_grants_and_overlapping_services() {
+    let (state, args) = switch_fixture(true).await;
+    for role in ["token_market", "token_market_paused", "shareto"] {
+        state.mutate_shares_debounced(|store| {
+            let mut grant = ShareUserGrant {
+                email: "renter@example.test".into(),
+                role: role.into(),
+                active: true,
+                ..Default::default()
+            };
+            if role == "shareto" {
+                grant.manager = crate::domain::sharing::router_contract::ShareGrantManager::RouterShareMarket;
+            }
+            store.shares[1].user_grants.insert(grant.email.clone(), grant);
+        }).await;
+        let before = json!(*state.shares.read().await);
+        let err = web_bundle_switch(&state, &args, true).await.unwrap_err();
+        assert_eq!(err.code, Some("switch_market"));
+        assert_eq!(json!(*state.shares.read().await), before);
+    }
+    state
+        .mutate_shares_debounced(|store| {
+            store.shares[1].user_grants.remove("renter@example.test");
+            store.shares[1].bindings[0].provider_id = BUNDLE.into();
+        })
+        .await;
+    let before = json!(*state.shares.read().await);
+    let err = web_bundle_switch(&state, &args, true).await.unwrap_err();
+    assert_eq!(err.code, Some("switch_mixed"));
+    assert_eq!(json!(*state.shares.read().await), before);
+}
+
+#[tokio::test]
+async fn forced_switch_only_bypasses_idle_check_and_keeps_old_usage_on_the_address() {
+    let (state, mut args) = switch_fixture(true).await;
+    let id = args["from"]["shareId"].as_str().unwrap().to_owned();
+    let other = args["to"]["shareId"].as_str().unwrap().to_owned();
+    let email = "friend@example.test";
+    state
+        .mutate_shares_immediate(|store| {
+            let share = store.shares.iter_mut().find(|s| s.id == id).unwrap();
+            share.user_grants.insert(
+                email.into(),
+                ShareUserGrant {
+                    email: email.into(),
+                    role: "shareto".into(),
+                    active: true,
+                    ..Default::default()
+                },
+            );
+        })
+        .await
+        .unwrap();
+    let now = crate::infra::time::now_ms() as i64;
+    let (_, running) = state
+        .validate_and_acquire_share_invocation(&id, AppKind::Claude, Some(email), now)
+        .await
+        .unwrap();
+    let peer = state.share_in_flight.try_acquire(&other, None).unwrap();
+    let before = json!(*state.shares.read().await);
+    assert_eq!(
+        web_bundle_switch(&state, &args, true).await.unwrap()["inFlight"],
+        2
+    );
+    args["force"] = json!(true);
+    let mut stale = args.clone();
+    stale["from"]["configRevision"] = json!(0);
+    assert_eq!(
+        web_bundle_switch(&state, &stale, true)
+            .await
+            .unwrap_err()
+            .code,
+        Some("switch_changed")
+    );
+    assert_eq!(json!(*state.shares.read().await), before);
+    web_bundle_switch(&state, &args, true).await.unwrap();
+    assert_eq!(stored_share(&state, &id).await.provider_id, "alternate");
+    assert_eq!(stored_share(&state, &other).await.provider_id, BUNDLE);
+    assert_eq!(state.share_in_flight.count(&id), 1);
+    state
+        .record_share_invocation_result(&id, Some(email), 13, now)
+        .await;
+    assert_eq!(
+        stored_share(&state, &id).await.user_grants[email]
+            .usage
+            .lifetime
+            .tokens_used,
+        13
+    );
+    assert!(!stored_share(&state, &other)
+        .await
+        .user_grants
+        .contains_key(email));
+    drop((running, peer));
+    assert_eq!(state.share_in_flight.count(&id), 0);
+}
