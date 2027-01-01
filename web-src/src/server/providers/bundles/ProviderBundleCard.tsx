@@ -40,7 +40,7 @@ import type { ManagedAuthAccount } from "@/lib/api/auth";
 import type { ProviderBundleView, ProviderResource } from "@/lib/api/providers";
 import type { ShareRecord } from "@/lib/api/share";
 import { formatRelativeTime } from "@/components/SubscriptionQuotaFooter";
-import { fmtInt, getLocaleFromLanguage } from "@/components/usage/format";
+import { fmtInt, getLocaleFromLanguage, modelBlockAlert } from "@/components/usage/format";
 import type { ShareFocus } from "./bundleShare";
 import { isParallelBlock, type BlockedCaller, type ProviderBundleUsage, type UsageEntry } from "@/types/usage";
 import { useProviderHealth } from "@/lib/query/providerHealth";
@@ -204,7 +204,7 @@ interface ProviderBundleCardProps {
   onConnect?: () => void;
   onEdit?: () => void;
   onEditUsageKey?: () => void;
-  onEditShare?: (field?: ShareFocus) => void;
+  onEditShare?: (field?: ShareFocus | "model") => void;
   onDuplicate: () => void;
   sharePending?: boolean;
   publishError?: { message: string; editAccount: boolean };
@@ -277,12 +277,13 @@ export function ProviderBundleCard({
     }
   }
   const adjustShare = !commands || commands.has("save_provider_bundle_share") ? onEditShare : undefined;
-  const blocks = !tenant && share && (!commands || commands.has("list_shares"))
-    ? blockedCallers?.filter(row => row.active && row.shareId === share.id &&
-        (isParallelBlock(row.reason) ? row.count >= 3 && row.limit != null :
-          ["user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed"].includes(row.reason)) &&
+  const shareBlocks = !tenant && share && (!commands || commands.has("list_shares"))
+    ? blockedCallers?.filter(row => row.shareId === share.id &&
         share.userGrants[row.userEmail]?.manager !== "routerShareMarket")
     : undefined;
+  const modelAlert = shareBlocks && modelBlockAlert(t, shareBlocks);
+  const blocks = shareBlocks?.filter(row => row.active && (isParallelBlock(row.reason) ? row.count >= 3 && row.limit != null :
+    ["user_exhausted", "user_expired", "unauthorized", "owner_only", "app_not_allowed"].includes(row.reason)));
   const first = blocks?.[0];
   const blocked = first && blocks && share && {
     text: blocks.length > 1
@@ -418,6 +419,10 @@ export function ProviderBundleCard({
               <button key={warning.field} type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400"
                 onClick={() => adjustShare(warning.field)}>{warning.text}</button>
             ) : <p key={warning.field} className="text-sm font-medium text-amber-700 dark:text-amber-400">{warning.text}</p>))}
+            {modelAlert && (canEdit && onEditShare ? (
+              <button type="button" onClick={() => onEditShare("model")}
+                className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]">{modelAlert}</button>
+            ) : <p className="text-sm font-medium text-amber-700 dark:text-amber-400 [overflow-wrap:anywhere]">{modelAlert}</p>)}
             {blocked && (blocked.open ? (
               <button type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]"
                 onClick={blocked.open}>{blocked.text}</button>

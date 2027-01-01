@@ -12,6 +12,10 @@ mod route_failures {
     }
 
     async fn fixture_with_chat(chat: bool) -> (ServerState, TcpSocket) {
+        filter_fixture(chat, Value::Null).await
+    }
+
+    async fn filter_fixture(chat: bool, filter: Value) -> (ServerState, TcpSocket) {
         // Reserve a port without listening. No other test can take it.
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -30,6 +34,7 @@ mod route_failures {
         }));
         let bundle = state.upsert_provider_bundle_command(serde_json::from_value(json!({
             "id":BUNDLE,"familyId":"family.custom_http","name":"G","modelPolicy":"passthrough",
+            "requestFilterVersion":1,"requestFilter":filter,
             "transport":{"timeoutMs":1000,"streamFirstByteTimeoutMs":1000},
             "surfaces":surfaces
         })).unwrap()).await.unwrap().unwrap();
@@ -1102,6 +1107,7 @@ mod route_failures {
                     });
                 }
                 OwnerOnly => share.owner_only = true,
+                ModelNotAllowed => unreachable!("checked after Share admission"),
                 Unauthorized => {}
             }
             if reason != Unauthorized {
@@ -1215,6 +1221,208 @@ mod route_failures {
                 false
             );
         }
+    }
+
+    #[tokio::test]
+    async fn model_blocks_preserve_all_http_surfaces_without_service_failures() {
+        for (mode, listed, message) in [
+            (
+                "allowlist",
+                "text-b",
+                r#"Model "text-a" is not allowed on this service. Allowed models: text-b."#,
+            ),
+            (
+                "denylist",
+                "text-a",
+                r#"Model "text-a" is blocked on this service. Choose another model."#,
+            ),
+        ] {
+            let (state, _socket) =
+                filter_fixture(false, json!({"mode":mode,"models":[listed]})).await;
+            for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
+                let mut count = inference(app, false);
+                *count.uri_mut() = match app {
+                    AppKind::Claude => "/v1/messages/count_tokens",
+                    AppKind::Codex => "/v1/responses/input_tokens",
+                    AppKind::Gemini => "/v1beta/models/text-a:countTokens",
+                }
+                .parse()
+                .unwrap();
+                for (req, stream) in [
+                    (inference(app, false), false),
+                    (inference(app, true), true),
+                    (count, false),
+                ] {
+                    let (status, headers, body, log) =
+                        invoke(&state, req, app.as_str(), OWNER).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    assert_eq!(
+                        headers["x-tokenswitch-error-code"],
+                        "provider_requested_model_filtered"
+                    );
+                    assert_eq!(headers["x-tokenswitch-upstream-sent"], "0");
+                    assert_eq!(headers["x-tokenswitch-error-scope"], "provider");
+                    assert_eq!(body["error"]["message"], message);
+                    assert_eq!(log.requested_model.as_deref(), Some("text-a"));
+                    assert_eq!(log.bundle_id, BUNDLE);
+                    assert_eq!(log.app, app);
+                    assert_eq!(log.is_streaming, stream);
+                    assert_eq!(
+                        log.failure_kind.as_deref(),
+                        Some("provider_requested_model_filtered")
+                    );
+                    assert_eq!(log.share_id.as_deref(), Some(app.as_str()));
+                    assert_eq!(log.user_email.as_deref(), Some(OWNER));
+                    assert_eq!(classify(&log), Traffic::Ignore);
+                    assert_eq!(log.quota_tokens(), 0);
+                    assert_eq!(log.share_counter_tokens, None);
+                    let wire = crate::state::share_request_log_entry(&state, &log)
+                        .await
+                        .unwrap();
+                    assert_eq!(wire.requested_model, "text-a");
+                    assert!(wire.actual_model.is_empty());
+                    assert_eq!(wire.provider_id, "unresolved-route");
+                }
+            }
+            let bundles =
+                usage_page(&state, "/web-api/usage/provider-bundles?bundleId=test-http").await;
+            assert!(bundles["data"].as_array().unwrap().is_empty());
+            state
+                .query_usage(|usage| {
+                    for app in [AppKind::Claude, AppKind::Codex, AppKind::Gemini] {
+                        assert_eq!(usage.provider_statistics(app, BUNDLE)?.requests, 0);
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let overview =
+                usage_page(&state, "/web-api/usage/overview?failure=model_not_allowed").await;
+            let data = &overview["data"];
+            assert_eq!(data["metrics"]["blockedCount"], 9);
+            assert_eq!(data["metrics"]["serviceFailureCount"], 0);
+            assert_eq!(data["metrics"]["rejectedCount"], 0);
+            assert_eq!(data["blockedCallers"].as_array().unwrap().len(), 3);
+            for row in data["blockedCallers"].as_array().unwrap() {
+                assert_eq!(row["active"], true);
+                assert_eq!(row["models"], json!([{"model":"text-a","count":3}]));
+            }
+            let statuses = crate::api::service_alerts::service_statuses(&state)
+                .await
+                .unwrap();
+            assert!(statuses
+                .iter()
+                .find(|s| s.id == BUNDLE)
+                .unwrap()
+                .failing
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn model_blocks_check_omitted_models_and_unknown_history_before_marking_resolved() {
+        use crate::domain::usage::{query::UsageQuery, store::UsageStore};
+        let (state, _socket) =
+            filter_fixture(false, json!({"mode":"denylist","models":["z"]})).await;
+        let mut usage = UsageStore::default();
+        for (i, model) in ["a", "b", "c", "a", "b", "c", "z"].iter().enumerate() {
+            let mut log = UsageLog::new(
+                AppKind::Codex,
+                "unresolved-route".into(),
+                "".into(),
+                ProviderType::Codex,
+                403,
+                1,
+                Default::default(),
+                Default::default(),
+            );
+            log.request_id = format!("filtered-{i}");
+            log.share_id = Some("codex".into());
+            log.user_email = Some(if i % 2 == 0 {
+                OWNER.into()
+            } else {
+                OWNER.to_uppercase()
+            });
+            log.failure_kind = Some("provider_requested_model_filtered".into());
+            log.requested_model = Some(model.to_string());
+            usage.logs.push(log);
+        }
+        let denied = usage.logs.last().unwrap().clone();
+        for (expected, count, omitted) in [
+            (json!(true), 7, 1),
+            (json!(false), 6, 0),
+            (Value::Null, 10, 0),
+            (json!(true), 11, 1),
+        ] {
+            let mut data = usage.query_overview(&UsageQuery::default()).unwrap();
+            crate::api::usage::resolve_blocked_callers(&mut data, &state, 1).await;
+            let rows = serde_json::to_value(&data.blocked_callers).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["count"], count);
+            assert_eq!(rows[0]["active"], expected);
+            assert_eq!(rows[0]["omittedModelCount"], omitted);
+            let mut models = vec![
+                json!({"model": "a", "count": 2}),
+                json!({"model": "b", "count": 2}),
+                json!({"model": "c", "count": 2}),
+            ];
+            if count >= 10 {
+                models.push(json!({"model": null, "count": 4}));
+            }
+            assert_eq!(rows[0]["models"], json!(models));
+            match count {
+                7 => {
+                    usage.logs.pop();
+                }
+                6 => {
+                    for i in 0..4 {
+                        let mut legacy = usage.logs[0].clone();
+                        legacy.requested_model = None;
+                        legacy.request_id = format!("legacy-{i}");
+                        usage.logs.push(legacy);
+                    }
+                }
+                10 => usage.logs.push(denied.clone()),
+                _ => {}
+            }
+        }
+
+        // Two people hit the same four models, including the omitted one.
+        let mut second = usage.logs.clone();
+        for log in &mut second {
+            log.user_email = Some("second@example.com".into());
+            log.request_id.push_str("-second");
+        }
+        usage.logs.extend(second);
+
+        // The third caller's only known model is allowed. Their older requests
+        // cannot be checked while the filter is in place.
+        for (i, model) in [Some("allowed"), None, None].into_iter().enumerate() {
+            let mut log = denied.clone();
+            log.user_email = Some("third@example.com".into());
+            log.request_id = format!("third-{i}");
+            log.requested_model = model.map(str::to_owned);
+            usage.logs.push(log);
+        }
+        let mut data = usage.query_overview(&UsageQuery::default()).unwrap();
+        crate::api::usage::resolve_blocked_callers(&mut data, &state, 1).await;
+        let rows = serde_json::to_value(&data.blocked_callers).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert_eq!(rows[0]["alertModelCount"], 4);
+        assert_eq!(rows[1]["alertModelCount"], 4);
+        assert_eq!(rows[2]["userEmail"], "third@example.com");
+        assert_eq!(rows[2]["active"], Value::Null);
+        assert!(rows[2].get("alertModelCount").is_none());
+
+        // With the filter removed, even unnamed historical requests are resolved.
+        let (unrestricted, _unrestricted_socket) = fixture().await;
+        let mut data = usage.query_overview(&UsageQuery::default()).unwrap();
+        crate::api::usage::resolve_blocked_callers(&mut data, &unrestricted, 1).await;
+        assert_eq!(data.blocked_callers.len(), 3);
+        assert!(data
+            .blocked_callers
+            .iter()
+            .all(|row| row.active == Some(false)));
     }
 
     #[tokio::test]

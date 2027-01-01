@@ -85,6 +85,10 @@ Codex Share 的 `GET /v1/models?client_version=…` 和 `/models?client_version=
 
 Client 对已鉴权请求使用原始模型 ID，包括 Gemini 路径和 Responses WebSocket 的当前会话模型，然后进行配额准入、模型映射和上游调用。匹配失败返回 `provider_requested_model_filtered`。Share 模型目录使用同一规则，管理目录可检索用于修改名单的模型。被排除的健康检查模型会在编辑器提示，检查执行前也会被拦住。
 
+模型限制返回 HTTP 403 或 Responses WebSocket 错误事件，保留 `scope=provider` 和 `upstreamSent=false`。调用方可以看到被拒模型，允许名单最多提示五项。请求记录保留清理过的 `requestedModel` 和执行限制的 `bundleId`，包括被挡的计数请求和独立的 WebSocket 轮次。未发往上游时留空 Provider ID，避免进入按 Provider 统计的健康指标。Router 同步沿用结算视图和现有 `requestedModel` 字段。使用统计根据原错误码归为 `blocked` 下的 `model_not_allowed`。失败原因每组最多展示三个有名字的模型，缺失模型的旧记录单列在最后。
+
+判断是否已处理时核对全部受影响的接口和模型。接口当前不限模型时，即使旧记录缺少模型名也视为已放开。只要有模型仍被挡，该组就仍受限。若没有明确被挡的模型，但找不到绑定或服务，或仍有限制的接口有记录缺少模型名，失败原因保留该组且不标「已处理」。确认全部放开后才标「已处理」。首页按分享合并提醒，只统计近 24 小时内被模型限制挡住至少三次且确认仍受限的使用者，最多显示两个模型名。
+
 绑定已发布 Share 的名单变更使用 Router 能力 `shareProviderModelFilterV1`。Client 先向 Router 预留受影响的 Share，收到确认后才在本机保存并发布 descriptor。Router 拒绝、连接失败或预留超时时，本机没有保存，编辑器保留输入。旧版 Router 需要升级才能发布带名单的绑定。已有市场租约的有效模型范围受保护。Router 中的历史 Share 限制由 Owner 预览并确认迁移。
 
 模型名单的 `reserve`、`pending` 和 `confirm` 请求在签名和发送前递归排序 payload 的对象键，保留数组顺序。服务修改、分享绑定变更或导入收到预留回执后，Client 在本机提交，成功发布分享后立即在后台对账。备份恢复会清空协商过的 Router 能力，有预留回执时先在后台重新协商，再发布和对账。保存响应无需等待确认。普通保存和没有预留回执的首次发布不触发这次对账。

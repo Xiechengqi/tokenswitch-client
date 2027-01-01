@@ -3140,26 +3140,47 @@ async fn proxy_responses_input_tokens(
                 proxy::ProxyError::conflict("The bound Provider runtime is unavailable"),
             )
         })?;
-    if plan.driver_id.as_str() == "oauth.openai_codex"
-        || plan.profile_id.as_str() == "codex.openai_api_key"
-    {
+    let native = plan.driver_id.as_str() == "oauth.openai_codex"
+        || plan.profile_id.as_str() == "codex.openai_api_key";
+    let result = if native {
         let decoded = proxy::decode_request_body_for_proxy_with_limit(
             &headers,
             body,
             state.request_body_limits.default_bytes,
         )
         .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id.clone(), e))?;
-        return proxy::openai_estimate::response(decoded, &plan.model_policy, false)
-            .await
-            .map_err(|e| InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, e));
+        proxy::openai_estimate::response(decoded, &plan.model_policy, false).await
+    } else {
+        responses_input_tokens_with_policy(
+            &headers,
+            body,
+            state.request_body_limits.default_bytes,
+            Some(&plan.model_policy),
+        )
+    };
+    if let Err(error) = &result {
+        if error.error_code() == "provider_requested_model_filtered" {
+            let stored = state
+                .providers
+                .read()
+                .await
+                .providers
+                .iter()
+                .find(|p| p.app == AppKind::Codex && p.provider.id == provider_id)
+                .cloned();
+            if let Some(stored) = stored {
+                let context = proxy::request_context_from_headers(&headers);
+                proxy::record_model_block(&state, &stored, &context, error, false).await;
+            }
+        }
     }
-    responses_input_tokens_with_policy(
-        &headers,
-        body,
-        state.request_body_limits.default_bytes,
-        Some(&plan.model_policy),
-    )
-    .map_err(|error| InferenceApiError::api(InferenceSurface::OpenAi, request_id, error))
+    result.map_err(|error| {
+        if native {
+            InferenceApiError::proxy(InferenceSurface::OpenAi, request_id, error)
+        } else {
+            InferenceApiError::api(InferenceSurface::OpenAi, request_id, ApiError::proxy(error))
+        }
+    })
 }
 
 /// Estimates input tokens for `/v1/responses/input_tokens`.
@@ -3174,7 +3195,7 @@ fn responses_input_tokens_response(
     body: Bytes,
     decoded_limit: usize,
 ) -> Result<Response, ApiError> {
-    responses_input_tokens_with_policy(headers, body, decoded_limit, None)
+    responses_input_tokens_with_policy(headers, body, decoded_limit, None).map_err(ApiError::proxy)
 }
 
 fn responses_input_tokens_with_policy(
@@ -3182,20 +3203,20 @@ fn responses_input_tokens_with_policy(
     body: Bytes,
     decoded_limit: usize,
     policy: Option<&crate::domain::providers::runtime::RuntimeModelPolicy>,
-) -> Result<Response, ApiError> {
-    let body = crate::proxy::decode_request_body_for_proxy_with_limit(headers, body, decoded_limit)
-        .map_err(ApiError::proxy)?;
-    let request = serde_json::from_slice::<Value>(&body)
-        .map_err(|error| ApiError::bad_request(format!("invalid token count JSON: {error}")))?;
+) -> Result<Response, proxy::ProxyError> {
+    let body =
+        crate::proxy::decode_request_body_for_proxy_with_limit(headers, body, decoded_limit)?;
+    let request = serde_json::from_slice::<Value>(&body).map_err(|error| {
+        proxy::ProxyError::bad_request(format!("invalid token count JSON: {error}"))
+    })?;
     if let Some(policy) = policy {
         proxy::ProxyError::check_requested_model(
             policy,
             request.get("model").and_then(Value::as_str),
-        )
-        .map_err(ApiError::proxy)?;
+        )?;
     }
     let input_tokens = crate::proxy::responses_estimate::estimate_responses_input_tokens(&request)
-        .map_err(ApiError::bad_request)?;
+        .map_err(proxy::ProxyError::bad_request)?;
     let mut response = Json(json!({
         "object": "response.input_tokens",
         "input_tokens": input_tokens,

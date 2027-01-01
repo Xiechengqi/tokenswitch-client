@@ -439,7 +439,9 @@ impl RequestAuditLifecycle {
         // An inactive binding has no inference to settle, even if the caller drops the 410 body.
         if status != StatusCode::SWITCHING_PROTOCOLS
             // Discovery has an audit lifecycle but no inference Usage row to settle.
-            && !matches!(self.operation, "count_tokens" | "models")
+            && self.operation != "models"
+            && (self.operation != "count_tokens"
+                || self.error_code.as_deref() == Some("provider_requested_model_filtered"))
             && self.error_code.as_deref()
                 != Some(crate::proxy::ProxyError::ANTIGRAVITY_RETIRED_CODE)
         {

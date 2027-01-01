@@ -251,6 +251,44 @@ it("routes active share blocks to the right control or filtered history and hide
   };
   const button = (label: string) => [...node.querySelectorAll("button")].find(b => b.textContent === label);
   try {
+    const model = { ...base, reason: "model_not_allowed" as const, count: 3,
+      models: [{ model: "gpt-5.4", count: 2 }, { model: "mini", count: 1 }] };
+    const occasional = { ...model, count: 2, models: [{ model: "rare", count: 2 }] };
+    await render([occasional, { ...occasional, userEmail: "bob@example.com" }]);
+    expect.soft(node.textContent).not.toContain("rare");
+    await render([model, base, { ...occasional, userEmail: "bob@example.com" },
+      { ...model, userEmail: "buyer@example.com" }, { ...model, shareId: "other" }]);
+    const single = button("alice@example.com 用了不允许的模型：gpt-5.4、mini，被挡 3 次");
+    expect.soft(single).toBeTruthy();
+    expect.soft(node.textContent).toContain("alice@example.com 的授权已到期，被挡 5 次");
+    single?.click();
+    expect.soft(edit).toHaveBeenLastCalledWith("model");
+    edit.mockClear();
+    const legacy = { ...model, active: null, userEmail: "old@example.com", models: [{ model: null, count: 3 }] };
+    await render([model, legacy, { ...model, userEmail: "bob@example.com", count: 6,
+      models: [{ model: "claude-haiku", count: 3 }, { model: "gpt-5.4", count: 2 }, { model: null, count: 1 }] }]);
+    expect.soft(node.textContent).not.toContain(email);
+    expect.soft(node.textContent).not.toContain("×");
+    const multiple = button("2 人用了不允许的模型 · gpt-5.4、claude-haiku 等 3 个 · 共 9 次");
+    expect.soft(multiple).toBeTruthy();
+    multiple?.click();
+    expect.soft(edit).toHaveBeenLastCalledWith("model");
+    await render([legacy]);
+    expect.soft(node.textContent).not.toContain("用了不允许的模型");
+    const mixed = { ...model, count: 6, models: [...model.models, ...legacy.models] };
+    for (const active of [null, false]) {
+      await render([{ ...mixed, active }]);
+      expect.soft(node.textContent).not.toContain("用了不允许的模型");
+      expect.soft(node.textContent).not.toContain("gpt-5.4");
+    }
+    await render([{ ...model, count: 6, models: [...model.models, { model: "extra", count: 1 }], omittedModelCount: 2 }]);
+    expect.soft(button("alice@example.com 用了不允许的模型：gpt-5.4、mini 等 5 个，被挡 6 次")).toBeTruthy();
+    const overlapping = { ...model, count: 5, models: [...model.models, { model: "extra", count: 1 }],
+      omittedModelCount: 1, alertModelCount: 4 };
+    await render([overlapping, { ...overlapping, userEmail: "bob@example.com" }]);
+    expect.soft(button("2 人用了不允许的模型 · gpt-5.4、mini 等 4 个 · 共 10 次")).toBeTruthy();
+    await render([{ ...model, active: false }]);
+    expect(node.textContent).not.toContain("gpt-5.4");
     for (const [reason, text, target] of [
       ["user_exhausted", "alice@example.com 的额度已用完", { email }],
       ["user_expired", "alice@example.com 的授权已到期", { email }],

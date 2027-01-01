@@ -47,6 +47,82 @@ pub(super) fn usage_route(
     }
 }
 
+/// HTTP uses the admitted request's finalizer. Native socket frames and
+/// local invocations have no HTTP terminal of their own.
+pub(crate) async fn record_model_block(
+    state: &ServerState,
+    stored: &StoredProvider,
+    context: &UsageLogContext,
+    error: &super::ProxyError,
+    socket_turn: bool,
+) {
+    let Some((model, _)) = error.model_rejection() else {
+        return;
+    };
+    if context.is_health_check {
+        return;
+    }
+    let mut route = Box::new(usage_route(
+        stored,
+        UsageModelMetadata {
+            requested_model: (!model.is_empty()).then(|| model.to_owned()),
+            ..Default::default()
+        },
+        context,
+        socket_turn || context.is_streaming,
+    ));
+    // The bundle enforced its list before an upstream attempt existed.
+    // Health statistics (including archived hours) are keyed by provider ID.
+    route.provider_id.clear();
+    route.account_ref = None;
+    route.auth_identity_generation = None;
+    if !socket_turn && context.share_id.is_some() {
+        if let Some(id) = context.request_id.as_deref() {
+            state.enrich_audit_request(
+                id,
+                AuditRequestDetails {
+                    usage_route: Some(route),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+    }
+    let now = crate::infra::time::now_ms();
+    let id = if socket_turn {
+        super::forwarder::new_audit_correlation_id(if context.share_id.is_some() {
+            "req_turn"
+        } else {
+            "turn"
+        })
+    } else {
+        context
+            .request_id
+            .clone()
+            .unwrap_or_else(crate::domain::sharing::quota_cycle::opaque_id)
+    };
+    state
+        .finalize_usage_request_lifecycle(
+            stored.app,
+            id,
+            context.share_id.clone(),
+            context.user_email.clone(),
+            error.status.as_u16(),
+            if socket_turn {
+                now
+            } else {
+                context.started_at_ms.unwrap_or(now)
+            },
+            now,
+            1,
+            false,
+            Some(error.error_code().into()),
+            Some(route),
+            None,
+        )
+        .await;
+}
+
 pub(super) async fn prepare_usage_log(
     state: &ServerState,
     stored: &StoredProvider,

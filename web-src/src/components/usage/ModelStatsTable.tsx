@@ -48,11 +48,14 @@ export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStat
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : rows.map((row) => {
-            const requested = row.requestedModels.map((model) => usageModel(t, model)).join(", ");
+            const requested = row.requestedModels.join(", ");
+            const recorded = row.requestedModels.includes(row.actualModel);
+            const missing = row.actualModel === "unknown" && !requested && row.metrics.blockedCount > 0;
+            const model = missing ? t("usage.modelUnrecorded") : recorded ? row.actualModel : usageModel(t, row.actualModel);
             return (
               <TableRow key={`${row.app}:${row.actualModel}`}>
                 <TableCell><span className="flex items-center gap-2"><ProviderIcon icon={APP_ICONS[row.app]} name={row.app} size={18} /><span>{t(`usage.appFilter.${row.app}`, row.app)}</span></span></TableCell>
-                <TableCell className="font-mono text-xs">{usageModel(t, row.actualModel)}</TableCell>
+                <TableCell className="max-w-[280px] font-mono text-xs [overflow-wrap:anywhere]">{model}</TableCell>
                 <TableCell className="max-w-[280px] truncate font-mono text-xs text-muted-foreground" title={requested}>{requested || "-"}</TableCell>
                 <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
                 <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>

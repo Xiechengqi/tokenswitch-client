@@ -505,7 +505,12 @@ pub(super) async fn create(
     let omitted_model_digest = hash(&input);
     input["model"] = json!(model);
     let digest = hash(&input);
-    ProxyError::check_requested_model(&execution.plan.model_policy, Some(&model))?;
+    if let Err(error) =
+        ProxyError::check_requested_model(&execution.plan.model_policy, Some(&model))
+    {
+        crate::proxy::record_model_block(&state, &execution.stored, &ctx, &error, false).await;
+        return Err(error);
+    }
     let key = optional_header(&headers, "idempotency-key")
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if key.is_empty() || key.len() > 256 {
@@ -862,7 +867,11 @@ pub(crate) async fn lookup(
         .check_muse_media_access(share, &ctx, model, &execution.plan)
         .await
         .map_err(value_quota_proxy_error)?;
-    ProxyError::check_requested_model(&execution.plan.model_policy, Some(model))?;
+    if let Err(error) = ProxyError::check_requested_model(&execution.plan.model_policy, Some(model))
+    {
+        crate::proxy::record_model_block(&state, &execution.stored, &ctx, &error, false).await;
+        return Err(error);
+    }
     if operation == "content" {
         if job.status != "completed" {
             return Err(missing());

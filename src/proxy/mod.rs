@@ -134,6 +134,7 @@ pub(crate) mod trae_runtime;
 mod transforms;
 mod unique_json;
 mod usage;
+pub(crate) use usage::record_model_block;
 pub(crate) mod value_metering;
 pub(crate) mod web_session;
 pub(crate) mod web_session_runtime;
@@ -151,6 +152,7 @@ pub use forwarder::forward_grok_media;
 pub(crate) use forwarder::forward_grok_media_provider_test;
 pub(crate) use forwarder::forward_provider_test;
 pub(crate) use forwarder::refresh_codex_model_capabilities;
+pub(crate) use forwarder::request_context_from_headers;
 pub(crate) use forwarder::ProviderTestActualModel;
 pub(crate) use forwarder::{bind_codex_models_manifest, forward_codex_models_manifest};
 pub(crate) use forwarder::{codex_image_models, codex_image_probe_for_model};
@@ -319,7 +321,7 @@ impl ProxyError {
     const RESPONSE_CONTEXT_UNAVAILABLE_PREFIX: &'static str = "[CC_RESPONSE_CONTEXT_UNAVAILABLE] ";
     const REQUEST_MEMORY_EXHAUSTED_PREFIX: &'static str = "[CC_REQUEST_MEMORY_EXHAUSTED] ";
 
-    pub(super) fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: axum::http::StatusCode::BAD_REQUEST,
             message: message.into(),
@@ -579,6 +581,9 @@ impl ProxyError {
     }
 
     pub fn client_message(&self) -> &str {
+        if let Some((_, message)) = self.model_rejection() {
+            return message;
+        }
         if policy::Signal::from_error(self).is_some() {
             return "The upstream policy prevented completion of this request";
         }
@@ -678,8 +683,18 @@ impl ProxyError {
             .map(|(metadata, _)| metadata)
     }
 
-    const REQUEST_MODEL_REJECTION: &'static str =
-        "The Provider does not accept this requested model";
+    // The bounded ID contains no controls, so even quotes or delimiters in it
+    // cannot change the boundary between local metadata and public wording.
+    const REQUEST_MODEL_REJECTION: &'static str = "[request_model_filtered]";
+
+    fn model_rejection(&self) -> Option<(&str, &str)> {
+        if self.status != axum::http::StatusCode::FORBIDDEN {
+            return None;
+        }
+        self.message
+            .strip_prefix(Self::REQUEST_MODEL_REJECTION)?
+            .split_once('\n')
+    }
 
     pub(crate) fn check_requested_model(
         policy: &crate::domain::providers::runtime::RuntimeModelPolicy,
@@ -695,9 +710,32 @@ impl ProxyError {
                 Self::bad_request("A request model is required by the Provider model filter")
             })?;
         if !filter.allows(model) {
+            use crate::domain::providers::request_filter::FilterMode;
+            let id = crate::domain::usage::value_pricing::diagnostic_identity(model);
+            let quoted = serde_json::Value::String(id.clone());
+            let message = match filter.mode {
+                FilterMode::Allowlist => {
+                    let mut allowed = filter
+                        .models
+                        .iter()
+                        .take(5)
+                        .map(|name| name.replace('\\', "\\\\").replace('"', r#"\""#))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if filter.models.len() > 5 {
+                        allowed.push_str(&format!(" and {} more", filter.models.len() - 5));
+                    }
+                    format!(
+                        "Model {quoted} is not allowed on this service. Allowed models: {allowed}."
+                    )
+                }
+                FilterMode::Denylist => {
+                    format!("Model {quoted} is blocked on this service. Choose another model.")
+                }
+            };
             return Err(Self {
                 status: axum::http::StatusCode::FORBIDDEN,
-                message: Self::REQUEST_MODEL_REJECTION.into(),
+                message: format!("{}{id}\n{message}", Self::REQUEST_MODEL_REJECTION),
             });
         }
         Ok(())
@@ -714,9 +752,7 @@ impl ProxyError {
         if policy::Signal::from_error(self).is_some() {
             return Some("request");
         }
-        if self.status == axum::http::StatusCode::FORBIDDEN
-            && self.message == Self::REQUEST_MODEL_REJECTION
-        {
+        if self.model_rejection().is_some() {
             return Some("provider");
         }
         if let Some(rejection) = self.devin_rejection() {
@@ -799,9 +835,7 @@ impl ProxyError {
         {
             return "context_length_exceeded";
         }
-        if self.status == axum::http::StatusCode::FORBIDDEN
-            && self.message == Self::REQUEST_MODEL_REJECTION
-        {
+        if self.model_rejection().is_some() {
             return "provider_requested_model_filtered";
         }
         if let Some(rejection) = self.devin_rejection() {

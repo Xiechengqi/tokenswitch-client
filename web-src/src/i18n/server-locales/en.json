@@ -3403,6 +3403,10 @@
     "blockResolved": "Resolved",
     "blockTimes": "Blocked {{count}} times",
     "omittedBlocks": "{{count}} more blocked requests not shown",
+    "modelNotAllowed": "Model not allowed",
+    "modelUnrecorded": "Not recorded",
+    "moreBlockedModels": "{{count}} more models",
+    "moreBlockedModels_one": "{{count}} more model",
     "blockReason": {
       "user_exhausted": "Personal quota used up",
       "user_expired": "Access expired",
@@ -3414,7 +3418,8 @@
       "share_exhausted": "Share quota used up",
       "share_expired": "Share expired",
       "share_paused": "Share paused",
-      "quota_unavailable": "Quota unavailable"
+      "quota_unavailable": "Quota unavailable",
+      "model_not_allowed": "Model outside the allowed list"
     },
     "blockAction": {
       "user_exhausted": "Raise this person’s quota in the share’s access list",
@@ -3427,7 +3432,8 @@
       "share_exhausted": "Raise the share’s total quota",
       "share_expired": "Extend the share’s expiration date",
       "share_paused": "Resume sharing",
-      "quota_unavailable": "Check quota settings and sync status"
+      "quota_unavailable": "Check quota settings and sync status",
+      "model_not_allowed": "To grant access, allow this model in APIs and models. Otherwise, ask the caller to choose an allowed model"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} used up their quota · Blocked {{count}} times",
@@ -3442,7 +3448,11 @@
       "user_exhausted_one": "{{email}} used up their quota · Blocked once",
       "user_expired_one": "Access expired for {{email}} · Blocked once",
       "unauthorized_one": "{{email}} is not on the access list · Blocked once",
-      "app_not_allowed_one": "{{email}} cannot use this API · Blocked once"
+      "app_not_allowed_one": "{{email}} cannot use this API · Blocked once",
+      "model_not_allowed": "{{email}} was blocked {{count}} times for requesting disallowed models · {{models}}",
+      "modelMultiple": "{{people}} people requested disallowed models · {{models}} · {{count}} requests blocked",
+      "modelSeparator": ", ",
+      "modelList": "{{models}} ({{count}} models in total)"
     },
     "blockTimes_one": "Blocked once",
     "omittedBlocks_one": "One more blocked request not shown",

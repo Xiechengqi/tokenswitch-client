@@ -488,13 +488,13 @@ export function ProviderBundlesPage({
     return () => clearTimeout(timer);
   }, [awaitingBundle]);
 
-  const editService = (bundle: ProviderBundleView, initialSection?: "share" | ShareFocus | "repair", repairAccountId?: string) => {
+  const editService = (bundle: ProviderBundleView, initialSection?: "share" | ShareFocus | "repair" | "model", repairAccountId?: string) => {
     const edit = () => openEditor({ mode: "edit", id: bundle.id, initialSection, repairAccountId });
     if (leaveRef.current) leaveRef.current(edit);
     else edit();
   };
   const editAccountService: EditAccountService = (bundle, repair) =>
-    editService(bundle, repair ? "repair" : undefined, repair?.id);
+    repair === "model" ? editService(bundle, "model") : editService(bundle, repair ? "repair" : undefined, repair?.id);
   const overview = renderOverview?.(share => {
     const matches = bundles.filter(bundle => sharesByBundle.get(bundle.id)?.id === share.id);
     const bundle = matches[0];

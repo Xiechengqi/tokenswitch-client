@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import type { ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
+import type { BlockedCaller, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
 export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName" | "shareName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
@@ -46,6 +46,38 @@ export function usageModel(t: TFunction, model?: string | null) {
   return !model || model === "unknown" ? t("usage.unknownModel", "未知") : model;
 }
 
+export function blockedModels(t: TFunction, caller: BlockedCaller) {
+  const models = caller.models ?? [];
+  const missing = models.find(item => !item.model);
+  if (models.length <= 1 && !caller.omittedModelCount) return models[0]?.model || t("usage.modelUnrecorded");
+  const items = models.filter(item => item.model).map(({ model, count }) => `${model} × ${count}`);
+  if (caller.omittedModelCount) items.push(t("usage.moreBlockedModels", { count: caller.omittedModelCount }));
+  if (missing) items.push(`${t("usage.modelUnrecorded")} × ${missing.count}`);
+  return items.join(" · ");
+}
+
+export function modelBlockAlert(t: TFunction, callers: BlockedCaller[]) {
+  // The overview already groups by share, normalized email and reason.
+  const rows = callers.filter(row => row.reason === "model_not_allowed" && row.active === true && row.count >= 3);
+  if (!rows.length) return;
+  const counts = new Map<string, number>();
+  let count = 0;
+  for (const row of rows) {
+    count += row.count;
+    for (const item of row.models ?? []) {
+      if (item.model) counts.set(item.model, (counts.get(item.model) ?? 0) + item.count);
+    }
+  }
+  const names = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([model]) => model);
+  const total = rows[0].alertModelCount ?? counts.size + (rows[0].omittedModelCount ?? 0);
+  const list = names.join(t("usage.blockAlert.modelSeparator"));
+  const models = total > 2 ? t("usage.blockAlert.modelList", { models: list, count: total }) : list;
+  if (rows.length === 1) {
+    return t("usage.blockAlert.model_not_allowed", { email: rows[0].userEmail, models, count });
+  }
+  return t("usage.blockAlert.modelMultiple", { people: rows.length, models, count });
+}
+
 export function isFailedRequest(row: UsageRequest) {
   return row.outcome !== "success" && row.outcome !== "pending";
 }
@@ -76,6 +108,7 @@ export function requestServiceReason(row: UsageRequest) {
 export function outcomeLabelKey(row: UsageRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
+  if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";
   if (row.shareBlock) return `usage.blockReason.${row.shareBlock.reason}`;
   const reason = requestServiceReason(row);
   if (reason === "model") return "usage.modelUnavailable";

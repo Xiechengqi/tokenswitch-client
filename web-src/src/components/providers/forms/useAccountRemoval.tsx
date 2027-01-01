@@ -10,7 +10,7 @@ import { useProviderBundlesQuery } from "@/lib/query/providerBundles";
 import { servicesUsingAccounts } from "@/server/providers/bundles/bundleCard";
 import { logoutAccountsAndClearSelection, removeAccountAndUpdateSelection } from "./accountSelectionActions";
 
-export type EditAccountService = (bundle: ProviderBundleView, repair?: ManagedAuthAccount) => void;
+export type EditAccountService = (bundle: ProviderBundleView, repair?: ManagedAuthAccount | "model") => void;
 export const OpenAccountService = createContext<EditAccountService>(() => {});
 
 interface RemovalOptions {

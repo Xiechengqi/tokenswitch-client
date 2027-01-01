@@ -3388,6 +3388,10 @@
     "blockResolved": "対応済み",
     "blockTimes": "{{count}} 回",
     "omittedBlocks": "ほかにブロックされたリクエストが {{count}} 件あります",
+    "modelNotAllowed": "モデルが許可されていません",
+    "modelUnrecorded": "記録なし",
+    "moreBlockedModels": "ほか {{count}} モデル",
+    "moreBlockedModels_one": "ほか {{count}} モデル",
     "blockReason": {
       "user_exhausted": "個人の利用枠を使い切りました",
       "user_expired": "利用期限切れ",
@@ -3399,7 +3403,8 @@
       "share_exhausted": "共有の利用枠を使い切りました",
       "share_expired": "共有の期限切れ",
       "share_paused": "共有を一時停止中",
-      "quota_unavailable": "利用枠を確認できません"
+      "quota_unavailable": "利用枠を確認できません",
+      "model_not_allowed": "許可範囲外のモデル"
     },
     "blockAction": {
       "user_exhausted": "共有の許可リストでこの人の利用枠を増やしてください",
@@ -3412,7 +3417,8 @@
       "share_exhausted": "共有の利用枠を増やしてください",
       "share_expired": "共有の期限を延長してください",
       "share_paused": "共有を再開してください",
-      "quota_unavailable": "利用枠の設定と同期状況を確認してください"
+      "quota_unavailable": "利用枠の設定と同期状況を確認してください",
+      "model_not_allowed": "利用を認める場合は「API とモデル」でこのモデルを許可してください。それ以外の場合は、許可されたモデルに変更するよう相手に伝えてください"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} が利用枠を使い切り、{{count}} 回ブロック",
@@ -3427,7 +3433,11 @@
       "user_exhausted_one": "{{email}} が利用枠を使い切り、{{count}} 回ブロック",
       "user_expired_one": "{{email}} の利用期限切れで {{count}} 回ブロック",
       "unauthorized_one": "{{email}} が許可リストになく、{{count}} 回ブロック",
-      "app_not_allowed_one": "{{email}} はこの API を使えず、{{count}} 回ブロック"
+      "app_not_allowed_one": "{{email}} はこの API を使えず、{{count}} 回ブロック",
+      "model_not_allowed": "{{email}} が許可されていないモデル（{{models}}）を使い、{{count}} 回ブロックされました",
+      "modelMultiple": "{{people}} 人が許可されていないモデルを使用 · {{models}} · 計 {{count}} 回ブロック",
+      "modelSeparator": "、",
+      "modelList": "{{models}} など計 {{count}} モデル"
     },
     "blockTimes_one": "{{count}} 回",
     "omittedBlocks_one": "ほかにブロックされたリクエストが {{count}} 件あります",

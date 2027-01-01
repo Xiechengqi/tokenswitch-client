@@ -2,7 +2,7 @@ import { Fragment, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useFailureServices } from "./useFailureServices";
 import { type UsageFilters, type UsageOverview } from "@/types/usage";
-import { usageLabels, getLocaleFromLanguage } from "./format";
+import { blockedModels, usageLabels, getLocaleFromLanguage } from "./format";
 
 export function FailureReasons({ overview, onRecords }: {
   overview: UsageOverview;
@@ -22,13 +22,13 @@ export function FailureReasons({ overview, onRecords }: {
     ["rejected", metrics.rejectedCount],
     ["unknown", metrics.unknownFailureCount],
   ] as const).filter(([, count]) => count > 0);
-  function actions(lastAtMs: number, filters: UsageFilters) {
-    const bundle = serviceFor(filters);
+  function actions(lastAtMs: number, filters: UsageFilters, app?: UsageFilters["app"]) {
+    const bundle = serviceFor({ ...filters, app });
     return <>
       <span className="text-xs text-muted-foreground">{t("usage.lastFailure")} {new Date(lastAtMs).toLocaleString(locale)}</span>
       <button type="button" className="text-primary hover:underline" onClick={() => onRecords(filters)}>{t("usage.viewRecords")}</button>
       {bundle && (
-        <button type="button" className="text-primary hover:underline" onClick={() => edit(bundle)}>{t("usage.openService")}</button>
+        <button type="button" className="text-primary hover:underline" onClick={() => edit(bundle, filters.failure === "model_not_allowed" ? "model" : undefined)}>{t("usage.openService")}</button>
       )}
     </>;
   }
@@ -55,14 +55,16 @@ export function FailureReasons({ overview, onRecords }: {
         <p className="text-xs text-muted-foreground">{t("usage.omittedFailures", { count: omittedServiceFailureCount })}</p>
       )}
       {blockedCallers.length > 0 && <h4 className="font-medium">{t("usage.failureClass.blocked")}</h4>}
-      {(blocksExpanded ? blockedCallers : blockedCallers.slice(0, 5)).map(({ shareId, shareName, userEmail, reason, active, count, lastAtMs }) => {
+      {(blocksExpanded ? blockedCallers : blockedCallers.slice(0, 5)).map(caller => {
+        const { shareId, shareName, userEmail, reason, active, count, lastAtMs } = caller;
         return (
           <div key={`${shareId}:${reason}:${userEmail}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
-              <strong>{shareLabel({ shareId, shareName }).text}</strong> · {t(`usage.blockReason.${reason}`, t("usage.otherReason"))} · {userEmail} · {t("usage.blockTimes", { count })}
+              <strong>{shareLabel({ shareId, shareName }).text}</strong> · {t(`usage.blockReason.${reason}`, t("usage.otherReason"))} · {userEmail}
+              {reason === "model_not_allowed" && <> · {blockedModels(t, caller)}</>} · {t("usage.blockTimes", { count })}
               {active === false && <span className="ml-2 text-xs text-muted-foreground">{t("usage.blockResolved")}</span>}
             </div>
-            {actions(lastAtMs, { shareId, userEmail, failure: reason })}
+            {actions(lastAtMs, { shareId, userEmail, failure: reason }, reason === "model_not_allowed" ? caller.app : undefined)}
           </div>
         );
       })}

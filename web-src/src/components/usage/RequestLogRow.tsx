@@ -30,7 +30,9 @@ export function RequestLogRow({ row, service, compact = false, onSelect }: {
   const { t, i18n } = useTranslation();
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language);
   const time = new Date(row.startedAtMs).toLocaleString(locale);
-  const model = usageModel(t, row.actualModel || row.requestedModel || row.model);
+  const model = row.shareBlock?.reason === "model_not_allowed"
+    ? row.requestedModel || t("usage.modelUnrecorded")
+    : usageModel(t, row.actualModel || row.requestedModel || row.model);
   const user = row.userEmail || (!compact && row.accountDisplay !== row.accountRef && row.accountDisplay) || "-";
   const tokens = hasObservedUsage(row) ? fmtInt(requestProcessedTokens(row), locale)
     : row.outcome === "success" && row.usageState ? t(`usage.usageState.${row.usageState}`, "-") : "-";

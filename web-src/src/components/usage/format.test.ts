@@ -5,7 +5,7 @@ import tw from "@/i18n/server-locales/zh-TW.json";
 import en from "@/i18n/server-locales/en.json";
 import ja from "@/i18n/server-locales/ja.json";
 import { SERVICE_FAILURE_REASONS, BLOCK_REASONS, type UsageMetrics, type UsageRequest } from "@/types/usage";
-import { outcomeLabelKey, successRate, usageModel, usageService } from "./format";
+import { blockedModels, outcomeLabelKey, successRate, usageModel, usageService } from "./format";
 
 it.each([
   ["zh", zh, "未选定服务", "未知"],
@@ -123,4 +123,23 @@ it("shows the same response failure even on a 404 or an incomplete stream", () =
   }
   expect(outcomeLabelKey({ outcome: "client_error", statusCode: 404, failureClass: "service",
     serviceFailureReason: "response", streamStatus: "incomplete" } as UsageRequest)).toBe("usage.serviceFailure.response");
+});
+
+it.each([
+  ["zh", zh, "另外 2 个模型"],
+  ["zh-TW", tw, "另外 2 個模型"],
+  ["en", en, "2 more models"],
+  ["ja", ja, "ほか 2 モデル"],
+] as const)("shows named models before unrecorded requests without repeating the total in %s", async (lng, translation, more) => {
+  const i18n = createInstance();
+  await i18n.init({ lng, resources: { [lng]: { translation } }, fallbackLng: false });
+  const t = i18n.getFixedT(lng);
+  const caller = { shareId: "team", userEmail: "a@b.c", lastAtMs: 0, active: true, reason: "model_not_allowed" as const,
+    count: 2, models: [{ model: "gpt-5.4", count: 2 }] };
+  const missing = { model: null, count: 5 };
+  expect.soft(blockedModels(t, caller)).toBe("gpt-5.4");
+  expect.soft(blockedModels(t, { ...caller, count: 5, models: [missing] })).toBe(translation.usage.modelUnrecorded);
+  expect.soft(blockedModels(t, { ...caller, count: 11, omittedModelCount: 2,
+    models: [...caller.models, { model: "b", count: 1 }, { model: "c", count: 1 }, missing] }))
+    .toBe(`gpt-5.4 × 2 · b × 1 · c × 1 · ${more} · ${translation.usage.modelUnrecorded} × 5`);
 });

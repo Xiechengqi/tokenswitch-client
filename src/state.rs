@@ -15843,7 +15843,9 @@ impl ServerStateInner {
         share_block: Option<crate::domain::usage::traffic::ShareBlock>,
     ) {
         let share_block = share_block.filter(|_| !interrupted && status_code >= 400);
-        let mut route = route.filter(|_| !interrupted && status_code >= 500);
+        let filtered = status_code == 403
+            && failure_kind.as_deref() == Some("provider_requested_model_filtered");
+        let mut route = route.filter(|_| !interrupted && (status_code >= 500 || filtered));
         let outcome = if interrupted {
             UsageOutcome::Interrupted
         } else {
@@ -15851,7 +15853,7 @@ impl ServerStateInner {
         };
         let duration_ms = completed_at_ms.saturating_sub(started_at_ms);
         let update_failure_kind = failure_kind.clone();
-        let sent = route.is_some();
+        let attributed = route.is_some();
         let mut skipped = false;
         let should_update = |log: &UsageLog| {
             skipped = log.fallback_receipt.is_some();
@@ -16007,11 +16009,18 @@ impl ServerStateInner {
         log.bundle_id = "unresolved-route".to_string();
         log.apply_context(UsageLogContext {
             request_id: Some(request_id.clone()),
+            data_source: Some(
+                if filtered && share_id.is_none() {
+                    "direct"
+                } else {
+                    "router_share"
+                }
+                .to_string(),
+            ),
             share_id,
             share_name,
             share_slug,
             user_email,
-            data_source: Some("router_share".to_string()),
             usage_state: Some(if interrupted {
                 UsageState::Interrupted
             } else {
@@ -16039,7 +16048,7 @@ impl ServerStateInner {
             ServerEvent::new("usage.created", "usage")
                 .id(request_id)
                 .app(app)
-                .message(if sent {
+                .message(if attributed {
                     "request_finalized"
                 } else {
                     "unresolved_route"
@@ -27582,6 +27591,11 @@ pub(crate) async fn share_request_log_entry(
     state: &ServerState,
     log: &UsageLog,
 ) -> Option<ShareRequestLogEntry> {
+    // Keep the original settlement identity and actual model. The signed
+    // Router DTO already has a requestedModel field for the caller's ID.
+    let filtered_model = (log.failure_kind.as_deref() == Some("provider_requested_model_filtered"))
+        .then_some(log.requested_model.as_ref())
+        .flatten();
     let log = &*log.settlement_view();
     let share_id = log.share_id.clone()?;
     let share = state
@@ -27723,7 +27737,10 @@ pub(crate) async fn share_request_log_entry(
             .as_ref()
             .and(log.client_version.clone())
             .filter(|_| capabilities.is_some_and(|caps| caps.client_identity)),
-        requested_model: log.requested_model.clone().unwrap_or_else(|| model.clone()),
+        requested_model: filtered_model
+            .or(log.requested_model.as_ref())
+            .cloned()
+            .unwrap_or_else(|| model.clone()),
         actual_model: log.actual_model.clone().unwrap_or_else(|| model.clone()),
         actual_model_source: log
             .actual_model_source

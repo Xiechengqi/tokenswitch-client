@@ -314,6 +314,13 @@ const SERVICE_FAILURE_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BlockedModel {
+    pub model: Option<String>,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlockedCaller {
     pub share_id: String,
     pub share_name: Option<String>,
@@ -323,7 +330,15 @@ pub struct BlockedCaller {
     pub count: u64,
     pub last_at_ms: u128,
     pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<BlockedModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_model_count: Option<usize>,
+    /// Distinct named models across the callers included in this share's alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alert_model_count: Option<usize>,
     #[serde(skip)]
+    pub(crate) model_counts: BTreeMap<Option<String>, (u64, BTreeSet<AppKind>)>,
     pub app: AppKind,
 }
 
@@ -611,9 +626,26 @@ impl UsageReport for OverviewReport {
                         limit: None,
                         last_at_ms: 0,
                         active: None,
+                        models: Vec::new(),
+                        omitted_model_count: None,
+                        alert_model_count: None,
+                        model_counts: BTreeMap::new(),
                         app: log.app,
                     });
                 row.count += 1;
+                if block.reason == BlockReason::ModelNotAllowed {
+                    let model = log
+                        .requested_model
+                        .clone()
+                        .filter(|id| !id.trim().is_empty());
+                    let retained = optional_len(&model);
+                    let (count, apps) = self
+                        .budget
+                        .entry(&mut row.model_counts, model, retained + 128)?
+                        .or_default();
+                    *count += 1;
+                    apps.insert(log.app);
+                }
                 if log.completed_at_ms >= row.last_at_ms {
                     self.budget
                         .replace(optional_len(&row.share_name), optional_len(&log.share_name))?;
@@ -671,8 +703,35 @@ impl UsageReport for OverviewReport {
             .map(|row| row.count)
             .sum();
         service_failures.truncate(SERVICE_FAILURE_LIMIT);
+        let blocked_callers = self
+            .blocked
+            .into_values()
+            .map(|mut row| {
+                if !row.model_counts.is_empty() {
+                    let mut ranked: Vec<_> = row
+                        .model_counts
+                        .iter()
+                        .filter(|(model, _)| model.is_some())
+                        .collect();
+                    ranked.sort_unstable_by_key(|(model, (count, _))| {
+                        (std::cmp::Reverse(*count), *model)
+                    });
+                    row.omitted_model_count = Some(ranked.len().saturating_sub(3));
+                    row.models = ranked
+                        .into_iter()
+                        .take(3)
+                        .chain(row.model_counts.get_key_value(&None))
+                        .map(|(model, (count, _))| BlockedModel {
+                            model: model.clone(),
+                            count: *count,
+                        })
+                        .collect();
+                }
+                row
+            })
+            .collect();
         Ok(UsageOverview {
-            blocked_callers: self.blocked.into_values().collect(),
+            blocked_callers,
             omitted_blocked_caller_count: 0,
             service_failures,
             omitted_service_failure_count,
@@ -1078,6 +1137,11 @@ impl UsageStore {
         let mut groups = BTreeMap::<String, BundleAccumulator>::new();
         let mut budget = ReportBudget::default();
         self.visit_logs(&self.report_selection([query])?, |log| {
+            // Admission blocks belong in request history and the blocked
+            // overview, never in the service's attempt totals or streaks.
+            if log.failure_kind.as_deref() == Some("provider_requested_model_filtered") {
+                return Ok(());
+            }
             let matched = query.matches(log);
             if continuous
                 && ((matched && log.is_user_inference())

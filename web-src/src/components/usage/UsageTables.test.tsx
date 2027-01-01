@@ -4,6 +4,7 @@ import i18n from "@/i18n";
 import { ClientStatsTable } from "./ClientStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
 import { ShareUsageTable } from "./ShareUsageTable";
+import { ModelStatsTable } from "./ModelStatsTable";
 import { RequestLogTable } from "./RequestLogTable";
 
 const uuid = "12345678-1234-4567-89ab-123456789abc";
@@ -33,6 +34,10 @@ const classified = {
 };
 vi.mock("./RequestDetailPanel", () => ({ useRequestDetail: () => ({}) }));
 vi.mock("@/lib/query/usage", () => ({
+  useModelUsage: () => ({ data: { data: [
+    { app: "codex", actualModel: "unknown", requestedModels: [], metrics: { ...metrics, blockedCount: 14 } },
+    { app: "claude", actualModel: "unknown", requestedModels: ["unknown"], metrics: { ...metrics, blockedCount: 14 } },
+  ] } }),
   useClientUsage: () => ({ data: { data: [classified, { ...client, clientFamily: "workbuddy" }] } }),
   useProviderBundles: () => ({ data: { data: services.slice(1) } }),
   useUsageRequests: () => ({ data: { data: services } }),
@@ -79,4 +84,12 @@ it.each([
   expect(html).toContain(name === "分享" ? "已删除的分享" : "已删除的服务");
   expect(html).toContain("abcdef01");
   if (name === "服务") expect(html).toContain("Claude 2 · Codex 51 · Gemini 120");
+});
+
+it("distinguishes missing blocked model history from a literal model named unknown", () => {
+  const table = document.createElement("div");
+  table.innerHTML = renderToStaticMarkup(<ModelStatsTable {...props} />);
+  const rows = table.querySelectorAll("tbody tr");
+  expect(rows[0].textContent).toContain("没记录");
+  expect(rows[1].textContent).toContain("unknown");
 });

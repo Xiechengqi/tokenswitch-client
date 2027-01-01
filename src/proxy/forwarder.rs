@@ -2463,10 +2463,13 @@ pub async fn forward_codex_alpha_search(
         &execution.runtime_stored_view(),
         &audit_attempt,
     );
-    ProxyError::check_requested_model(
+    if let Err(error) = ProxyError::check_requested_model(
         &execution.plan.model_policy,
         codex_model_from_body(&body).as_deref(),
-    )?;
+    ) {
+        super::record_model_block(&state, &execution.stored, &request_context, &error, false).await;
+        return Err(error);
+    }
     let body = apply_codex_alpha_search_policy(&body, &execution)?;
     let final_model = codex_model_from_body(&body);
     ensure_share_model_available(
@@ -3064,12 +3067,19 @@ fn check_inference_request_model(
     route: ProxyRoute,
     path: Option<&str>,
     body: &[u8],
+    stream: &mut bool,
 ) -> Result<(), ProxyError> {
     if policy.request_filter().is_none() {
         return Ok(());
     }
     let value: Value = serde_json::from_slice(body)
         .map_err(|_| ProxyError::bad_request("Invalid request JSON"))?;
+    *stream = value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || (route == ProxyRoute::Gemini
+            && path.and_then(adapters::gemini_action) == Some("streamGenerateContent"));
     if route != ProxyRoute::Gemini {
         return ProxyError::check_requested_model(
             policy,
@@ -3345,12 +3355,19 @@ async fn forward_with_attempt_inner(
         if route == ProxyRoute::Gemini {
             validate_gemini_action(&execution.stored, gemini_path.as_deref())?;
         }
-        check_inference_request_model(
+        let mut requested_stream = false;
+        if let Err(error) = check_inference_request_model(
             &execution.plan.model_policy,
             route,
             gemini_path.as_deref(),
             &body,
-        )?;
+            &mut requested_stream,
+        ) {
+            request_context.is_streaming = requested_stream;
+            super::record_model_block(&state, &execution.stored, &request_context, &error, false)
+                .await;
+            return Err(error);
+        }
         if execution.driver_is("oauth.grok_responses")
             && matches!(
                 route,
@@ -4201,13 +4218,28 @@ async fn forward_with_attempt_inner(
             .driver_is("oauth.claude_messages")
         {
             let accounts = accounts_snapshot_for_execution_auth(&state, &execution).await?;
-            let prepared = execution.finalize_claude_request(
+            let prepared = match execution.finalize_claude_request(
                 adapter_request,
                 route,
                 &headers,
                 &accounts,
                 claude_body_retry_stage,
-            )?;
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // The Claude contract also checks explicit fallback selectors.
+                    request_context.is_streaming = requested_stream;
+                    super::record_model_block(
+                        &state,
+                        &execution.stored,
+                        &request_context,
+                        &error,
+                        false,
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
             if request_context.session_id.is_none() {
                 request_context.session_id = prepared.session_id.clone();
             }
@@ -11178,10 +11210,14 @@ async fn forward_grok_media_with_execution_inner(
         return Err(error);
     }
     if method == Method::POST && execution.plan.model_policy.request_filter().is_some() {
-        ProxyError::check_requested_model(
+        if let Err(error) = ProxyError::check_requested_model(
             &execution.plan.model_policy,
             codex_model_from_body(&body).as_deref(),
-        )?;
+        ) {
+            super::record_model_block(&state, &execution.stored, &request_context, &error, false)
+                .await;
+            return Err(error);
+        }
     }
     if share_invocation_guard.is_some() {
         begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
@@ -12605,10 +12641,13 @@ async fn forward_codex_images_request(
     ) {
         return Err(ProxyError::bad_request("Image model unavailable for this route. Subscription variants require exact live evidence"));
     }
-    ProxyError::check_requested_model(
+    if let Err(error) = ProxyError::check_requested_model(
         &execution.plan.model_policy,
         Some(&prepared.requested_model),
-    )?;
+    ) {
+        super::record_model_block(&state, &execution.stored, &request_context, &error, false).await;
+        return Err(error);
+    }
     if share_invocation_guard.is_some() {
         begin_share_quota_usage(&state, AppKind::Codex, &mut request_context).await?;
     }
@@ -15569,7 +15608,7 @@ impl Drop for PendingWebsocketTurnAudit {
     }
 }
 
-fn new_audit_correlation_id(prefix: &str) -> String {
+pub(super) fn new_audit_correlation_id(prefix: &str) -> String {
     let mut random = [0_u8; 12];
     rand::thread_rng().fill_bytes(&mut random);
     format!("{prefix}_{}", hex::encode(random))
@@ -16994,6 +17033,7 @@ async fn bridge_responses_websocket_inner(
                         if let Err(error) = check_websocket_model_admission(
                             state, &execution, &message, original_response_body.as_ref(), codex_session_model.as_deref(),
                         ).await {
+                            super::record_model_block(state, &execution.stored, &request_context, &error, !codex_ws_turn::active()).await;
                             downstream.send(AxumWsMessage::Text(websocket_proxy_error_body(&error))).await
                                 .map_err(|e| ProxyError::bad_gateway(e.to_string()))?;
                             if error.status == StatusCode::CONFLICT { return Err(error); }
@@ -39474,7 +39514,7 @@ fn copy_safe_upstream_response_headers(headers: &HeaderMap, response: &mut Respo
     }
 }
 
-fn request_context_from_headers(headers: &HeaderMap) -> UsageLogContext {
+pub(crate) fn request_context_from_headers(headers: &HeaderMap) -> UsageLogContext {
     let share_id = optional_header(headers, "x-tokenswitch-share-id");
     let data_source = share_id.as_ref().map(|_| "router_share".to_string());
     UsageLogContext {
@@ -55188,54 +55228,134 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
         assert_eq!(entry["has_changes"], true);
     }
 
+    #[test]
+    fn model_block_messages_bound_and_escape_untrusted_names() {
+        let policy = serde_json::from_value(json!({"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["a","b","c","d","e","f","g"]}})).unwrap();
+        let model = format!("模\"型\r\n{}", "字".repeat(400));
+        let error = ProxyError::check_requested_model(&policy, Some(&model)).unwrap_err();
+        assert_eq!(error.error_code(), "provider_requested_model_filtered");
+        assert_eq!(error.error_scope(), Some("provider"));
+        assert!(error.client_message().starts_with(r#"Model "模\"型"#));
+        assert!(!error.client_message().chars().any(char::is_control));
+        assert!(error.client_message().chars().count() < 350);
+        assert!(error
+            .client_message()
+            .ends_with("Allowed models: a, b, c, d, e and 2 more."));
+        assert_eq!(
+            ProxyError::check_requested_model(&policy, None)
+                .unwrap_err()
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
     #[tokio::test]
-    async fn request_model_filter_websocket_rejects_frames_before_opening_an_upstream_socket() {
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = upstream.local_addr().unwrap();
+    async fn model_block_local_request_records_only_the_bounded_caller_id() {
         let (state, mut execution) =
-            codex_bridge_test_context("filtered-frame", format!("http://{origin}")).await;
-        let policy = serde_json::from_value(
-            json!({"mode":"passthrough","requestFilter":{"mode":"denylist","models":["Blocked"]}}),
+            codex_bridge_test_context("filtered-local", "http://127.0.0.1:9".into()).await;
+        Arc::make_mut(&mut execution.plan).model_policy = serde_json::from_value(
+            json!({"mode":"passthrough","requestFilter":{"mode":"allowlist","models":["Allowed"]}}),
         )
         .unwrap();
-        let mut store = state.providers_snapshot().await;
-        Arc::make_mut(&mut execution.plan).model_policy = policy;
-        Arc::make_mut(&mut store.runtime_index).insert_plan_for_test((*execution.plan).clone());
-        state.replace_provider_store_for_test(store).await;
-        let (bridge, server) = spawn_test_responses_bridge(
-            state,
+        let error = forward_provider_test(
+            state.clone(),
+            ProxyRoute::CodexResponses,
             execution,
-            format!("ws://{origin}"),
             None,
-            "filtered-frame",
+            HeaderMap::new(),
+            Bytes::from(json!({"model":"模\n型","input":"hello"}).to_string()),
         )
-        .await;
-        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{bridge}/bridge"))
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code(), "provider_requested_model_filtered");
+        let rows = state
+            .usage_snapshot()
             .await
-            .unwrap();
-        for frame in [
-            json!({"type":"session.update","session":{"model":"Blocked"}}),
-            json!({"type":"response.create","response":{"model":"Blocked","input":"hello"}}),
+            .query_requests(&Default::default(), None, 10)
+            .unwrap()
+            .0;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].requested_model.as_deref(), Some("模型"));
+        assert!(rows[0].actual_model.is_none());
+        assert!(rows[0].share_id.is_none());
+        assert_ne!(rows[0].bundle_id, "unresolved-route");
+    }
+
+    #[tokio::test]
+    async fn request_model_filter_websocket_rejects_frames_before_opening_an_upstream_socket() {
+        for (mode, listed, expected) in [
+            (
+                "allowlist",
+                "Allowed",
+                r#"Model "Blocked" is not allowed on this service. Allowed models: Allowed."#,
+            ),
+            (
+                "denylist",
+                "Blocked",
+                r#"Model "Blocked" is blocked on this service. Choose another model."#,
+            ),
         ] {
-            socket
-                .send(TungsteniteMessage::Text(frame.to_string()))
+            let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = upstream.local_addr().unwrap();
+            let (state, mut execution) =
+                codex_bridge_test_context("filtered-frame", format!("http://{origin}")).await;
+            let policy = serde_json::from_value(
+                json!({"mode":"passthrough","requestFilter":{"mode":mode,"models":[listed]}}),
+            )
+            .unwrap();
+            let mut store = state.providers_snapshot().await;
+            Arc::make_mut(&mut execution.plan).model_policy = policy;
+            Arc::make_mut(&mut store.runtime_index).insert_plan_for_test((*execution.plan).clone());
+            state.replace_provider_store_for_test(store).await;
+            let (bridge, server) = spawn_test_responses_bridge(
+                state.clone(),
+                execution,
+                format!("ws://{origin}"),
+                None,
+                "filtered-frame",
+            )
+            .await;
+            let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{bridge}/bridge"))
                 .await
                 .unwrap();
-            let event = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            for frame in [
+                json!({"type":"session.update","session":{"model":"Blocked"}}),
+                json!({"type":"response.create","response":{"model":"Blocked","input":"hello"}}),
+            ] {
+                socket
+                    .send(TungsteniteMessage::Text(frame.to_string()))
+                    .await
+                    .unwrap();
+                let event = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let error: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                assert_eq!(error["error"]["code"], "provider_requested_model_filtered");
+                assert_eq!(error["error"]["details"]["upstreamSent"], false);
+                assert_eq!(error["error"]["message"], expected);
+                assert_eq!(error["error"]["details"]["scope"], "provider");
+            }
+            let logs = state
+                .usage_snapshot()
                 .await
+                .query_requests(&Default::default(), None, 10)
                 .unwrap()
-                .unwrap()
-                .unwrap();
-            let error: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
-            assert_eq!(error["error"]["code"], "provider_requested_model_filtered");
-            assert_eq!(error["error"]["details"]["upstreamSent"], false);
+                .0;
+            assert_eq!(logs.len(), 2);
+            assert_ne!(logs[0].request_id, logs[1].request_id);
+            for log in logs {
+                assert_eq!(log.requested_model.as_deref(), Some("Blocked"));
+                assert_ne!(log.bundle_id, "unresolved-route");
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), upstream.accept())
+                    .await
+                    .is_err()
+            );
+            server.abort();
         }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), upstream.accept())
-                .await
-                .is_err()
-        );
-        server.abort();
     }
 
     #[test]
@@ -55250,6 +55370,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
                 ProxyRoute::Gemini,
                 Some(path),
                 body.to_string().as_bytes(),
+                &mut false,
             )
         };
         assert!(check(

@@ -363,6 +363,38 @@ pub(crate) async fn resolve_blocked_callers(
     use crate::domain::usage::traffic::{BlockReason, ShareBlock};
     let rows = &mut data.blocked_callers;
     for row in rows.iter_mut() {
+        if row.reason == BlockReason::ModelNotAllowed {
+            // Check every affected surface, including models omitted from the
+            // display. An unrestricted surface also allows unnamed legacy requests.
+            let providers = state.providers.read().await;
+            let shares = state.shares.read().await;
+            let bindings = shares
+                .get(&row.share_id)
+                .map(|share| crate::domain::sharing::shares::routable_bindings(share, &providers));
+            let mut unknown = row.model_counts.is_empty();
+            let blocked = row.model_counts.iter().any(|(model, (_, apps))| {
+                apps.iter().any(|app| {
+                    let plan = bindings
+                        .as_ref()
+                        .and_then(|b| b.get(app))
+                        .and_then(|id| providers.runtime_plan(*app, id));
+                    let Some(plan) = plan else {
+                        unknown = true;
+                        return false;
+                    };
+                    match (plan.model_policy.request_filter(), model) {
+                        (None, _) => false,
+                        (Some(filter), Some(model)) => !filter.allows(model),
+                        (Some(_), None) => {
+                            unknown = true;
+                            false
+                        }
+                    }
+                })
+            });
+            row.active = (blocked || !unknown).then_some(blocked);
+            continue;
+        }
         if row.limit.is_none()
             && matches!(
                 row.reason,
@@ -426,6 +458,43 @@ pub(crate) async fn resolve_blocked_callers(
     });
     data.omitted_blocked_caller_count = rows.iter().skip(50).map(|r| r.count).sum();
     rows.truncate(50);
+
+    // Per-caller top threes can hide the same model. Count distinct names
+    // before serialization, using the same callers the home card can show.
+    if rows.iter().any(|r| r.omitted_model_count.unwrap_or(0) > 0) {
+        use crate::domain::sharing::router_contract::ShareGrantManager;
+        let shares = state.shares.read().await;
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.reason == BlockReason::ModelNotAllowed
+                && row.count >= 3
+                && row.active == Some(true)
+                && !shares
+                    .get(&row.share_id)
+                    .and_then(|share| share.user_grants.get(&row.user_email))
+                    .is_some_and(|g| g.manager == ShareGrantManager::RouterShareMarket)
+            {
+                groups.entry(row.share_id.clone()).or_default().push(index);
+            }
+        }
+        drop(shares);
+        for group in groups.values() {
+            if !group
+                .iter()
+                .any(|&i| rows[i].omitted_model_count.unwrap_or(0) > 0)
+            {
+                continue;
+            }
+            let count = group
+                .iter()
+                .flat_map(|&i| rows[i].model_counts.keys().flatten())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            for &i in group {
+                rows[i].alert_model_count = Some(count);
+            }
+        }
+    }
 }
 
 pub(in crate::api) async fn usage_trends(

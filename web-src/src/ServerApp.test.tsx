@@ -1322,6 +1322,35 @@ describe("Usage failure diagnostics", () => {
     expect.soft(detail.textContent).not.toContain(i18n.t("usage.openService"));
   });
 
+  it("shows model blocks, their counts and missing history and links to model settings", async () => {
+    const caller = { shareId: share.id, shareName: "Team", userEmail: "alice@example.com", active: false,
+      lastAtMs: 1700000000000, count: 9, reason: "model_not_allowed" as const,
+      models: [{ model: "gpt-5.4", count: 4 }, { model: "其他", count: 2 }, { model: null, count: 1 }], omittedModelCount: 2 };
+    const pages = await open({ ...data, serviceFailures: [], blockedCallers: [caller] }, [share]);
+    expect.soft(dialog().textContent).toContain("gpt-5.4 × 4");
+    expect.soft(dialog().textContent).toContain("其他 × 2");
+    expect.soft(dialog().textContent).toContain("Not recorded × 1");
+    expect.soft(dialog().textContent).toContain("2 more models");
+    expect.soft(dialog().textContent).toContain(i18n.t("usage.blockResolved"));
+    const record = { ...caller, requestId: "filtered", app: "codex", supportedApps: ["codex"],
+      outcome: "client_error", statusCode: 403, startedAtMs: caller.lastAtMs, usageState: "missing",
+      bundleId: service.id, failureClass: "blocked", shareBlock: { reason: caller.reason } } as UsageRequest;
+    pages.mockResolvedValue({ data: [record], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: record } as UsageResponse<UsageRequest>);
+    await click(i18n.t("usage.viewRecords"));
+    expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ failure: caller.reason, userEmail: caller.userEmail });
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    expect.soft(row.textContent).toContain("Not recorded");
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect.soft(detail.querySelector("h3")?.textContent).toContain("Model not allowed");
+    expect.soft(detail.textContent).toContain(i18n.t("usage.blockAction.model_not_allowed"));
+    await act(async () => Array.from(detail.querySelectorAll("button")).find(b => b.textContent === i18n.t("usage.openService"))!.click());
+    await settle();
+    expect(container.querySelector("#bundle-panel-models")).toBeTruthy();
+  });
+
   it("shows blocked groups, filters by caller and reason and explains the limit in request details", async () => {
     const caller = { shareId: share.id, shareName: "Team", userEmail: "alice@example.com", active: false, lastAtMs: 1700000000000, count: 4 };
     const pages = await open({ ...data, metrics: { ...metrics, blockedCount: 8 }, serviceFailures: [],

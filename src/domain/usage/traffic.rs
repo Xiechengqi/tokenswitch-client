@@ -88,6 +88,7 @@ pub fn classify(log: &UsageLog) -> Traffic {
     use Traffic::*;
     let stream = log.stream_status.as_deref();
     if !log.is_user_inference()
+        || log.failure_kind.as_deref() == Some("provider_requested_model_filtered")
         || log.is_health_check
         || log.completed_at_ms == 0
         || log.outcome == UsageOutcome::Pending
@@ -232,6 +233,7 @@ pub enum BlockReason {
     ShareExpired,
     SharePaused,
     QuotaUnavailable,
+    ModelNotAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -276,6 +278,7 @@ pub fn share_block(log: &UsageLog) -> Option<ShareBlock> {
             "tokenswitch_user_concurrency_limit_exceeded" => UserParallelLimit,
             "tokenswitch_share_concurrency_limit_exceeded" => ShareParallelLimit,
             "value_quota_exhausted" => UserExhausted,
+            "provider_requested_model_filtered" => ModelNotAllowed,
             _ => return None,
         };
         Some(ShareBlock {
@@ -369,7 +372,6 @@ pub fn failure_class(log: &UsageLog) -> Option<FailureClass> {
             Some(
                 "content_policy_violation"
                     | "tokenswitch_devin_content_policy_blocked"
-                    | "provider_requested_model_filtered"
                     | "tokenswitch_user_identity_required"
                     | "tokenswitch_provider_account_concurrency_limit_exceeded"
                     | "concurrency"
@@ -576,7 +578,7 @@ mod tests {
         ] {
             assert_eq!(classify(&request(code, Some(kind))), Traffic::Ignore);
             let class = match kind {
-                "value_quota_exhausted" => Blocked,
+                "value_quota_exhausted" | "provider_requested_model_filtered" => Blocked,
                 "downstream_cancelled" | "request_cancelled" => Stopped,
                 "tokenswitch_no_available_provider" | "upstream_outcome_unknown" | "unknown" => {
                     Unknown
