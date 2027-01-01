@@ -74,6 +74,27 @@ function setupModel(app: App, bundle?: ProviderBundleView, selected?: string) {
   return model && model !== autoProbe && !filter?.models.includes(model) ? { model } : { modelHint: true };
 }
 
+function shouldPinClaudeAliases(model: string, familyId?: string, filter?: RequestModelFilter) {
+  // Zen hides the picker but setupModel can still return a saved model.
+  if (familyId === "family.opencode_zen") return false;
+  if (filter?.mode === "allowlist") return true;
+
+  // Only compare the spelling here. Always write the original request ID.
+  const base = familyId === "family.openrouter" ? model.split(":", 1)[0] : model;
+  let id = base.replace(/\[1m\]$/i, "");
+  // claude_oauth_model_alias only recognizes Opus and Sonnet 5.6.
+  if (familyId === "family.claude_oauth" && /^(?:anthropic\/)?claude-(opus|sonnet)-5[.-]6$/.test(id)) {
+    return false;
+  }
+  if (familyId === "family.openrouter" || familyId === "family.github_copilot" ||
+      familyId === "family.kiro_oauth" || familyId === "family.amazon_q_oauth") {
+    id = id.slice(id.lastIndexOf("/") + 1).replace(".", "-").replace(/-1m$/i, "");
+  }
+  id = id.replace(/-(\d{8}|latest)$/, "");
+  return !/^claude-(opus|sonnet|haiku|fable|mythos)-\d+(-\d+)?$/i.test(id)
+    && !/^claude-\d+(-\d+)?-(opus|sonnet|haiku)$/i.test(id);
+}
+
 export type SetupStep = {
   target: "toml" | "settings" | "env" | "shell";
   path?: string;
@@ -102,9 +123,10 @@ export function configuration(
   } = {},
 ) {
   const policy = bundle?.surfaces[app]?.runtime?.modelPolicy;
-  const invalidModel = selected !== undefined && policy?.mode === "passthrough"
-    && !allowsModel(policy.requestFilter, selected);
+  const filter = policy?.mode === "passthrough" ? policy.requestFilter : undefined;
+  const invalidModel = selected !== undefined && !allowsModel(filter, selected);
   const { model, modelHint } = setupModel(app, bundle, invalidModel ? undefined : selected?.trim());
+  const pinClaudeAliases = app === "claude" && !!model && shouldPinClaudeAliases(model, bundle?.familyId, filter);
   const base = env.GOOGLE_GEMINI_BASE_URL ??
     Object.entries(env).find(([name]) => name.endsWith("_BASE_URL"))?.[1] ?? info.tunnelUrl;
   const quote = (value: string) => "'" + value.replace(/'/g, windows ? "''" : "'\\''") + "'";
@@ -152,11 +174,15 @@ export function configuration(
       file("env", dotenv(variable, key), true);
     }
   } else if (app === "claude") {
+    const aliasModel = pinClaudeAliases ? model : undefined;
     const settings = {
       ANTHROPIC_BASE_URL: base,
       ANTHROPIC_AUTH_TOKEN: key,
       ANTHROPIC_MODEL: model,
       ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+      ANTHROPIC_DEFAULT_OPUS_MODEL: aliasModel,
+      ANTHROPIC_DEFAULT_SONNET_MODEL: aliasModel,
+      ANTHROPIC_DEFAULT_FABLE_MODEL: aliasModel,
     };
     if (once) {
       for (const [name, value] of Object.entries(settings)) {
@@ -180,7 +206,7 @@ export function configuration(
   }
   steps.push({ target: "shell", content: once ? commands.join("\n") : app, needsKey: once });
   const curl = `${windows ? "curl.exe" : "curl"} -fsS ${quote(info.tunnelUrl + "/v1/models")} -H ${quote("Authorization: Bearer " + key)}`;
-  return { base, steps, curl, model, modelHint, invalidModel };
+  return { base, steps, curl, model, modelHint, invalidModel, pinClaudeAliases };
 }
 
 export class ConnectionActionError extends Error {

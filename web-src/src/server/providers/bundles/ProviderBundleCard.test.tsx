@@ -262,9 +262,10 @@ it("routes active share blocks to the right control or filtered history and hide
     expect.soft(edit).toHaveBeenLastCalledWith({ email, operation: tool.operation });
     edit.mockClear();
     const image = { ...tool, operation: "image.generate" as const };
+    const editImage = { ...tool, operation: "image.edit" as const };
     for (const [rows, label] of [
-      [[tool, image], "1 人因工具没开被挡 · 共 6 次"],
-      [[tool, image, { ...tool, userEmail: "bob@example.com", count: 6 }], "2 人因工具没开被挡 · 共 12 次"],
+      [[image, editImage], "1 人因工具没开被挡"],
+      [[tool, image, { ...tool, userEmail: "bob@example.com", count: 6 }], "2 人因工具没开被挡"],
     ] as const) {
       await render([...rows, { ...tool, userEmail: "buyer@example.com" }, { ...tool, count: 2 }]);
       expect.soft(node.textContent).not.toContain(email);
@@ -275,6 +276,16 @@ it("routes active share blocks to the right control or filtered history and hide
       usage.mockClear();
       expect.soft(edit).not.toHaveBeenCalled();
     }
+    for (const [locale, label] of [
+      ["en", "People blocked by disabled tools: 1"],
+      ["ja", "ツールがオフのため 1 人をブロック"],
+      ["zh-TW", "1 人因工具沒開被擋"],
+    ]) {
+      await act(async () => { await i18n.changeLanguage(locale); });
+      await render([image, editImage]);
+      expect.soft(button(label)).toBeTruthy();
+    }
+    await act(async () => { await i18n.changeLanguage("zh"); });
     const model = { ...base, reason: "model_not_allowed" as const, count: 3,
       models: [{ model: "gpt-5.4", count: 2 }, { model: "mini", count: 1 }] };
     const occasional = { ...model, count: 2, models: [{ model: "rare", count: 2 }] };

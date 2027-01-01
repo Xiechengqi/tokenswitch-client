@@ -803,7 +803,9 @@ function ConnectionPanel({
                       ) : config.modelHint ? (
                         <p className="text-muted-foreground">{t("connection.pickHint")}</p>
                       ) : snippet.app === "claude" && config.model && (
-                        <p className="text-muted-foreground">{t("connection.haikuHint")}</p>
+                        <p className="text-muted-foreground">
+                          {t(config.pinClaudeAliases ? "connection.claudeAliasesHint" : "connection.haikuHint")}
+                        </p>
                       )}
                     </EditableModelInput>
                   </div>

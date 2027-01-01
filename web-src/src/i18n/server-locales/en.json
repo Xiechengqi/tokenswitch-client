@@ -302,6 +302,7 @@
     "fixedModel": "This service always uses {{model}}. No need to choose a model.",
     "modelDenied": "This service doesn’t allow this model.",
     "haikuHint": "Small background tasks also use this model.",
+    "claudeAliasesHint": "Opus, Sonnet, Haiku and subagents in Claude Code all use this model.",
     "loadingModels": "Loading models. You can also type a model name.",
     "emptyModels": "No model list is available yet. You can type a model name.",
     "useModel": "Use this",
@@ -3612,7 +3613,7 @@
       "modelSeparator": ", ",
       "modelList": "{{models}} ({{count}} models in total)",
       "capability_disabled": "{{email}} was blocked using {{tool}} · {{count}}",
-      "toolMultiple": "Disabled tools · {{people}} affected · Blocked {{count}} times"
+      "toolMultiple": "People blocked by disabled tools: {{people}}"
     },
     "blockTimes_one": "Blocked once",
     "omittedBlocks_one": "One more blocked request not shown",

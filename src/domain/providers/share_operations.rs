@@ -1,6 +1,8 @@
 //! Executable Share operations derive from the compiled Registry runtime contract.
 use super::{
-    model::ProviderType, registry::UpstreamProtocol, runtime::ProviderRuntimePlan,
+    model::{AppKind, ProviderType},
+    registry::UpstreamProtocol,
+    runtime::ProviderRuntimePlan,
     store::StoredProvider,
 };
 use crate::domain::sharing::capabilities::ShareOperation;
@@ -124,9 +126,8 @@ impl CodexImageScope {
             .flatten()
     }
 }
-/// Driver/transport implementation capabilities, not a Provider-name whitelist.
-/// This describes controllable request intent, not successful upstream live verification.
-pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
+/// What the transport can execute once the request is in its upstream format.
+fn upstream_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
     use ShareOperation::*;
     let driver = plan.driver_id.as_str();
     if crate::domain::usage::value_pricing::value_metering_strategy(driver).is_none() {
@@ -179,6 +180,43 @@ pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool
         // No reliable hosted computer/remote MCP collector and control contract yet.
         Computer | RemoteMcp | VideoGenerate => false,
     }
+}
+
+/// Mirror the request bridges in proxy/adapters.rs. An ordinary function with
+/// the same name as a hosted tool does not preserve its execution semantics.
+fn declaration_reaches_upstream(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
+    use AppKind::*;
+    use ShareOperation::*;
+    use UpstreamProtocol::*;
+    match (plan.provider_key.app, plan.upstream_protocol) {
+        // All three bridges start by extracting only Gemini functionDeclarations.
+        (Gemini, AnthropicMessages | OpenAiChat | OpenAiResponses) => false,
+        (Claude, OpenAiChat) => false,
+        // Grok's dedicated media routes and inline images also require Codex.
+        (Claude, OpenAiResponses) => op == WebSearch,
+        (Codex, AnthropicMessages) => {
+            op == WebSearch && plan.driver_id.as_str() == "oauth.claude_messages"
+        }
+        // Both paths carry metadata.geminiGenerationConfig. Only Messages
+        // maps a native search declaration to googleSearch.
+        (Claude | Codex, GeminiNative) => {
+            matches!(op, ImageGenerate | ImageEdit | AudioGenerate)
+                || (plan.provider_key.app == Claude && op == WebSearch)
+        }
+        // Web sessions reject tools and build their own text query. Muse Web
+        // exposes its media endpoints only on the Codex binding.
+        (app, Special) => match plan.driver_id.as_str() {
+            "special.perplexity_web_session" => false,
+            "special.muse_web" => app == Codex,
+            "special.kiro" => matches!(app, Claude | Codex),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
+    upstream_implements(plan, op) && declaration_reaches_upstream(plan, op)
 }
 
 const CODEX_IMAGES_OPTION: &str = "codexImageGenerationEnabled";
@@ -270,18 +308,31 @@ pub fn provider_enabled(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool 
     })
 }
 
-/// Used by both preview and admission. A catalogue entry alone grants nothing.
+/// Operations available for new grants on this App surface.
 pub fn implemented(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
     driver_implements(plan, op) && provider_enabled(plan, op)
 }
 
-/// Re-evaluated for advertised and requested market access after each binding change.
+/// Admission checks the final request, including inherited or model-derived
+/// operations. Do not apply the declaration bridge a second time.
+pub(crate) fn upstream_enabled(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
+    upstream_implements(plan, op) && provider_enabled(plan, op)
+}
+
 pub(crate) fn market_search_supported(
     plan: &ProviderRuntimePlan,
     accounts: Option<&AccountStore>,
 ) -> bool {
+    declaration_reaches_upstream(plan, ShareOperation::WebSearch)
+        && market_search_admissible(plan, accounts)
+}
+
+pub(crate) fn market_search_admissible(
+    plan: &ProviderRuntimePlan,
+    accounts: Option<&AccountStore>,
+) -> bool {
     plan.configuration_state != super::runtime::RuntimeConfigurationState::NeedsAttention
-        && implemented(plan, ShareOperation::WebSearch)
+        && upstream_enabled(plan, ShareOperation::WebSearch)
         && accounts.and_then(|accounts| {
             observed_account_state(
                 plan,
