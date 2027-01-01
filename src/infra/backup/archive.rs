@@ -198,7 +198,7 @@ fn portable(name: &str, allowed: &[String]) -> bool {
 
 enum Source {
     Memory(Zeroizing<Vec<u8>>),
-    File(PathBuf, u64),
+    File(PathBuf, BackupFile),
 }
 
 /// Produces the archive one chunk at a time, holding a single chunk in memory.
@@ -246,16 +246,17 @@ impl Export {
         };
         let key = Zeroizing::new(key.into_bytes());
         let mut sources = VecDeque::with_capacity(manifest.files.len() + 2);
-        for file in &manifest.files {
-            sources.push_back(Source::File(dir.join(&file.file_name), file.size_bytes));
+        for file in manifest.take_sources() {
+            if file.size_bytes == 0 {
+                // A final empty file would never be visited by seal().
+                file.copy_to(&dir, &mut std::io::sink())?;
+            } else {
+                sources.push_back(Source::File(dir.clone(), file));
+            }
         }
-        manifest.files.insert(
-            0,
-            BackupFile {
-                file_name: ROOT_KEY_FILE_NAME.into(),
-                size_bytes: key.len() as u64,
-            },
-        );
+        manifest
+            .files
+            .insert(0, BackupFile::plain(ROOT_KEY_FILE_NAME, key.len() as u64));
         sources.push_front(Source::Memory(key));
         let created_at_ms = manifest.created_at_ms;
         let files = manifest.size_bytes();
@@ -269,7 +270,10 @@ impl Export {
         }
         let mut index = (json.len() as u32).to_be_bytes().to_vec();
         index.extend(json);
-        let plaintext = files + index.len() as u64;
+        let plaintext = files
+            .checked_add(index.len() as u64)
+            .filter(|size| size.div_ceil(CHUNK as u64) <= u32::MAX as u64)
+            .context("backup is too large")?;
         sources.push_front(Source::Memory(Zeroizing::new(index)));
         Ok(PreparedExport {
             header: Header::new(),
@@ -300,14 +304,16 @@ impl Export {
                         let size = bytes.len() as u64;
                         (Box::new(MemoryReader(bytes, 0)), size)
                     }
-                    Source::File(path, size) => {
-                        (Box::new(file_copy::Reader::open(&path, size)?), size)
-                    }
+                    Source::File(dir, file) => (file.open(&dir)?, file.size_bytes),
                 });
             }
             let (reader, left) = self.current.as_mut().expect("source opened above");
             let take = (*left).min((size - buffer.len()) as u64);
-            let read = reader.take(take).read_to_end(&mut buffer)? as u64;
+            // Read through EOF before sealing the last bytes of each file.
+            // This also verifies the zstd checksum and rejects trailing data.
+            let read = reader
+                .take(take + u64::from(take == *left))
+                .read_to_end(&mut buffer)? as u64;
             anyhow::ensure!(read == take, "backup file changed during download");
             *left -= read;
             if *left == 0 {
@@ -603,7 +609,11 @@ impl Import {
         let mut names = BTreeSet::new();
         let mut expected = head;
         for file in &index.manifest.files {
-            if !portable(&file.file_name, &self.allowed) || !names.insert(&file.file_name) {
+            if file.compression.is_some()
+                || file.compressed_size_bytes.is_some()
+                || !portable(&file.file_name, &self.allowed)
+                || !names.insert(&file.file_name)
+            {
                 return Err(index.rejected().into());
             }
             expected = expected

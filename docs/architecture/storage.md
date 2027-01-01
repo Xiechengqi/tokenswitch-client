@@ -115,7 +115,8 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
 - 备份改名只写清单的可选字段 `displayName`，原有 `reason` 不变。旧清单的 `label:` 后缀作为名字，按手动备份处理。改名后的自动备份仍参与计时。
 - 启动、策略变更和普通备份创建后执行清理，同时移除未完成的暂存目录和符合编号格式但缺少清单的目录。恢复前创建安全备份时不裁剪，下一次清理时计入限额。
 - 新备份先写入同文件系统的私有 staging 目录，文件与 manifest 落盘后再原子 rename；创建失败不会
-  暴露新的 `backup-*` 目录。SQLite 权威模式同时包含 `server-store.sqlite3` 与 migration marker
+  暴露新的 `backup-*` 目录。SQLite 权威模式同时备份数据库与 migration marker。
+- 新建备份时，数据库用 zstd 压缩为 `server-store.sqlite3.zst`，手工取用请先在工作副本中执行 `zstd -d server-store.sqlite3.zst`。清单保留原文件名和原始长度，列表显示实际存储大小，下载归档仍包含未压缩的 `server-store.sqlite3`。
 - 创建、列出、裁剪、删除、重命名与恢复由 `ServerState` 的备份协调器串行化，避免保留清理与
   pre-restore 安全备份并发修改同一目录
 - 创建备份和恢复暂存共用同一套复制与长度校验。Linux 按可用内存和资源上限选择大文件的处理间隔，每复制 1 至 8 MiB 就提示内核释放已读页，目标文件完整同步后再提示释放。内核可以忽略提示，校验、权限、文件与目录同步仍然有效。

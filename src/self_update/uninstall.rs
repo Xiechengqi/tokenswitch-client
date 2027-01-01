@@ -159,6 +159,13 @@ fn owned_entry(parent: &str, name: &str, dir: bool) -> bool {
             let rest = parts.collect::<Vec<_>>().join("/");
             if rest.is_empty()
                 && !dir
+                && namespace == "backups"
+                && name == crate::infra::backup::COMPRESSED_DATABASE
+            {
+                return true;
+            }
+            if rest.is_empty()
+                && !dir
                 && matches!(name, "manifest.json" | ".server-store-backup-complete")
             {
                 return true;
@@ -474,6 +481,16 @@ mod tests {
         let snapshot = root.join("backups/backup-123456-12345678");
         fs::create_dir(&snapshot).unwrap();
         fs::write(snapshot.join("accounts.key"), b"data").unwrap();
+        fs::write(
+            snapshot.join(crate::infra::backup::COMPRESSED_DATABASE),
+            b"data",
+        )
+        .unwrap();
+        assert!(!owned_entry(
+            "",
+            crate::infra::backup::COMPRESSED_DATABASE,
+            false
+        ));
         for name in crate::infra::backup::STATUS_FILES {
             fs::write(root.join("backups").join(name), b"{}").unwrap();
         }

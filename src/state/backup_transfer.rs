@@ -726,15 +726,11 @@ impl ServerStateInner {
                 None if !packaged.exists() => return Err(ArchiveError::KeyMissing.into()),
                 _ => {}
             }
-            crate::infra::backup::check_restore_space(
+            crate::infra::backup::preflight_restore(
                 &config_dir,
                 &backup_id,
                 &installation_files(&config_dir),
-            )
-            .map_err(|error| {
-                tracing::warn!(%error, "backup restore refused");
-                ArchiveError::NoSpace
-            })?;
+            )?;
             write_json_pretty(
                 &startup_restore_path(&config_dir),
                 &StartupRestore {

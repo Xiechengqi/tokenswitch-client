@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::infra::time::now_ms;
+use crate::repository::server_sqlite::DATABASE_FILE_NAME;
 
 pub(crate) mod archive;
 mod file_copy;
@@ -15,6 +16,7 @@ mod restore;
 pub use restore::{recover_interrupted_restore, restore_pending, restore_replacement_not_started};
 
 pub(crate) const SHARE_SYNC_FENCE: &str = "share-sync-restore-fence.json";
+pub(crate) const COMPRESSED_DATABASE: &str = "server-store.sqlite3.zst";
 const BACKUPS_DIR_NAME: &str = "backups";
 const BACKUP_MANIFEST_FILE_NAME: &str = "manifest.json";
 const IMPORT_REASON: &str = "import";
@@ -88,7 +90,21 @@ impl BackupManifest {
     }
 
     pub fn size_bytes(&self) -> u64 {
-        self.files.iter().map(|file| file.size_bytes).sum()
+        self.files
+            .iter()
+            .map(|file| file.compressed_size_bytes.unwrap_or(file.size_bytes))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Both download formats carry plain files. Keep the on-disk entries
+    /// for reading, leaving only the portable metadata in the exported index.
+    pub(crate) fn take_sources(&mut self) -> Vec<BackupFile> {
+        let plain = self
+            .files
+            .iter()
+            .map(|file| BackupFile::plain(&file.file_name, file.size_bytes))
+            .collect();
+        std::mem::replace(&mut self.files, plain)
     }
 }
 
@@ -97,6 +113,21 @@ impl BackupManifest {
 pub struct BackupFile {
     pub file_name: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed_size_bytes: Option<u64>,
+}
+
+impl BackupFile {
+    pub(crate) fn plain(file_name: impl Into<String>, size_bytes: u64) -> Self {
+        Self {
+            file_name: file_name.into(),
+            size_bytes,
+            compression: None,
+            compressed_size_bytes: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,13 +224,8 @@ fn create_backup_inner(
                     .with_context(|| format!("create backup directory {}", parent.display()))?;
                 set_private_directory_permissions(parent)?;
             }
-            let size_bytes = file_copy::stage(&source, &destination, None).with_context(|| {
-                format!(
-                    "copy backup file {} to {}",
-                    source.display(),
-                    destination.display()
-                )
-            })?;
+            let entry = file_copy::backup(&source, &destination, file_name)
+                .with_context(|| format!("copy backup file {}", source.display()))?;
             for parent in destination
                 .ancestors()
                 .skip(1)
@@ -207,10 +233,7 @@ fn create_backup_inner(
             {
                 crate::infra::storage::sync_directory(parent)?;
             }
-            files.push(BackupFile {
-                file_name: file_name.to_string(),
-                size_bytes,
-            });
+            files.push(entry);
         }
 
         let manifest = BackupManifest {
@@ -297,28 +320,48 @@ pub(crate) fn replace_with_backup(
     restore::run(config_dir, backup_id, replaces, validate)
 }
 
-/// Check up front what `replace_with_backup` would check after a restart.
-pub(crate) fn check_restore_space(
+/// Reject a damaged database before requesting a restart. Restore still
+/// checks the whole set again under the data-directory lock.
+pub(crate) fn preflight_restore(
     config_dir: &Path,
     backup_id: &str,
     replaces: &[PathBuf],
 ) -> anyhow::Result<()> {
     let manifest = read_manifest(config_dir, backup_id)?;
+    anyhow::ensure!(manifest.id == backup_id, "backup id and manifest disagree");
     let mut targets = manifest_targets(config_dir, &manifest)?;
     targets.extend(replaces.iter().cloned());
     let mut sources = expand_backup_sources(&targets)?;
     // A running database has a WAL. It is only required to be empty later.
-    let database = config_dir.join("server-store.sqlite3");
+    let database = config_dir.join(DATABASE_FILE_NAME);
     let live = sources.iter().position(|path| *path == database);
     let extra = live.map(|at| sources.swap_remove(at));
     let mut incoming = manifest.files;
+    let database = incoming
+        .iter()
+        .find(|file| file.file_name == DATABASE_FILE_NAME)
+        .cloned();
     if let Some(path) = extra {
-        incoming.push(BackupFile {
-            file_name: "server-store.sqlite3".into(),
-            size_bytes: fs::metadata(path)?.len(),
-        });
+        let mut size = fs::metadata(path)?.len();
+        let wal = config_dir.join("server-store.sqlite3-wal");
+        if wal.try_exists()? {
+            size = size.saturating_add(fs::metadata(wal)?.len());
+        }
+        incoming.push(BackupFile::plain(
+            DATABASE_FILE_NAME,
+            database_backup_bound(size),
+        ));
     }
-    check_space(&backups_dir(config_dir), &sources, &incoming)
+    check_space(&backups_dir(config_dir), &sources, &incoming).map_err(|error| {
+        tracing::warn!(%error, "backup restore refused");
+        archive::ArchiveError::NoSpace
+    })?;
+    if let Some(file) = database {
+        let dir = backup_dir(config_dir, backup_id)?;
+        ensure_sqlite_quiescent(&dir)?;
+        file.copy_to(&dir, &mut std::io::sink())?;
+    }
+    Ok(())
 }
 
 fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
@@ -326,6 +369,13 @@ fn restorable_manifest(mut manifest: BackupManifest) -> BackupManifest {
         .files
         .retain(|file| !is_legacy_token_market_archive_path(Path::new(&file.file_name)));
     manifest
+}
+
+// Incompressible data can take slightly more than its original size.
+fn database_backup_bound(size: u64) -> u64 {
+    usize::try_from(size)
+        .map(|n| size.max(zstd::zstd_safe::compress_bound(n) as u64))
+        .unwrap_or(u64::MAX)
 }
 
 /// Both the incoming files and the mandatory pre-restore backup must fit.
@@ -340,19 +390,16 @@ fn check_space(
     let mut needed = block.saturating_mul(4);
     let mut sqlite = false;
     let mut account = |path: &Path, size: u64| {
-        sqlite |= path
-            .file_name()
-            .is_some_and(|n| n == "server-store.sqlite3");
+        sqlite |= path.file_name().is_some_and(|n| n == DATABASE_FILE_NAME);
         needed = needed.saturating_add(size).saturating_add(block);
     };
     for source in sources {
-        if source
-            .file_name()
-            .is_some_and(|n| n == "server-store.sqlite3")
-        {
+        let mut size = fs::metadata(source)?.len();
+        if source.file_name().is_some_and(|n| n == DATABASE_FILE_NAME) {
             ensure_sqlite_quiescent(source.parent().context("database directory")?)?;
+            size = database_backup_bound(size);
         }
-        account(source, fs::metadata(source)?.len());
+        account(source, size);
     }
     for file in incoming {
         account(Path::new(&file.file_name), file.size_bytes);
@@ -695,7 +742,7 @@ fn validate_backup_file_name(value: &str) -> anyhow::Result<()> {
         && (value.ends_with(".json")
             || value.ends_with(".jsonl")
             || value == "accounts.key"
-            || value == "server-store.sqlite3"
+            || value == DATABASE_FILE_NAME
             || codex_refresh_claim);
     if !valid {
         bail!("invalid backup file name");
@@ -1076,10 +1123,10 @@ mod tests {
         );
 
         let mut historical_manifest = backup.clone();
-        historical_manifest.files.push(BackupFile {
-            file_name: format!("legacy-token-market-archive/shares/{digest}/shares.json"),
-            size_bytes: br#"{"shares":[]}"#.len() as u64,
-        });
+        historical_manifest.files.push(BackupFile::plain(
+            format!("legacy-token-market-archive/shares/{digest}/shares.json"),
+            br#"{"shares":[]}"#.len() as u64,
+        ));
         assert_eq!(restorable_manifest(historical_manifest).files.len(), 1);
 
         fs::remove_dir_all(&archive_root).unwrap();

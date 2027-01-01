@@ -43,6 +43,24 @@ impl Fixture {
         Export::open(&self.dir, &self.id, &self.allowed, None, environment)
     }
 
+    fn database() -> Self {
+        let dir = std::env::temp_dir().join(generate_backup_id());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(ROOT_KEY_FILE_NAME), encoded(&ROOT) + "\n").unwrap();
+        rusqlite::Connection::open(dir.join(DATABASE_FILE_NAME))
+            .unwrap()
+            .execute_batch("CREATE TABLE sample AS SELECT zeroblob(200000) AS data;")
+            .unwrap();
+        let names = [ROOT_KEY_FILE_NAME, DATABASE_FILE_NAME];
+        let targets = names.map(|name| dir.join(name));
+        let backup = create_backup(&dir, &targets, Some("periodic".into()), 3).unwrap();
+        Self {
+            dir,
+            id: backup.id,
+            allowed: names.map(str::to_owned).to_vec(),
+        }
+    }
+
     fn export(&self) -> Vec<u8> {
         collect(self.open(None).unwrap())
     }
@@ -142,6 +160,130 @@ fn index(files: &[(&str, u64)]) -> Value {
                 .collect::<Vec<_>>(),
         },
     })
+}
+
+#[test]
+fn compressed_databases_restore_and_travel_as_plain_version_one_files() {
+    let mut f = Fixture::database();
+    let live = f.dir.join(DATABASE_FILE_NAME);
+    let original = fs::read(&live).unwrap();
+    let dir = backup_dir(&f.dir, &f.id).unwrap();
+    let compressed = dir.join(COMPRESSED_DATABASE);
+    let bytes = fs::read(&compressed).unwrap();
+    assert!(!dir.join(DATABASE_FILE_NAME).exists());
+    assert!(bytes.len() < original.len());
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&bytes).unwrap(),
+        Some(original.len() as u64)
+    );
+    assert_ne!(bytes[4] & 4, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            compressed.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let manifest = list_backups(&f.dir).unwrap().pop().unwrap();
+    let db = &manifest.files[1];
+    assert_eq!(db.file_name, DATABASE_FILE_NAME);
+    assert_eq!(db.size_bytes, original.len() as u64);
+    assert_eq!(db.compression.as_deref(), Some("zstd"));
+    assert_eq!(db.compressed_size_bytes, Some(bytes.len() as u64));
+    let stored = bytes.len() as u64 + fs::metadata(dir.join(ROOT_KEY_FILE_NAME)).unwrap().len();
+    assert_eq!(backup_entry_for_frontend(&manifest)["sizeBytes"], stored);
+
+    // Re-use the imported directory as a legacy backup. Both the logical
+    // names and the serialized index must be usable without a zstd reader.
+    for pass in 0..2 {
+        fs::write(&live, b"local database").unwrap();
+        preflight_restore(&f.dir, &f.id, &[]).unwrap();
+        let safety = restore_backup(&f.dir, &f.id).unwrap().pre_restore.unwrap();
+        assert_eq!(fs::read(&live).unwrap(), original);
+        assert!(backup_dir(&f.dir, &safety.id)
+            .unwrap()
+            .join(COMPRESSED_DATABASE)
+            .is_file());
+        let download = f.export();
+        assert_eq!(&download[..10], b"TSBACKUP\x00\x01");
+        assert!(download.len() > original.len());
+        let staged = f.import(&download, &archive_key(), CHUNK - 1).unwrap();
+        let entry = &staged.index.manifest.files[1];
+        assert_eq!(
+            json!(entry),
+            json!({"fileName": DATABASE_FILE_NAME, "sizeBytes": original.len()})
+        );
+        let imported = staged.commit().unwrap();
+        let path = backup_dir(&f.dir, &imported.id).unwrap();
+        assert_eq!(
+            fs::read(path.join(DATABASE_FILE_NAME)).unwrap(),
+            original,
+            "pass {pass}"
+        );
+        assert!(!path.join(COMPRESSED_DATABASE).exists());
+        f.id = imported.id;
+    }
+}
+
+#[test]
+fn damaged_database_never_reaches_cutover_or_the_last_download_chunk() {
+    let f = Fixture::database();
+    let dir = backup_dir(&f.dir, &f.id).unwrap();
+    let path = dir.join(COMPRESSED_DATABASE);
+    let frame = fs::read(&path).unwrap();
+    let good = read_manifest(&f.dir, &f.id).unwrap();
+    fs::write(f.dir.join(DATABASE_FILE_NAME), b"keep me").unwrap();
+    for damage in [
+        "truncated",
+        "checksum",
+        "junk",
+        "second frame",
+        "short",
+        "long",
+        "stored size",
+        "unknown",
+        "missing fields",
+    ] {
+        let mut bytes = frame.clone();
+        let mut manifest = good.clone();
+        let db = &mut manifest.files[1];
+        match damage {
+            "truncated" => {
+                bytes.pop();
+            }
+            "checksum" => *bytes.last_mut().unwrap() ^= 1,
+            "junk" => bytes.push(0),
+            "second frame" => bytes.extend(zstd::stream::encode_all(&b""[..], 1).unwrap()),
+            "short" => db.size_bytes -= 1,
+            "long" => db.size_bytes += 1,
+            "unknown" => db.compression = Some("unknown".into()),
+            _ => {}
+        }
+        // Keep the stored length plausible so truncation and trailing frames
+        // exercise the decoder, not just the filesystem metadata check.
+        db.compressed_size_bytes = Some(bytes.len() as u64 + u64::from(damage == "stored size"));
+        if damage == "missing fields" {
+            manifest.take_sources();
+        }
+        fs::write(&path, bytes).unwrap();
+        crate::infra::storage::write_json_pretty(&dir.join(BACKUP_MANIFEST_FILE_NAME), &manifest)
+            .unwrap();
+        let before = snapshot(&f.dir);
+        assert!(preflight_restore(&f.dir, &f.id, &[]).is_err(), "{damage}");
+        let error = restore_backup(&f.dir, &f.id).unwrap_err();
+        assert!(restore_replacement_not_started(&error), "{damage}");
+        assert!(error.to_string().contains(DATABASE_FILE_NAME), "{error}");
+        let download = f.open(None).and_then(|prepared| {
+            let mut export = prepared.start(&archive_key());
+            while let Some(chunk) = export.next_chunk() {
+                chunk?;
+            }
+            Ok(())
+        });
+        assert!(download.is_err(), "{damage}");
+        assert_eq!(snapshot(&f.dir), before, "{damage}");
+    }
 }
 
 #[test]
@@ -437,10 +579,10 @@ fn only_the_password_opens_the_file_and_neither_it_nor_the_root_key_shows() {
 fn a_large_backup_streams_through_one_chunk_in_each_direction() {
     let f = Fixture::new();
     let size = 40 * 1024 * 1024 + 12_345_u64;
-    let database = f.dir.join("accounts.json");
+    let database = f.dir.join(DATABASE_FILE_NAME);
     File::create(&database).unwrap().set_len(size).unwrap();
     let backup = create_backup(&f.dir, &[database, f.dir.join("accounts.key")], None, 3).unwrap();
-    let allowed = vec!["accounts.json".to_owned(), "accounts.key".to_owned()];
+    let allowed = vec![DATABASE_FILE_NAME.to_owned(), "accounts.key".to_owned()];
     let prepared = Export::open(&f.dir, &backup.id, &allowed, None, None).unwrap();
     let header = Header::parse(&prepared.header.0).unwrap();
     let mut export = prepared.start(&archive_key());
@@ -462,7 +604,7 @@ fn a_large_backup_streams_through_one_chunk_in_each_direction() {
     let imported = import.finish().unwrap().commit().unwrap();
     let copy = backup_dir(&f.dir, &imported.id).unwrap();
     assert_eq!(
-        fs::metadata(copy.join("accounts.json")).unwrap().len(),
+        fs::metadata(copy.join(DATABASE_FILE_NAME)).unwrap().len(),
         size
     );
 }
