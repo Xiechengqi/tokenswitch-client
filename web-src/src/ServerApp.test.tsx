@@ -1535,6 +1535,243 @@ describe("Share overview", () => {
     await settle();
   }
 
+  const peopleButton = (count: number) => Array.from(document.querySelectorAll("button"))
+    .find(b => b.textContent === i18n.t("share.people.byPerson", { count }))!;
+  const person = "person@example.test";
+  const assigned = { ...record, userGrants: { [person]: { email: person, revision: 3, role: "shareto" } } };
+
+  it("replaces the share tab, keeps the filter private, restores on Back and warns before public removal", async () => {
+    history.replaceState(null, "", "/");
+    const other = { ...assigned, id: "public", name: "Public", freeAccess: true };
+    await mount("owner", [service], [assigned, other]);
+    await navigate(i18n.t("share.title"));
+    const depth = history.state.clientDepth;
+    await act(async () => Array.from(dialog().querySelectorAll("button"))
+      .find(b => b.textContent === i18n.t("providerEdit.grants", { count: 1 }))!.click());
+    expect(location.search).toBe("?view=shares&tab=people");
+    expect(history.state).toEqual({ clientDepth: depth });
+    expect(dialog().querySelector<HTMLInputElement>('input[type="search"]')?.value).toBe(service.name);
+    await mount("owner", [service], [assigned, other]);
+    expect(peopleButton(1).getAttribute("aria-pressed")).toBe("true");
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    const remove = Array.from(dialog().querySelectorAll("button")).filter(b => b.textContent === i18n.t("share.people.remove"));
+    await act(async () => remove[1].click());
+    expect(document.body.textContent).toContain(i18n.t("share.people.public", { name: "Public" }));
+    await traverse("back");
+    expect(document.body.textContent).not.toContain(i18n.t("share.people.public", { name: "Public" }));
+    expect(peopleButton(1).getAttribute("aria-pressed")).toBe("true");
+    await traverse("back");
+    expect(dialog()).toBeNull();
+  });
+
+  it.for(["ready", "timeout", "close"])("waits for a complete invitation and stops fast polling on %s", async (end, { onTestFinished }) => {
+    const extra = ["first", "second", "rejected", "failed", "private"].map(id => ({
+      ...record, id, name: "Local", subdomain: id, ownerOnly: id === "private",
+    }));
+    const list = vi.spyOn(shareApi, "list").mockResolvedValue([assigned, ...extra].map(row => normalizeShareRecord(row)!));
+    const healthy = { info: { healthy: true } } as Awaited<ReturnType<typeof shareApi.getTunnelStatus>>;
+    vi.spyOn(shareApi, "getClientTunnelStatus").mockResolvedValue(healthy);
+    vi.spyOn(shareApi, "getTunnelStatus").mockResolvedValue(healthy);
+    const connect = vi.spyOn(shareApi, "getConnectInfo").mockImplementation(async id => ({
+      shareId: id, subdomain: id, routerDomain: "router.example.test", snippets: [{}],
+    } as Awaited<ReturnType<typeof shareApi.getConnectInfo>>));
+    await mount("owner");
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(1).click());
+    await act(async () => button("share.people.add").click());
+    const options = document.querySelectorAll<HTMLButtonElement>('[role="checkbox"]:not(:disabled)');
+    await act(async () => options.forEach(option => option.click()));
+    const snapshots = (ready: string[]) => [normalizeShareRecord(assigned)!, ...extra.map(row => normalizeShareRecord({
+      ...row, userGrants: assigned.userGrants, routerSync: row.id === "failed" ? { status: "pending", message: "internal-error" }
+        : { status: row.id === "rejected" ? "rejected" : ready.includes(row.id) ? "synced" : "pending" },
+    })!)];
+    const pending = snapshots([]);
+    vi.spyOn(shareApi, "updateUsers").mockImplementation(async ({ shareId }) => pending.find(s => s.id === shareId)!);
+    list.mockResolvedValue(pending);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await act(async () => button("common.save").click());
+    await advance(5);
+    const waiting = () => Array.from(document.querySelectorAll('[role="status"]')).filter(el =>
+      el.textContent === i18n.t("share.people.syncing"));
+    expect.soft(waiting()).toHaveLength(1);
+    expect.soft(document.body.textContent).not.toContain(i18n.t("share.invite.unsynced"));
+    list.mockClear();
+    await advance(1900);
+    expect(list).not.toHaveBeenCalled();
+    list.mockResolvedValue(snapshots(["first"]));
+    await advance(100);
+    expect.soft(list).toHaveBeenCalledOnce();
+    expect.soft(connect).not.toHaveBeenCalled();
+    expect.soft(document.body.textContent).not.toContain("focusId=first");
+    if (end === "close") {
+      await act(async () => button("common.done").click());
+    } else if (end === "ready") {
+      list.mockResolvedValue(snapshots(["first", "second"]));
+      await advance(2000);
+      expect(document.body.textContent).toContain("focusId=first");
+      expect(document.body.textContent).toContain("focusId=second");
+      expect(document.body.textContent).toContain("Local · private · " + i18n.t("share.invite.ownerOnly"));
+      expect(document.body.textContent).toContain("Local · rejected · " + i18n.t("share.invite.unsynced"));
+      expect(document.body.textContent).not.toContain("internal-error");
+    } else {
+      await advance(57900);
+      expect(waiting()).toHaveLength(1);
+      await advance(100);
+      expect(document.body.textContent).toContain(i18n.t("share.invite.unsynced"));
+    }
+    expect(waiting()).toHaveLength(0);
+    list.mockClear();
+    await advance(2100);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes repeated names throughout the person dialog and leaves off redundant labels", async () => {
+    const second = { ...assigned, id: "second", subdomain: "other" };
+    await mount("owner", [], [assigned, second]);
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(1).click());
+    const firstLabel = assigned.name + " · " + assigned.subdomain;
+    const secondLabel = second.name + " · " + second.subdomain;
+    expect.soft(dialog().textContent).toContain(firstLabel);
+    expect.soft(dialog().textContent).toContain(secondLabel);
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    expect.soft(dialog().textContent).not.toContain(" · Granted");
+    await act(async () => button("share.people.add").click());
+    const label = document.querySelector('label[for="person-service-0"]')!;
+    expect.soft(label.textContent).toContain(firstLabel);
+    expect.soft(label.textContent).toContain(i18n.t("share.people.already"));
+    expect.soft(label.textContent).not.toContain("· " + i18n.t("share.people.already"));
+    await act(async () => button("common.close").click());
+    await act(async () => button("share.people.remove").click());
+    const confirm = button("share.people.confirm");
+    expect.soft(confirm.closest('[role="dialog"]')!.textContent).toContain(firstLabel);
+    vi.spyOn(shareApi, "updateUsers").mockResolvedValue(normalizeShareRecord(record)!);
+    await act(async () => confirm.click());
+    expect.soft(button("common.done").closest('[role="dialog"]')!.textContent).toContain(firstLabel);
+  });
+
+  it.each([true,false])("saves sequentially without duplicate clicks and retries only failed services (partial=%s)", async partial => {
+    const rows = [record, { ...record, id: "second", name: "Second" }];
+    const list = vi.spyOn(shareApi, "list").mockResolvedValue(rows.map(row => normalizeShareRecord(row)!));
+    await mount("owner", [], rows);
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(0).click());
+    await act(async () => button("share.people.assign").click());
+    const field = document.querySelector<HTMLInputElement>('input[type="email"]')!;
+    expect(document.body.textContent).toContain(i18n.t("share.people.separate"));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, person);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const options = document.querySelectorAll<HTMLButtonElement>('[role="checkbox"]');
+    await act(async () => { options[0].click(); options[1].click(); });
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const saved = rows.map(row => normalizeShareRecord({ ...row, userGrants: assigned.userGrants })!);
+    const write = vi.spyOn(shareApi, "updateUsers").mockImplementationOnce(async () => { await wait; return saved[0]; });
+    if (partial) write.mockRejectedValueOnce(Error("private-diagnostic"));
+    write.mockResolvedValue(saved[1]);
+    const save = button("common.save");
+    await act(async () => { save.click(); save.click(); });
+    expect(write).toHaveBeenCalledOnce();
+    list.mockResolvedValue(saved);
+    await act(async () => release());
+    await settle();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).not.toContain("private-diagnostic");
+    expect.soft(document.body.textContent).not.toContain(i18n.t("share.people.separate"));
+    if (partial) {
+      await closeWithHistory(() => button("common.done").click());
+      const entry = Array.from(dialog().querySelectorAll("button"))
+        .find(b => b.textContent === i18n.t("share.people.failures", { count: 1 }));
+      expect(entry).toBeTruthy();
+      await act(async () => entry!.click());
+      await act(async () => button("share.people.retry").click());
+    }
+    expect(write.mock.calls.map(([args]) => args.shareId)).toEqual(partial ? ["s1","second","second"] : ["s1","second"]);
+    expect(write.mock.calls[0][0].edits[person]).toMatchObject({ expectedRevision: 0, policy: { tokenPeriod: "lifetime" } });
+    await closeWithHistory(() => button("common.done").click());
+    expect(peopleButton(1)).toBeTruthy();
+    expect(dialog().textContent).toContain(person);
+  });
+
+  it("removes only the confirmed manual grants, even for an email with a market seat", async () => {
+    const seat = { ...assigned, id: "seat", name: "Seat", userGrants: {
+      [person]: { ...assigned.userGrants[person], manager: "routerShareMarket" },
+    } };
+    const rows = [assigned, { ...assigned, id: "another", name: "Another" }, seat];
+    await mount("owner", [], rows);
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(1).click());
+    const more = Array.from(dialog().querySelectorAll("button")).filter(b =>
+      b.getAttribute("aria-label") === i18n.t("bundleActions.more") + " · " + person);
+    expect(more).toHaveLength(1);
+    await act(async () => more[0].click());
+    const write = vi.spyOn(shareApi, "updateUsers").mockImplementation(async ({ shareId }) =>
+      normalizeShareRecord({ ...record, id: shareId })!);
+    await act(async () => button("share.people.removeAll").click());
+    expect(write).not.toHaveBeenCalled();
+    const confirm = button("share.people.confirm");
+    const notice = confirm.closest('[role="dialog"]')!.textContent;
+    expect(notice).toContain(assigned.name);
+    expect(notice).toContain("Another");
+    expect(notice).not.toContain("Seat");
+    await act(async () => confirm.click());
+    expect(write.mock.calls.map(([args]) => args)).toEqual(["s1", "another"].map(shareId => ({
+      shareId, edits: { [person]: { expectedRevision: 3, policy: null } },
+    })));
+  });
+
+  it("opens the selected person's limits in the bound editor without writing their email to history", async () => {
+    history.replaceState(null, "", "/?view=shares&tab=people");
+    await mount("owner", [service], [assigned]);
+    await act(async () => dialog().querySelector<HTMLButtonElement>("button[aria-expanded]")!.click());
+    await act(async () => button("share.people.edit").click());
+    await settle();
+    expect(container.querySelector<HTMLInputElement>("#bundle-share-search")?.value).toBe(person);
+    expect(decodeURIComponent(location.search) + JSON.stringify(history.state)).not.toContain(person);
+  });
+
+  it("copies a ready invitation from the person row and excludes private connection data", async () => {
+    const healthy = { info: { healthy: true } } as Awaited<ReturnType<typeof shareApi.getTunnelStatus>>;
+    vi.spyOn(shareApi, "getClientTunnelStatus").mockResolvedValue(healthy);
+    vi.spyOn(shareApi, "getTunnelStatus").mockResolvedValue(healthy);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const connect = vi.spyOn(shareApi, "getConnectInfo").mockImplementation(async () => {
+      await wait;
+      return {
+        shareId: assigned.id, subdomain: assigned.subdomain, routerDomain: "router.example.test",
+        snippets: [{ key: "hidden-value" }],
+      } as unknown as Awaited<ReturnType<typeof shareApi.getConnectInfo>>;
+    });
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(undefined);
+    await mount("owner", [], [assigned]);
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(1).click());
+    await act(async () => button("share.invite.copy").click());
+    expect(connect).toHaveBeenCalledOnce();
+    client.setQueryData(shareKeys.list(), [normalizeShareRecord({ ...assigned, tokensUsed: 42 })]);
+    await settle();
+    await act(async () => release());
+    await settle();
+    expect(connect).toHaveBeenCalledOnce();
+    expect(copy).toHaveBeenCalledOnce();
+    expect(copy.mock.calls[0][0]).toContain(person);
+    expect(copy.mock.calls[0][0]).not.toContain("hidden-value");
+  });
+
+  it("keeps the people controls out of tenant and read-only views", async () => {
+    history.replaceState(null, "", "/?view=shares&tab=people");
+    await mount("tenant", [service], [assigned]);
+    expect(peopleButton(1)).toBeUndefined();
+    await act(async () => root.render(<QueryClientProvider client={client}><SharePage readOnly /></QueryClientProvider>));
+    await settle();
+    expect(peopleButton(1)).toBeUndefined();
+  });
+
   it.each([true, false])("dates the last failure and only highlights it when still the latest settled request (recovered=%s)", async recovered => {
     const now = Date.now();
     const failure = {
@@ -1755,6 +1992,7 @@ describe("Share overview", () => {
     expect(container.textContent).toContain(i18n.t(role === "owner" ? "share.routerOwner.signedInOwner" : "share.routerOwner.signedInReadOnly",
       { email, owner: record.ownerEmail }));
     expect(resolveService).not.toHaveBeenCalled();
+    expect(peopleButton(0)).toBeUndefined();
     await act(async () => button("share.requestLogsExpand").click());
     expect(container.querySelector("tbody tr")?.tabIndex).toBe(-1);
     expect(button("common.logout")).toBeTruthy();

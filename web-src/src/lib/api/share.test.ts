@@ -19,3 +19,10 @@ describe("Bundle share preflight API", () => {
     );
   });
 });
+
+it("sends only the selected grant edits and normalizes the receipt", async () => {
+  const params = { shareId: "s", edits: { "a@example.test": { expectedRevision: 3, policy: null } } };
+  runtime.invokeCommand.mockResolvedValue({ id: "s", config_revision: 5 });
+  expect((await shareApi.updateUsers(params)).configRevision).toBe(5);
+  expect(runtime.invokeCommand).toHaveBeenCalledWith("update_share_users", { params });
+});

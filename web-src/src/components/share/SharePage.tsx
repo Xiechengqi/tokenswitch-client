@@ -1,3 +1,5 @@
+import type { ServerNavigation } from "@/hooks/useServerNavigation";
+import { useWorkspaceScope } from "@/lib/workspaceScope";
 import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries } from "@tanstack/react-query";
@@ -37,6 +39,7 @@ import {
 } from "@/lib/routerAuth";
 
 interface SharePageProps {
+  navigation?: ServerNavigation;
   resolveService?: ResolveShareService;
   onCloseOverview?: () => void;
   shareScoped?: boolean;
@@ -45,6 +48,7 @@ interface SharePageProps {
 }
 
 export function SharePage({
+  navigation,
   resolveService,
   onCloseOverview,
   shareScoped = false,
@@ -52,6 +56,9 @@ export function SharePage({
   onOpenShareSettings,
 }: SharePageProps) {
   const { t } = useTranslation();
+  const { role, commands } = useWorkspaceScope();
+  const canManagePeople = !readOnly && !shareScoped && role === "owner" &&
+    (!commands || commands.has("update_share_users"));
   const { data: shares = [], isLoading, error, refetch } = useSharesQuery();
   const { data: settings } = useSettingsQuery();
   const {
@@ -178,7 +185,8 @@ export function SharePage({
           onCloseOverview={onCloseOverview}
           shareScoped={shareScoped}
           readOnly={effectiveReadOnly}
-          hideRuntimeActions={shareScoped || effectiveReadOnly}
+          hideRuntimeActions={!!navigation || shareScoped || effectiveReadOnly}
+          peopleNavigation={canManagePeople ? navigation : undefined}
           onRetry={() => void refetch()}
           onDelete={(share) => {
             if (!shareScoped) setDeleteTarget(share);

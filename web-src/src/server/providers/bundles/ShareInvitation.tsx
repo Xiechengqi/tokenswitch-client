@@ -62,16 +62,26 @@ async function destination(share: ShareRecord): Promise<Destination> {
   return { problem: "share.invite.unavailable" };
 }
 
+function grantProblem(share: ShareRecord, email: string) {
+  const grant = share.userGrants[email];
+  if (grant.pendingValueQuota?.retainAccess === false) return "share.people.scheduled";
+  if (grant.policy.expiresAt != null && grant.policy.expiresAt <= Date.now()) return "share.invite.userExpired";
+  if (grant.policy.tokenLimit != null && !isUnlimitedTokenLimit(grant.policy.tokenLimit) && grant.usageQuota &&
+      grant.usageQuota.effectiveTokensUsed >= grant.policy.tokenLimit) return "share.invite.userExhausted";
+}
+
+export function waitingForInvitation(share: ShareRecord, email: string) {
+  const sync = share.routerSync;
+  // A failed sync can also be pending while the Client retries it.
+  return sync?.status === "pending" && !sync.code && !sync.message && !share.routerLastSyncError &&
+    !share.ownerOnly && canInvite(share, email) && !grantProblem(share, email) &&
+    canConnect({ ...share, routerSync: undefined });
+}
+
 function invitationText(t: TFunction, target: Destination, share: ShareRecord, email: string) {
   if ("problem" in target) return { problem: t(target.problem) };
-  const grant = share.userGrants[email];
-  if (grant.policy.expiresAt != null && grant.policy.expiresAt <= Date.now()) {
-    return { problem: t("share.invite.userExpired", { email }) };
-  }
-  if (grant.policy.tokenLimit != null && !isUnlimitedTokenLimit(grant.policy.tokenLimit) && grant.usageQuota &&
-      grant.usageQuota.effectiveTokensUsed >= grant.policy.tokenLimit) {
-    return { problem: t("share.invite.userExhausted", { email }) };
-  }
+  const problem = grantProblem(share, email);
+  if (problem) return { problem: t(problem, { email }) };
   return { text: t("share.invite.message", { email, link: target.link, subdomain: target.subdomain }) };
 }
 
@@ -90,9 +100,41 @@ export async function copySavedInvitation(share: ShareRecord, email: string, t: 
   else toast.warning(message.problem);
 }
 
-function InvitationMessage({ email, text }: { email: string; text: string }) {
+export async function invitationsForPerson(
+  shares: ShareRecord[], email: string, t: TFunction, nameOf = (share: ShareRecord) => share.name,
+) {
+  const problems: string[] = [];
+  const ready: { name: string; link: string; text: string }[] = [];
+  for (const share of shares) {
+    if (!canInvite(share, email)) {
+      problems.push(nameOf(share) + " · " + t(share.freeAccess ? "share.freeAccess.public" : "share.invite.unavailable"));
+      continue;
+    }
+    const problem = grantProblem(share, email);
+    if (problem) {
+      problems.push(nameOf(share) + " · " + t(problem, { email }));
+      continue;
+    }
+    const target = await destination(share);
+    const message = invitationText(t, target, share, email);
+    if (message.text && "link" in target) {
+      ready.push({ name: target.subdomain, link: target.link, text: message.text });
+    } else {
+      problems.push(nameOf(share) + " · " + message.problem);
+    }
+  }
+  const text = ready.length > 1 ? t("share.people.message", {
+    email, services: ready.map(item => item.name + " · " + item.link).join("\n"),
+  }) : ready[0]?.text;
+  return { text, problems };
+}
+
+export function InvitationMessage({ email, text, copyOnOpen }: { email: string; text: string; copyOnOpen?: boolean }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState<string>();
+  useEffect(() => {
+    if (copyOnOpen) void copyInvitation(text, t, () => setCopied(text));
+  }, [copyOnOpen, text, t]);
   return (
     <section className="space-y-3 rounded-lg border border-border-default bg-muted/30 p-3">
       <p className="whitespace-pre-wrap select-text leading-relaxed">{text}</p>

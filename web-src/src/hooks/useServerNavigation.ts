@@ -8,7 +8,8 @@ import type { ShareFocus } from "@/server/providers/bundles/bundleShare";
 import type { UsageEntry } from "@/types/usage";
 
 export type Panel =
-  | { kind: "auth" | "shares" }
+  | { kind: "auth" }
+  | { kind: "shares"; people?: boolean }
   | { kind: "usage"; initial?: UsageEntry }
   | { kind: "settings"; tab?: SettingsTab; section?: ServerSettingsSection | null };
 
@@ -22,7 +23,7 @@ interface Page {
   editor?: EditorTarget;
   connectionRequest?: string;
   dialog?: { id: string; diagnose?: boolean };
-  popup?: { menu: string } | "delete" | "overwrite" | "invitation";
+  popup?: { menu: string } | "delete" | "overwrite" | "invitation" | "sharePeople";
 }
 
 function readPage(framed = false): Page {
@@ -34,7 +35,9 @@ function readPage(framed = false): Page {
   if (view === "settings") {
     page.panel = { kind: view, section: requestedSettingsSection(search),
       tab: settingsTab(tab) };
-  } else if (view === "auth" || view === "usage" || view === "shares") {
+  } else if (view === "shares") {
+    page.panel = { kind: view, people: tab === "people" };
+  } else if (view === "auth" || view === "usage") {
     page.panel = { kind: view };
   }
   // Older links may open an overview over a specific editor.
@@ -54,6 +57,7 @@ function pageUrl({ panel, editor, dialog }: Page) {
   const url = serverBaseUrl(window.location.href);
   const params = url.searchParams;
   if (panel) params.set("view", panel.kind);
+  if (panel?.kind === "shares" && panel.people) params.set("tab", "people");
   if (panel?.kind === "settings") {
     if (panel.section) params.set("section", panel.section);
     else if (panel.tab) params.set("tab", panel.tab);

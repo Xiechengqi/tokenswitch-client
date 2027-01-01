@@ -233,11 +233,11 @@ export function UsageDashboard({ initial, selection }: {
           })}
         </div>
 
-        <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有服务")}>
+        <FilterSelect singleLine value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有服务")}>
           {bundleId && !service && <SelectItem value={encoded(bundleId)}>{bundleId.slice(0, 8)}</SelectItem>}
           {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{serviceLabel(item).text}</SelectItem>)}
         </FilterSelect>
-        <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
+        <FilterSelect singleLine value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
           {userOption && !facets?.users.some(item => item.userEmail === userOption) && <SelectItem value={encoded(userOption)}>{userOption}</SelectItem>}
           {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
         </FilterSelect>
@@ -315,9 +315,12 @@ export function UsageDashboard({ initial, selection }: {
   );
 }
 
-function FilterSelect({ value, onChange, placeholder, children }: { value: string; onChange: (value: string) => void; placeholder: string; children: React.ReactNode }) {
+function FilterSelect({ value, onChange, placeholder, singleLine, children }: { singleLine?: boolean; value: string; onChange: (value: string) => void; placeholder: string; children: React.ReactNode }) {
   return <Select value={value} onValueChange={onChange}>
-    <SelectTrigger className="min-h-9 h-auto w-[calc(50%-0.25rem)] sm:w-[145px] max-w-full py-1 [&>span]:whitespace-normal [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>span]:text-left [&>svg]:shrink-0" title={placeholder}><SelectValue /></SelectTrigger>
+    <SelectTrigger className={cn(
+      "w-[calc(50%-0.25rem)] sm:w-[145px] max-w-full py-1 [&>span]:min-w-0 [&>span]:text-left [&>svg]:shrink-0",
+      singleLine ? "[&>span]:truncate" : "min-h-9 h-auto [&>span]:whitespace-normal [&>span]:[overflow-wrap:anywhere]",
+    )} title={placeholder}><SelectValue /></SelectTrigger>
     <SelectContent className="max-w-[min(320px,calc(100vw-2rem))] [overflow-wrap:anywhere]"><SelectItem value={ALL}>{placeholder}</SelectItem>{children}</SelectContent>
   </Select>;
 }

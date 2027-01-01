@@ -155,7 +155,7 @@ function toLocalDateTime(value: number | undefined) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function ExpiryPresets({ id, disabled, onChange }: {
+export function ExpiryPresets({ id, disabled, onChange }: {
   id: string; disabled?: boolean; onChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
@@ -224,7 +224,7 @@ function policyDraft(email: string, policy: ShareUserPolicy): PolicyDraft {
   };
 }
 
-function currentGrantTokens(
+export function currentGrantTokens(
   grant: ShareUserGrant,
   usageEdits: ShareUserUsageEditMap = {},
 ): number {

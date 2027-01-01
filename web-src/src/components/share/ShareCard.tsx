@@ -49,6 +49,7 @@ import {
 interface ShareCardProps {
   share: ShareRecord;
   service?: ShareService;
+  onShowPeople?: () => void;
   onCloseOverview?: () => void;
   disconnected?: boolean;
   syncFailed?: boolean;
@@ -68,6 +69,7 @@ interface ShareCardProps {
 export function ShareCard({
   share,
   service,
+  onShowPeople,
   onCloseOverview,
   disconnected,
   syncFailed,
@@ -166,7 +168,7 @@ export function ShareCard({
                 />
               </div>
             )}
-            <ShareAccess share={share} />
+            <ShareAccess share={share} onShowPeople={onShowPeople} />
           </div>
 
           <div className="ml-auto flex flex-wrap items-center gap-2 empty:hidden">

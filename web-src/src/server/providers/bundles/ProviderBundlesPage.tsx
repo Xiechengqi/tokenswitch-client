@@ -108,7 +108,7 @@ export interface ShareService {
   account?: string | null;
   expired?: boolean;
   usage?: ComponentProps<typeof ProviderBundleCard>["usage"];
-  onEdit?: () => void;
+  onEdit?: (email?: string) => void;
 }
 
 export type ResolveShareService = (share: ShareRecord) => ShareService | undefined;
@@ -506,7 +506,7 @@ export function ProviderBundlesPage({
       usage: denied ? undefined : byBundle.get(bundle.id),
       expired: savedManagedAccount(bundle, accounts)?.requiresReauthorization,
       account: target.kind === "api_url" ? undefined : target.value,
-      onEdit: !commands || commands.has("save_provider_bundle_share") ? () => editService(bundle, "share") : undefined,
+      onEdit: !commands || commands.has("save_provider_bundle_share") ? email => editService(bundle, email ? { email } : "share") : undefined,
     };
   }, editAccountService, troubled.size, () => {
     const show = () => {

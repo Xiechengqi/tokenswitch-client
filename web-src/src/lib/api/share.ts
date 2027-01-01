@@ -661,6 +661,13 @@ async function updateDescription(
   return invokeShareRecord("update_share_description", { params });
 }
 
+async function updateUsers(params: {
+  shareId: string;
+  edits: NonNullable<SaveProviderBundleShareParams["userGrantEdits"]>;
+}): Promise<ShareRecord> {
+  return invokeShareRecord("update_share_users", { params });
+}
+
 async function updateExpiration(
   params: UpdateShareExpirationParams,
 ): Promise<ShareRecord> {
@@ -944,6 +951,7 @@ export const shareApi = {
   updateSubdomain,
   updateDescription,
   updateExpiration,
+  updateUsers,
   saveProviderShare,
   saveProviderBundleShare,
   exportAll,

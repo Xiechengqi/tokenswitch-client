@@ -2317,6 +2317,10 @@ async fn web_invoke_dispatch(
             .await?;
             Ok(json!(share))
         }
+        "update_share_users" => {
+            let payload = web_payload(&args, &["params", "input"]);
+            Ok(json!(web_update_share_users(state, payload).await?))
+        }
         "update_share_expiration" => {
             let payload = web_payload(&args, &["params", "input"]);
             let expires_at = web_optional_string_any(payload, &["expiresAt", "expires_at"]);

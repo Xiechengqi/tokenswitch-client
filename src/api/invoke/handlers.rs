@@ -644,6 +644,102 @@ pub(in crate::api) async fn web_fetch_models_for_config(
     Ok(json!(models))
 }
 
+pub(in crate::api) async fn web_update_share_users(
+    state: &ServerState,
+    args: &Value,
+) -> Result<Share, ApiError> {
+    use crate::domain::sharing::router_contract::{ShareGrantManager, ShareUserGrantEdit};
+    use crate::domain::sharing::shares::{normalize_verified_email, SharePatchError};
+
+    let raw = args
+        .get("edits")
+        .filter(|value| {
+            value
+                .as_object()
+                .is_some_and(|edits| (1..=50).contains(&edits.len()))
+        })
+        .ok_or_else(|| ApiError::bad_request("edits must contain 1 to 50 users"))?;
+    let edits: BTreeMap<String, ShareUserGrantEdit> =
+        serde_json::from_value(raw.clone()).map_err(ApiError::bad_request)?;
+    let id = web_arg_share_id(args)?;
+    let market = state.market_identity().await;
+    let rented = state.whole_rental(&id).await.is_some();
+    {
+        let shares = state.shares.read().await;
+        let current = shares
+            .get(&id)
+            .ok_or_else(|| ApiError::not_found("share not found"))?;
+        for (email, edit) in &edits {
+            let previous = current.user_grants.get(email);
+            if market
+                .as_ref()
+                .is_some_and(|(reserved, _)| reserved.eq_ignore_ascii_case(email.trim()))
+                || previous.is_some_and(|g| g.role.starts_with("token_market"))
+            {
+                return Err(ApiError::conflict("TOKEN_MARKET_LISTING_REQUIRED"));
+            }
+            if normalize_verified_email(email).map_err(map_share_patch_error)? != *email {
+                return Err(ApiError::bad_request(
+                    "edits keys must be normalized emails",
+                ));
+            }
+            if current
+                .owner_email
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(email))
+                || previous
+                    .is_some_and(|g| g.role == "owner" || g.manager == ShareGrantManager::Owner)
+            {
+                return Err(ApiError::bad_request(
+                    "share owner cannot also be a ShareTo user",
+                ));
+            }
+            if previous
+                .is_some_and(|g| g.active && g.manager == ShareGrantManager::RouterShareMarket)
+            {
+                return Err(map_share_patch_error(
+                    SharePatchError::ManagedGrantReadOnly(email.clone()),
+                ));
+            }
+            if let Some(policy) = &edit.policy {
+                // Conversions, media consent and rental terms require their own flows.
+                if rented
+                    || policy.daily_quota
+                    || policy.value_quota.is_some()
+                    || policy.allowed_operations.is_some()
+                    || !policy.allowed_apps.is_empty()
+                    || previous.is_some_and(|g| {
+                        g.policy.value_quota.is_some()
+                            || g.pending_value_quota.is_some()
+                            || g.policy.allowed_operations.is_some()
+                            || !g.policy.allowed_apps.is_empty()
+                    })
+                {
+                    return Err(ApiError::conflict("Use the Share editor for this policy"));
+                }
+            }
+        }
+        // Normalization of an unchanged enforced policy can cancel a distinct
+        // scheduled USD policy. Never silently drop another user's schedule.
+        if current.user_grants.iter().any(|(email, grant)| {
+            grant.active && grant.pending_value_quota.is_some() && !edits.contains_key(email)
+        }) {
+            return Err(ApiError::conflict("Share has a scheduled quota change"));
+        }
+    }
+    // The shared settings transaction checks accountResetV1 before refreshing
+    // quotas, stages media permissions and rechecks each revision at commit.
+    web_patch_share_settings(
+        state,
+        args,
+        ShareSettingsPatch {
+            user_grant_edits: Some(edits),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 pub(in crate::api) async fn web_patch_share_settings(
     state: &ServerState,
     args: &Value,
@@ -657,6 +753,7 @@ pub(in crate::api) async fn web_patch_share_settings(
     {
         return Err(ApiError::conflict("TOKEN_MARKET_LISTING_REQUIRED"));
     }
+    let edits_users = patch.user_grant_edits.is_some();
     let has_value_initializations =
         patch.user_value_usage_initializations.is_some() || patch.user_quota_conversions.is_some();
     let reference_guard = if patch.free_access.is_some() {
@@ -702,6 +799,13 @@ pub(in crate::api) async fn web_patch_share_settings(
         {
             Ok(Ok(share)) => Ok(share),
             Ok(Err(error)) => Err(map_share_patch_error(error)),
+            // Capability staging can return the same domain conflict wrapped in anyhow.
+            Err(error) if edits_users => Err(match error
+                .downcast::<crate::domain::sharing::shares::SharePatchError>(
+            ) {
+                Ok(error) => map_share_patch_error(error),
+                Err(error) => ApiError::value_quota(error),
+            }),
             Err(error) => Err(if has_value_initializations {
                 ApiError::value_usage_edit(error)
             } else {

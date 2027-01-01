@@ -3,7 +3,7 @@ import type { ShareRecord } from "@/lib/api/share";
 import { WholeRentalNote } from "@/server/providers/bundles/WholeRentalNote";
 import { MarketSaleLine } from "./MarketSale";
 
-export function ShareAccess({ share }: { share: ShareRecord }) {
+export function ShareAccess({ share, onShowPeople }: { share: ShareRecord; onShowPeople?: () => void }) {
   const { t } = useTranslation();
   const authorized = Object.values(share.userGrants ?? {}).filter(
     (grant) => (grant.role === "shareto" || grant.role?.startsWith("token_market")) && grant.active !== false,
@@ -28,7 +28,11 @@ export function ShareAccess({ share }: { share: ShareRecord }) {
     <>
       {accessNote && (share.ownerOnly || !share.routerSync || share.routerSync.status === "synced") && (
         <p className="text-xs text-muted-foreground">
-          {accessNote}
+          {onShowPeople && !share.ownerOnly && !share.freeAccess && authorized.some(g => g.role === "shareto") ? (
+            <button type="button" className="text-left text-primary underline underline-offset-2" onClick={onShowPeople}>
+              {accessNote}
+            </button>
+          ) : accessNote}
         </p>
       )}
       {sale ? <MarketSaleLine sale={sale} /> : null}

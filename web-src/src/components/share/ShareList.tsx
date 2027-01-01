@@ -1,3 +1,7 @@
+import { useState } from "react";
+import type { ServerNavigation } from "@/hooks/useServerNavigation";
+import { peopleByEmail, personServiceNames } from "./sharePeopleModel";
+import { SharePeople } from "./SharePeople";
 import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 import { isShareRunning } from "@/utils/shareUtils";
 import { useTranslation } from "react-i18next";
@@ -7,6 +11,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { ShareCard } from "./ShareCard";
 
 interface ShareListProps {
+  peopleNavigation?: ServerNavigation;
   shares: ShareRecord[];
   tunnelStatusMap: Record<string, ShareTunnelStatus | null | undefined>;
   tunnelConfig: TunnelConfig;
@@ -27,6 +32,7 @@ interface ShareListProps {
 }
 
 export function ShareList({
+  peopleNavigation,
   shares,
   tunnelStatusMap,
   tunnelConfig,
@@ -46,8 +52,11 @@ export function ShareList({
   onResetUsage,
 }: ShareListProps) {
   const { t } = useTranslation();
+  const [search, setSearch] = useState("");
 
-  if (error) {
+  const panel = peopleNavigation?.page.panel;
+  const byPerson = panel?.kind === "shares" && !!panel.people;
+  if (error && !(byPerson && shares.length)) {
     return (
       <Card className="border-red-500/30 bg-red-500/5">
         <CardContent className="flex flex-col items-start gap-4 px-6 py-6">
@@ -78,21 +87,26 @@ export function ShareList({
     );
   }
 
-  if (shares.length === 0) {
-    return (
-      <Card className="border-dashed border-border-default/80 bg-muted/15">
-        <CardContent className="flex flex-col items-center gap-4 px-6 py-12 text-center">
-          <div className="space-y-2">
-            <h3 className="text-xl font-semibold">{t("share.empty")}</h3>
-            <p className="max-w-xl text-sm text-muted-foreground">
-              {t("share.emptyDescription")}
-            </p>
-          </div>
-        </CardContent>
-      </Card>
-    );
-  }
+  const empty = shares.length === 0 && (
+    <Card className="border-dashed border-border-default/80 bg-muted/15">
+      <CardContent className="flex flex-col items-center gap-4 px-6 py-12 text-center">
+        <div className="space-y-2">
+          <h3 className="text-xl font-semibold">{t("share.empty")}</h3>
+          <p className="max-w-xl text-sm text-muted-foreground">
+            {t("share.emptyDescription")}
+          </p>
+        </div>
+      </CardContent>
+    </Card>
+  );
+  if (empty && !peopleNavigation) return empty;
 
+  const nameOf = personServiceNames(shares, resolveService);
+  const people = peopleNavigation ? peopleByEmail(shares, nameOf) : [];
+  const select = (show: boolean, query = "") => {
+    setSearch(query);
+    if (peopleNavigation) peopleNavigation.open({ ...peopleNavigation.page, panel: { kind: "shares", people: show } }, true);
+  };
   const rows = shares.map(share => {
     const runtime = tunnelStatusMap[share.id];
     const disconnected = share.status === "active" && Boolean(runtime) &&
@@ -108,14 +122,29 @@ export function ShareList({
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-4">
-      <div className="text-sm text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
         {t("share.listCount", { count: rows.filter(row => row.sharing).length })}
+        {peopleNavigation && (
+          <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
+            <Button size="sm" variant={byPerson ? "ghost" : "default"} aria-pressed={!byPerson}
+              onClick={() => select(false)}>{t("share.people.byService")}</Button>
+            <Button size="sm" variant={byPerson ? "default" : "ghost"} aria-pressed={byPerson}
+              onClick={() => select(true)}>{t("share.people.byPerson", { count: new Set(people.map(p => p.email)).size })}</Button>
+          </div>
+        )}
       </div>
-      {rows.map(({ share, syncFailed, disconnected }) => (
+      {byPerson && error && <div role="alert" className="text-sm text-destructive">
+        {t("share.error.title")} <Button size="sm" variant="outline" onClick={onRetry}>{t("common.retry")}</Button>
+      </div>}
+      {byPerson && peopleNavigation ? (
+        <SharePeople people={people} shares={shares} resolveService={resolveService} nameOf={nameOf}
+          search={search} setSearch={setSearch} navigation={peopleNavigation} />
+      ) : empty || rows.map(({ share, syncFailed, disconnected }) => (
         <ShareCard
           key={share.id}
           share={share}
           service={resolveService?.(share)}
+          onShowPeople={peopleNavigation ? () => select(true, nameOf(share)) : undefined}
           onCloseOverview={onCloseOverview}
           syncFailed={syncFailed}
           disconnected={Boolean(disconnected)}

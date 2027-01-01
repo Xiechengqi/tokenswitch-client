@@ -2924,6 +2924,14 @@
       "notes": "Server web runtime shim."
     },
     {
+      "name": "update_share_users",
+      "workspaceAccess": "tenant",
+      "support": "shim",
+      "implemented": true,
+      "feature": "shares",
+      "notes": "Apply 1–50 revision-checked user grant edits. A null policy revokes access."
+    },
+    {
       "name": "update_tray_menu",
       "workspaceAccess": "host",
       "support": "shim",

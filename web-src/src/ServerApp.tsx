@@ -141,6 +141,8 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         )}
         {panel.kind === "shares" && (
           <SharePage
+            navigation={navigation}
+            readOnly={false}
             resolveService={resolveService}
             onOpenShareSettings={() => openPanel({ kind: "settings", tab: "connection" })}
           />

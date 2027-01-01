@@ -109,6 +109,12 @@ for (const command of commands) {
   }
 }
 
+const updateUsers = commandByName.get("update_share_users");
+if (!updateUsers?.implemented || updateUsers.feature !== "shares" ||
+    updateUsers.workspaceAccess !== commandByName.get("update_share_expiration")?.workspaceAccess) {
+  fail("update_share_users must have the same workspace access as other share settings updates");
+}
+
 const restEndpoints = contract.restEndpoints || [];
 const endpointIds = new Set();
 for (const endpoint of restEndpoints) {

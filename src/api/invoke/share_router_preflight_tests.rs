@@ -1301,3 +1301,178 @@ async fn owner_only_market_guard_only_blocks_turning_on() {
             .owner_only
     );
 }
+
+#[tokio::test]
+async fn web_share_users_changes_only_the_target_and_keeps_revoked_usage() {
+    use crate::domain::usage::store::{TokenUsage, UsageLog, UsageModelMetadata};
+    let state = fixture_state("share-users").await;
+    let share = create_bundle_share(&state).await;
+    let alice = "alice@example.test";
+    let bob = "bob@example.test";
+    let edit =
+        |edits: Value| json!({"shareId":share.id,"edits":edits,"freeAccess":true,"tokenLimit":7});
+    let added = web_update_share_users(
+        &state,
+        &edit(json!({
+            (alice): {"expectedRevision":0,"policy":{"tokenLimit":100}},
+            (bob): {"expectedRevision":0,"policy":{"tokenLimit":200}}
+        })),
+    )
+    .await
+    .unwrap();
+    for email in [alice, bob] {
+        let mut log = UsageLog::new(
+            AppKind::Codex,
+            "provider".into(),
+            "Test".into(),
+            ProviderType::Codex,
+            200,
+            1,
+            UsageModelMetadata::default(),
+            TokenUsage {
+                input_tokens: Some(9),
+                ..Default::default()
+            },
+        );
+        log.share_id = Some(share.id.clone());
+        log.user_email = Some(email.into());
+        state.push_usage_log(log).await.unwrap();
+    }
+    let changed = web_update_share_users(&state, &edit(json!({
+        (alice): {"expectedRevision":added.user_grants[alice].revision,"policy":{"tokenLimit":120}}
+    }))).await.unwrap();
+    assert_eq!(changed.user_grants[alice].policy.token_limit, Some(120));
+    assert_eq!(
+        changed.user_grants[bob].revision,
+        added.user_grants[bob].revision
+    );
+    assert_eq!(
+        changed.user_grants[bob].policy,
+        added.user_grants[bob].policy
+    );
+    let now = crate::infra::time::now_ms() as i64;
+    assert!(state
+        .shares
+        .read()
+        .await
+        .check_for_invocation(&share.id, AppKind::Codex, Some(alice), now)
+        .is_ok());
+    let removed = web_update_share_users(
+        &state,
+        &edit(json!({
+            (alice): {"expectedRevision":changed.user_grants[alice].revision,"policy":null}
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed.free_access, share.free_access);
+    assert_eq!(removed.token_limit, share.token_limit);
+    assert_eq!(removed.expires_at, share.expires_at);
+    assert_eq!(removed.parallel_limit, share.parallel_limit);
+    assert_eq!(removed.user_grants[bob], changed.user_grants[bob]);
+    assert!(!removed.user_grants[alice].active);
+    assert_eq!(removed.user_grants[alice].usage.lifetime.tokens_used, 9);
+    assert_eq!(removed.user_grants[bob].usage.lifetime.tokens_used, 9);
+    assert_eq!(
+        state
+            .usage_snapshot()
+            .await
+            .share_user_quota_usage(&share.id, alice, 0, now + 1),
+        (9, 1)
+    );
+    let shares = state.shares.read().await;
+    assert_eq!(
+        shares
+            .check_for_invocation(&share.id, AppKind::Codex, Some(alice), now)
+            .unwrap_err()
+            .reason,
+        crate::domain::sharing::shares::ShareRejectReason::Unauthorized
+    );
+    assert!(shares
+        .check_for_invocation(&share.id, AppKind::Codex, Some(bob), now)
+        .is_ok());
+}
+
+#[tokio::test]
+async fn web_share_users_rejects_unsafe_and_stale_edits_atomically() {
+    use crate::domain::sharing::router_contract::ShareGrantManager;
+    let state = fixture_state("share-users-invalid").await;
+    let share = create_bundle_share(&state).await;
+    state
+        .mutate_shares_debounced(|store| {
+            for (email, role, manager) in [
+                (
+                    "rental@example.test",
+                    "shareto",
+                    ShareGrantManager::RouterShareMarket,
+                ),
+                (
+                    "market@example.test",
+                    "token_market",
+                    ShareGrantManager::Manual,
+                ),
+            ] {
+                store.shares[0].user_grants.insert(
+                    email.into(),
+                    ShareUserGrant {
+                        email: email.into(),
+                        role: role.into(),
+                        active: true,
+                        manager,
+                        revision: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        })
+        .await;
+    // The shared settings path refreshes accountResetCapability before checking
+    // grant revisions. Include that projection in the baseline for all grants.
+    state.refresh_share_account_quota(&share.id).await.unwrap();
+    let too_many = (0..51)
+        .map(|n| {
+            (
+                format!("user{n}@example.test"),
+                json!({"expectedRevision":0,"policy":{}}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    for (edits, code) in [
+        (json!({}), None),
+        (json!(too_many), None),
+        (
+            json!({"owner@example.test":{"expectedRevision":1,"policy":null}}),
+            None,
+        ),
+        (
+            json!({"owner@example.test":{"expectedRevision":1,"policy":{}}}),
+            None,
+        ),
+        (
+            json!({"market@example.test":{"expectedRevision":1,"policy":null}}),
+            None,
+        ),
+        (
+            json!({"rental@example.test":{"expectedRevision":1,"policy":null}}),
+            Some("tokenswitch_share_market_grant_read_only"),
+        ),
+        (
+            json!({"a@example.test":{"expectedRevision":0,"policy":{}},"b@example.test":{"expectedRevision":9,"policy":null}}),
+            Some("tokenswitch_share_user_grant_revision_conflict"),
+        ),
+        (
+            json!({"a@example.test":{"expectedRevision":0,"policy":{"tokenPeriod":"accountReset","tokenLimit":5}}}),
+            Some("ACCOUNT_RESET_ROUTER_UPGRADE_REQUIRED"),
+        ),
+        (json!({"a@example.test":{"expectedRevision":0}}), None),
+    ] {
+        let before = json!(*state.shares.read().await);
+        let err = web_update_share_users(&state, &json!({"shareId":share.id,"edits":edits}))
+            .await
+            .unwrap_err();
+        if code.is_some() {
+            assert_eq!(err.code, code);
+        }
+        assert_eq!(json!(*state.shares.read().await), before);
+    }
+}
