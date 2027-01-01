@@ -939,6 +939,37 @@ fn hosted_value_quota_partial_receipts_expire_once_and_late_receipts_refund_only
 }
 
 #[test]
+fn hosted_replay_check_starts_with_tool_charges_for_one_request() {
+    let (conn, scope, ..) = setup();
+    let mut query = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {AMBIGUOUS_TOOL_ATTEMPT}"))
+        .unwrap();
+    let plan = query
+        .query_map(params!["replay", scope.key().unwrap()], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let mut searches = plan.iter().filter(|step| step.starts_with("SEARCH "));
+    for (table, key) in [
+        ("SEARCH t ", "(request_id=?)"),
+        ("SEARCH a ", "(request_id=? AND attempt_id=?)"),
+        (
+            "SEARCH r ",
+            "(request_id=? AND attempt_id=? AND usage_revision=?)",
+        ),
+    ] {
+        assert!(
+            searches
+                .next()
+                .is_some_and(|step| step.starts_with(table) && step.contains(key)),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
 fn hosted_value_quota_requires_exact_price_and_binding_before_send_and_gates_replay() {
     let (mut conn, scope, w, q, rev) = hosted_fixture(SEARCH_PRICE, "10000000000", "30000");
     let tx = conn.transaction().unwrap();

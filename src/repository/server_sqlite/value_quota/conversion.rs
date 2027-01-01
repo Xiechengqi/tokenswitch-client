@@ -213,12 +213,14 @@ fn reserve_live(tx: &Transaction<'_>, c: &Conversion) -> anyhow::Result<()> {
             continue;
         }
         let mark = next_watermark(tx)?;
+        let change = account_hours::track(tx, &request, &attempt);
         tx.execute("UPDATE value_quota_attempts SET pending_risk_picos=?3,watermark=?4 WHERE request_id=?1 AND attempt_id=?2",
             params![request,attempt,risk.to_string(),mark])?;
         update_checkpoint(
             tx,
             &c.scope.key()?,
             at,
+            Some(change),
             Some(Contribution {
                 amount: &amount,
                 risk: &old_risk,

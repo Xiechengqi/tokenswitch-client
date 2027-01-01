@@ -187,6 +187,29 @@ impl Budget {
     }
 }
 
+// Keep the pending set outermost even when a cycle has millions of receipts.
+pub(super) const ACCOUNT_IN_FLIGHT: &str =
+    "SELECT count(*) FROM value_quota_attempts a INDEXED BY value_quota_status_time_idx
+     CROSS JOIN quota_metering_facts f USING(request_id,attempt_id)
+     WHERE a.metering_status='pending' AND a.evidence_due_ms IS NULL
+       AND f.scope=?1 AND f.account_key=?4 AND f.account_started_at_ms>=?2
+       AND (?3 IS NULL OR f.account_started_at_ms<?3)";
+
+pub(super) fn in_flight(db: &Connection, key: &str, window: &Window) -> anyhow::Result<i64> {
+    let from = window.metered_start_ms();
+    Ok(if let Some(account) = window.account_key()? {
+        db.prepare_cached(ACCOUNT_IN_FLIGHT)?
+            .query_row(params![key, from, window.ends_at_ms, account], |r| r.get(0))?
+    } else {
+        db.prepare_cached(
+            "SELECT count(*) FROM value_quota_attempts INDEXED BY value_quota_status_time_idx
+            WHERE scope=?1 AND metering_status='pending' AND evidence_due_ms IS NULL
+            AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)",
+        )?
+        .query_row(params![key, from, window.ends_at_ms], |r| r.get(0))?
+    })
+}
+
 pub(super) fn available_in_tx(
     tx: &Transaction<'_>,
     a: &Admission<'_>,
@@ -201,22 +224,7 @@ pub(super) fn available_in_tx(
     }
     let now = now_ms();
     if let Some(limit) = a.parallel_limit {
-        let in_flight: i64 = if a.window.account.is_some() {
-            tx.query_row(
-                    "SELECT count(*) FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
-                     WHERE f.scope=?1 AND f.account_key=?4 AND f.account_started_at_ms>=?2
-                     AND (?3 IS NULL OR f.account_started_at_ms<?3) AND a.metering_status='pending' AND a.evidence_due_ms IS NULL",
-                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms, a.window.account_key()?],
-                    |r| r.get(0),
-                )?
-        } else {
-            tx.query_row(
-                    "SELECT count(*) FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending' AND evidence_due_ms IS NULL
-                     AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)",
-                    params![key, a.window.metered_start_ms(), a.window.ends_at_ms],
-                    |r| r.get(0),
-                )?
-        };
+        let in_flight = in_flight(tx, key, a.window)?;
         if let Some(until) = unmetered_until(tx, key, limit, now)? {
             return Err(
                 ValueQuotaRejection::busy(ValueQuotaBusy::Unmetered(retry_seconds(until, now)))
