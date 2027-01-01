@@ -432,6 +432,15 @@ async fn value_quota_native_text_surfaces_admit_before_send_and_settle_exactly()
                     let status = ledger::status(&state.config_dir, &scope, &window).unwrap();
                     let label =
                     format!("{profile} {app:?} {route:?} streaming={streaming} mismatch={mismatched_model}");
+                    // Both raw JSON and the pre-transform stream carry the upstream name,
+                    // including when the client-facing protocol or model was rewritten.
+                    let usage = state.usage_snapshot().await;
+                    let log = usage.logs.last().unwrap();
+                    assert_eq!(
+                        crate::proxy::share_reported_model(log).as_deref(),
+                        mismatched_model.then_some("unpriced-model"),
+                        "{label}"
+                    );
                     if mismatched_model {
                         assert_eq!(status.observed_picos, "0", "{label}");
                         assert_eq!(status.pending_risk_picos, "100000000", "{label}");

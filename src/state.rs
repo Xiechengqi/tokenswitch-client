@@ -1080,6 +1080,7 @@ struct NegotiatedShareCapabilities {
     whole_share: bool,
     unpriced_policy: bool,
     client_identity: bool,
+    reported_model: bool,
 }
 type CachedRouterShareCapabilities = (
     String,
@@ -22663,6 +22664,10 @@ impl ServerStateInner {
                         whole_share: capability.whole_share(),
                         unpriced_policy: capability.value_quota_unpriced_policy(),
                         client_identity: capability.request_client_identity(),
+                        reported_model: capability
+                            .capabilities
+                            .iter()
+                            .any(|v| v == "shareRequestReportedModelV1"),
                     },
                 )
             });
@@ -27746,6 +27751,9 @@ pub(crate) async fn share_request_log_entry(
             .actual_model_source
             .clone()
             .unwrap_or_else(|| "server".to_string()),
+        reported_model: capabilities
+            .filter(|c| c.reported_model)
+            .and_then(|_| crate::proxy::share_reported_model(log)),
         requested_reasoning_effort: log.requested_reasoning_effort.clone(),
         effective_reasoning_effort: log.effective_reasoning_effort.clone(),
         client_service_tier: log.client_service_tier.clone(),
@@ -41775,11 +41783,14 @@ mod tests {
         });
         log.client_family = Some("workbuddy".into());
         log.client_version = Some("5.11.3".into());
+        log.reported_model = Some("gpt-5.4-mini".into());
+        log.reported_model_mismatch = Some(true);
 
         let legacy =
             serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
         assert!(legacy.get("clientFamily").is_none());
         assert!(legacy.get("clientVersion").is_none());
+        assert!(legacy.get("reportedModel").is_none());
 
         let config = state.config_snapshot().await;
         state
@@ -41787,7 +41798,10 @@ mod tests {
                 &config,
                 client::RouterShareCapabilities {
                     share_contract_version: 7,
-                    capabilities: vec!["shareRequestClientIdentityV1".into()],
+                    capabilities: vec![
+                        "shareRequestClientIdentityV1".into(),
+                        "shareRequestReportedModelV1".into(),
+                    ],
                 },
             )
             .await;
@@ -41795,6 +41809,7 @@ mod tests {
             serde_json::to_value(share_request_log_entry(&state, &log).await.unwrap()).unwrap();
         assert_eq!(reported["clientFamily"], "workbuddy");
         assert_eq!(reported["clientVersion"], "5.11.3");
+        assert_eq!(reported["reportedModel"], "gpt-5.4-mini");
 
         // batch-sync signs the raw struct. A JSON Value comparison would
         // miss reordering that makes the Router reject the entire batch.
@@ -41805,6 +41820,28 @@ mod tests {
         assert!(wire.contains(
             r#""userEmail":"example@example.com","clientFamily":"workbuddy","clientVersion":"5.11.3","mediaTaskId":"task""#
         ));
+
+        assert!(wire.contains(
+            r#""actualModelSource":"server","reportedModel":"gpt-5.4-mini","usageState":"#
+        ));
+        for (mismatch, conflict) in [(Some(true), Some(true)), (Some(false), None), (None, None)] {
+            log.reported_model_mismatch = mismatch;
+            log.reported_model_conflict = conflict;
+            let entry = share_request_log_entry(&state, &log).await.unwrap();
+            assert!(serde_json::to_value(entry)
+                .unwrap()
+                .get("reportedModel")
+                .is_none());
+        }
+        log.reported_model_mismatch = Some(true);
+        log.reported_model = Some("模\n".repeat(131));
+        assert_eq!(
+            share_request_log_entry(&state, &log)
+                .await
+                .unwrap()
+                .reported_model,
+            Some("模".repeat(128))
+        );
 
         // A version never travels without its family.
         log.client_family = None;

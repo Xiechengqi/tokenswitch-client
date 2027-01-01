@@ -134,7 +134,7 @@ pub(crate) mod trae_runtime;
 mod transforms;
 mod unique_json;
 mod usage;
-pub(crate) use usage::record_model_block;
+pub(crate) use usage::{record_model_block, share_reported_model};
 pub(crate) mod value_metering;
 pub(crate) mod web_session;
 pub(crate) mod web_session_runtime;

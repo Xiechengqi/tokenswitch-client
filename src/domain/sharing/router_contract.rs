@@ -1302,6 +1302,8 @@ pub struct ShareRequestLogEntry {
     pub actual_model: String,
     pub actual_model_source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_reasoning_effort: Option<String>,

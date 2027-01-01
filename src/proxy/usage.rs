@@ -8,6 +8,46 @@ use crate::state::{ServerEvent, ServerState};
 
 use super::streaming::StreamUsageResult;
 
+/// Export from the upstream observation only. Generic HTTP drivers already
+/// collect raw JSON and SSE names before transforming the response. Compute
+/// their missing comparison here, outside the quota ledger and its digest.
+pub(crate) fn share_reported_model(log: &UsageLog) -> Option<String> {
+    let model = log.reported_model.as_deref()?;
+    if log.reported_model_conflict == Some(true) {
+        return None;
+    }
+    let reported_model_mismatch = log.reported_model_mismatch.or_else(|| {
+        if log.reported_model_source.as_deref() != Some("upstream.response.model")
+            || !matches!(
+                log.profile_id.as_deref(),
+                Some(
+                    "claude.custom_http"
+                        | "codex.custom_http"
+                        | "gemini.custom_http"
+                        | "claude.anthropic_api_key"
+                        | "codex.openai_api_key"
+                        | "gemini.google_api_key"
+                )
+            )
+        {
+            return None;
+        }
+        super::providers::codex::reported_model_mismatch(
+            log.actual_model.as_deref().or(log.model.as_deref()),
+            model,
+        )
+    });
+    if reported_model_mismatch != Some(true) {
+        return None;
+    }
+    let name: String = model
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    (!name.trim().is_empty()).then_some(name)
+}
+
 pub(super) fn usage_route(
     stored: &StoredProvider,
     model: UsageModelMetadata,
