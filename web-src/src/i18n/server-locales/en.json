@@ -302,6 +302,7 @@
     "fixedModel": "This service always uses {{model}}. No need to choose a model.",
     "modelDenied": "This service doesn’t allow this model.",
     "haikuHint": "Small background tasks also use this model.",
+    "claudeAliasesHint": "Opus, Sonnet, Haiku and subagents in Claude Code all use this model.",
     "loadingModels": "Loading models. You can also type a model name.",
     "emptyModels": "No model list is available yet. You can type a model name.",
     "useModel": "Use this",

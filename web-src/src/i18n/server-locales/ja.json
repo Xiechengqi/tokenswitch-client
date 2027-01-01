@@ -302,6 +302,7 @@
     "fixedModel": "このサービスは常に {{model}} で回答するため、モデルの選択は不要です。",
     "modelDenied": "このサービスではこのモデルを使用できません。",
     "haikuHint": "バックグラウンドの軽い処理にもこのモデルを使います。",
+    "claudeAliasesHint": "Claude Code の Opus、Sonnet、Haiku とサブエージェントはすべてこのモデルを使います。",
     "loadingModels": "モデル一覧を読み込んでいます。モデル名を直接入力することもできます。",
     "emptyModels": "モデル一覧はまだありません。モデル名を直接入力できます。",
     "useModel": "これを使う",

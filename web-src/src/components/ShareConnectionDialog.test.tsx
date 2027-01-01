@@ -719,7 +719,7 @@ it("shares a lazy searchable catalog with the models tab and keeps only per-tool
   await openModels();
   expect(options().map(node => node.textContent)).toEqual([i18n.t("connection.toolDefault"), "claude-only"]);
   await act(async () => options()[1].click());
-  expect(document.body.textContent).toContain(i18n.t("connection.haikuHint"));
+  expect(document.body.textContent).toContain(i18n.t("connection.claudeAliasesHint"));
   await clickLabel(i18n.t("connection.once"));
   await act(async () => {
     const select = document.querySelector("select")!;
@@ -739,6 +739,29 @@ it("shares a lazy searchable catalog with the models tab and keeps only per-tool
   await act(async () => root.render(null));
   await render(false, modelBundle({ mode: "passthrough" }, "probe"));
   expect(modelField().value).toBe("probe");
+});
+
+it.each(["zh", "zh-TW", "en", "ja"])("updates the Claude hint and configuration together in %s", async language => {
+  await i18n.changeLanguage(language);
+  await render(false, modelBundle({ mode: "passthrough" }));
+  await clickLabel("Claude Code");
+  const haiku = i18n.getResource(language, "translation", "connection.haikuHint");
+  const aliases = i18n.getResource(language, "translation", "connection.claudeAliasesHint");
+  expect(aliases).toBeTruthy();
+  const settings = () => JSON.parse(document.querySelector("pre")!.textContent!).env;
+  await typeInto(modelField(), "relay-model");
+  expect(document.body.textContent).toContain(aliases);
+  expect(document.body.textContent).not.toContain(haiku);
+  expect(settings().ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("relay-model");
+  await typeInto(modelField(), "claude-opus-5-6");
+  expect(document.body.textContent).toContain(haiku);
+  expect(document.body.textContent).not.toContain(aliases);
+  expect(settings().ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("claude-opus-5-6");
+  expect(settings().ANTHROPIC_DEFAULT_SONNET_MODEL).toBeUndefined();
+  await typeInto(modelField(), "");
+  expect(document.body.textContent).not.toContain(haiku);
+  expect(document.body.textContent).not.toContain(aliases);
+  expect(settings().ANTHROPIC_DEFAULT_HAIKU_MODEL).toBeUndefined();
 });
 
 it.each(["allowlist", "denylist"] as const)("enforces %s on the menu, typed models and the shared list", async mode => {

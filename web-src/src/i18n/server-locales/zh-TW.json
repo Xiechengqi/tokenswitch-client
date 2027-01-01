@@ -302,6 +302,7 @@
     "fixedModel": "這個服務都用 {{model}} 回答，不用選模型。",
     "modelDenied": "這個服務不允許這個模型。",
     "haikuHint": "背景小任務也會用它。",
+    "claudeAliasesHint": "Claude Code 裡的 Opus、Sonnet、Haiku 和子任務都會用它。",
     "loadingModels": "正在載入模型清單，也可以直接輸入模型名稱。",
     "emptyModels": "還沒有模型清單，可以直接輸入模型名稱。",
     "useModel": "用它",

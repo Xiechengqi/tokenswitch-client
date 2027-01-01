@@ -46,6 +46,8 @@ for (const windows of [false, true]) {
         content: JSON.stringify({ env: {
           ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: "example",
           ANTHROPIC_MODEL: "demo", ANTHROPIC_DEFAULT_HAIKU_MODEL: "demo",
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "demo", ANTHROPIC_DEFAULT_SONNET_MODEL: "demo",
+          ANTHROPIC_DEFAULT_FABLE_MODEL: "demo",
         } }, null, 2),
       }],
       codex: [
@@ -73,6 +75,9 @@ for (const windows of [false, true]) {
 ${prefix}ANTHROPIC_AUTH_TOKEN='example'
 ${prefix}ANTHROPIC_MODEL='demo'
 ${prefix}ANTHROPIC_DEFAULT_HAIKU_MODEL='demo'
+${prefix}ANTHROPIC_DEFAULT_OPUS_MODEL='demo'
+${prefix}ANTHROPIC_DEFAULT_SONNET_MODEL='demo'
+${prefix}ANTHROPIC_DEFAULT_FABLE_MODEL='demo'
 claude`,
       codex: `${prefix}TOKENSWITCH_ONCE_KEY='example'
 codex -c 'model_provider=tokenswitch' -c 'web_search=disabled' -c 'model_providers.tokenswitch.name=TokenSwitch' -c 'model_providers.tokenswitch.wire_api=responses' -c 'model_providers.tokenswitch.env_key=TOKENSWITCH_ONCE_KEY' -c 'model_providers.tokenswitch.base_url=https://demo.example/v1' -c 'model_providers.tokenswitch.model_catalog_url=https://demo.example/v1/models' -c 'model=demo'`,
@@ -96,6 +101,8 @@ gemini -m 'demo'`,
       expect(JSON.parse(saved[0].content).env).toEqual({
         ANTHROPIC_BASE_URL: url + "/" + raw, ANTHROPIC_AUTH_TOKEN: raw,
         ANTHROPIC_MODEL: raw, ANTHROPIC_DEFAULT_HAIKU_MODEL: raw,
+        ANTHROPIC_DEFAULT_OPUS_MODEL: raw, ANTHROPIC_DEFAULT_SONNET_MODEL: raw,
+        ANTHROPIC_DEFAULT_FABLE_MODEL: raw,
       });
     } else {
       expect(parseEnv(saved[1].content)).toEqual(app === "codex" ? { TOKENSWITCH_API_KEY: raw } : {
@@ -127,6 +134,64 @@ gemini -m 'demo'`,
     expect(result.curl).toContain(`-H 'Authorization: Bearer ${escaped}'`);
   });
 }
+
+it.each([
+  ["family.custom_http", "relay-model", true],
+  ["family.custom_http", "claude-only", true],
+  ["family.custom_http", "claude-opus-5-6", false],
+  ["family.custom_http", "claude-haiku-4-5-20251001", false],
+  ["family.custom_http", "claude-sonnet-4-6[1m]", false],
+  ["family.custom_http", "claude-3-5-sonnet-20241022", false],
+  ["family.custom_http", "claude-fable-5", false],
+  ["family.custom_http", "anthropic/claude-sonnet-5-5", true],
+  ["family.custom_http", "anthropic/claude-sonnet-5.5", true],
+  ["family.custom_http", "claude-opus-4.8", true],
+  ["family.openrouter", "anthropic/claude-sonnet-5.5", false],
+  ["family.openrouter", "anthropic/claude-opus-5.5:free", false],
+  ["family.openrouter", "openai/gpt-5.6-luna", true],
+  ["family.github_copilot", "claude-opus-4.8", false],
+  ["family.kiro_oauth", "claude-sonnet-4.6", false],
+  ["family.amazon_q_oauth", "claude-sonnet-4.6", false],
+  ["family.claude_oauth", "anthropic/claude-opus-5.6[1m]", false],
+  ["family.claude_oauth", "anthropic/claude-opus-5.5", true],
+] as const)("sets Claude aliases for %s / %s only when needed", (familyId, model, pin) => {
+  const options = { bundle: { ...bundle("claude"), familyId }, model };
+  const config = configuration(info, snippet("claude"), options);
+  const env = JSON.parse(config.steps[0].content).env;
+  expect(env.ANTHROPIC_MODEL).toBe(model);
+  expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(model);
+  const command = configuration(info, snippet("claude"), { ...options, once: true }).steps[0].content;
+  for (const tier of ["OPUS", "SONNET", "FABLE"]) {
+    const name = "ANTHROPIC_DEFAULT_" + tier + "_MODEL";
+    expect(env[name]).toBe(pin ? model : undefined);
+    expect(command.includes(name)).toBe(pin);
+  }
+  expect(config.pinClaudeAliases).toBe(pin);
+});
+
+it.each(["allowlist", "denylist"] as const)("applies the Claude %s before inferring aliases", mode => {
+  const model = "claude-opus-5-6";
+  const requestFilter = { mode, models: mode === "allowlist" ? [model] : ["other"] };
+  const view = bundle("claude", { mode: "passthrough", requestFilter }, model);
+  const config = configuration(info, snippet("claude"), { bundle: { ...view, familyId: "family.openrouter" } });
+  expect(JSON.parse(config.steps[0].content).env.ANTHROPIC_DEFAULT_SONNET_MODEL)
+    .toBe(mode === "allowlist" ? model : undefined);
+  expect(config.pinClaudeAliases).toBe(mode === "allowlist");
+});
+
+it.each([false, true])("keeps tool defaults, fixed models and saved Zen settings unchanged (once=%s)", once => {
+  const fixed = bundle("claude", { mode: "single", upstreamModel: "fixed" });
+  for (const options of [{ bundle: fixed, model: "ignored" }, { bundle: bundle("claude"), model: "" }]) {
+    const config = configuration(info, snippet("claude"), { ...options, once });
+    expect(config.steps[0].content).not.toContain("_MODEL");
+    expect(config.pinClaudeAliases).toBe(false);
+  }
+  const zen = { ...bundle("claude"), familyId: "family.opencode_zen" };
+  const config = configuration(info, snippet("claude"), { bundle: zen, once });
+  expect(config.steps[0].content).toContain("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+  expect(config.steps[0].content).not.toMatch(/DEFAULT_(OPUS|SONNET|FABLE)_MODEL/);
+  expect(config.pinClaudeAliases).toBe(false);
+});
 
 it("omits model overrides for single and native passthrough only on the matching app", () => {
   const single = bundle("codex", { mode: "single", upstreamModel: "fixed" });
@@ -191,11 +256,12 @@ for (const windows of [false, true]) {
     const script = configuration(info, snippet(app), { ...options, once: true }).steps[0].content;
     const escaped = windows ? `["org/a''b:v2"]` : `["org/a'\\''b:v2"]`;
     if (app === "claude") {
-      expect(JSON.parse(saved[0].content).env).toMatchObject({
-        ANTHROPIC_MODEL: model, ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
-      });
-      for (const name of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"])
+      const env = JSON.parse(saved[0].content).env;
+      for (const name of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL"]) {
+        expect(env[name]).toBe(model);
         expect(script).toContain((windows ? "$env:" : "export ") + name + "='" + escaped + "'");
+      }
     } else if (app === "codex") {
       expect(saved[0].content).toBe(toml.replace('"demo"', JSON.stringify(model)));
       expect(script).toContain("-c 'model=" + JSON.stringify(model).replace("'", windows ? "''" : "'\\''") + "'");
