@@ -46,7 +46,11 @@ impl Streak {
                     && s.model.as_deref().is_some_and(|m| !m.is_empty())
                     && matches!(s.status_code, Some(200..=299))
             })
-            .map_or(0, |s| s.checked_at_ms);
+            .into_iter()
+            .chain(store.provider_health.streak_recovery(plan))
+            .map(|s| s.checked_at_ms)
+            .max()
+            .unwrap_or_default();
         let account = match &plan.auth_ref {
             RuntimeAuthRef::ManagedAccount {
                 account_id,

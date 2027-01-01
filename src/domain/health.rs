@@ -136,6 +136,8 @@ pub(crate) enum ObservationPolicy {
     },
     // A successful user generation can repair a probe failure on the same binding.
     LiveRecovery,
+    // A local success clears a request streak without changing Share availability.
+    StreakRecovery,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +195,8 @@ pub struct ProviderHealthStore {
     pub schema_version: u8,
     #[serde(default)]
     snapshots: BTreeMap<String, ProviderHealthSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    streak_recoveries: BTreeMap<String, ProviderHealthSnapshot>,
 }
 
 impl Default for ProviderHealthStore {
@@ -200,6 +204,7 @@ impl Default for ProviderHealthStore {
         Self {
             schema_version: PROVIDER_HEALTH_SCHEMA_VERSION,
             snapshots: BTreeMap::new(),
+            streak_recoveries: BTreeMap::new(),
         }
     }
 }
@@ -210,6 +215,52 @@ impl ProviderHealthStore {
         provider: &StoredProvider,
         plan: Option<&ProviderRuntimePlan>,
     ) -> ProviderHealth {
+        Self::snapshot_health(
+            provider,
+            plan,
+            self.get(provider.app, &provider.provider.id),
+        )
+    }
+
+    pub(crate) fn streak_recovery(
+        &self,
+        plan: &ProviderRuntimePlan,
+    ) -> Option<&ProviderHealthSnapshot> {
+        let key = &plan.provider_key;
+        self.streak_recoveries
+            .get(&provider_health_key(key.app, &key.provider_id))
+            .filter(|s| {
+                s.provider_revision == plan.provider_revision
+                    && s.runtime_fingerprint == plan.health_fingerprint()
+                    && s.status.is_success()
+                    && matches!(s.status_code, Some(200..=299))
+                    && s.model.as_deref().is_some_and(|model| !model.is_empty())
+            })
+    }
+
+    // Only Web and alerts can prefer a local recheck over the shared snapshot.
+    pub(crate) fn web_snapshot_for_plan(
+        &self,
+        provider: &StoredProvider,
+        plan: Option<&ProviderRuntimePlan>,
+        hide_preflight: bool,
+    ) -> ProviderHealth {
+        let shared = self
+            .get(provider.app, &provider.provider.id)
+            .filter(|_| !hide_preflight);
+        let local = plan.and_then(|plan| self.streak_recovery(plan));
+        let latest = shared
+            .into_iter()
+            .chain(local)
+            .max_by_key(|s| s.checked_at_ms);
+        Self::snapshot_health(provider, plan, latest)
+    }
+
+    fn snapshot_health(
+        provider: &StoredProvider,
+        plan: Option<&ProviderRuntimePlan>,
+        snapshot: Option<&ProviderHealthSnapshot>,
+    ) -> ProviderHealth {
         let probe_support = plan
             .map(provider_probe_support)
             .unwrap_or(ProviderProbeSupport::Supported);
@@ -217,7 +268,7 @@ impl ProviderHealthStore {
         health_from_logs(
             provider,
             std::iter::empty(),
-            self,
+            snapshot,
             probe_support,
             fingerprint.as_deref(),
             now_ms(),
@@ -268,7 +319,12 @@ impl ProviderHealthStore {
     ) -> ProviderHealthSnapshot {
         debug_assert_ne!(observation.status, ProviderHealthStatus::Unknown);
         let key = provider_health_key(observation.app, &observation.provider_id);
-        if let Some(existing) = self.snapshots.get(&key) {
+        let snapshots = if matches!(policy, ObservationPolicy::StreakRecovery) {
+            &mut self.streak_recoveries
+        } else {
+            &mut self.snapshots
+        };
+        if let Some(existing) = snapshots.get(&key) {
             if existing.checked_at_ms > observation.checked_at_ms {
                 return existing.clone();
             }
@@ -302,7 +358,7 @@ impl ProviderHealthStore {
             }
         }
 
-        let previous = self.snapshots.get(&key).filter(|snapshot| {
+        let previous = snapshots.get(&key).filter(|snapshot| {
             snapshot.provider_revision == observation.provider_revision
                 && snapshot.runtime_fingerprint == observation.runtime_fingerprint
                 && snapshot.stale_at_ms > observation.checked_at_ms
@@ -341,7 +397,7 @@ impl ProviderHealthStore {
                 (u128::from(seconds.clamp(1, 86_400)) * 1000, isolated, false)
             }
             ObservationPolicy::LiveRecovery => (600_000, true, false),
-            ObservationPolicy::Standard => (
+            ObservationPolicy::Standard | ObservationPolicy::StreakRecovery => (
                 PROVIDER_HEALTH_STALE_AFTER_MS,
                 effective_available,
                 confirmation_pending,
@@ -366,7 +422,7 @@ impl ProviderHealthStore {
             effective_available,
             confirmation_pending,
         };
-        self.snapshots.insert(key, snapshot.clone());
+        snapshots.insert(key, snapshot.clone());
         snapshot
     }
 
@@ -384,41 +440,49 @@ impl ProviderHealthStore {
         let mut changed = false;
         for stored in &after.providers {
             let id = &stored.provider.id;
-            let Some(snapshot) = self.snapshots.get_mut(&provider_health_key(stored.app, id))
-            else {
-                continue;
-            };
-            if snapshot.provider_revision == stored.resource.revision
-                || !crate::domain::providers::bundle::is_explicit_bundle_surface(&stored.provider)
-                || !before.providers.iter().any(|old| {
-                    old.app == stored.app
-                        && old.provider.id == *id
-                        && old.provider.name != stored.provider.name
-                        && old.resource.revision == snapshot.provider_revision
-                })
+            let key = provider_health_key(stored.app, id);
+            for snapshot in self
+                .snapshots
+                .get_mut(&key)
+                .into_iter()
+                .chain(self.streak_recoveries.get_mut(&key))
             {
-                continue;
-            }
-            if [before, after].iter().all(|store| {
-                store
-                    .runtime_plan(stored.app, id)
-                    .is_some_and(|plan| plan.health_fingerprint() == snapshot.runtime_fingerprint)
-            }) {
-                snapshot.provider_revision = stored.resource.revision;
-                changed = true;
+                if snapshot.provider_revision == stored.resource.revision
+                    || !crate::domain::providers::bundle::is_explicit_bundle_surface(
+                        &stored.provider,
+                    )
+                    || !before.providers.iter().any(|old| {
+                        old.app == stored.app
+                            && old.provider.id == *id
+                            && old.provider.name != stored.provider.name
+                            && old.resource.revision == snapshot.provider_revision
+                    })
+                {
+                    continue;
+                }
+                if [before, after].iter().all(|store| {
+                    store.runtime_plan(stored.app, id).is_some_and(|plan| {
+                        plan.health_fingerprint() == snapshot.runtime_fingerprint
+                    })
+                }) {
+                    snapshot.provider_revision = stored.resource.revision;
+                    changed = true;
+                }
             }
         }
         changed
     }
 
     pub fn retain_providers(&mut self, providers: &[StoredProvider]) -> bool {
-        let before = self.snapshots.len();
-        self.snapshots.retain(|_, snapshot| {
-            providers.iter().any(|provider| {
-                provider.app == snapshot.app && provider.provider.id == snapshot.provider_id
-            })
-        });
-        before != self.snapshots.len()
+        let before = self.snapshots.len() + self.streak_recoveries.len();
+        for snapshots in [&mut self.snapshots, &mut self.streak_recoveries] {
+            snapshots.retain(|_, snapshot| {
+                providers.iter().any(|provider| {
+                    provider.app == snapshot.app && provider.provider.id == snapshot.provider_id
+                })
+            });
+        }
+        before != self.snapshots.len() + self.streak_recoveries.len()
     }
 }
 
@@ -510,7 +574,9 @@ fn provider_health_with_runtime(
     let mut health = health_from_logs(
         provider,
         std::iter::empty(),
-        &usage.provider_health,
+        usage
+            .provider_health
+            .get(provider.app, &provider.provider.id),
         probe_support,
         runtime_fingerprint,
         now_ms(),
@@ -539,7 +605,7 @@ fn provider_health_with_runtime(
 fn health_from_logs<'a>(
     provider: &StoredProvider,
     logs: impl Iterator<Item = &'a UsageLog>,
-    store: &ProviderHealthStore,
+    snapshot: Option<&ProviderHealthSnapshot>,
     probe_support: ProviderProbeSupport,
     runtime_fingerprint: Option<&str>,
     now: u128,
@@ -563,7 +629,6 @@ fn health_from_logs<'a>(
         }
     }
 
-    let snapshot = store.get(provider.app, &provider.provider.id);
     let current = snapshot.filter(|snapshot| {
         probe_support == ProviderProbeSupport::Supported
             && snapshot.provider_revision == provider.resource.revision
@@ -786,7 +851,9 @@ mod tests {
         let failed = health_from_logs(
             &provider,
             std::iter::empty(),
-            &usage.provider_health,
+            usage
+                .provider_health
+                .get(provider.app, &provider.provider.id),
             ProviderProbeSupport::Supported,
             None,
             1_001,
@@ -801,7 +868,9 @@ mod tests {
         let recovered = health_from_logs(
             &provider,
             std::iter::empty(),
-            &usage.provider_health,
+            usage
+                .provider_health
+                .get(provider.app, &provider.provider.id),
             ProviderProbeSupport::Supported,
             None,
             2_001,
@@ -863,7 +932,7 @@ mod tests {
         let stale = health_from_logs(
             &provider,
             std::iter::empty(),
-            &store,
+            store.get(provider.app, &provider.provider.id),
             ProviderProbeSupport::Supported,
             None,
             1_000 + PROVIDER_HEALTH_STALE_AFTER_MS,
@@ -876,7 +945,7 @@ mod tests {
         let mismatched = health_from_logs(
             &changed,
             std::iter::empty(),
-            &store,
+            store.get(provider.app, &provider.provider.id),
             ProviderProbeSupport::Supported,
             None,
             2_000,
@@ -887,7 +956,7 @@ mod tests {
         let runtime_mismatched = health_from_logs(
             &provider,
             std::iter::empty(),
-            &store,
+            store.get(provider.app, &provider.provider.id),
             ProviderProbeSupport::Supported,
             Some("runtime-2"),
             2_000,

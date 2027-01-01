@@ -15259,6 +15259,13 @@ impl ServerStateInner {
                 .success(snapshot.status.is_success())
                 .message(format!("{:?}", snapshot.status).to_ascii_lowercase()),
         );
+        // The separate streak evidence never transitions the shared component.
+        if matches!(
+            policy,
+            crate::domain::health::ObservationPolicy::StreakRecovery
+        ) {
+            return Ok(Some(snapshot));
+        }
         if previous.as_ref().is_none_or(|previous| {
             previous.status != snapshot.status
                 || previous.effective_available != snapshot.effective_available
@@ -26104,6 +26111,14 @@ impl ServerStateInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(share_id.to_string());
         self.router_share_sync_wakeup.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_router_health_refresh_for_test(&self, share_id: &str) -> bool {
+        self.router_model_health_refresh_pending
+            .lock()
+            .unwrap()
+            .contains(share_id)
     }
 
     pub(super) async fn flush_router_model_health_refreshes(

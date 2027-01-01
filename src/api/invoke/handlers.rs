@@ -69,7 +69,7 @@ pub(in crate::api) fn web_current_health(
     accounts: &AccountStore,
     store: &crate::domain::health::ProviderHealthStore,
 ) -> crate::domain::health::ProviderHealth {
-    use crate::domain::health::{ProviderHealthStatus, ProviderHealthStore};
+    use crate::domain::health::ProviderHealthStatus;
     let plan = providers.runtime_plan(provider.app, &provider.provider.id);
     // Only the Web view forgets local preflight failures. The scheduler and
     // share reporting still need the original observation for recovery.
@@ -96,9 +96,7 @@ pub(in crate::api) fn web_current_health(
             };
             local && !requires_reauthorization(account)
         });
-    let empty = ProviderHealthStore::default();
-    let current = if recovered { &empty } else { store };
-    current.snapshot_for_plan(provider, plan.as_deref())
+    store.web_snapshot_for_plan(provider, plan.as_deref(), recovered)
 }
 
 fn web_provider_health_value(health: &crate::domain::health::ProviderHealth) -> Value {

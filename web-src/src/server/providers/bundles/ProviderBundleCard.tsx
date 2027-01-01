@@ -30,7 +30,9 @@ import OllamaQuotaFooter from "@/components/OllamaQuotaFooter";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import CodingPlanQuotaFooter from "@/components/providers/CodingPlanQuotaFooter";
 import { useModelTest } from "@/hooks/useModelTest";
-import { healthAdvice, healthReason, serviceAdvice } from "@/components/providers/healthExplanation";
+import { useQueryClient } from "@tanstack/react-query";
+import { usageKeys } from "@/lib/query/usage";
+import { checkReason, healthAdvice, healthReason, serviceAdvice } from "@/components/providers/healthExplanation";
 import type { ProviderHealth } from "@/types/proxy";
 import { supportsModelTest } from "./bundleChecks";
 import { ProviderHealthBadge } from "@/components/providers/ProviderHealthBadge";
@@ -134,6 +136,43 @@ function HealthNotice({ resource, health, name, onDiagnose }: {
       </div>
       {failed && <p>{healthAdvice(health, resource, t)}</p>}
     </div>
+  );
+}
+
+function StreakRetry({ resource, multiple, name }: {
+  resource: ProviderResource;
+  multiple: boolean;
+  name: string;
+}) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const { testProvider, isTesting } = useModelTest(resource.app, "silent");
+  const [failure, setFailure] = useState<ReturnType<typeof checkReason>>();
+  const id = resource.provider.id;
+  const busy = isTesting(id);
+  async function retry() {
+    const result = await testProvider(id, name);
+    void client.invalidateQueries({ queryKey: usageKeys.home });
+    if (result?.success) {
+      setFailure(undefined);
+      toast.success(multiple
+        ? t("health.appRecovered", { app: t(`usage.appFilter.${resource.app}`) })
+        : t("health.serviceRecovered"));
+    } else {
+      setFailure(checkReason(result?.errorCategory));
+    }
+  }
+  return (
+    <>
+      {" · "}
+      <button type="button" className="max-w-full text-xs font-normal text-muted-foreground underline underline-offset-2 disabled:opacity-60"
+        title={t("health.cost")} disabled={busy} onClick={() => void retry()}>
+        {t(busy ? "health.running" : "health.retry")}
+      </button>
+      {!busy && failure && <span className="block text-xs font-medium">
+        {t("health.stillFailing", { reason: failure === "unknown" ? t("usage.traffic.unknown") : t(`usage.serviceFailure.${failure}`) })}
+      </span>}
+    </>
   );
 }
 
@@ -457,7 +496,7 @@ export function ProviderBundleCard({
               </button>
             )}
             {failing.map(({ app, failing: streak }) => streak && (
-              <p key={app} role="status" className="break-words text-sm font-semibold text-destructive">
+              <p key={app} role="status" className="text-sm font-semibold text-destructive [overflow-wrap:anywhere]">
                 {bundle.enabledApps.length > 1 && `${t(`usage.appFilter.${app}`)} · `}
                 {t("usage.traffic.streak", { total: count(streak.count), reason: streak.reason === "unknown" ? t("usage.traffic.unknown") : t(`usage.serviceFailure.${streak.reason}`) })}
                 {" · "}{formatRelativeTime(streak.lastAtMs, Date.now(), t)}{" · "}
@@ -467,6 +506,11 @@ export function ProviderBundleCard({
                 })} className="underline underline-offset-2">
                   {t("usage.traffic.view")}
                 </button>
+                {(!commands || commands.has("model_test_provider")) && bundle.surfaces[app] &&
+                  supportsModelTest(bundle.surfaces[app]) && (resource?.app !== app || health?.probe_support !== "unsupported") && (
+                    <StreakRetry key={streak.sinceMs} resource={bundle.surfaces[app]}
+                      multiple={bundle.enabledApps.length > 1} name={bundle.name} />
+                  )}
                 <span className="block text-xs font-normal leading-relaxed text-muted-foreground">
                   {streak.reason === "unknown" ? t("usage.requestAdvice.unknown")
                     : serviceAdvice(streak.reason, bundle.surfaces[app] ?? {}, t)}

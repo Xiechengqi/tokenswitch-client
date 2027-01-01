@@ -1,7 +1,9 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { usageKeys } from "@/lib/query/usage";
 import i18n from "@/i18n";
 import { invokeCommand } from "@/lib/runtime";
 import { WorkspaceScope, OWNER_SCOPE } from "@/lib/workspaceScope";
@@ -12,6 +14,7 @@ import type { ProviderBundleUsage } from "@/types/usage";
 import type { ProviderHealth } from "@/types/proxy";
 import { BundleHealth, ProviderBundleCard } from "./ProviderBundleCard";
 
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }));
 vi.mock("@/lib/runtime", async (original) => ({ ...await original<object>(), invokeCommand: vi.fn() }));
 const invoke = vi.mocked(invokeCommand);
 const diagnose = vi.fn();
@@ -41,6 +44,7 @@ const failure = {
 } as ProviderHealth;
 
 async function render(health: Partial<ProviderHealth> = {}, opts: {
+  recovered?: () => boolean; lastAtMs?: number;
   expired?: boolean; streak?: boolean | "unknown" | "response"; tenant?: boolean; overview?: boolean; custom?: boolean;
 } = {}) {
   const authBinding = opts.expired ? { accountId: "a", authIdentityGeneration: 1 } : undefined;
@@ -51,16 +55,33 @@ async function render(health: Partial<ProviderHealth> = {}, opts: {
       profileId: opts.custom ? "codex.custom_http" : "codex.devin_oauth",
     } },
   } as unknown as ProviderBundleView;
+  if (opts.recovered) {
+    bundle.enabledApps.push("claude");
+    bundle.supportedApps.push("claude");
+    bundle.surfaces.claude = {
+      ...bundle.surfaces.codex!, app: "claude", profileId: "claude.devin_oauth",
+      provider: { ...bundle.surfaces.codex!.provider, id: "other" },
+    };
+  }
   const accounts = [{ id: "a", provider: "codex_oauth", authIdentityGeneration: 1, requiresReauthorization: true }] as ManagedAuthAccount[];
   const usage = opts.streak ? { surfaces: [{
-    app: "codex", failing: { count: 5, reason: opts.streak === true ? "quota" : opts.streak, lastAtMs: Date.now() },
+    app: "codex", failing: { count: 5, reason: opts.streak === true ? "quota" : opts.streak, sinceMs: 1, lastAtMs: opts.lastAtMs ?? Date.now() },
   }] } as ProviderBundleUsage : undefined;
+  if (opts.recovered && usage) usage.surfaces.push({ ...usage.surfaces[0], app: "claude", providerId: "other" });
+  function HomeCard() {
+    const { data } = useQuery({
+      queryKey: [...usageKeys.home, "owner"], staleTime: Infinity, initialData: usage,
+      queryFn: () => !opts.recovered?.() ? usage! : ({ ...usage!, surfaces: usage!.surfaces.filter(row => row.app === "codex") }),
+    });
+    return <ProviderBundleCard bundle={bundle} accounts={accounts} usage={data} onDiagnose={diagnose}
+      onClients={noop} onDelete={noop} onDuplicate={noop} onPrepareAccess={noop} />;
+  }
   const scope = opts.tenant ? { role: "tenant" as const, commands: new Set(["get_provider_health"]) } : OWNER_SCOPE;
   await act(async () => {
     client.setQueryData(key, { p: { ...failure, ...health } });
     root.render(<QueryClientProvider client={client}>
       <WorkspaceScope.Provider value={scope}>
-        {opts.overview ? <BundleHealth bundle={bundle} /> :
+        {opts.recovered ? <HomeCard /> : opts.overview ? <BundleHealth bundle={bundle} /> :
           <ProviderBundleCard bundle={bundle} accounts={accounts} usage={usage} onDiagnose={diagnose} onOpenUsage={openUsage}
             onClients={noop} onDelete={noop} onDuplicate={noop} onPrepareAccess={noop} />}
       </WorkspaceScope.Provider>
@@ -113,7 +134,7 @@ it("keeps pending checks amber and opens the same details from the badge and lin
 it("prioritizes failed requests and expired accounts over probe failures", async () => {
   await render({}, { streak: true });
   expect(notice()?.textContent).toContain("额度已用完");
-  expect(button("重新检测")).toBeUndefined();
+  expect(button("重新检测")?.title).toContain("额度");
   await render({}, { expired: true });
   expect(notice()?.textContent).toContain(i18n.t("accountRepair.stopped"));
   expect(button("重新检测")).toBeUndefined();
@@ -149,4 +170,67 @@ it("runs one saved model check and immediately refreshes the card", async () => 
   expect(invoke).toHaveBeenLastCalledWith("get_provider_health", { appType: "codex" });
   expect(button("正常")).toBeDefined();
   expect(notice()).toBeNull();
+});
+
+it("rechecks each failing interface independently and refreshes the home rows", async () => {
+  let recovered = false;
+  await render({}, { streak: true, recovered: () => recovered });
+  const retries = [...host.querySelectorAll("button")].filter(b => b.textContent === "重新检测");
+  expect(retries).toHaveLength(2);
+  const [codex, claude] = retries;
+  expect(claude.title).toContain("额度");
+  let finish!: () => void;
+  invoke.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ status: "degraded", success: true });
+  })).mockResolvedValueOnce({ status: "failed", success: false, errorCategory: "rateLimit" })
+    .mockResolvedValueOnce([failure]);
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  await act(async () => { claude.click(); claude.click(); });
+  expect(claude.disabled).toBe(true);
+  expect(claude.textContent).toBe("检测中…");
+  expect(codex.disabled).toBe(false);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("model_test_provider", { appType: "claude", providerId: "other" });
+  await act(async () => { codex.click(); });
+  expect(invoke).toHaveBeenNthCalledWith(2, "model_test_provider", { appType: "codex", providerId: "p" });
+  expect(codex.closest('[role="status"]')?.textContent).toContain("刚检测过，还是失败：被限流");
+  expect(claude.closest('[role="status"]')?.textContent).not.toContain("刚检测过");
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: usageKeys.home });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: key });
+  recovered = true;
+  await act(async () => { finish(); await new Promise(resolve => setTimeout(resolve, 20)); });
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: providerHealthKeys.app("claude") });
+  expect(host.querySelectorAll('[role="status"]')).toHaveLength(1);
+  expect(notice()?.textContent).toContain("刚检测过，还是失败：被限流");
+  expect(toast.success).toHaveBeenCalledExactlyOnceWith("Claude 恢复了");
+  expect(toast.warning).not.toHaveBeenCalled();
+});
+
+it("names the service when its only interface recovers", async () => {
+  await render({}, { streak: true });
+  invoke.mockResolvedValueOnce({ status: "operational", success: true }).mockResolvedValueOnce([]);
+  await act(async () => button("重新检测")!.click());
+  expect(toast.success).toHaveBeenCalledExactlyOnceWith("服务恢复了");
+});
+
+it("hides streak checks without permission or a supported model test", async () => {
+  for (const opts of [{ tenant: true }, { custom: true }]) {
+    await render({}, { ...opts, streak: true });
+    expect(button("查看失败记录")).toBeDefined();
+    expect(button("重新检测")).toBeUndefined();
+  }
+  await render({ probe_support: "unsupported" }, { streak: true });
+  expect(button("重新检测")).toBeUndefined();
+});
+
+it("keeps the retry disabled if a new failed request arrives during the check", async () => {
+  await render({}, { streak: true });
+  let finish!: () => void;
+  invoke.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ status: "failed", success: false, errorCategory: "timeout" });
+  })).mockResolvedValueOnce([failure]);
+  await act(async () => button("重新检测")!.click());
+  await render({}, { streak: true, lastAtMs: Date.now() + 1000 });
+  expect(button("检测中…")?.disabled).toBe(true);
+  await act(async () => finish());
+  expect(notice()?.textContent).toContain("刚检测过，还是失败：请求超时");
 });

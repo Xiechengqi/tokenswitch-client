@@ -307,6 +307,39 @@ fn login_and_probe_outages_recover_on_their_own_evidence() {
 }
 
 #[test]
+fn a_secondary_interface_recovers_once_and_can_alert_again() {
+    let mut store = enabled(false);
+    let mut status = failing("service", TroubleReason::Upstream, START);
+    status.enabled_apps.push(AppKind::Claude);
+    status.failing[0].app = Some(AppKind::Claude);
+    status.last_good_ms.insert(AppKind::Codex, START + MINUTE);
+    assert_eq!(
+        check(&mut store, from_ref(&status), START + MINUTE, Ok(())),
+        down("service")
+    );
+    // A rate limit cannot start an alert but can keep this outage open.
+    status.failing[0].reason = TroubleReason::RateLimit;
+    let at = START + 30 * MINUTE;
+    assert!(check(&mut store, from_ref(&status), at, Ok(())).is_empty());
+    status.failing.clear();
+    status.last_good_ms.insert(AppKind::Claude, at);
+    assert_eq!(
+        check(&mut store, from_ref(&status), at, Ok(())),
+        back("service")
+    );
+    assert!(check(&mut store, from_ref(&status), at + MINUTE, Ok(())).is_empty());
+    status.failing.push(Trouble {
+        reason: TroubleReason::Timeout,
+        app: Some(AppKind::Claude),
+        since_ms: at + SETTLE_MS,
+    });
+    assert_eq!(
+        check(&mut store, &[status], at + SETTLE_MS, Ok(())),
+        down("service")
+    );
+}
+
+#[test]
 fn silence_is_not_recovery() {
     let broken = |id| failing(id, TroubleReason::Upstream, START);
     let other_interface_works = ServiceStatus {

@@ -46,6 +46,8 @@ const QUOTA_BLOCK_REPEAT_INTERVAL_MS: u128 = 6 * 60 * 60 * 1000;
 const ROUTER_PROBE_FALLBACK_AFTER_MS: u128 = 45 * 60 * 1000;
 const PROBE_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_CONCURRENT_PROBES: usize = 3;
+const RECOVERY_DELAY_MS: u128 = 10 * 60 * 1000;
+const RECOVERY_SOURCE: &str = "tokenswitch-streak-recovery";
 const SCHEDULED_SOURCE: &str = "tokenswitch-scheduled";
 const CONFIRMATION_SOURCE: &str = "tokenswitch-scheduled-confirmation";
 const QUOTA_SOURCE: &str = "tokenswitch-quota";
@@ -339,6 +341,12 @@ async fn recheck_credentials(state: &ServerState, key: &ProviderKey) -> Option<C
 }
 
 pub(crate) async fn run_share_model_health_cycle(state: &ServerState) {
+    let _cycle = state.provider_health_cycle.lock().await;
+    run_share_model_health_cycle_once(state, true).await;
+}
+
+// Saving the monitoring settings refreshes representatives only.
+pub(crate) async fn refresh_share_model_health(state: &ServerState) {
     state
         .provider_health_cycle_pending
         .store(true, std::sync::atomic::Ordering::Release);
@@ -347,11 +355,11 @@ pub(crate) async fn run_share_model_health_cycle(state: &ServerState) {
         .provider_health_cycle_pending
         .swap(false, std::sync::atomic::Ordering::AcqRel)
     {
-        run_share_model_health_cycle_once(state).await;
+        run_share_model_health_cycle_once(state, false).await;
     }
 }
 
-async fn run_share_model_health_cycle_once(state: &ServerState) {
+async fn run_share_model_health_cycle_once(state: &ServerState, periodic: bool) {
     let Some(_permit) = state.market_workspace.moves.enter() else {
         return;
     };
@@ -364,29 +372,37 @@ async fn run_share_model_health_cycle_once(state: &ServerState) {
     }
 
     let targets = health_targets(&shares, &providers);
-    if targets.is_empty() {
-        tracing::debug!("no active Provider targets require a model health check");
-        return;
-    }
     let target_count = targets.len();
-    let results = stream::iter(targets.into_values().map(|target| {
+    let results = stream::iter(targets.into_iter().map(|(key, target)| {
         let state = state.clone();
         let config = config.clone();
         async move {
             let _background = crate::infra::resources::background().await;
-            process_initial_health_target(&state, target, &config).await
+            (
+                key,
+                process_initial_health_target(&state, target, &config).await,
+            )
         }
     }))
     .buffer_unordered(MAX_CONCURRENT_PROBES.min(crate::infra::resources::current().background))
     .collect::<Vec<_>>()
     .await;
-    let failures = results.iter().filter(|result| result.is_err()).count();
+    let failures = results.iter().filter(|(_, result)| result.is_err()).count();
     let mut confirmations = Vec::new();
-    for result in results {
+    let mut checked = BTreeSet::new();
+    for (key, result) in results {
         match result {
-            Ok(Some(target)) => confirmations.push(target),
-            Ok(None) => {}
+            Ok(InitialCheck::Skipped) => {}
+            Ok(InitialCheck::Probed) => {
+                checked.insert(key);
+            }
+            Ok(InitialCheck::Confirm(target)) => {
+                checked.insert(key);
+                confirmations.push(*target);
+            }
             Err(error) => {
+                // Persistence/projection can fail after the upstream call.
+                checked.insert(key);
                 tracing::warn!(error = %error, "scheduled Provider health target failed");
             }
         }
@@ -409,12 +425,118 @@ async fn run_share_model_health_cycle_once(state: &ServerState) {
             tracing::warn!(error = %error, "scheduled Provider health confirmation failed");
         }
     }
+    if periodic {
+        if let Err(error) = recheck_streaks(state, &checked, config).await {
+            tracing::warn!(%error, "failed to select request streaks for recovery");
+        }
+    }
     tracing::info!(
         targets = target_count,
         failures,
         confirmations = confirmation_count,
         "scheduled Provider health cycle completed"
     );
+}
+
+fn recovery_allowed(provider: &StoredProvider, accounts: &AccountStore) -> bool {
+    let kind = provider.provider_type;
+    kind != crate::domain::providers::model::ProviderType::OpenCodeZen
+        && !kind.is_retired()
+        && !kind.is_archived()
+        && !authoritative_managed_account(provider, accounts)
+            .is_some_and(super::requires_reauthorization)
+        && quota_block_for_provider(provider, Some(accounts)).is_none()
+}
+
+async fn recheck_streaks(
+    state: &ServerState,
+    checked: &BTreeSet<(AppKind, String)>,
+    mut config: ProviderHealthCheckConfig,
+) -> anyhow::Result<()> {
+    // Use exactly the home page's window, generation fences and threshold.
+    let (query, _) = super::usage_query(Default::default())
+        .map_err(|_| anyhow::anyhow!("invalid streak recovery window"))?;
+    let selected_at = now_ms();
+    let runtime = state.providers.read().await.runtime_index.clone();
+    let due = {
+        let _background = crate::infra::resources::background().await;
+        state
+            .query_usage(move |usage| {
+                let now = now_ms();
+                let mut due = BTreeMap::new();
+                for row in usage.query_provider_bundles(&query, &runtime)? {
+                    for surface in row.surfaces {
+                        let Some(failure) = surface.failing else {
+                            continue;
+                        };
+                        if now.saturating_sub(failure.last_at_ms) < RECOVERY_DELAY_MS {
+                            continue;
+                        }
+                        if let Some(plan) = runtime.get(surface.app, &surface.provider_id) {
+                            due.insert((surface.app, surface.provider_id), plan);
+                        }
+                    }
+                }
+                Ok(due)
+            })
+            .await?
+    };
+    config.max_retries = 0;
+    let limit = MAX_CONCURRENT_PROBES.min(crate::infra::resources::current().background);
+    stream::iter(due.into_iter().filter(|(key, _)| !checked.contains(key)))
+        .for_each_concurrent(limit, |((app, id), plan)| {
+            let config = &config;
+            async move {
+                let _background = crate::infra::resources::background().await;
+                let _probe = state.lock_provider_health_probe(app, &id).await;
+                let provider = {
+                    let providers = state.providers.read().await;
+                    let Some(provider) = providers
+                        .providers
+                        .iter()
+                        .find(|p| p.app == app && p.provider.id == id)
+                    else {
+                        return;
+                    };
+                    if provider.resource.revision != plan.provider_revision
+                        || !provider_has_probe(&providers, provider)
+                        || providers.runtime_plan(app, &id).is_none_or(|current| {
+                            current.health_fingerprint() != plan.health_fingerprint()
+                        })
+                    {
+                        return;
+                    }
+                    let accounts = state.accounts.read().await;
+                    if !recovery_allowed(provider, &accounts) {
+                        return;
+                    }
+                    // A manual check or Router batch may have finished while queued.
+                    let usage = state.usage.read().await;
+                    if usage.provider_health.get(app, &id).is_some_and(|s| {
+                        s.runtime_fingerprint == plan.health_fingerprint()
+                            && (s.source == router_cycle_source(now_ms())
+                                || (s.status.is_success()
+                                    && s.checked_at_ms >= selected_at.saturating_sub(1000)))
+                    }) {
+                        return;
+                    }
+                    provider.clone()
+                };
+                if let Err(error) = probe_provider_and_record_locked(
+                    state,
+                    &provider,
+                    config,
+                    RECOVERY_SOURCE,
+                    ProviderProbeTarget::ShareRoute,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "local streak recheck failed");
+                }
+            }
+        })
+        .await;
+    Ok(())
 }
 
 fn health_targets(
@@ -494,24 +616,30 @@ async fn current_health_target(
         .filter(|target| target.provider.resource.revision == provider.resource.revision)
 }
 
+enum InitialCheck {
+    Skipped,
+    Probed,
+    Confirm(Box<HealthTarget>),
+}
+
 async fn process_initial_health_target(
     state: &ServerState,
     target: HealthTarget,
     config: &ProviderHealthCheckConfig,
-) -> anyhow::Result<Option<HealthTarget>> {
+) -> anyhow::Result<InitialCheck> {
     if recent_router_cycle_covers_provider(state, &target.provider).await {
         tracing::debug!(
             app = target.provider.app.as_str(),
             provider_id = %target.provider.provider.id,
             "skipped local Provider health probe because a recent Router cycle is authoritative"
         );
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     }
     let probe_guard = state
         .lock_provider_health_probe(target.provider.app, &target.provider.provider.id)
         .await;
     let Some(target) = current_health_target(state, &target.provider).await else {
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     };
     if recent_router_cycle_covers_provider(state, &target.provider).await {
         tracing::debug!(
@@ -519,14 +647,14 @@ async fn process_initial_health_target(
             provider_id = %target.provider.provider.id,
             "skipped queued local Provider health probe because a Router cycle became authoritative"
         );
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     }
     let Some(plan) = state
         .provider_runtime_plan(target.provider.app, &target.provider.provider.id)
         .await
         .filter(|plan| plan.provider_revision == target.provider.resource.revision)
     else {
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     };
     let accounts = state.accounts_snapshot().await;
     // A Router batch and the local fallback share the Provider lock and the
@@ -541,7 +669,7 @@ async fn process_initial_health_target(
     .await
     .is_some()
     {
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     }
     if let Some(block) = quota_block_for_provider(&target.provider, Some(&accounts)) {
         let active_shares = current_active_shares_for_provider(state, &target.provider).await;
@@ -569,7 +697,7 @@ async fn process_initial_health_target(
         }
         drop(probe_guard);
         notify_runtime_refreshes(state, refreshes).await;
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     }
 
     let probe = probe_provider_and_record_locked(
@@ -586,7 +714,7 @@ async fn process_initial_health_target(
             provider_id = %target.provider.provider.id,
             "skipped scheduled Provider health check because its Driver does not support testing"
         );
-        return Ok(None);
+        return Ok(InitialCheck::Skipped);
     }
     let Some(snapshot) = probe.snapshot.as_ref() else {
         tracing::debug!(
@@ -594,7 +722,7 @@ async fn process_initial_health_target(
             provider_id = %target.provider.provider.id,
             "discarded scheduled Provider health projection because the runtime changed during the probe"
         );
-        return Ok(None);
+        return Ok(InitialCheck::Probed);
     };
     let active_shares = current_active_shares_for_provider(state, &target.provider).await;
     for share in &active_shares {
@@ -613,12 +741,12 @@ async fn process_initial_health_target(
     notify_runtime_refreshes(state, active_shares).await;
 
     if !snapshot.confirmation_pending {
-        return Ok(None);
+        return Ok(InitialCheck::Probed);
     }
 
     let mut target = target;
     target.provider.resource.revision = snapshot.provider_revision;
-    Ok(Some(target))
+    Ok(InitialCheck::Confirm(Box::new(target)))
 }
 
 async fn recent_router_cycle_covers_provider(
@@ -925,6 +1053,17 @@ pub(crate) async fn record_probe_observation(
     }
     use crate::domain::health::ObservationPolicy;
     let mut policy = ObservationPolicy::Standard;
+    if source == RECOVERY_SOURCE {
+        // A failed recheck is neither a user request nor a new outage.
+        // Keep the last success so earlier requests stay cleared.
+        if !result.success
+            || !matches!(result.http_status, Some(200..=299))
+            || result.model_used.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        policy = ObservationPolicy::StreakRecovery;
+    }
     if !result.success
         && provider.provider_type == crate::domain::providers::model::ProviderType::OpenCodeZen
     {
@@ -2257,6 +2396,199 @@ mod tests {
         (state, calls, server)
     }
 
+    async fn add_streak(state: &ServerState, p: &StoredProvider, count: u128, age_minutes: u128) {
+        let at = now_ms() - age_minutes * 60_000;
+        for offset in 0..count {
+            let mut log = real_request_log(p, 429, "upstream_error", at + offset);
+            log.failure_kind = Some("upstream_rate_limited".into());
+            state.push_usage_log(log).await.unwrap();
+        }
+    }
+
+    async fn streak_count(state: &ServerState, app: AppKind) -> Option<u64> {
+        let runtime = state.providers.read().await.runtime_index.clone();
+        let (query, _) = crate::api::usage_query(Default::default()).unwrap();
+        state
+            .query_usage(move |usage| {
+                Ok(usage
+                    .query_provider_bundles(&query, &runtime)?
+                    .into_iter()
+                    .flat_map(|row| row.surfaces)
+                    .find(|row| row.app == app)
+                    .and_then(|row| row.failing)
+                    .map(|failure| failure.count))
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_representative_streak_recheck_is_local_and_only_success_clears_it() {
+        for success in [false, true] {
+            let (state, calls, server) = network_fixture().await;
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let rechecks = Arc::new(AtomicUsize::new(0));
+            let hits = rechecks.clone();
+            let app = Router::new().route("/v1/messages", post(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if !success {
+                        return (axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited");
+                    }
+                    (axum::http::StatusCode::OK, concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                    ))
+                }
+            }));
+            let claude = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            state
+                .mutate_providers_immediate(move |providers| {
+                    let mut p = provider_with(AppKind::Claude, "p2").provider;
+                    p.settings_config = json!({
+                        "env": {"ANTHROPIC_BASE_URL": endpoint, "ANTHROPIC_AUTH_TOKEN": "fixture"},
+                        "testModel": "claude-test"
+                    });
+                    providers.upsert(AppKind::Claude, p);
+                })
+                .await
+                .unwrap();
+            let providers = state.providers_snapshot().await;
+            let p = providers
+                .providers
+                .iter()
+                .find(|p| p.app == AppKind::Claude)
+                .unwrap();
+            state
+                .mutate_shares_immediate(|shares| {
+                    shares.shares[0]
+                        .bindings
+                        .push(crate::domain::sharing::shares::ShareBinding {
+                            app: p.app,
+                            provider_id: p.provider.id.clone(),
+                            provider_type: p.provider_type,
+                        });
+                })
+                .await
+                .unwrap();
+            let shares = state.shares.read().await.shares.clone();
+            let targets = health_targets(&shares, &providers);
+            assert_eq!(targets.len(), 1);
+            let representative = &targets.values().next().unwrap().provider;
+            assert_eq!(representative.app, AppKind::Codex);
+            add_streak(&state, p, 3, 11).await;
+            state
+                .push_usage_log(real_request_log(
+                    representative,
+                    200,
+                    "completed",
+                    now_ms() - 500,
+                ))
+                .await
+                .unwrap();
+            assert!(recent_router_cycle_covers_provider(&state, p).await);
+            assert_eq!(streak_count(&state, p.app).await, Some(3));
+            run_share_model_health_cycle(&state).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(rechecks.load(Ordering::SeqCst), 1);
+            assert_eq!(streak_count(&state, p.app).await, (!success).then_some(3));
+            let usage = state.usage_snapshot().await;
+            assert!(usage.logs.iter().all(|log| !log.is_health_check));
+            assert!(!state.has_router_health_refresh_for_test("share-1"));
+            assert!(usage.provider_health.get(p.app, &p.provider.id).is_none());
+            let health = crate::api::web_current_health(
+                p,
+                &providers,
+                &state.accounts_snapshot().await,
+                &usage.provider_health,
+            );
+            assert_eq!(health.status.is_success(), success);
+            assert_ne!(health.status, ProviderHealthStatus::Unhealthy);
+            claude.abort();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn representative_rechecks_only_an_old_streak_skipped_by_the_regular_cycle() {
+        for (count, age, expected) in [(2, 11, 0), (3, 9, 0), (3, 11, 1)] {
+            let (state, calls, server) = network_fixture().await;
+            let p = state.providers_snapshot().await.providers.remove(0);
+            add_streak(&state, &p, count, age).await;
+            let other = provider_with(AppKind::Claude, "other");
+            state
+                .push_usage_log(real_request_log(&other, 200, "completed", now_ms() - 500))
+                .await
+                .unwrap();
+            assert!(recent_router_cycle_covers_provider(&state, &p).await);
+            run_share_model_health_cycle(&state).await;
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert!(!state.has_router_health_refresh_for_test("share-1"));
+            server.abort();
+        }
+        let (state, calls, server) = network_fixture().await;
+        rotate_key(&state, "rejected").await;
+        let p = state.providers_snapshot().await.providers.remove(0);
+        add_streak(&state, &p, 3, 11).await;
+        run_share_model_health_cycle(&state).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(streak_count(&state, p.app).await, Some(3));
+        assert!(state.has_router_health_refresh_for_test("share-1"));
+        server.abort();
+    }
+
+    #[test]
+    fn streak_recovery_excludes_login_quota_and_special_providers() {
+        use crate::domain::providers::model::{AuthBinding, ProviderMeta};
+        let mut accounts = AccountStore::default();
+        let account = accounts.upsert(
+            serde_json::from_value(json!({
+                "id":"a", "providerType":"codex_oauth", "accessToken":"fixture"
+            }))
+            .unwrap(),
+        );
+        let mut p = provider();
+        p.provider_type = account.provider_type;
+        p.provider.meta = Some(ProviderMeta {
+            auth_binding: Some(AuthBinding {
+                source: Some("account".into()),
+                auth_provider: Some(account.provider_type.as_str().into()),
+                account_id: Some(account.id.clone()),
+                auth_identity_generation: Some(account.auth_identity_generation),
+            }),
+            ..Default::default()
+        });
+        assert!(recovery_allowed(&p, &accounts));
+        accounts.accounts[0].needs_relogin = true;
+        assert!(!recovery_allowed(&p, &accounts));
+        accounts.accounts[0].needs_relogin = false;
+        accounts.accounts[0].quota_refreshed_at = Some(now_ms() as i64);
+        accounts.accounts[0].quota = Some(
+            serde_json::from_value(json!({
+                "success":true, "extraUsage":{"subscriptionEvidence":{"usageLimitReached":true}}
+            }))
+            .unwrap(),
+        );
+        assert!(quota_block_for_provider(&p, Some(&accounts)).is_some());
+        assert!(!recovery_allowed(&p, &accounts));
+        for kind in [
+            ProviderType::OpenCodeZen,
+            ProviderType::DeepSeekAccount,
+            ProviderType::AntigravityOAuth,
+        ] {
+            let mut p = provider();
+            p.provider_type = kind;
+            assert!(!recovery_allowed(&p, &AccountStore::default()));
+        }
+    }
+
     async fn rotate_key(state: &ServerState, value: &'static str) {
         state
             .mutate_providers_immediate(move |store| {
@@ -2579,10 +2911,12 @@ mod tests {
             let source = router_cycle_source(now_ms());
             let checked = match order {
                 "local-first" => {
-                    assert!(process_initial_health_target(&state, target, &config)
-                        .await
-                        .unwrap()
-                        .is_none());
+                    assert!(matches!(
+                        process_initial_health_target(&state, target, &config)
+                            .await
+                            .unwrap(),
+                        InitialCheck::Probed
+                    ));
                     // Use the slot at completion, including a possible UTC boundary.
                     check_share_bindings_batch(
                         &state,
@@ -2597,10 +2931,12 @@ mod tests {
                     let checked = check_share_bindings_batch(&state, batch, &config, &source)
                         .await
                         .unwrap();
-                    assert!(process_initial_health_target(&state, target, &config)
-                        .await
-                        .unwrap()
-                        .is_none());
+                    assert!(matches!(
+                        process_initial_health_target(&state, target, &config)
+                            .await
+                            .unwrap(),
+                        InitialCheck::Skipped
+                    ));
                     checked
                 }
                 _ => {
@@ -2608,7 +2944,7 @@ mod tests {
                         process_initial_health_target(&state, target, &config),
                         check_share_bindings_batch(&state, batch, &config, &source),
                     );
-                    assert!(local.unwrap().is_none());
+                    assert!(!matches!(local.unwrap(), InitialCheck::Confirm(_)));
                     batch.unwrap()
                 }
             };
@@ -2759,12 +3095,12 @@ mod tests {
         assert!(current_health_target(&state, &target.provider)
             .await
             .is_none());
-        assert!(
+        assert!(matches!(
             process_initial_health_target(&state, target.clone(), &Default::default())
                 .await
-                .unwrap()
-                .is_none()
-        );
+                .unwrap(),
+            InitialCheck::Skipped
+        ));
         confirm_health_target(&state, target, &Default::default())
             .await
             .unwrap();

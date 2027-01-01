@@ -343,7 +343,7 @@ async fn web_invoke_dispatch(
                 .map_err(ApiError::internal)?;
             let refresh_state = state.clone();
             tokio::spawn(async move {
-                crate::api::provider_health_scheduler::run_share_model_health_cycle(&refresh_state)
+                crate::api::provider_health_scheduler::refresh_share_model_health(&refresh_state)
                     .await;
             });
             Ok(json!(true))

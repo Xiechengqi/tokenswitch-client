@@ -14,7 +14,7 @@ import type { AppId } from "@/lib/api";
  * 该检查会发送真实模型请求，用于验证鉴权、模型、配额和协议转换是否可用。
  * 与轻量“测试链接”不同，它可以作为供应商健康状态恢复信号。
  */
-export function useModelTest(appId: AppId, failureDisplay: "toast" | "inline" = "toast") {
+export function useModelTest(appId: AppId, display: "toast" | "inline" | "silent" = "toast") {
   const { t } = useTranslation();
   const client = useQueryClient();
   const active = useRef(new Set<string>());
@@ -38,7 +38,7 @@ export function useModelTest(appId: AppId, failureDisplay: "toast" | "inline" = 
             ? await modelTestProvider(appId, providerId, zenDiagnostic)
             : await modelTestProvider(appId, providerId);
         if (signal?.aborted) return null;
-        if (!result.success && failureDisplay === "inline") return result;
+        if (display === "silent" || (!result.success && display === "inline")) return result;
         const zenWait =
           result.errorCategory === "zenRequestGate" ||
           result.errorCategory === "zenLocalCooldown";
@@ -182,7 +182,7 @@ export function useModelTest(appId: AppId, failureDisplay: "toast" | "inline" = 
 
         return result;
       } catch (e) {
-        if (signal?.aborted || failureDisplay === "inline") return null;
+        if (signal?.aborted || display !== "toast") return null;
         toast.error(
           t("streamCheck.error", {
             providerName,
@@ -198,7 +198,7 @@ export function useModelTest(appId: AppId, failureDisplay: "toast" | "inline" = 
         setTestingIds(new Set(active.current));
       }
     },
-    [appId, failureDisplay, client, t],
+    [appId, display, client, t],
   );
 
   const isTesting = useCallback((providerId: string) => testingIds.has(providerId), [testingIds]);
