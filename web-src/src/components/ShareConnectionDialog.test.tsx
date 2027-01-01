@@ -1,3 +1,4 @@
+import { parseEnv } from "node:util";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -109,7 +110,7 @@ it("uses the saved app URL, separates the public link and quotes shell secrets",
     expect(canConnect({ ...share, routerSync: { status } })).toBe(false);
   expect(shareLink(info)).toBe("https://example.com/?focusKind=share&focusId=s%261");
   expect(configuration(info, info.snippets[0]).steps[0].content).toContain(base + "/v1/models");
-  expect(configuration(info, info.snippets[1], { key: "a'b" }).steps[0].content).toContain("'a'\\''b'");
+  expect(configuration(info, info.snippets[1], { once: true, key: "a'b" }).steps[0].content).toContain("'a'\\''b'");
 });
 it("dismisses the connection dialog only when clicking outside its content", async () => {
   await render();
@@ -217,26 +218,29 @@ it("shows local setup and only inserts a pasted key on copy", async () => {
   expect(password().hasAttribute("data-1p-ignore")).toBe(true);
   expect(password().getAttribute("data-lpignore")).toBe("true");
   expect(password().matches("[name], [id]")).toBe(false);
-  expect(document.body.textContent).toContain("1. " + i18n.t("connection.file"));
-  expect(document.body.textContent).toContain("2. " + i18n.t("connection.terminal"));
+  expect(document.body.textContent).toContain("1. Write to ~/.codex/config.toml");
+  expect(document.body.textContent).toContain("2. Write to ~/.codex/.env");
+  expect(document.body.textContent).toContain("3. " + i18n.t("connection.terminal"));
   expect(document.body.textContent).toContain(i18n.t("connection.replace"));
   expect(document.querySelector("details")?.open).toBe(false);
   await act(async () => commandButton().click());
-  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
+  expect(copy).toHaveBeenLastCalledWith("TOKENSWITCH_API_KEY='your-key'");
 
   const value = "fake-local-example";
   await fill("  " + value + "\t ");
   expect(document.body.innerHTML).not.toContain(value);
   expect(document.querySelectorAll("pre")[1].textContent).toContain("••••••••");
   await act(async () => commandButton().click());
-  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='" + value + "'\ncodex");
+  expect(copy).toHaveBeenLastCalledWith("TOKENSWITCH_API_KEY='" + value + "'");
   await act(async () => {
     const select = document.querySelector("select")!;
     select.value = "windows";
     select.dispatchEvent(new Event("change", { bubbles: true }));
     document.querySelector("summary")!.click();
   });
-  await act(async () => commandButton(2).click());
+  expect(document.body.textContent).toContain("1. Write to %USERPROFILE%\\.codex\\config.toml");
+  expect(document.body.textContent).toContain("2. Write to %USERPROFILE%\\.codex\\.env");
+  await act(async () => commandButton(3).click());
   expect(copy).toHaveBeenLastCalledWith(`curl.exe -fsS '${base}/v1/models' -H 'Authorization: Bearer ${value}'`);
   await act(async () => commandButton(0).click());
   expect(copy).toHaveBeenLastCalledWith(document.querySelector("pre")!.textContent);
@@ -256,7 +260,7 @@ it("treats whitespace-only local input as an empty key", async () => {
   expect(document.body.textContent).toContain(i18n.t("connection.replace"));
   expect(document.querySelectorAll("pre")[1].textContent).toContain("your-key");
   await act(async () => commandButton().click());
-  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
+  expect(copy).toHaveBeenLastCalledWith("TOKENSWITCH_API_KEY='your-key'");
 });
 
 it("shows both sign-in paths only for Gemini CLI", async () => {
@@ -267,11 +271,105 @@ it("shows both sign-in paths only for Gemini CLI", async () => {
   await render();
   expect(document.body.textContent).not.toContain("/auth");
   await act(async () => button("Gemini CLI").click());
+  expect(document.body.textContent).toContain("1. Write to ~/.gemini/settings.json");
+  expect(document.body.textContent).toContain("2. Write to ~/.gemini/.env");
+  expect(document.body.textContent).toContain(i18n.t("connection.geminiProject"));
+  expect(document.body.textContent).toContain("/auth");
+  expect(document.body.textContent).not.toContain("press Enter twice");
+  await act(async () => button(i18n.t("connection.once")).click());
+  expect(document.body.textContent).not.toContain(i18n.t("connection.geminiProject"));
   expect(document.body.textContent).toContain("press Enter twice");
   expect(document.body.textContent).toContain("Use Gemini API Key");
   expect(document.body.textContent).toContain("/auth");
   await act(async () => button("Claude Code").click());
   expect(document.body.textContent).not.toContain("/auth");
+});
+
+it("keeps setup choices across apps and systems only while the dialog is open", async () => {
+  auth.remote = false;
+  await render();
+  const once = () => button(i18n.t("connection.once"));
+  const saved = () => button(i18n.t("connection.saved"));
+  expect(saved().getAttribute("aria-pressed")).toBe("true");
+  expect(document.body.textContent).toContain(i18n.t("connection.undoCodex"));
+  expect(document.body.textContent).toContain("restore its previous value");
+  await fill("example-local");
+  await act(async () => once().click());
+  expect(once().getAttribute("aria-pressed")).toBe("true");
+  expect(document.body.textContent).not.toContain("config.toml");
+  expect(document.querySelectorAll("pre")).toHaveLength(2); // Includes Other tools.
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining("export TOKENSWITCH_ONCE_KEY='example-local'"));
+  await act(async () => {
+    const select = document.querySelector("select")!;
+    select.value = "windows";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(document.querySelector("pre")!.textContent).toContain("$env:TOKENSWITCH_ONCE_KEY='••••••••'");
+  await act(async () => button("Claude Code").click());
+  expect(once().getAttribute("aria-pressed")).toBe("true");
+  expect(document.body.textContent).toContain(i18n.t("connection.claudePriority"));
+  expect(document.querySelector("pre")!.textContent).toContain("$env:ANTHROPIC_AUTH_TOKEN='your-key'");
+  await act(async () => saved().click());
+  expect(document.body.textContent).toContain("1. Write to %USERPROFILE%\\.claude\\settings.json");
+  expect(document.body.textContent).not.toContain(i18n.t("connection.claudePriority"));
+  await act(async () => once().click());
+  await act(async () => root.render(null));
+  await render();
+  expect(saved().getAttribute("aria-pressed")).toBe("true");
+});
+
+it("fetches keys only for secret steps and marks only the copied step", async () => {
+  vi.mocked(shareApi.getConnectInfo).mockResolvedValue({
+    ...info,
+    snippets: [...info.snippets, { app: "gemini", title: "Gemini", env: { GOOGLE_GEMINI_BASE_URL: base } }],
+  });
+  await render();
+  const marked = (index: number) => !!commandButton(index).querySelector(".text-success");
+  await act(async () => commandButton(2).click());
+  expect(copy).toHaveBeenLastCalledWith("codex");
+  expect(marked(2)).toBe(true);
+  expect(marked(0)).toBe(false);
+  await act(async () => commandButton(0).click());
+  expect(marked(0)).toBe(true);
+  expect(marked(2)).toBe(false);
+  await act(async () => button("Gemini CLI").click());
+  await act(async () => commandButton(0).click());
+  expect(JSON.parse(copy.mock.lastCall![0]).security.auth.selectedType).toBe("gemini-api-key");
+  expect(auth.send).not.toHaveBeenCalled();
+  expect(commandButton(1).textContent).toBe(i18n.t("connection.withKey"));
+  const value = "example'copy";
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: value }));
+  await act(async () => commandButton(1).click());
+  expect(parseEnv(copy.mock.lastCall![0]).GEMINI_API_KEY).toBe(value);
+  expect(marked(0)).toBe(false);
+  expect(marked(1)).toBe(true);
+  await act(async () => button("Claude Code").click());
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: value }));
+  await act(async () => commandButton(0).click());
+  expect(JSON.parse(copy.mock.lastCall![0]).env.ANTHROPIC_AUTH_TOKEN).toBe(value);
+  expect(document.querySelector("pre")!.textContent).toContain("••••••••");
+  expect(document.body.innerHTML).not.toContain(value);
+  await act(async () => button(i18n.t("connection.once")).click());
+  expect(marked(0)).toBe(false);
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "example-once" }));
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining("export ANTHROPIC_AUTH_TOKEN='example-once'"));
+  expect(auth.send).toHaveBeenCalledTimes(3);
+  expect(document.body.innerHTML).not.toContain("example-once");
+  expect(JSON.stringify([localStorage, sessionStorage, client.getQueriesData({})])).not.toContain(value);
+});
+
+it("drops a pending file copy on sign-out", async () => {
+  await render();
+  let finish!: (response: Response) => void;
+  auth.send.mockImplementationOnce(() => new Promise<Response>((resolve) => { finish = resolve; }));
+  await act(async () => commandButton().click());
+  await act(async () => { window.dispatchEvent(new Event("tokenswitch-client-auth-expired")); });
+  await act(async () => finish(Response.json({ apiToken: "late-file" })));
+  expect(close).toHaveBeenCalledOnce();
+  expect(copy).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain("late-file");
 });
 
 it("puts local diagnostics first only when opened from the health badge", async () => {
@@ -314,7 +412,7 @@ it("copies remote steps on demand and hides a revealed key on blur or after 30 s
   expect(auth.send).not.toHaveBeenCalled();
   auth.send.mockImplementation(async () => Response.json({ apiToken: "fake-remote-example" }));
   await act(async () => commandButton().click());
-  expect(copy).toHaveBeenLastCalledWith("export TOKENSWITCH_API_KEY='fake-remote-example'\ncodex");
+  expect(copy).toHaveBeenLastCalledWith("TOKENSWITCH_API_KEY='fake-remote-example'");
   expect(document.body.textContent).not.toContain("fake-remote-example");
   vi.useFakeTimers();
   try {
@@ -339,9 +437,9 @@ it("keeps tenant windows outside owner controls", async () => {
   expect(document.body.textContent).not.toContain("My API key");
   expect(document.querySelector("input")).toBeNull();
   expect(document.body.textContent).toContain(i18n.t("connection.tenant"));
-  expect(document.querySelectorAll("pre")).toHaveLength(3);
+  expect(document.querySelectorAll("pre")).toHaveLength(4);
   await act(async () => commandButton().click());
-  expect(copy).toHaveBeenCalledWith("export TOKENSWITCH_API_KEY='your-key'\ncodex");
+  expect(copy).toHaveBeenCalledWith("TOKENSWITCH_API_KEY='your-key'");
   expect(auth.send).not.toHaveBeenCalled();
 });
 

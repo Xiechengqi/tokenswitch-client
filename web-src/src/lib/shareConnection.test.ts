@@ -1,3 +1,4 @@
+import { parseEnv } from "node:util";
 import { expect, it } from "vitest";
 import type { ProviderBundleView, ProviderRuntimePlan } from "./api/providers";
 import { configuration, type App, type Snippet } from "./shareConnection";
@@ -34,32 +35,91 @@ model_catalog_url = "https://demo.example/v1/models"`;
 for (const windows of [false, true]) {
   const system = windows ? "PowerShell" : "macOS/Linux";
   const prefix = windows ? "$env:" : "export ";
-  it.each(["claude", "codex", "gemini"] as const)(`renders exact %s steps on ${system}`, (app) => {
+  const path = (name: string) => windows ? "%USERPROFILE%\\" + name.replaceAll("/", "\\") : "~/" + name;
+  const apps = ["claude", "codex", "gemini"] as const;
+  it.each(apps)(`renders saved %s files and launch step on ${system}`, (app) => {
     const result = configuration(info, snippet(app), { bundle: bundle(app), windows, key: "example" });
+    const files = {
+      claude: [{
+        target: "settings", path: path(".claude/settings.json"), needsKey: true,
+        content: JSON.stringify({ env: {
+          ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: "example",
+          ANTHROPIC_MODEL: "demo", ANTHROPIC_DEFAULT_HAIKU_MODEL: "demo",
+        } }, null, 2),
+      }],
+      codex: [
+        { target: "toml", path: path(".codex/config.toml"), needsKey: false, content: toml },
+        { target: "env", path: path(".codex/.env"), needsKey: true, content: "TOKENSWITCH_API_KEY='example'" },
+      ],
+      gemini: [
+        {
+          target: "settings", path: path(".gemini/settings.json"), needsKey: false,
+          content: JSON.stringify({ security: { auth: { selectedType: "gemini-api-key" } } }, null, 2),
+        },
+        {
+          target: "env", path: path(".gemini/.env"), needsKey: true,
+          content: "GOOGLE_GEMINI_BASE_URL='https://demo.example'\nGEMINI_API_KEY='example'\nGEMINI_MODEL='demo'",
+        },
+      ],
+    };
+    expect(result.steps).toEqual([...files[app], { target: "shell", content: app, needsKey: false }]);
+  });
+
+  it.each(apps)(`renders only the one-time %s command on ${system}`, (app) => {
+    const result = configuration(info, snippet(app), { bundle: bundle(app), windows, once: true, key: "example" });
     const script = {
       claude: `${prefix}ANTHROPIC_BASE_URL='https://demo.example'
 ${prefix}ANTHROPIC_AUTH_TOKEN='example'
 ${prefix}ANTHROPIC_MODEL='demo'
 ${prefix}ANTHROPIC_DEFAULT_HAIKU_MODEL='demo'
 claude`,
-      codex: `${prefix}TOKENSWITCH_API_KEY='example'
-codex`,
+      codex: `${prefix}TOKENSWITCH_ONCE_KEY='example'
+codex -c 'model_provider=tokenswitch' -c 'model_providers.tokenswitch.name=TokenSwitch' -c 'model_providers.tokenswitch.wire_api=responses' -c 'model_providers.tokenswitch.env_key=TOKENSWITCH_ONCE_KEY' -c 'model_providers.tokenswitch.base_url=https://demo.example/v1' -c 'model_providers.tokenswitch.model_catalog_url=https://demo.example/v1/models' -c 'model=demo'`,
       gemini: `${prefix}GOOGLE_GEMINI_BASE_URL='https://demo.example'
 ${prefix}GEMINI_API_KEY='example'
 gemini -m 'demo'`,
     };
     expect(result.steps).toEqual([
-      ...(app === "codex" ? [{ target: "toml", content: toml }] : []),
-      { target: "shell", content: script[app] },
+      { target: "shell", content: script[app], needsKey: true },
     ]);
     expect(result.curl).toBe(`${windows ? "curl.exe" : "curl"} -fsS 'https://demo.example/v1/models' -H 'Authorization: Bearer example'`);
+  });
+
+  it.each(apps)(`round-trips special characters in %s files and quotes the command on ${system}`, (app) => {
+    const raw = "a'b \\path $x `#";
+    const escaped = windows ? "a''b \\path $x `#" : "a'\\''b \\path $x `#";
+    const options = { windows, key: raw, bundle: bundle(app, undefined, raw) };
+    const source = { ...snippet(app), env: { APP_BASE_URL: url + "/" + raw } };
+    const saved = configuration(info, source, options).steps;
+    if (app === "claude") {
+      expect(JSON.parse(saved[0].content).env).toEqual({
+        ANTHROPIC_BASE_URL: url + "/" + raw, ANTHROPIC_AUTH_TOKEN: raw,
+        ANTHROPIC_MODEL: raw, ANTHROPIC_DEFAULT_HAIKU_MODEL: raw,
+      });
+    } else {
+      expect(parseEnv(saved[1].content)).toEqual(app === "codex" ? { TOKENSWITCH_API_KEY: raw } : {
+        GOOGLE_GEMINI_BASE_URL: url + "/" + raw, GEMINI_API_KEY: raw, GEMINI_MODEL: raw,
+      });
+    }
+    const command = configuration(info, source, { ...options, once: true }).steps[0].content;
+    expect(command).toContain(`='${escaped}'`);
+    expect(command).toContain(`${url}/${escaped}'`);
+    expect(command).toContain(app === "codex" ? `-c 'model=${escaped}'` :
+      app === "claude" ? `ANTHROPIC_MODEL='${escaped}'` : `gemini -m '${escaped}'`);
+  });
+
+  it.each(["123", "false"])(`passes the Codex model %s as a TOML string on ${system}`, (model) => {
+    const view = bundle("codex", undefined, model);
+    const command = configuration(info, snippet("codex"), { windows, bundle: view, once: true }).steps[0].content;
+    const quote = windows ? "''" : "'\\''";
+    expect(command).toContain(`-c 'model=${quote}${model}${quote}'`);
   });
 
   it(`quotes keys, addresses and models on ${system} with legacy Gemini input`, () => {
     const raw = "a'b $` c";
     const escaped = windows ? "a''b $` c" : "a'\\''b $` c";
     const legacy = { ...snippet("gemini"), env: { GEMINI_BASE_URL: url + "/" + raw } };
-    const result = configuration(info, legacy, { windows, key: raw, bundle: bundle("gemini", undefined, raw) });
+    const result = configuration(info, legacy, { windows, once: true, key: raw, bundle: bundle("gemini", undefined, raw) });
     expect(result.steps[0].content).toBe(
       `${prefix}GOOGLE_GEMINI_BASE_URL='${url}/${escaped}'\n${prefix}GEMINI_API_KEY='${escaped}'\ngemini -m '${escaped}'`,
     );
@@ -71,13 +131,14 @@ it("omits model overrides for single and native passthrough only on the matching
   const single = bundle("codex", { mode: "single", upstreamModel: "fixed" });
   expect(configuration(info, snippet("codex"), { bundle: single }).steps[0].content).toBe(toml.slice(toml.indexOf("model_provider")));
   for (const [app, familyId] of [["claude", "family.claude_oauth"], ["codex", "family.openai_oauth"], ["gemini", "family.gemini_api_key"]] as const) {
-    const result = configuration(info, snippet(app), { bundle: { ...bundle(app), familyId } });
-    expect(JSON.stringify(result.steps)).not.toContain("model = ");
-    expect(result.steps.at(-1)?.content).not.toContain("'demo'");
-    expect(result.modelHint).toBeFalsy();
+    for (const once of [false, true]) {
+      const result = configuration(info, snippet(app), { bundle: { ...bundle(app), familyId }, once });
+      expect(result.steps.map((step) => step.content).join("\n")).not.toMatch(/model ?=|ANTHROPIC_MODEL|GEMINI_MODEL| -m |'demo'/);
+      expect(result.modelHint).toBeFalsy();
+    }
   }
   const other = { ...bundle("claude"), familyId: "family.openai_oauth" };
-  expect(configuration(info, snippet("claude"), { bundle: other }).steps[0].content).toContain("ANTHROPIC_MODEL='demo'");
+  expect(configuration(info, snippet("claude"), { bundle: other }).steps[0].content).toContain('"ANTHROPIC_MODEL": "demo"');
 });
 
 it("never recommends automatic Copilot, Kiro or OpenRouter probe models", () => {
@@ -107,15 +168,16 @@ it("prefers an allowed test model and falls back to the first allowed model", ()
   const policy: ProviderRuntimePlan["modelPolicy"] = { mode: "passthrough", requestFilter: { mode: "allowlist", models: ["first", "second"] } };
   for (const [test, expected] of [["second", "second"], ["missing", "first"]]) {
     const view = bundle("gemini", policy, test);
-    expect(configuration(info, snippet("gemini"), { bundle: view }).steps[0].content).toMatch(`gemini -m '${expected}'`);
+    expect(parseEnv(configuration(info, snippet("gemini"), { bundle: view }).steps[1].content).GEMINI_MODEL).toBe(expected);
+    expect(configuration(info, snippet("gemini"), { bundle: view, once: true }).steps[0].content).toMatch(`gemini -m '${expected}'`);
   }
 });
 
 it("uses only saved passthrough models for this app and hints when absent", () => {
   const view = { ...bundle("gemini"), surfaceTestModels: {}, testModel: "saved", testApp: "codex" as App };
-  const result = configuration(info, snippet("gemini"), { bundle: view });
+  const result = configuration(info, snippet("gemini"), { bundle: view, once: true });
   expect(result.modelHint).toBe(true);
   expect(result.steps[0].content.endsWith("\ngemini")).toBe(true);
   view.testApp = "gemini";
-  expect(configuration(info, snippet("gemini"), { bundle: view }).steps[0].content).toContain("gemini -m 'saved'");
+  expect(configuration(info, snippet("gemini"), { bundle: view, once: true }).steps[0].content).toContain("gemini -m 'saved'");
 });

@@ -62,14 +62,27 @@ function setupModel(app: App, bundle?: ProviderBundleView) {
   return model && model !== autoProbe && !filter?.models.includes(model) ? { model } : { modelHint: true };
 }
 
-export type SetupStep = { target: "toml" | "shell"; content: string };
+export type SetupStep = {
+  target: "toml" | "settings" | "env" | "shell";
+  path?: string;
+  needsKey: boolean;
+  content: string;
+};
+
+function dotenv(name: string, value: string) {
+  // File quoting is independent of the shell. Double quotes expand \n and \r.
+  if (!value.includes("'")) return name + "='" + value + "'";
+  if (/("|\\[nr])/.test(value) && !value.includes("`")) return name + "=`" + value + "`";
+  return name + '="' + value + '"';
+}
 
 export function configuration(
   info: ConnectInfo,
   { app, env }: Snippet,
-  { bundle, windows = false, key = "••••••••" }: {
+  { bundle, windows = false, once = false, key = "••••••••" }: {
     bundle?: ProviderBundleView;
     windows?: boolean;
+    once?: boolean;
     key?: string;
   } = {},
 ) {
@@ -80,33 +93,70 @@ export function configuration(
   const set = (name: string, value: string) =>
     (windows ? "$env:" : "export ") + name + "=" + quote(value);
   const steps: SetupStep[] = [];
+  const file = (target: "toml" | "settings" | "env", content: string, needsKey: boolean) => {
+    const name = { toml: "config.toml", settings: "settings.json", env: ".env" }[target];
+    const path = windows ? `%USERPROFILE%\\.${app}\\${name}` : `~/.${app}/${name}`;
+    steps.push({ target, path, needsKey, content });
+  };
   const commands: string[] = [];
   if (app === "codex") {
-    const variable = "TOKENSWITCH_API_KEY";
-    steps.push({
-      target: "toml",
-      content: [
+    const variable = once ? "TOKENSWITCH_ONCE_KEY" : "TOKENSWITCH_API_KEY";
+    const provider = Object.entries({
+      name: "TokenSwitch",
+      wire_api: "responses",
+      env_key: variable,
+      base_url: base,
+      model_catalog_url: base + "/models",
+    });
+    if (once) {
+      const overrides = [
+        "model_provider=tokenswitch",
+        ...provider.map(([name, value]) => `model_providers.tokenswitch.${name}=${value}`),
+      ];
+      if (model) {
+        // Codex parses -c values as TOML first. Preserve numeric and boolean IDs as strings.
+        const literal = /^(true|false|[+-]?(inf|nan|\d[\d_.eE+-]*))$/.test(model);
+        overrides.push("model=" + (literal ? `'${model}'` : model));
+      }
+      commands.push(set(variable, key), "codex -c " + overrides.map(quote).join(" -c "));
+    } else {
+      file("toml", [
         ...(model ? [`model = ${JSON.stringify(model)}`] : []),
         'model_provider = "tokenswitch"',
         "",
         "[model_providers.tokenswitch]",
-        'name = "TokenSwitch"',
-        'wire_api = "responses"',
-        `env_key = "${variable}"`,
-        `base_url = ${JSON.stringify(base)}`,
-        `model_catalog_url = ${JSON.stringify(base + "/models")}`,
-      ].join("\n"),
-    });
-    commands.push(set(variable, key), "codex");
+        ...provider.map(([name, value]) => `${name} = ${JSON.stringify(value)}`),
+      ].join("\n"), false);
+      file("env", dotenv(variable, key), true);
+    }
   } else if (app === "claude") {
-    commands.push(set("ANTHROPIC_BASE_URL", base), set("ANTHROPIC_AUTH_TOKEN", key));
-    if (model) commands.push(set("ANTHROPIC_MODEL", model), set("ANTHROPIC_DEFAULT_HAIKU_MODEL", model));
-    commands.push("claude");
-  } else {
+    const settings = {
+      ANTHROPIC_BASE_URL: base,
+      ANTHROPIC_AUTH_TOKEN: key,
+      ANTHROPIC_MODEL: model,
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+    };
+    if (once) {
+      for (const [name, value] of Object.entries(settings)) {
+        if (value) commands.push(set(name, value));
+      }
+      commands.push("claude");
+    } else {
+      file("settings", JSON.stringify({ env: settings }, null, 2), true);
+    }
+  } else if (once) {
     commands.push(set("GOOGLE_GEMINI_BASE_URL", base), set("GEMINI_API_KEY", key),
       model ? "gemini -m " + quote(model) : "gemini");
+  } else {
+    const security = { auth: { selectedType: "gemini-api-key" } };
+    file("settings", JSON.stringify({ security }, null, 2), false);
+    file("env", [
+      dotenv("GOOGLE_GEMINI_BASE_URL", base),
+      dotenv("GEMINI_API_KEY", key),
+      ...(model ? [dotenv("GEMINI_MODEL", model)] : []),
+    ].join("\n"), true);
   }
-  steps.push({ target: "shell", content: commands.join("\n") });
+  steps.push({ target: "shell", content: once ? commands.join("\n") : app, needsKey: once });
   const curl = `${windows ? "curl.exe" : "curl"} -fsS ${quote(info.tunnelUrl + "/v1/models")} -H ${quote("Authorization: Bearer " + key)}`;
   return { base, steps, curl, modelHint };
 }

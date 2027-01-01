@@ -20,6 +20,20 @@
 9. `/_ctl/apply_share_settings` 和 `/_ctl/refresh_share_usage` 使用 router `control_secret` HMAC、timestamp、nonce 防重放。
 10. Router Share URL 请求由已验签 ingress context 中的 Share 身份选择 binding。Client 只同步 Router Share/Gateway observation 所需的脱敏 request log；Router migration 21 已将可安全关联的旧 usage 最小化迁入 canonical Share log，并物理删除旧 Market 明细与 archive。
 
+### 在终端使用分享
+
+在 Client 的「连接 → 快速配置」选择应用和操作系统。默认「一直生效」。按每一步的路径手动新建文件或合并同名项，保留其他设置。未登录 Router 时，可粘贴自己的密钥，或复制后替换占位文字。不要把含密钥的文件提交到仓库。
+
+| 应用 | 保存位置 | 换回原来的账号 |
+| --- | --- | --- |
+| Claude Code | `~/.claude/settings.json` 的 `env` | 删除新增项或恢复原值，重开 Claude Code |
+| Codex | `~/.codex/config.toml` 和 `~/.codex/.env` | 删除新增配置，至少要删掉 `config.toml` 里的 `model_provider` 行，`model` 行（如有）删掉或改回原来的值，再重开 Codex |
+| Gemini CLI | `~/.gemini/settings.json` 选择 API Key，`~/.gemini/.env` 保存地址、密钥和可选模型 | 删除各个 `.env` 中新增的行，重开 Gemini CLI，用 `/auth` 选回原登录方式 |
+
+Windows 下用 `%USERPROFILE%` 代替 `~`。保存后重开工具。Gemini 只读项目或上级目录中的那份 `.env` 时，也要把这些行加到那份文件里。只在确认目录安全后选择信任。
+
+选择「只用这一次」可直接在当前终端执行命令。Claude Code 优先采用 settings.json 中的同名设置。Codex 用 `TOKENSWITCH_ONCE_KEY` 和 `-c` 启动，无需编辑 config.toml。Gemini 如提示登录，选择「Use Gemini API Key」。
+
 ## 2. 联调验收重点
 
 - router client 表中 0 share client 也应显示在线/健康。

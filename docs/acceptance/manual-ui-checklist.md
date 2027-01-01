@@ -81,7 +81,7 @@ Run the checks manually at:
 - Bundle name, Family identity, OAuth/managed account, shared credentials, common endpoint, shared driver options, test configuration, service-level timeouts, and Access and permissions controls remain at Bundle level.
 - At 1360 and 390 px, create a Custom service with just a name, address and Key. All three APIs share unrestricted passthrough. Check an upstream listing only `relay-model`. The amber summary and each API warning must wrap without horizontal scrolling. With one API enabled the warning appears in the result. Save remains available.
 - Use the warning action. Only that API switches to a fixed model. Focus moves to the empty required input. Select a checked model and save. Verify that missing default test models use listed alternatives, manual choices survive, and editing or copying a saved service preserves its fixed models.
-- [ ] 在 1360 和 390 像素宽度下新建 OpenRouter 服务，确认新建页、保存内容和首页摘要均为 Claude / Codex 全部透传，连接命令不含自动检测模型，切回固定时 Codex 预填 `openai/gpt-5.4`，编辑或复制旧服务保留原模型。
+- [ ] 在 1360 和 390 像素宽度下新建 OpenRouter 服务，确认新建页、保存内容和首页摘要均为 Claude / Codex 全部透传，两种快速配置都不含自动检测模型，切回固定时 Codex 预填 `openai/gpt-5.4`，编辑或复制旧服务保留原模型。
 - [ ] 在 1360 和 390 像素宽度下，用模拟账号新建 GitHub Copilot 和 Kiro 服务。核对默认设置、保存内容和首页摘要，页面不横向溢出。两个服务都按接口设置，不筛选请求。Copilot 显示「Claude / Codex · 全部透传」，Kiro 显示「Claude · 全部透传 · Codex → claude-sonnet-4-8」。
 - [ ] 选账号后，可从模型目录加入白名单。切回固定时，Copilot 的 Claude、Codex 分别预填 `claude-sonnet-5`、`gpt-5.5`，Kiro 的 Claude 预填 `claude-sonnet-4-8`。保存后编辑或复制，固定模型不变。
 - [ ] 在 1360、390、320 像素及深色模式下检查首页额度。手动和后台分别模拟断网、429、401/403、5xx 和解析失败，确认四种语言的原因能换行，刷新按钮可见，重载仍显示失败原因，首次失败显示「还没查到额度」。保留页面直到重置，确认已到期的 100% 变为空灰条，读屏不报旧值。两天前无重置时间的 5 小时窗口同样清空，7 天窗口保留灰色数字和数据时间。刷新成功后恢复颜色。核对可续期账号不提示登录失效，确需重新登录时入口仍可用。检查响应和提示无原始诊断、地址或密钥，失败不会额外触发上游查询、分享同步或阻断转发。
@@ -148,6 +148,10 @@ Run the checks manually at:
 - Managed access has no stop or delete action. Paused legacy access requires explicit resumption. Restoring transport never resumes expired or exhausted access.
 - [ ] 在 390 像素宽度下检查“访问方式”下的“先只给自己用”。开关有名称和说明，无横向溢出。切换后底部保存才生效，摘要与首页卡片同步更新。分别验证私有和公开免费访问，所有者能用，其他普通用户被挡。关闭并保存后恢复访问，授权名单、额度和已用量保留。正在出租或挂售时不能开启，已有付费授权仍可用。
 - [ ] 简体中文、繁体中文、英文和日文下，在 390 和 1360 像素宽度、浅色和深色模式检查「接入与授权」。核对「地址前缀」及其报错、「接口地址」的工具用途，以及「连接」里分享链接旁的登录说明。
+- [ ] 在四种语言、390 和 1360 像素宽度下检查「连接 → 快速配置」。默认选中「一直生效」。用键盘切换方式、应用和操作系统，确认方式保留、长路径能换行、页面不横向滚动。Windows 路径从 `%USERPROFILE%\` 开始。关闭再打开后恢复默认方式。
+- [ ] 用隔离的主目录、测试密钥和本机模拟上游，分别按步骤保存 Claude 的 settings.json、Codex 的 config.toml 和 .env、Gemini 的 settings.json 和 .env。核对合并提示，保留已有无关项。新开终端直接启动三个工具，核对请求地址、密钥和可选模型。Gemini 首次启动及 `gemini -p` 无需选择登录方式。另测项目 .env 和信任提示。按说明换回原账号，确认 Codex 不再要求分享密钥。
+- [ ] 在 macOS / Linux 和 Windows PowerShell 下切到「只用这一次」，只显示终端步骤。检查 Claude 的文件优先提示和 Gemini 登录说明。Codex 用 `TOKENSWITCH_ONCE_KEY` 和 `-c`，在空目录中不生成 config.toml，已有配置时也不改写。
+- [ ] 逐步复制，只有对应按钮显示成功，普通步骤不取密钥。含密钥的步骤复制后页面仍为圆点，未登录 Router 时分别检查占位和粘贴。切换应用、关闭窗口或退出登录后密钥不残留，迟到的响应不能写入剪贴板。
 - [ ] 用键盘添加用户。默认只填邮箱，核对摘要中的额度、实际并发上限和有效期。输入错误格式、大小写不同的重复邮箱，核对即时提示。展开限制后检查无已用量校准，非法值不会藏在折叠区。添加后焦点回到原按钮，列表提示还没保存。编辑和批量编辑仍可校准用量、恢复系统统计。
 - [ ] 私有分享分别新增 1、3 和 11 个邮箱后保存。逐人核对邀请中的邮箱、分享名和链接，复制结果与画面相同，不含其他人的邮箱、密钥、接口地址、上游信息或后台名称。长列表可滚动，按 Esc 关闭后焦点回到首页。重开编辑页可再次复制。所有者、未保存用户、市场管理的授权和租户视角没有邀请按钮。
 - [ ] 用单独的合成用户打开分享链接，以受邀邮箱登录，在对应卡片右上角点链条图标，核对能生成自己的 Key 并看到配置步骤。核对系统不会自动发邀请。只改名称、只改已有额度、保存失败或公开免费时不弹邀请。开启「先只给自己用」、停用、到期、额度用尽或断开连接后，核对不可用原因和恢复后的重新复制。

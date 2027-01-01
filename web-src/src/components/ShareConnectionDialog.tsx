@@ -51,10 +51,12 @@ import {
   ConnectionActionError,
   shareLink,
   type ConnectionResult,
+  type SetupStep,
   type Snippet,
 } from "@/lib/shareConnection";
 
-type Task = "show" | "copy" | "shell" | "curl" | "test" | "models" | "refresh";
+type CommandTarget = SetupStep["target"] | "curl";
+type Task = "show" | "copy" | "test" | "models" | "refresh" | { target: CommandTarget };
 type App = Snippet["app"];
 /** Upstream diagnostics, optionally scoped to the App currently shown in the dialog. */
 export type ConnectionDiagnostics = ReactNode | ((app?: App) => ReactNode);
@@ -96,6 +98,8 @@ export function ShareConnectionDialog({
   const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
   const info = query.data;
   const [selected, setSelected] = useState<string | undefined>(diagnose ? bundle?.testApp : undefined);
+  const [windows, setWindows] = useState(() => /Windows|^Win/i.test(navigator.platform || navigator.userAgent));
+  const [once, setOnce] = useState(false);
   const content = useRef<HTMLDivElement>(null);
   const snippet = info?.snippets.find((s) => s.app === selected) ?? info?.snippets[0];
   const unavailable =
@@ -210,6 +214,10 @@ export function ShareConnectionDialog({
         ) : (
           <ConnectionPanel
             key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision, tenant, remote])}
+            windows={windows}
+            setWindows={setWindows}
+            once={once}
+            setOnce={setOnce}
             privateShare={!share.freeAccess}
             tenant={tenant}
             remote={remote}
@@ -264,6 +272,10 @@ function FieldLabel({ children }: { children: ReactNode }) {
 }
 
 function ConnectionPanel({
+  windows,
+  setWindows,
+  once,
+  setOnce,
   privateShare,
   tenant,
   remote,
@@ -274,6 +286,10 @@ function ConnectionPanel({
   snippet,
   close,
 }: {
+  windows: boolean;
+  setWindows: (value: boolean) => void;
+  once: boolean;
+  setOnce: (value: boolean) => void;
   privateShare: boolean;
   tenant: boolean;
   remote: boolean;
@@ -306,13 +322,12 @@ function ConnectionPanel({
   const [reload, setReload] = useState(0);
   const choice = choices?.find((item) => item.id === choiceId);
   const charge = t(manualZen ? "connection.zenTestHint" : "connection.charge");
-  const [windows, setWindows] = useState(() => /Windows|^Win/i.test(navigator.platform || navigator.userAgent));
   const request = useRef<AbortController | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const [filled, setFilled] = useState(false);
   const placeholder = t("connection.placeholder");
   const withKey = remote || filled;
-  const build = (key?: string) => configuration(info, snippet, { bundle, windows, key });
+  const build = (key?: string) => configuration(info, snippet, { bundle, windows, once, key });
   const config = build(withKey ? undefined : placeholder);
   const upstream = renderDiagnostics(diagnostics, snippet.app);
   useEffect(() => {
@@ -390,14 +405,15 @@ function ConnectionPanel({
     if (next === "models" && !catalog) void run("models");
   }
 
-  function copyCommand(target: "shell" | "curl", key: string) {
+  function copyCommand(target: CommandTarget, key: string) {
     const { steps, curl } = build(key);
-    return copy(target === "curl" ? curl : steps[steps.length - 1].content, target);
+    const content = target === "curl" ? curl : steps.find((step) => step.target === target)?.content;
+    if (content) return copy(content, target);
   }
 
   async function run(next: Task) {
     if (!remote) {
-      if (next === "shell" || next === "curl") await copyCommand(next, (filled && input.current?.value.trim()) || placeholder);
+      if (typeof next === "object") await copyCommand(next.target, (filled && input.current?.value.trim()) || placeholder);
       return;
     }
     if (busy || (next === "test" && manualZen && !choice)) return;
@@ -422,8 +438,7 @@ function ConnectionPanel({
         );
       else if (!data.apiToken) setError(t("connection.unavailable"));
       else if (next === "show") setKey(data.apiToken);
-      else if (next === "shell" || next === "curl")
-        await copyCommand(next, data.apiToken);
+      else if (typeof next === "object") await copyCommand(next.target, data.apiToken);
       else await copy(data.apiToken, "key");
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -476,22 +491,28 @@ function ConnectionPanel({
     </Button>
   );
 
-  const codeBlock = (target: "toml" | "shell" | "curl", title: string, content: string) => (
+  const stepHints = {
+    toml: t("connection.top"),
+    settings: t(snippet.app === "claude" ? "connection.claudeFile" : "connection.geminiFile"),
+    env: t("connection.envFile"),
+    shell: once ? undefined : t("connection.reopen"),
+  };
+  const codeBlock = (target: CommandTarget, title: string, content: string, needsKey = true, hint?: string) => (
     <div key={target} className="min-w-0 overflow-hidden rounded-lg border border-border">
       <div className="flex flex-wrap items-center justify-between gap-1 bg-muted/50 px-3 py-1">
-        <span className="min-w-0 break-words text-xs font-medium">{title}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere] text-xs font-medium">{title}</span>
         <Button
           variant="ghost"
           size="sm"
           className="ml-auto h-8 px-2 text-xs"
           disabled={busy}
-          onClick={() => void (target === "toml" ? copy(content, target) : run(target))}
+          onClick={() => void (needsKey ? run({ target }) : copy(content, target))}
         >
           {copied === target ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
-          {t(target !== "toml" && withKey ? "connection.withKey" : "common.copy")}
+          {t(needsKey && withKey ? "connection.withKey" : "common.copy")}
         </Button>
       </div>
-      {target === "toml" && <p className="break-words px-3 pt-2 text-xs text-muted-foreground">{t("connection.top")}</p>}
+      {hint && <p className="break-words px-3 pt-2 text-xs text-muted-foreground">{hint}</p>}
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-muted/20 p-3 font-mono text-xs leading-relaxed">
         {content}
       </pre>
@@ -601,22 +622,64 @@ function ConnectionPanel({
               )}
             </div>
             <div className="space-y-3">
-              <label className="flex flex-wrap items-center gap-2 text-xs font-medium">
-                {t("connection.system")}
-                <select
-                  className="h-8 max-w-full rounded-md border border-input bg-background px-2"
-                  value={windows ? "windows" : "unix"}
-                  disabled={busy}
-                  onChange={(event) => { setWindows(event.target.value === "windows"); setCopied(undefined); }}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                  {t("connection.system")}
+                  <select
+                    className="h-8 max-w-full rounded-md border border-input bg-background px-2"
+                    value={windows ? "windows" : "unix"}
+                    disabled={busy}
+                    onChange={(event) => { setWindows(event.target.value === "windows"); setCopied(undefined); }}
+                  >
+                    <option value="unix">macOS / Linux</option>
+                    <option value="windows">Windows PowerShell</option>
+                  </select>
+                </label>
+                <div
+                  role="group"
+                  aria-label={t("connection.duration")}
+                  className="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
                 >
-                  <option value="unix">macOS / Linux</option>
-                  <option value="windows">Windows PowerShell</option>
-                </select>
-              </label>
-              {config.steps.map(({ target, content }, i) =>
-                codeBlock(target, (i + 1) + ". " + t(target === "toml" ? "connection.file" : "connection.terminal"), content),
+                  {[false, true].map((temporary) => (
+                    <button
+                      key={String(temporary)}
+                      type="button"
+                      aria-pressed={once === temporary}
+                      disabled={busy}
+                      onClick={() => { setOnce(temporary); setCopied(undefined); }}
+                      className={cn(
+                        "h-7 rounded-md px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        once === temporary
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {t(temporary ? "connection.once" : "connection.saved")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">{t(once ? "connection.onceHint" : "connection.savedHint")}</p>
+              {config.steps.map(({ target, path, content, needsKey }, i) =>
+                codeBlock(
+                  target,
+                  (i + 1) + ". " + (path ? t("connection.file", { path }) : t("connection.terminal")),
+                  content,
+                  needsKey,
+                  stepHints[target],
+                ),
               )}
-              {snippet.app === "gemini" && <p className="text-xs text-muted-foreground">{t("connection.geminiAuth")}</p>}
+              {snippet.app === "gemini" && (
+                <p className="text-xs text-muted-foreground">{t(once ? "connection.geminiAuth" : "connection.geminiProject")}</p>
+              )}
+              {once && snippet.app === "claude" && (
+                <p className="text-xs text-muted-foreground">{t("connection.claudePriority")}</p>
+              )}
+              {!once && (
+                <p className="break-words text-xs text-muted-foreground">
+                  {t({ claude: "connection.undoClaude", codex: "connection.undoCodex", gemini: "connection.undoGemini" }[snippet.app])}
+                </p>
+              )}
               {config.modelHint && <p className="text-xs text-muted-foreground">{t("connection.modelHint")}</p>}
             </div>
             <details className="group rounded-lg border border-border">
