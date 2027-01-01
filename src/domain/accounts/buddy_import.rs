@@ -39,18 +39,39 @@ fn import_entries(payload: &Value) -> Result<&[Value], String> {
     Ok(rows)
 }
 
+#[derive(Debug)]
+pub struct BuddyImportError {
+    pub reason: String,
+    pub no_credentials: bool,
+}
+
+impl From<String> for BuddyImportError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            no_credentials: false,
+        }
+    }
+}
+
+impl From<&str> for BuddyImportError {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
 pub fn normalize_buddy_import(
     product: ProviderType,
     site: CodeBuddySite,
     payload: &Value,
-) -> Result<Vec<UpsertAccountInput>, String> {
+) -> Result<Vec<UpsertAccountInput>, BuddyImportError> {
     let policy = buddy_product_policy(product, site)?;
     if serde_json::to_vec(payload)
         .map_err(|_| "invalid credentials JSON")?
         .len()
         > 1024 * 1024
     {
-        return Err("credential import exceeds 1 MiB".to_string());
+        return Err("credential import exceeds 1 MiB".into());
     }
     fn encrypted(value: &Value) -> bool {
         match value {
@@ -64,20 +85,23 @@ pub fn normalize_buddy_import(
     if encrypted(payload) {
         return Err(
             "desktop $wbEncrypted credentials cannot be decrypted by Server; use native login"
-                .to_string(),
+                .into(),
         );
     }
-    let validate_scope = |value: &Value| -> Result<(), String> {
+    let validate_scope = |value: &Value| -> Result<(), BuddyImportError> {
         for key in ["providerType", "provider_type"] {
             if value
                 .get(key)
                 .is_some_and(|value| value.as_str() != Some(product.as_str()))
             {
-                return Err("imported product does not match the explicit providerType".to_string());
+                return Err("imported product does not match the explicit providerType".into());
             }
         }
         if value.get("apiKey").and_then(Value::as_bool) == Some(true) {
-            return Err("Buddy subscription import requires OAuth credentials".to_string());
+            return Err(BuddyImportError {
+                reason: "Buddy subscription import requires OAuth credentials".into(),
+                no_credentials: true,
+            });
         }
         for key in ["site", "realm", "variant"] {
             let Some(declared) = value.get(key) else {
@@ -93,7 +117,7 @@ pub fn normalize_buddy_import(
                 (_, label) => label,
             };
             if label.and_then(|label| CodeBuddySite::parse(label).ok()) != Some(site) {
-                return Err(format!("imported {key} does not match the explicit site"));
+                return Err(format!("imported {key} does not match the explicit site").into());
             }
         }
         if value
@@ -103,7 +127,7 @@ pub fn normalize_buddy_import(
                 !domain.trim().is_empty() && site.canonical_token_domain(domain).is_none()
             })
         {
-            return Err("import domain is outside the explicit site".to_string());
+            return Err("import domain is outside the explicit site".into());
         }
         for key in ["productPlatform", "product_platform", "platform"] {
             if value
@@ -111,7 +135,7 @@ pub fn normalize_buddy_import(
                 .is_some_and(|value| value.as_str() != Some(policy.auth_platform))
             {
                 return Err(
-                    "imported platform does not match the explicit product and site".to_string(),
+                    "imported platform does not match the explicit product and site".into(),
                 );
             }
         }
@@ -122,14 +146,14 @@ pub fn normalize_buddy_import(
         validate_scope(payload)?;
     }
     if entries.is_empty() || entries.len() > 32 {
-        return Err("import requires 1 to 32 accounts".to_string());
+        return Err("import requires 1 to 32 accounts".into());
     }
     let mut identities = std::collections::BTreeSet::new();
     entries
         .iter()
         .map(|entry| {
             if !entry.is_object() {
-                return Err("credential entry must be an object".to_string());
+                return Err("credential entry must be an object".into());
             }
             let auth = entry.get("auth").unwrap_or(entry);
             let profile = entry
@@ -146,10 +170,13 @@ pub fn normalize_buddy_import(
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
             };
+            let refresh = field(auth, &["refreshToken", "refresh_token"]);
             let access = field(auth, &["accessToken", "access_token"])
-                .ok_or("import is missing accessToken")?;
-            let refresh = field(auth, &["refreshToken", "refresh_token"])
-                .ok_or("import is missing refreshToken")?;
+                .ok_or_else(|| BuddyImportError {
+                    reason: "import is missing accessToken".into(),
+                    no_credentials: refresh.is_none(),
+                })?;
+            let refresh = refresh.ok_or("import is missing refreshToken")?;
             let uid =
                 field(profile, &["uid", "userId", "user_id"]).ok_or("import is missing uid")?;
             let domain = field(auth, &["domain"])
@@ -161,7 +188,7 @@ pub fn normalize_buddy_import(
             let enterprise = field(profile, &["enterpriseId", "enterprise_id", "enterpriseID"])
                 .unwrap_or_default();
             if !enterprise.is_empty() {
-                return Err("enterprise accounts are not enabled".to_string());
+                return Err("enterprise accounts are not enabled".into());
             }
             let expires = auth
                 .get("expiresAt")
@@ -190,12 +217,15 @@ pub fn normalize_buddy_import(
             }))
             .map_err(|_| "invalid normalized credential input")?;
             if !identities.insert(input.id.clone()) {
-                return Err("duplicate account identity in import payload".to_string());
+                return Err("duplicate account identity in import payload".into());
             }
             Ok(input)
         })
         .enumerate()
-        .map(|(index, result)| result.map_err(|error| format!("accounts[{index}] {error}")))
+        .map(|(index, result)| result.map_err(|error: BuddyImportError| BuddyImportError {
+            reason: format!("accounts[{index}] {}", error.reason),
+            ..error
+        }))
         .collect()
 }
 

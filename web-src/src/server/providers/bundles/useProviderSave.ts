@@ -1,6 +1,7 @@
 import type { ShareRouterSync } from "@/lib/api/share";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { GrantReviewCancelled } from "@/lib/grant-capability-preview";
+import { isShareRevisionConflict } from "@/lib/providerErrors";
 import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -277,7 +278,8 @@ export function useProviderSave({
       const code = error instanceof HttpResponseError ? error.code : undefined;
       const addressKey = shareSubdomainErrorKey(code);
       const fieldKey = addressKey ?? shareAccessErrorKey(code);
-      const fieldError = fieldKey ? t(fieldKey) : null;
+      const fieldError = code === "SHARE_SUBDOMAIN_CONFLICT" && error instanceof HttpResponseError
+        ? error.message : fieldKey ? t(fieldKey) : null;
       if (addressKey) setSubdomainError(fieldError);
       else if (fieldError) setShareAccessError(fieldError);
       const message =
@@ -287,16 +289,19 @@ export function useProviderSave({
         openShare();
         return;
       }
-      const failure =
-        providerSaved && (providerDirty || !savedBundle)
-          ? t("providerBundle.shareSaveFailed", { error: message })
-          : error instanceof BundleSaveUncertainError
-            ? t(error.latest ? "providerBundle.saveUncertainReadBack" : "providerBundle.saveUncertain", {
-                diagnostics: error.diagnostics,
-              })
-            : isBundleRefreshConflict(error)
-              ? t("providerBundle.saveConflict", { error: message })
-              : message;
+      let failure = message;
+      if (error instanceof BundleSaveUncertainError) {
+        failure = t(error.latest ? "providerBundle.saveUncertainReadBack" : "providerBundle.saveUncertain");
+        if (error.diagnostics) {
+          failure = t("operationError.withHttp", { message: failure, diagnostics: error.diagnostics });
+        }
+      } else if (isBundleRefreshConflict(error)) {
+        failure = t("operationError.editRevision");
+      } else if (error instanceof HttpResponseError && isShareRevisionConflict(error)) {
+        failure = t("operationError.shareEditRevision");
+      } else if (providerSaved && (providerDirty || !savedBundle)) {
+        failure = t("providerBundle.shareSaveFailed", { error: message });
+      }
       setSaveError(conflict || fieldError ? null : failure);
       if (providerSaved && !conflict) openShare(addressKey ? "bundle-share-subdomain" : undefined);
       toast.error(failure);

@@ -84,6 +84,11 @@ pub enum ProviderCommandError {
     Invalid(String),
     #[error("{message}")]
     Conflict { code: &'static str, message: String },
+    #[error("{message}")]
+    BundleInUse {
+        reason: &'static str,
+        message: String,
+    },
     #[error("{source}")]
     CredentialSource {
         share_id: Option<String>,

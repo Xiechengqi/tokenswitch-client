@@ -1924,6 +1924,7 @@ impl BundleShareFingerprints {
                 .map_err(map_share_patch_error)?;
                 if requested != share.grok_media_policy {
                     return Err(provider_bundle_share_conflict(
+                        "media_permissions",
                         "The earlier save did not apply these media permissions. Reload the Share and save the media change separately.",
                     ));
                 }
@@ -1941,8 +1942,9 @@ fn default_provider_bundle_previous_response_cache_enabled() -> bool {
     true
 }
 
-fn provider_bundle_share_conflict(message: impl Into<String>) -> ApiError {
+fn provider_bundle_share_conflict(reason: &'static str, message: &'static str) -> ApiError {
     ApiError::conflict_code("tokenswitch_provider_bundle_share_conflict", message)
+        .with_details(json!({"reason":reason}))
 }
 
 fn provider_bundle_share_target<'a>(
@@ -1960,6 +1962,7 @@ fn provider_bundle_share_target<'a>(
     let current = matches.next();
     if matches.next().is_some() {
         return Err(provider_bundle_share_conflict(
+            "multiple_shares",
             "Provider Bundle is referenced by more than one Share",
         ));
     }
@@ -1967,11 +1970,13 @@ fn provider_bundle_share_target<'a>(
         Some(current) => {
             if command.share_id.as_deref() != Some(current.id.as_str()) {
                 return Err(provider_bundle_share_conflict(
+                    "share_changed",
                     "Provider Bundle Share changed since this editor was opened",
                 ));
             }
             let expected = command.expected_config_revision.ok_or_else(|| {
                 provider_bundle_share_conflict(
+                    "revision_required",
                     "expectedConfigRevision is required for an existing Provider Bundle Share",
                 )
             })?;
@@ -1989,6 +1994,7 @@ fn provider_bundle_share_target<'a>(
         None => {
             if command.share_id.is_some() || command.expected_config_revision.is_some() {
                 return Err(provider_bundle_share_conflict(
+                    "share_changed",
                     "Provider Bundle Share no longer exists",
                 ));
             }
@@ -2143,6 +2149,7 @@ fn stage_provider_bundle_share(
         .is_some_and(|share| share.enabled && !command.enabled)
     {
         return Err(provider_bundle_share_conflict(
+            "pause_unsupported",
             "Provider access cannot be paused separately",
         ));
     }
@@ -2591,6 +2598,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
         .collect::<BTreeSet<_>>();
     if enabled_apps.is_empty() {
         return Err(provider_bundle_share_conflict(
+            "no_enabled_surface",
             "Provider Bundle has no enabled Surface",
         ));
     }
@@ -2663,7 +2671,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
         &accounts,
         &staged,
     )
-    .map_err(map_subscription_binding_error)?;
+    .map_err(|error| map_share_subscription_error(error, &shares))?;
     let staged_share = staged_share.expect("staged Provider Bundle Share exists");
     let create_share_id = previous.is_none().then_some(staged_share.id.clone());
     let subdomain_changed = previous
@@ -2756,9 +2764,10 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
                 &accounts_for_commit,
                 store,
             )
-            .map_err(map_subscription_binding_error)?;
+            .map_err(|error| map_share_subscription_error(error, &current))?;
             let saved = saved.ok_or_else(|| {
                 provider_bundle_share_conflict(
+                    "share_changed",
                     "Provider Bundle Share disappeared before it could be committed",
                 )
             })?;
@@ -5261,10 +5270,10 @@ pub(in crate::api) async fn web_managed_auth_poll_for_account(
             match poll_status {
                 Ok(OAuthSessionPollState::Pending) => return Ok(Value::Null),
                 Err(OAuthLoginError::NotFound) => {
-                    return Err(ApiError::bad_request("oauth login session not found"));
+                    return Err(oauth_login_api_error(OAuthLoginError::NotFound));
                 }
                 Err(OAuthLoginError::Expired) => {
-                    return Err(ApiError::conflict("oauth login session expired"));
+                    return Err(oauth_login_api_error(OAuthLoginError::Expired));
                 }
                 Err(OAuthLoginError::AlreadyConsumed) => return Ok(Value::Null),
                 Err(error) => return Err(oauth_login_api_error(error)),

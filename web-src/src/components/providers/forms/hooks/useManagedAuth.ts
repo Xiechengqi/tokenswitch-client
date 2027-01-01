@@ -1,3 +1,4 @@
+import { errorDetail } from "@/utils/errorUtils";
 import { useState, useCallback, useRef, useEffect } from "react";
 import i18n from "i18next";
 import { repairError } from "@/lib/authBinding";
@@ -165,7 +166,7 @@ export function useManagedAuth(
           if (retireOperation(generation) === null) return;
           stopPolling();
           setPollingState("error");
-          setError(repair ? i18n.t("accountRepair.expired") : "OAuth session expired. Please try again.");
+          setError(i18n.t("accountRepair.expired"));
         }, response.expires_in * 1000);
         return;
       }
@@ -185,7 +186,7 @@ export function useManagedAuth(
           if (retireOperation(generation) === null) return;
           stopPolling();
           setPollingState("error");
-          setError(repair ? i18n.t("accountRepair.expired") : "Device code expired. Please try again.");
+          setError(i18n.t("accountRepair.expired"));
           return;
         }
 
@@ -220,7 +221,7 @@ export function useManagedAuth(
           }
         } catch (e) {
           if (!isCurrentPoll()) return;
-          const errorMessage = e instanceof Error ? e.message : String(e);
+          const errorMessage = errorDetail(e);
           const status = Number((e as { status?: number } | null)?.status);
           if (authProvider === "muse_oauth" &&
               (e instanceof TypeError || status === 408 || status === 429 || status >= 500)) {
@@ -249,7 +250,7 @@ export function useManagedAuth(
         if (retireOperation(generation) === null) return;
         stopPolling();
         setPollingState("error");
-        setError(repair ? i18n.t("accountRepair.expired") : "Device code expired. Please try again.");
+        setError(i18n.t("accountRepair.expired"));
       }, response.expires_in * 1000);
     },
     onError: (e, params) => {

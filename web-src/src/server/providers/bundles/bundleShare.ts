@@ -153,7 +153,8 @@ export function shareAccessErrorKey(code: string | null | undefined): string | n
 
 export function shareSubdomainErrorKey(code?: string): string | null {
   if (code === "SHARE_SUBDOMAIN_HAS_TENANTS") return "providerBundle.shareAddressRented";
-  if (code === "SHARE_SUBDOMAIN_CONFLICT") return "providerBundle.shareAddressUnavailable";
+  if (code === "SHARE_SUBDOMAIN_CONFLICT") return "operationError.taken";
+  if (code === "share_subdomain_invalid") return "share.validation.invalidShareSlug";
   return null;
 }
 

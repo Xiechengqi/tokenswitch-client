@@ -18,8 +18,9 @@ export function Toaster() {
         classNames: {
           toast:
             "group rounded-md border bg-background text-foreground shadow-lg",
-          title: "text-sm font-semibold",
-          description: "text-sm text-muted-foreground",
+          content: "min-w-0 [overflow-wrap:anywhere]",
+          title: "text-sm font-semibold [overflow-wrap:anywhere]",
+          description: "text-sm text-muted-foreground [overflow-wrap:anywhere]",
           closeButton:
             "absolute right-2 top-2 rounded-full p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
           actionButton:

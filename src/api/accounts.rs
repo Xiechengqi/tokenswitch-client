@@ -188,13 +188,19 @@ pub(in crate::api) async fn import_buddy_credentials(
 ) -> Result<Json<ImportBuddyCredentialsResponse>, ApiError> {
     require_web_admin_session(&state, &headers).await?;
     let site = crate::domain::codebuddy::CodeBuddySite::parse(&input.site)
-        .map_err(ApiError::bad_request)?;
+        .map_err(ApiError::invalid_import)?;
     let inputs = crate::domain::accounts::buddy_import::normalize_buddy_import(
         input.provider_type,
         site,
         &input.payload,
     )
-    .map_err(ApiError::bad_request)?;
+    .map_err(|error| {
+        if error.no_credentials {
+            ApiError::import_without_credentials(error.reason)
+        } else {
+            ApiError::invalid_import(error.reason)
+        }
+    })?;
     let apply = |store: &mut crate::domain::accounts::store::AccountStore| -> Result<Vec<Account>, ApiError> {
         let mut candidate = store.clone();
         let mut imported = Vec::new();
@@ -202,7 +208,7 @@ pub(in crate::api) async fn import_buddy_credentials(
             reuse_existing_codebuddy_identity_account(&candidate, &mut account);
             let saved = manager_for(account.provider_type)
                 .finish_login(&mut candidate, account)
-                .map_err(|error| ApiError::bad_request(format!("accounts[{index}] {error}")))?;
+                .map_err(|error| ApiError::invalid_import(format!("accounts[{index}] {error}")))?;
             imported.push(saved);
         }
         *store = candidate;
@@ -239,7 +245,7 @@ pub(in crate::api) async fn import_claude_credentials(
         .try_mutate_accounts_immediate(|store| {
             manager_for(ProviderType::ClaudeOAuth)
                 .finish_login(store, upsert)
-                .map_err(ApiError::bad_request)
+                .map_err(ApiError::invalid_import)
         })
         .await
         .map_err(map_account_write_error)??;
@@ -262,7 +268,7 @@ pub(in crate::api) async fn import_grok_auth_json(
         .try_mutate_accounts_immediate(|store| {
             manager_for(ProviderType::GrokOAuth)
                 .finish_login(store, upsert)
-                .map_err(ApiError::bad_request)
+                .map_err(ApiError::invalid_import)
         })
         .await
         .map_err(map_account_write_error)??;
@@ -273,6 +279,14 @@ pub(in crate::api) async fn import_grok_auth_json(
     }))
 }
 
+fn kiro_import_error(error: AccountRefreshFailure) -> ApiError {
+    // The public OAuth message does not distinguish an empty file from other invalid fields.
+    if error.message == "no Kiro credential entry found" {
+        return ApiError::import_without_credentials(oauth_error_public_message(error.kind));
+    }
+    account_refresh_api_error(error).account_import()
+}
+
 pub(in crate::api) async fn import_kiro_credentials_json(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -281,7 +295,7 @@ pub(in crate::api) async fn import_kiro_credentials_json(
     require_session(&state, &headers).await?;
     let upsert =
         crate::clients::oauth::kiro::import_credentials_json(input.credentials, now_ms() as i64)
-            .map_err(account_refresh_api_error)?;
+            .map_err(kiro_import_error)?;
     import_kiro_upsert(state, upsert, Some("json".to_string())).await
 }
 
@@ -292,15 +306,15 @@ pub(in crate::api) async fn import_kiro_local_credentials(
 ) -> Result<Json<ImportKiroCredentialsResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let path = resolve_kiro_credentials_path(input.path)
-        .ok_or_else(|| ApiError::bad_request("Kiro credentials path is not available"))?;
+        .ok_or_else(|| ApiError::invalid_import("Kiro credentials path is not available"))?;
     let content = std::fs::read_to_string(&path).map_err(|error| {
-        ApiError::bad_request(format!("read {} failed: {error}", path.display()))
+        ApiError::invalid_import(format!("read {} failed: {error}", path.display()))
     })?;
     let credentials: Value = serde_json::from_str(&content).map_err(|error| {
-        ApiError::bad_request(format!("parse {} as JSON failed: {error}", path.display()))
+        ApiError::invalid_import(format!("parse {} as JSON failed: {error}", path.display()))
     })?;
     let upsert = crate::clients::oauth::kiro::import_credentials_json(credentials, now_ms() as i64)
-        .map_err(account_refresh_api_error)?;
+        .map_err(kiro_import_error)?;
     import_kiro_upsert(state, upsert, Some(path.display().to_string())).await
 }
 
@@ -336,7 +350,7 @@ async fn import_kiro_upsert(
         .try_mutate_accounts_immediate(|store| {
             manager_for(ProviderType::KiroOAuth)
                 .finish_login(store, upsert)
-                .map_err(ApiError::bad_request)
+                .map_err(ApiError::invalid_import)
         })
         .await
         .map_err(map_account_write_error)??;
@@ -459,7 +473,10 @@ pub(in crate::api) async fn account_login_callback(
     if let Some(error) = error.filter(|value| !value.trim().is_empty()) {
         let message = oauth_callback_public_error(error, error_description);
         cancel_oauth_callback_session(&state, oauth_state.as_deref(), None).await;
-        return Err(ApiError::bad_request(message));
+        return Err(ApiError::bad_request_code(
+            "provider_oauth_code_rejected",
+            message,
+        ));
     }
     let managed_auth_operation = state.lock_managed_auth_operations().await;
     let finish = state
@@ -650,7 +667,7 @@ fn upsert_input_from_claude_credentials(
         ],
     );
     if access_token.is_none() && refresh_token.is_none() {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::import_without_credentials(
             "Claude credentials import requires accessToken/access_token or refreshToken/refresh_token",
         ));
     }
@@ -659,7 +676,7 @@ fn upsert_input_from_claude_credentials(
         .is_none_or(|value| value.trim().is_empty())
         && !crate::domain::accounts::oauth::claude_setup_token_enabled()
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::invalid_import(
             "Claude access-only setup-token support is disabled",
         ));
     }
@@ -759,7 +776,7 @@ async fn upsert_input_from_grok_auth_json(
     auth_json: Value,
 ) -> Result<UpsertAccountInput, ApiError> {
     let entry = grok_auth_json_entry(&auth_json).ok_or_else(|| {
-        ApiError::bad_request(
+        ApiError::import_without_credentials(
             "Grok auth import requires a ~/.grok/auth.json entry with key/access_token or refresh_token",
         )
     })?;
@@ -784,19 +801,19 @@ async fn upsert_input_from_grok_auth_json(
         ],
     );
     if access_token.is_none() && refresh_token.is_none() {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::import_without_credentials(
             "Grok auth import requires key/accessToken/access_token or refreshToken/refresh_token",
         ));
     }
     let id_token = first_json_string(entry, &["/idToken", "/id_token"])
-        .ok_or_else(|| ApiError::bad_request("Grok auth import requires a signed id_token"))?;
+        .ok_or_else(|| ApiError::invalid_import("Grok auth import requires a signed id_token"))?;
     let verified = crate::clients::oauth::grok_jwks::verify_grok_id_token(
         &state.http_client().await,
         &id_token,
         None,
     )
     .await
-    .map_err(ApiError::bad_request)?;
+    .map_err(ApiError::invalid_import)?;
     let expires_at = normalize_oauth_expires_at(first_json_i64(
         entry,
         &["/expiresAt", "/expires_at", "/expires"],
@@ -825,7 +842,7 @@ async fn upsert_input_from_grok_auth_json(
         &verified.identity,
         now,
     )
-    .map_err(|error| ApiError::bad_request(error.message))?;
+    .map_err(|error| ApiError::invalid_import(error.message))?;
     input.expires_at = expires_at.or(input.expires_at);
     crate::domain::accounts::store::set_verified_grok_claims(
         &mut input.profile,
@@ -1102,8 +1119,12 @@ pub(in crate::api) async fn finish_account_login(
 pub(in crate::api) fn parse_openai_cli_callback_input(
     input: &str,
 ) -> Result<(String, String), ApiError> {
-    let callback = url::Url::parse(input.trim())
-        .map_err(|_| ApiError::bad_request("a complete OpenAI callback URL is required"))?;
+    let callback = url::Url::parse(input.trim()).map_err(|_| {
+        ApiError::bad_request_code(
+            "provider_oauth_code_invalid",
+            "a complete OpenAI callback URL is required",
+        )
+    })?;
     if callback.scheme() != "http"
         || callback.host_str() != Some("localhost")
         || callback.port_or_known_default() != Some(1455)
@@ -1112,7 +1133,8 @@ pub(in crate::api) fn parse_openai_cli_callback_input(
         || callback.password().is_some()
         || callback.fragment().is_some()
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
+            "provider_oauth_code_invalid",
             "OpenAI callback URL must match http://localhost:1455/auth/callback",
         ));
     }
@@ -1125,7 +1147,8 @@ pub(in crate::api) fn parse_openai_cli_callback_input(
             "state" if state.is_none() => state = Some(value.into_owned()),
             "error" if oauth_error.is_none() => oauth_error = Some(value.into_owned()),
             "code" | "state" => {
-                return Err(ApiError::bad_request(
+                return Err(ApiError::bad_request_code(
+                    "provider_oauth_code_invalid",
                     "OpenAI callback URL contains duplicate OAuth parameters",
                 ));
             }
@@ -1133,18 +1156,29 @@ pub(in crate::api) fn parse_openai_cli_callback_input(
         }
     }
     if oauth_error.is_some() {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
+            "provider_oauth_code_rejected",
             "OpenAI authorization returned an OAuth error",
         ));
     }
     let code = code
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("OpenAI callback URL is missing code"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request_code(
+                "provider_oauth_code_invalid",
+                "OpenAI callback URL is missing code",
+            )
+        })?;
     let state = state
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("OpenAI callback URL is missing state"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request_code(
+                "provider_oauth_code_invalid",
+                "OpenAI callback URL is missing state",
+            )
+        })?;
     Ok((code, state))
 }
 
@@ -2076,6 +2110,7 @@ fn finish_bound_login(
                 let unavailable = || {
                     ApiError::bad_gateway("Sign-in returned incomplete account information")
                         .provider_operation()
+                        .with_details(json!({"reason":"account_missing"}))
                 };
                 let mut ids = kiro_personal_ids(old.raw.as_ref()).peekable();
                 if product == ProviderType::KiroOAuth && ids.peek().is_some() {
@@ -3292,10 +3327,16 @@ pub(in crate::api) async fn complete_trae_login(
     Json(input): Json<CompleteTraeLoginRequest>,
 ) -> Result<Json<CompleteTraeLoginResponse>, ApiError> {
     let principal = require_web_admin_session(&state, &headers).await?;
-    let callback = crate::clients::oauth::trae::parse_callback_url(&input.callback_url)
-        .map_err(map_trae_client_error)?;
+    let callback =
+        crate::clients::oauth::trae::parse_callback_url(&input.callback_url).map_err(|error| {
+            ApiError::bad_request_code(
+                "provider_oauth_code_invalid",
+                map_trae_client_error(error).message,
+            )
+        })?;
     if callback.flow_id != input.flow_id {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
+            "provider_oauth_state_mismatch",
             "Trae callback belongs to a different login session",
         ));
     }
@@ -3306,7 +3347,8 @@ pub(in crate::api) async fn complete_trae_login(
         .provider_type
         .is_some_and(|expected| expected != provider_type)
     {
-        return Err(ApiError::bad_request(
+        return Err(ApiError::bad_request_code(
+            "provider_oauth_state_mismatch",
             "Trae callback belongs to a different provider type",
         ));
     }
@@ -3449,7 +3491,7 @@ async fn execute_trae_login_completion(
                     return Err(reauthorization_mismatch());
                 }
                 state.fail_trae_login_completion(&callback.flow_id).await;
-                return Err(map_trae_client_error(error));
+                return Err(map_trae_client_error(error).login_input());
             }
         };
     state
@@ -3461,13 +3503,17 @@ async fn execute_trae_login_completion(
 fn map_trae_login_flow_error(error: crate::clients::oauth::trae::TraeLoginFlowError) -> ApiError {
     use crate::clients::oauth::trae::TraeLoginFlowError;
     match error {
-        TraeLoginFlowError::NotFound => ApiError::not_found(error.to_string()),
+        TraeLoginFlowError::NotFound => {
+            ApiError::conflict_code("provider_oauth_flow_expired", error.to_string())
+        }
         TraeLoginFlowError::StateMismatch | TraeLoginFlowError::CallbackMismatch => {
-            ApiError::unauthorized(error.to_string())
+            ApiError::bad_request_code("provider_oauth_state_mismatch", error.to_string())
         }
         TraeLoginFlowError::Expired
         | TraeLoginFlowError::AlreadyConsumed
-        | TraeLoginFlowError::InvalidTransition => ApiError::conflict(error.to_string()),
+        | TraeLoginFlowError::InvalidTransition => {
+            ApiError::conflict_code("provider_oauth_flow_expired", error.to_string())
+        }
     }
 }
 
@@ -3501,6 +3547,20 @@ pub(in crate::api) async fn import_qoder_pat(
     }))
 }
 
+fn login_response_error(error: impl std::fmt::Display) -> ApiError {
+    let message = error.to_string();
+    if message.ends_with("token response does not contain an account id")
+        || message.ends_with("does not contain subject")
+        || message.ends_with("does not contain chatgpt_account_id")
+        || message.ends_with("verified ID and access tokens do not contain subject")
+        || message.ends_with("verified ID and access tokens do not contain chatgpt_account_id")
+        || message == "Grok OAuth token response is missing id_token"
+    {
+        return ApiError::bad_request_code("provider_oauth_account_missing", message);
+    }
+    ApiError::bad_request(message)
+}
+
 pub(in crate::api) async fn execute_account_login_token_exchange(
     state: &ServerState,
     finish: &mut OAuthLoginFinish,
@@ -3527,7 +3587,20 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
         Ok(response) => response,
         Err(error) => {
             mark_account_login_exchange_failed(state, &finish.session_id).await;
-            return Err(account_refresh_api_error(error));
+            use crate::domain::accounts::oauth::OAuthErrorKind;
+            let rejected = matches!(
+                error.kind,
+                OAuthErrorKind::InvalidGrant
+                    | OAuthErrorKind::ExpiredToken
+                    | OAuthErrorKind::AccessDenied
+                    | OAuthErrorKind::ProviderRejected
+            );
+            let mut result = account_refresh_api_error(error);
+            if rejected {
+                result.status = StatusCode::BAD_REQUEST;
+                result.code = Some("provider_oauth_code_rejected");
+            }
+            return Err(result);
         }
     };
     let verified_openai_identity = if finish.provider_type == ProviderType::CodexOAuth {
@@ -3541,7 +3614,7 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
             Ok(identity) => Some(identity),
             Err(error) => {
                 mark_account_login_exchange_failed(state, &finish.session_id).await;
-                return Err(ApiError::bad_request(error));
+                return Err(login_response_error(error));
             }
         }
     } else {
@@ -3550,7 +3623,7 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
     let verified_grok_identity = if finish.provider_type == ProviderType::GrokOAuth {
         let Some(id_token) = token_response.id_token.as_deref() else {
             mark_account_login_exchange_failed(state, &finish.session_id).await;
-            return Err(ApiError::bad_request(
+            return Err(login_response_error(
                 "Grok OAuth token response is missing id_token",
             ));
         };
@@ -3564,7 +3637,7 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
             Ok(identity) => Some(identity),
             Err(error) => {
                 mark_account_login_exchange_failed(state, &finish.session_id).await;
-                return Err(ApiError::bad_request(error));
+                return Err(login_response_error(error));
             }
         }
     } else {
@@ -3621,7 +3694,7 @@ pub(in crate::api) async fn execute_account_login_token_exchange(
         Ok(input) => input,
         Err(error) => {
             mark_account_login_exchange_failed(state, &finish.session_id).await;
-            return Err(ApiError::bad_request(error.message));
+            return Err(login_response_error(error.message));
         }
     };
     if let Some(verified) = verified_openai_identity {
@@ -4780,6 +4853,94 @@ mod tests {
     use super::*;
     use crate::domain::accounts::oauth::{OAuthHttpRequest, OAuthRequestBodyFormat};
 
+    #[test]
+    fn login_failures_preserve_non_input_causes() {
+        for message in [
+            "redirect_uri is required",
+            "token exchange request is unavailable",
+        ] {
+            for error in [
+                oauth_login_api_error(OAuthLoginError::RequestShape(message.into())),
+                ApiError::bad_request(message).login_input(),
+            ] {
+                assert_eq!(error.code, None);
+                assert_eq!(error.message, message);
+            }
+        }
+        let message = "claude_oauth token response does not contain an account id";
+        let error = login_response_error(message).login_input();
+        assert_eq!(error.code, Some("provider_oauth_account_missing"));
+        assert_eq!(error.message, message);
+        assert_eq!(login_response_error("signature invalid").code, None);
+    }
+
+    #[test]
+    fn login_input_errors_have_safe_messages_and_retry_guidance() {
+        use crate::clients::oauth::trae::TraeLoginFlowError;
+        use crate::domain::accounts::oauth::{
+            parse_claude_authorization_code_input, parse_grok_authorization_code_input,
+        };
+        for parsed in [
+            parse_claude_authorization_code_input("sample#previous", "current"),
+            parse_grok_authorization_code_input("?code=sample&state=previous", "current"),
+        ] {
+            let error =
+                oauth_login_api_error(OAuthLoginError::RequestShape(parsed.unwrap_err().message));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.code, Some("provider_oauth_state_mismatch"));
+            for value in ["sample", "previous", "current"] {
+                assert!(!error.message.contains(value));
+            }
+        }
+        for error in [
+            oauth_login_api_error(OAuthLoginError::StateMismatch),
+            map_trae_login_flow_error(TraeLoginFlowError::StateMismatch),
+        ] {
+            assert_eq!(error.code, Some("provider_oauth_state_mismatch"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        }
+        for error in [
+            oauth_login_api_error(OAuthLoginError::RequestShape(
+                parse_claude_authorization_code_input("#current", "current")
+                    .unwrap_err()
+                    .message,
+            )),
+            oauth_login_api_error(OAuthLoginError::RequestShape(
+                parse_grok_authorization_code_input("?state=current", "current")
+                    .unwrap_err()
+                    .message,
+            )),
+            oauth_login_api_error(OAuthLoginError::MissingCode),
+            parse_openai_cli_callback_input("invalid").unwrap_err(),
+        ] {
+            assert_eq!(error.code, Some("provider_oauth_code_invalid"));
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            parse_openai_cli_callback_input(
+                "http://localhost:1455/auth/callback?error=access_denied"
+            )
+            .unwrap_err()
+            .code,
+            Some("provider_oauth_code_rejected")
+        );
+        for failure in [
+            OAuthLoginError::Expired,
+            OAuthLoginError::NotFound,
+            OAuthLoginError::AlreadyConsumed,
+        ] {
+            let error = oauth_login_api_error(failure);
+            assert_eq!(error.code, Some("provider_oauth_flow_expired"));
+            assert!(matches!(
+                error.status,
+                StatusCode::CONFLICT | StatusCode::GONE
+            ));
+        }
+        let error = upsert_input_from_claude_credentials(json!({})).unwrap_err();
+        assert_eq!(error.code, Some("account_import_invalid"));
+        assert_eq!(error.details.unwrap()["reason"], error.message);
+    }
+
     fn login_fixture(product: ProviderType, id: &str) -> UpsertAccountInput {
         serde_json::from_value(
             json!({"providerType":product,"id":id,"accessToken":"fixture",
@@ -5396,10 +5557,13 @@ mod tests {
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
         let bytes = axum::body::to_bytes(bad.into_body(), 16384).await.unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("sample-secret"));
-        assert_eq!(
-            invoke("kiro-first", submit, args).await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
+        let replay = invoke("kiro-first", submit, args).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::GONE);
+        let bytes = axum::body::to_bytes(replay.into_body(), 16384)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["code"], "provider_oauth_flow_expired");
         assert!(state.accounts_snapshot().await.accounts.is_empty());
     }
 
@@ -5662,6 +5826,37 @@ mod tests {
             Some("github-oauth-for-refresh")
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_login_files_report_missing_credentials_without_changing_the_reason() {
+        let state = account_api_test_state("empty-login-files");
+        let kiro = crate::clients::oauth::kiro::import_credentials_json(json!({}), 0).unwrap_err();
+        for error in [
+            upsert_input_from_grok_auth_json(&state, json!({}))
+                .await
+                .unwrap_err(),
+            upsert_input_from_claude_credentials(json!({})).unwrap_err(),
+            kiro_import_error(kiro),
+        ] {
+            assert_eq!(error.code, Some("account_import_invalid"));
+            let details = error.details.unwrap();
+            assert_eq!(details["kind"], "no_credentials");
+            assert_eq!(details["reason"], error.message);
+        }
+        for (payload, kind) in [
+            (json!({}), Some("no_credentials")),
+            (json!({"apiKey": true}), Some("no_credentials")),
+            (json!({"accessToken": "partial"}), None),
+        ] {
+            let body = json!({
+                "providerType": "workbuddy_oauth", "site": "intl", "preview": true, "payload": payload,
+            });
+            let (_, error) = buddy_import_request(&state, body, true).await;
+            assert_eq!(error["code"], "account_import_invalid");
+            assert_eq!(error["details"]["reason"], error["error"]);
+            assert_eq!(error["details"]["kind"].as_str(), kind);
+        }
     }
 
     #[tokio::test]

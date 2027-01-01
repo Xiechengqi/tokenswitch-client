@@ -1,3 +1,5 @@
+import { clientFetch, responseError } from "./providerErrors";
+
 // A Client hostname can be reassigned. Read its binding without credentials
 // before accessing persisted logins, and pin this document to its first target.
 const STORAGE = "tokenswitch_client_binding";
@@ -14,7 +16,7 @@ export function initializeClientBinding(): Promise<void> {
 }
 
 async function loadBinding() {
-  const response = await fetch("/web-api/router/client-binding", {
+  const response = await clientFetch("/web-api/router/client-binding", {
     credentials: "omit",
     redirect: "error",
     cache: "no-store",
@@ -27,7 +29,7 @@ async function loadBinding() {
       !localStorage.getItem(STORAGE)
     )
       return;
-    throw new Error(`HTTP ${response.status}`);
+    throw await responseError(response);
   }
   const data = await response.json();
   if (typeof data.binding !== "string" || !/^[a-f0-9]{64}$/.test(data.binding))

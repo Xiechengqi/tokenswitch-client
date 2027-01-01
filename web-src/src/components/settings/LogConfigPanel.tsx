@@ -1,3 +1,4 @@
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -49,7 +50,7 @@ export function LogConfigPanel() {
       await settingsApi.setLogConfig(newConfig);
     } catch (e) {
       console.error("Failed to save log config:", e);
-      toast.error(String(e));
+      toast.error(extractErrorMessage(e));
       setConfig(previous);
     }
   };

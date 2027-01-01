@@ -1,3 +1,5 @@
+import { errorDetail } from "@/utils/errorUtils";
+import i18n from "@/i18n";
 import { FormEvent, useEffect, useState } from "react";
 import { Copy, KeyRound, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -26,13 +28,13 @@ function errorMessage(error: unknown): string {
 }
 
 function isSetupAlreadyCompleteError(error: unknown): boolean {
-  return errorMessage(error).toLowerCase().includes("already complete");
+  return errorDetail(error).toLowerCase().includes("already complete");
 }
 
 function formatSetupError(error: unknown): string {
   const message = errorMessage(error);
-  if (message.includes("client_tunnel_subdomain_conflict")) {
-    return "该 Client 子域名已被其他安装占用，请更换或使用随机生成。";
+  if (errorDetail(error).includes("client_tunnel_subdomain_conflict")) {
+    return i18n.t("operationError.taken");
   }
   return message;
 }

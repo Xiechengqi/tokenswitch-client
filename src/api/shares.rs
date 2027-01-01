@@ -223,7 +223,7 @@ pub(in crate::api) async fn import_shares(
                 &accounts,
                 &candidate,
             )
-            .map_err(map_subscription_binding_error)?;
+            .map_err(|error| map_share_subscription_error(error, store))?;
             *store = candidate;
             Ok::<_, ApiError>(imported)
         })
@@ -380,7 +380,7 @@ pub(in crate::api) async fn upsert_share(
                 &accounts,
                 &candidate,
             )
-            .map_err(map_subscription_binding_error)?;
+            .map_err(|error| map_share_subscription_error(error, store))?;
             let share = candidate.get(&share.id).cloned().expect("upserted Share exists");
             *store = candidate;
             Ok::<_, ApiError>(share)
@@ -654,7 +654,7 @@ pub(in crate::api) async fn add_share_binding(
                 &accounts,
                 &candidate,
             )
-            .map_err(map_subscription_binding_error)?;
+            .map_err(|error| map_share_subscription_error(error, store))?;
             *store = candidate;
             Ok::<_, ApiError>(share)
         })
@@ -882,7 +882,7 @@ pub(in crate::api) async fn update_share_binding(
                 &accounts,
                 &candidate,
             )
-            .map_err(map_subscription_binding_error)?;
+            .map_err(|error| map_share_subscription_error(error, store))?;
             let share = candidate
                 .get(&id)
                 .cloned()
@@ -933,7 +933,7 @@ pub(in crate::api) async fn update_share_subdomain(
 ) -> Result<Json<UpdateShareSubdomainResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let subdomain = crate::domain::sharing::shares::normalize_share_subdomain(&input.subdomain)
-        .map_err(ApiError::bad_request)?;
+        .map_err(|error| ApiError::bad_request_code("share_subdomain_invalid", error))?;
     let reference_guard = state.lock_reference_mutations().await;
     let config = state.config.read().await.clone();
     let current = state

@@ -57,14 +57,16 @@ pub(in crate::api) async fn web_invoke_with_ingress(
     .map(Json);
     match command.as_str() {
         "auth_poll_for_account" | "auth_submit_oauth_code" | "auth_cancel_login" => {
-            result.map_err(|mut error| {
-                // A spent device flow must not sign the administrator out.
-                if error.status == StatusCode::UNAUTHORIZED && error.code.is_none() {
-                    error.code = Some("provider_oauth_flow_expired");
-                }
-                error
-            })
+            result.map_err(ApiError::login_input)
         }
+        "auth_import_buddy"
+        | "grok_import_auth_json"
+        | "kiro_import_credentials_json"
+        | "kiro_import_local_credentials"
+        | "kiro_import_api_key"
+        | "qoder_import_pat"
+        | "muse_import_session"
+        | "devin_import_session" => result.map_err(ApiError::account_import),
         "fetch_buddy_account_models"
         | "fetch_devin_account_models"
         | "fetch_saved_provider_models"
@@ -1758,13 +1760,18 @@ async fn web_invoke_dispatch(
             web_managed_auth_account_by_id(state, &id, "devin_oauth").await
         }
         "auth_submit_oauth_code" => {
+            let login_arg = |keys: &[&str]| {
+                web_arg_string_any(&args, keys).map_err(|error| {
+                    ApiError::bad_request_code("provider_oauth_code_invalid", error.message)
+                })
+            };
             let provider_type = web_auth_provider_type(&args)?;
             if provider_type == ProviderType::KiroOAuth {
                 return kiro_organization::advance(
                     state,
                     headers,
                     &web_arg_string_any(&args, &["deviceCode"])?,
-                    &web_arg_string_any(&args, &["callbackUrl"])?,
+                    &login_arg(&["callbackUrl"])?,
                 )
                 .await;
             }
@@ -1774,14 +1781,13 @@ async fn web_invoke_dispatch(
                     state,
                     headers,
                     &web_arg_string_any(&args, &["deviceCode", "state"])?,
-                    &web_arg_string_any(&args, &["code"])?,
+                    &login_arg(&["code"])?,
                 )
                 .await?;
                 return web_managed_auth_account_by_id(state, &id, provider_label).await;
             }
             if provider_type.is_trae() {
-                let callback_url =
-                    web_arg_string_any(&args, &["callbackUrl", "callback_url", "code"])?;
+                let callback_url = login_arg(&["callbackUrl", "callback_url", "code"])?;
                 let response = complete_trae_login(
                     State(state.clone()),
                     headers.clone(),
@@ -1813,7 +1819,10 @@ async fn web_invoke_dispatch(
             let (session_id, state_arg, code) = if provider_type == ProviderType::CodexOAuth {
                 require_secure_manual_cli_origin(state, headers).await?;
                 let callback_input = callback_input.ok_or_else(|| {
-                    ApiError::bad_request("a complete OpenAI callback URL is required")
+                    ApiError::bad_request_code(
+                        "provider_oauth_code_invalid",
+                        "a complete OpenAI callback URL is required",
+                    )
                 })?;
                 let (code, callback_state) = parse_openai_cli_callback_input(&callback_input)?;
                 let manual_session_id = session_id.or_else(|| {

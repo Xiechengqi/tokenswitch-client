@@ -79,6 +79,18 @@ export function servicesUsingAccounts(bundles: ProviderBundleView[], accounts: M
   ));
 }
 
+// A multi-App share checks the common credential source before the
+// subscription check. Resolve an otherwise generic refusal from the saved binding.
+export function accountPreflightIssue(bundle: ProviderBundleView, accounts?: ManagedAuthAccount[]) {
+  const resource = providerBundlePrimaryResource(bundle);
+  if (!resource?.profileId || profileById(resource.profileId)?.credentialPolicy.mode !== "managed_account") return;
+  const binding = resource.provider.meta?.authBinding;
+  if (!binding?.accountId || !accounts) return "operationError.selectAccount";
+  const account = accountForResource(resource, accounts);
+  if (!account) return "operationError.missingAccount";
+  if (binding.authIdentityGeneration !== account.authIdentityGeneration) return "operationError.stale";
+}
+
 /** Only an enabled, persisted binding to the same identity may be repaired. */
 export function savedManagedAccount(
   bundle: ProviderBundleView | undefined,

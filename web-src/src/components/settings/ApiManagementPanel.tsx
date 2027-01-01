@@ -1,3 +1,4 @@
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -56,7 +57,7 @@ export function ApiManagementPanel() {
         configRef.current = next;
         setConfig(next);
       })
-      .catch((error) => toast.error(String(error)))
+      .catch((error) => toast.error(extractErrorMessage(error)))
       .finally(() => setLoading(false));
   }, []);
 
@@ -99,7 +100,7 @@ export function ApiManagementPanel() {
     } catch (error) {
       configRef.current = previous;
       setConfig(previous);
-      toast.error(String(error));
+      toast.error(extractErrorMessage(error));
       return false;
     } finally {
       setSaving(false);
@@ -128,7 +129,7 @@ export function ApiManagementPanel() {
       configRef.current = next;
       setConfig(next);
     } catch (error) {
-      toast.error(String(error));
+      toast.error(extractErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -149,7 +150,7 @@ export function ApiManagementPanel() {
       setConfig(next);
       return true;
     } catch (error) {
-      toast.error(String(error));
+      toast.error(extractErrorMessage(error));
       return false;
     } finally {
       setSaving(false);
@@ -163,7 +164,7 @@ export function ApiManagementPanel() {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      toast.error(error instanceof Error ? error.message : extractErrorMessage(error));
     }
   };
 

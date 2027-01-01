@@ -61,6 +61,7 @@ export function isBundleRefreshConflict(error: unknown): boolean {
   return (
     error instanceof HttpResponseError &&
     error.status === 409 &&
+    !error.detail.startsWith("expectedRevision is required") &&
     [
       "tokenswitch_provider_revision_conflict",
       "tokenswitch_provider_preview_conflict",

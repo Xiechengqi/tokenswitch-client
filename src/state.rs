@@ -11928,28 +11928,32 @@ impl ServerStateInner {
         }
         if let Some((id, revision)) = confirmed_share {
             // Never cascade a stale confirmation or a Share spanning multiple bundles.
-            let exclusive = {
+            {
                 let providers = self.providers.read().await;
                 let shares = self.shares.read().await;
-                preview.share_ids.as_slice() == [id.as_str()]
-                    && shares.get(&id).is_some_and(|s| {
-                        !s.bindings.is_empty()
-                            && s.bindings.iter().all(|b| {
-                                providers.providers.iter().any(|p| {
-                                    p.app == b.app
-                                        && p.provider.id == b.provider_id
-                                        && is_explicit_bundle_surface(&p.provider)
-                                        && provider_bundle_id(&p.provider)
-                                            == Some(bundle_id.as_str())
-                                })
-                            })
+                let share = shares.get(&id).filter(|s| {
+                    preview.share_ids.as_slice() == [id.as_str()] && !s.bindings.is_empty()
+                });
+                let exclusive = share.is_some_and(|s| {
+                    s.bindings.iter().all(|b| {
+                        providers.providers.iter().any(|p| {
+                            p.app == b.app
+                                && p.provider.id == b.provider_id
+                                && is_explicit_bundle_surface(&p.provider)
+                                && provider_bundle_id(&p.provider) == Some(bundle_id.as_str())
+                        })
                     })
-            };
-            if !exclusive {
-                return Ok(Err(ProviderCommandError::Conflict {
-                    code: "tokenswitch_provider_bundle_in_use",
-                    message: "Share bindings changed or span multiple Providers".into(),
-                }));
+                });
+                if !exclusive {
+                    return Ok(Err(ProviderCommandError::BundleInUse {
+                        reason: if share.is_some_and(|s| s.config_revision == revision) {
+                            "multiple_services"
+                        } else {
+                            "share_changed"
+                        },
+                        message: "Share bindings changed or span multiple Providers".into(),
+                    }));
+                }
             }
             // Persist the deletion outbox first. A failed Provider write can be retried safely.
             let tombstone = match self
@@ -11958,18 +11962,19 @@ impl ServerStateInner {
             {
                 Ok(t) => t,
                 Err(error) => {
-                    return Ok(Err(ProviderCommandError::Conflict {
-                        code: "tokenswitch_provider_bundle_in_use",
-                        message: match error {
-                            ConditionalShareDeleteError::MarketSettlementPending => {
-                                "End market rentals and wait for settlement"
-                            }
-                            ConditionalShareDeleteError::InFlight => {
-                                "Wait for active requests to finish"
-                            }
-                            _ => "Share changed. Refresh and confirm again",
+                    let (reason, message) = match error {
+                        ConditionalShareDeleteError::MarketSettlementPending => (
+                            "settlement_pending",
+                            "End market rentals and wait for settlement",
+                        ),
+                        ConditionalShareDeleteError::InFlight => {
+                            ("in_flight", "Wait for active requests to finish")
                         }
-                        .into(),
+                        _ => ("share_changed", "Share changed. Refresh and confirm again"),
+                    };
+                    return Ok(Err(ProviderCommandError::BundleInUse {
+                        reason,
+                        message: message.into(),
                     }));
                 }
             };
@@ -11981,8 +11986,8 @@ impl ServerStateInner {
                     .message("provider removed"),
             );
         } else if preview.blocked {
-            return Ok(Err(ProviderCommandError::Conflict {
-                code: "tokenswitch_provider_bundle_in_use",
+            return Ok(Err(ProviderCommandError::BundleInUse {
+                reason: "referenced",
                 message: format!(
                     "Provider Bundle is still referenced by {} Share(s)",
                     preview.share_ids.len()

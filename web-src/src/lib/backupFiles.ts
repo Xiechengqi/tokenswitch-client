@@ -1,3 +1,4 @@
+import { responseError } from "./providerErrors";
 import { apiFetch, httpResponseError, HttpResponseError, jsonFetch } from "./runtime";
 
 /** A backup of another installation started a restart of this Client. */
@@ -30,7 +31,7 @@ export async function downloadBackup(id: string, password: string, signal: Abort
     signal,
   });
   if (!response.ok) {
-    throw httpResponseError(await response.json().catch(() => ({})), response.status);
+    throw await responseError(response);
   }
   if (!response.headers.get("content-type")?.startsWith("application/octet-stream")) {
     throw httpResponseError({}, response.status);

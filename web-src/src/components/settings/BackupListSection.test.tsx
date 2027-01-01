@@ -348,6 +348,12 @@ describe("BackupListSection", () => {
     expect(restore).toHaveBeenCalledWith("backup-automatic", false);
   });
 
+  it("retains a safe reason when multiple backup checks use the same code", async () => {
+    list.status.lastRestoreFailure = { atMs: time, reason: "missing table", code: "BACKUP_CONTENT_INVALID" };
+    await render();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("missing table");
+  });
+
   it("shows why the last restore left the data alone", async () => {
     list.status.lastRestoreFailure = { atMs: time, reason: "空间不足" };
     await render();

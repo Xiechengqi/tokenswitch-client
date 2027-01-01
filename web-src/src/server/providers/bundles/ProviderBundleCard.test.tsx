@@ -37,7 +37,7 @@ function cardBundle() {
   return bundle;
 }
 
-function renderCard(share?: ShareRecord) {
+function renderCard(share?: ShareRecord, publishError?: string) {
   const bundle = cardBundle();
   const noop = () => {};
   const html = renderToStaticMarkup(
@@ -45,6 +45,7 @@ function renderCard(share?: ShareRecord) {
       <ProviderBundleCard
         bundle={bundle}
         share={share}
+        publishError={publishError ? { message: publishError, editAccount: true } : undefined}
         accounts={[]}
         onEdit={noop}
         onDuplicate={noop}
@@ -286,4 +287,11 @@ it("routes active share blocks to the right control or filtered history and hide
     client.clear();
     await i18n.changeLanguage("en");
   }
+});
+
+it("keeps a failed connection visible to the owner before a share exists", async () => {
+  await i18n.changeLanguage("zh");
+  const card = renderCard(undefined, "未能核实账号");
+  expect(card.textContent).toContain("未能核实账号");
+  expect(card.querySelector('[role="alert"] button')?.textContent).toBe("设置账号");
 });

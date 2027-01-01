@@ -244,7 +244,7 @@ it.each(["leased", "tenant", "other"])("preserves the %s 403 flow", async (kind)
   await openApp(kind === "leased" ? Response.json({ code: "workspace_leased" }, { status: 403 })
     : kind === "tenant" ? forbidden() : new Response("client-web-scope-changed", { status: 403 }));
   expect(container.textContent).toContain(kind === "leased" ? i18n.t("lease.ownerLocked")
-    : kind === "tenant" ? i18n.t("lease.routerHelp") : "HTTP 403");
+    : kind === "tenant" ? i18n.t("lease.routerHelp") : i18n.t("operationError.forbidden"));
   expect(container.textContent).not.toContain("换个邮箱登录");
   expect(replace).not.toHaveBeenCalled();
 });

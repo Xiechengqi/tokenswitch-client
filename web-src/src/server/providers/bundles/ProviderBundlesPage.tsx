@@ -63,7 +63,7 @@ import { HttpResponseError } from "@/lib/runtime";
 import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { enableBundleShare, shareForBundle, type ShareFocus } from "./bundleShare";
-import { isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } from "./bundleCard";
+import { accountPreflightIssue, isRetiredBundle, providerBundleDisplayTarget, savedManagedAccount } from "./bundleCard";
 import { ProviderBundleCard } from "./ProviderBundleCard";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 
@@ -149,6 +149,22 @@ function SortableProviderBundleCard(
   );
 }
 
+function canFixAccountBinding(error: unknown) {
+  if (!(error instanceof HttpResponseError)) return false;
+  if (error.code === "tokenswitch_share_binding_integrity_failed") {
+    const reason = (error.details as { reason?: string } | undefined)?.reason;
+    return reason === "account_missing" || reason === "account_binding";
+  }
+  return [
+    "tokenswitch_subscription_identity_unverified",
+    "tokenswitch_provider_account_identity_stale",
+    "tokenswitch_share_oauth_managed_auth_required",
+    "tokenswitch_subscription_identity_conflict",
+    "tokenswitch_provider_account_binding_mismatch",
+    "provider_reauthorization_required",
+  ].includes(error.code ?? "");
+}
+
 export function ProviderBundlesPage({
   navigation,
   renderOverview,
@@ -189,7 +205,12 @@ export function ProviderBundlesPage({
     );
   const checks = upstreamChecks();
   const [awaitingBundle, setAwaitingBundle] = useState<string>();
-  const [publishError, setPublishError] = useState<{ id: string; detail: string }>();
+  const [publishErrors, setPublishErrors] = useState<Record<string, { message: string; editAccount: boolean }>>({});
+  const clearPublishError = (id: string) => setPublishErrors(previous => {
+    const next = { ...previous };
+    delete next[id];
+    return next;
+  });
   const accountsQuery = useManagedAccountsQuery();
   // Pin the selected revision while editing. A query refresh must never
   // replace a draft or change the revision used by its save.
@@ -419,7 +440,9 @@ export function ProviderBundlesPage({
       (share.routerSync?.status === "pending" || share.routerSync?.status === "rejected");
     if (share && share.status !== "paused" && !retry) return;
     setSharePendingBundleId(bundle.id);
-    setPublishError(undefined);
+    const report = (message: string, editAccount = false) => {
+      setPublishErrors(previous => ({ ...previous, [bundle.id]: { message, editAccount } }));
+    };
     try {
       const saved = await enableBundleShare(bundle.id, share);
       await queryClient.invalidateQueries({ queryKey: shareKeys.list() });
@@ -427,17 +450,19 @@ export function ProviderBundlesPage({
       if (saved.routerSync?.status === "rejected") {
         const detail = shareRecoveryError(saved.routerSync.code) ? t("shareRecovery.unsynced")
           : saved.routerSync.message || saved.routerSync.code || t("connection.unavailable");
-        if (tenant) setPublishError({ id: bundle.id, detail });
-        else toast.error(detail);
+        report(detail);
         return;
       }
+      clearPublishError(bundle.id);
       setAwaitingBundle(bundle.id);
       if (!tenant && !canConnect(saved)) toast.warning(t("connection.wait"));
     } catch (error) {
       void queryClient.invalidateQueries({ queryKey: shareKeys.list() });
       const detail = error instanceof Error ? error.message : t("connection.unavailable");
-      if (tenant) setPublishError({ id: bundle.id, detail });
-      else toast.error(detail);
+      const issue = error instanceof HttpResponseError && error.code === "tokenswitch_share_credential_source_mismatch"
+        && (error.details as { reason?: string } | undefined)?.reason === "source_unverifiable"
+        ? accountPreflightIssue(bundle, accountsQuery.data) : undefined;
+      report(issue ? t(issue) : detail, !!issue || canFixAccountBinding(error));
     } finally {
       setSharePendingBundleId(null);
     }
@@ -455,9 +480,8 @@ export function ProviderBundlesPage({
     }
     if (share?.routerSync?.status === "rejected") {
       setAwaitingBundle(undefined);
-      if (!tenant) toast.error(t("connection.unavailable"));
     }
-  }, [awaitingBundle, editor, page.panel, dialog, popup, open, sharesQuery.data, t, tenant]);
+  }, [awaitingBundle, editor, page.panel, dialog, popup, open, sharesQuery.data]);
   useEffect(() => {
     if (!awaitingBundle) return;
     const timer = setTimeout(() => setAwaitingBundle(undefined), 30000);
@@ -501,6 +525,8 @@ export function ProviderBundlesPage({
       <ProviderBundleEditor
         key={navigation.index}
         leaveRef={leaveRef}
+        repairReason={!tenant && editing.mode === "edit" && editing.initialSection === "repair" &&
+          publishErrors[editing.bundle.id]?.editAccount ? publishErrors[editing.bundle.id].message : undefined}
         repairAccountId={editing.mode === "edit" ? editing.repairAccountId : undefined}
         bundle={editing.mode === "create" ? undefined : editing.bundle}
         duplicate={editing.mode === "duplicate"}
@@ -511,6 +537,7 @@ export function ProviderBundlesPage({
         }
         onCancel={close}
         onSaved={(saved, opened, invites) => {
+          clearPublishError(saved.id);
           if (selected.length && !selected.includes(saved.familyId)) {
             setSelectedFamilies([...selected, saved.familyId]);
           }
@@ -771,7 +798,7 @@ export function ProviderBundlesPage({
                   onEditShare={(field) => editService(bundle, field ?? "share")}
                   onDuplicate={() => openEditor({ mode: "duplicate", id: bundle.id })}
                   sharePending={sharePendingBundleId === bundle.id}
-                  publishError={publishError?.id === bundle.id ? publishError.detail : undefined}
+                  publishError={publishErrors[bundle.id]}
                   shareActionDisabled={
                     sharesQuery.isLoading || sharesQuery.isError || sharePendingBundleId !== null
                   }

@@ -1,5 +1,6 @@
+import { errorDetail } from "@/utils/errorUtils";
 import { clientBindingHeaders } from "./clientBinding";
-import { isProviderUnauthorized } from "./providerErrors";
+import { clientFetch, isProviderUnauthorized, responseError } from "./providerErrors";
 import {
   isTenantWindow,
   clearEmbeddedSession,
@@ -108,7 +109,7 @@ export interface WebAuthMethods {
 }
 
 export async function getWebAuthMethods(): Promise<WebAuthMethods> {
-  const response = await fetch("/web-api/auth/methods", {
+  const response = await clientFetch("/web-api/auth/methods", {
     headers: { accept: "application/json" },
     cache: "no-store",
   });
@@ -149,11 +150,8 @@ function randomId(): string {
 }
 
 async function parseJsonResponse<T>(response: Response): Promise<T> {
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.message || data?.error || `HTTP ${response.status}`);
-  }
-  return data as T;
+  if (!response.ok) throw await responseError(response);
+  return response.json().catch(() => ({})) as Promise<T>;
 }
 
 async function generateAuthDeviceKeys(): Promise<{
@@ -204,7 +202,7 @@ async function registerAuthDeviceIdentity(
       ),
     ),
   );
-  const response = await fetch("/v1/auth/devices/register", {
+  const response = await clientFetch("/v1/auth/devices/register", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -413,7 +411,7 @@ async function fetchWithAuth(
   if (!isTenantWindow() && !headers.has("x-tokenswitch-client-web-session")) {
     Object.entries(authBearerHeaders()).forEach(([key, value]) => headers.set(key, value));
   }
-  return fetch(input, { ...init, headers, mode: "same-origin" });
+  return clientFetch(input, { ...init, headers, mode: "same-origin" });
 }
 
 async function refreshAccessToken(): Promise<boolean> {
@@ -424,7 +422,7 @@ async function refreshAccessToken(): Promise<boolean> {
     try {
       const state = readAuthState();
       if (!state.refreshToken) return false;
-      const response = await fetch("/v1/auth/session/refresh", {
+      const response = await clientFetch("/v1/auth/session/refresh", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -457,7 +455,7 @@ export async function routerAuthFetch(
   init: RequestInit = {},
 ): Promise<Response> {
   const url = clientRequestUrl(input);
-  if (url.origin !== window.location.origin) return fetch(input, init);
+  if (url.origin !== window.location.origin) return clientFetch(input, init);
   let response = await fetchWithAuth(input, init);
   const path = url.pathname;
   if (response.status === 410 && isTenantWindow()) {
@@ -525,7 +523,7 @@ async function requestRouterEmailCodeWithIdentity(
     email: normalizedEmail,
     purpose: "login",
   });
-  const response = await fetch("/v1/auth/email/request-code", {
+  const response = await clientFetch("/v1/auth/email/request-code", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email: normalizedEmail, ...signed }),
@@ -541,7 +539,7 @@ export async function requestRouterEmailCodeWithIdentityRetry(
   try {
     return await requestRouterEmailCodeWithIdentity(normalizedEmail, identity);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorDetail(error);
     if (!shouldResetAuthDeviceIdentity(message)) throw error;
     identity = await replaceAuthDeviceIdentity(identity.authDeviceId);
     return requestRouterEmailCodeWithIdentity(normalizedEmail, identity);
@@ -553,7 +551,7 @@ export async function verifyRouterEmailCode(
   code: string,
 ): Promise<RouterSessionStatus> {
   const identity = await ensureAuthDeviceIdentity();
-  const response = await fetch("/v1/auth/email/verify-code", {
+  const response = await clientFetch("/v1/auth/email/verify-code", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({

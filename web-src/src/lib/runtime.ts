@@ -1,6 +1,6 @@
+import "@/i18n";
 import { confirmTenantWindow, isTenantWindow } from "@/lib/embeddedAuth";
-import i18n from "@/i18n";
-import { isProviderUnauthorized, workspaceMessages } from "./providerErrors";
+import { clientFetch, isProviderUnauthorized, responseError } from "./providerErrors";
 import { isRemoteWebMode } from "@/lib/api/auth";
 import {
   clientRequestUrl,
@@ -115,40 +115,7 @@ export interface WebRuntimeContext {
   };
 }
 
-export class HttpResponseError extends Error {
-  public readonly code?: string;
-  public readonly details?: unknown;
-  public readonly retryable?: boolean;
-  constructor(
-    message: string,
-    public readonly status: number,
-    metadata: { code?: string; details?: unknown; retryable?: boolean } = {},
-  ) {
-    super(message);
-    this.name = "HttpResponseError";
-    this.code = metadata.code;
-    this.details = metadata.details;
-    this.retryable = metadata.retryable;
-  }
-}
-
-export function httpResponseError(data: unknown, status: number): HttpResponseError {
-  const body = data && typeof data === "object" ? (data as Record<string, unknown>) : {};
-  const nested =
-    body.error && typeof body.error === "object" ? (body.error as Record<string, unknown>) : body;
-  const message = [body.error, nested.message, body.message].find((value) => typeof value === "string");
-  const code = typeof nested.code === "string" ? nested.code : undefined;
-  const translation = code && workspaceMessages.get(code);
-  return new HttpResponseError(
-    translation ? i18n.t(translation) : typeof message === "string" ? message : `HTTP ${status}`,
-    status,
-    {
-      code,
-      details: nested.details,
-      retryable: typeof nested.retryable === "boolean" ? nested.retryable : undefined,
-    },
-  );
-}
+export { HttpResponseError, httpResponseError } from "./providerErrors";
 
 const TOKEN_KEY = "tokenswitch_client_token";
 export const PROVIDER_CONTRACT_VERSION = 2;
@@ -172,12 +139,12 @@ export function writeToken(token: string | null): void {
 }
 
 async function localApiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  if (clientRequestUrl(input).origin !== window.location.origin) return fetch(input, init);
+  if (clientRequestUrl(input).origin !== window.location.origin) return clientFetch(input, init);
   const request = () => {
     const headers = new Headers(init.headers || {});
     const token = readToken();
     if (token) headers.set("authorization", `Bearer ${token}`);
-    return fetch(input, { ...init, headers, mode: "same-origin" });
+    return clientFetch(input, { ...init, headers, mode: "same-origin" });
   };
 
   const response = await request();
@@ -208,11 +175,8 @@ export async function jsonFetch<T>(input: RequestInfo | URL, init: RequestInit =
       ...(init.headers || {}),
     },
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw httpResponseError(data, response.status);
-  }
-  return data as T;
+  if (!response.ok) throw await responseError(response);
+  return response.json().catch(() => ({})) as Promise<T>;
 }
 
 export async function getWebRuntimeContext(allowAutoLogin = true): Promise<WebRuntimeContext> {
@@ -235,14 +199,8 @@ export async function getWebRuntimeContext(allowAutoLogin = true): Promise<WebRu
     }
     return tryAutoLoginFromCache(allowAutoLogin);
   }
+  if (!response.ok) throw await responseError(response);
   const data = (await response.json().catch(() => ({}))) as WebRuntimeContext;
-  if (!response.ok) {
-    throw new Error(
-      (data as { error?: string; message?: string })?.error ||
-        (data as { error?: string; message?: string })?.message ||
-        `HTTP ${response.status}`,
-    );
-  }
   if (data.mode !== "local-admin") {
     writeToken(null);
     return tryAutoLoginFromCache(allowAutoLogin, data);
@@ -283,14 +241,8 @@ async function getRemoteWebRuntimeContext(allowAutoLogin: boolean): Promise<WebR
     }
     return retried;
   }
+  if (!response.ok) throw await responseError(response);
   const data = (await response.json().catch(() => ({}))) as WebRuntimeContext;
-  if (!response.ok) {
-    throw new Error(
-      (data as { error?: string; message?: string })?.error ||
-        (data as { error?: string; message?: string })?.message ||
-        `HTTP ${response.status}`,
-    );
-  }
   if (data.mode !== "local-admin") {
     return tryRemoteAutoLogin(allowAutoLogin, data);
   }

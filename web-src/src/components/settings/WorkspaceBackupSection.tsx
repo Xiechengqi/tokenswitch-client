@@ -47,7 +47,7 @@ export function WorkspaceBackupSection() {
       .catch((error) => {
         if (controller.signal.aborted) return;
         setData({ backups: [], restorable: false });
-        toast.error(extractErrorMessage(error) || String(error));
+        toast.error(extractErrorMessage(error) || t("common.error"));
       });
     return () => controller.abort();
   }, [leaseId, revision]);

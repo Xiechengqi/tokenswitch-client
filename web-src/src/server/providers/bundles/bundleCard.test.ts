@@ -15,6 +15,7 @@ import type {
 import type { CoreProviderApp } from "@/server/providerRegistry";
 import type { ProviderMeta } from "@/types";
 import {
+  accountPreflightIssue,
   bundleClientCoverage,
   draftClientCoverage,
   providerBundleDisplayTarget,
@@ -228,6 +229,9 @@ describe("Provider Bundle card data", () => {
       ),
     });
 
+    expect(accountPreflightIssue(view, [])).toBe("operationError.missingAccount");
+    expect(accountPreflightIssue(view, [{ ...account(), authIdentityGeneration: 4 }])).toBe("operationError.stale");
+    expect(accountPreflightIssue(view, [account()])).toBeUndefined();
     expect(providerBundleDisplayTarget(view, [account()])).toEqual({
       kind: "oauth_account",
       value: "owner@example.com",

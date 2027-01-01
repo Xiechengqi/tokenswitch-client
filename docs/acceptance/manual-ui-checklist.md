@@ -19,6 +19,11 @@ Run the checks manually at:
 
 ## Global
 
+- [ ] 在 390 和 1360 像素宽度下，分别用四种语言和浅色、深色主题检查操作失败提示。长英文原文应截短并换行，HTML、密钥、授权码和登录参数不得出现在页面、弹条或报错详情中。断网后提示检查网络，主动取消请求不提示断网。
+- [ ] 添加 Claude 账号时粘贴上次登录的授权码。确认返回 400，输入框下提示改用本次授权码，无需关闭表单即可重新粘贴。换绑归属邮箱时，验证码错误和次数耗尽仍在弹窗内显示。
+- [ ] 对缺少订阅身份、账号已变更或账号已不存在的服务点「连接」。确认站长只在卡片上看到原因，不重复弹条。「设置账号」打开对应服务的账号区，上方显示同一句原因。原账号重新登录后若绑定仍有效，直接重试连接。换了账号或身份版本时，重新选择并保存。连接成功后旧提示消失。
+- [ ] 检查重复地址前缀、无效前缀、两个窗口修改同一服务和无效账号文件的提示。版本冲突时先复制输入内容再重新打开编辑。保存时断网应保留草稿，按是否读到最新配置给出不同提示，仅在有 HTTP 错误状态时附上状态码。若收到订阅身份冲突，显示占用服务名，名称不可用时省略，不显示身份指纹。
+
 - Shell renders without blank first screen after setup/login state is known.
 - Navigation labels do not wrap into unreadable text or overlap icons.
 - Topbar actions remain clickable and do not cover page content.

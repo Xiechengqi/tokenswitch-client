@@ -201,7 +201,7 @@ function useConnectionMutation(action: "recheck" | "reconnect") {
     onError: (error: Error & { code?: string }) => {
       const reason = error.code === "client_tunnel_stopped"
         ? t("settings.share.clientTunnel.stopped")
-        : connectionError(extractErrorMessage(error) || t("common.unknown"), t);
+        : connectionError(error, t) || t("common.unknown");
       void queryClient.invalidateQueries({ queryKey: shareKeys.clientTunnel() });
       toast.error(t(`share.clientTunnel.${action}Error`, { error: reason }));
     },

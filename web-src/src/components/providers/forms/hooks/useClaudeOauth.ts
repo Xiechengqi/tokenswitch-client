@@ -1,3 +1,5 @@
+import i18n from "i18next";
+import { errorDetail, extractErrorMessage } from "@/utils/errorUtils";
 import { useState, useCallback, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { authApi, isRemoteWebMode } from "@/lib/api";
@@ -130,7 +132,7 @@ export function useClaudeOauth() {
           if (retireOperation(generation) === null) return;
           stopPolling();
           setAuthState("error");
-          setError("授权超时，请重试。");
+          setError(i18n.t("accountRepair.expired"));
         }, expiresMs);
         return;
       }
@@ -146,7 +148,7 @@ export function useClaudeOauth() {
           if (retireOperation(generation) === null) return;
           stopPolling();
           setAuthState("error");
-          setError("授权超时，请重试。");
+          setError(i18n.t("accountRepair.expired"));
           return;
         }
 
@@ -171,7 +173,7 @@ export function useClaudeOauth() {
             }
           } catch (e) {
             if (!isCurrentOperation(generation)) return;
-            const errorMessage = e instanceof Error ? e.message : String(e);
+            const errorMessage = errorDetail(e);
             if (
               !errorMessage.includes("pending") &&
               !errorMessage.includes("slow_down") &&
@@ -180,7 +182,7 @@ export function useClaudeOauth() {
               if (retireOperation(generation) === null) return;
               stopPolling();
               setAuthState("error");
-              setError(errorMessage);
+              setError(extractErrorMessage(e));
               return;
             }
           }
@@ -195,7 +197,7 @@ export function useClaudeOauth() {
       if (retireOperation(params.operationGeneration) === null) return;
       stopPolling();
       setAuthState("error");
-      setError(e instanceof Error ? e.message : String(e));
+      setError(extractErrorMessage(e));
     },
   });
 
@@ -216,7 +218,7 @@ export function useClaudeOauth() {
     onError: (e, params) => {
       if (!isCurrentOperation(params.operationGeneration)) return;
       // 失败时让用户能重试粘贴，不复位 deviceCode。
-      setError(e instanceof Error ? e.message : String(e));
+      setError(extractErrorMessage(e));
     },
   });
 
@@ -259,7 +261,7 @@ export function useClaudeOauth() {
     },
     onError: (e) => {
       console.error("[ClaudeOAuth] Failed to set default account:", e);
-      setError(e instanceof Error ? e.message : String(e));
+      setError(extractErrorMessage(e));
     },
   });
 
@@ -356,12 +358,12 @@ export function useClaudeOauth() {
     (code: string) => {
       const dc = deviceCode?.device_code;
       if (!dc) {
-        setError("授权流程未启动或已过期，请重新点击登录。");
+        setError(i18n.t("accountRepair.expired"));
         return;
       }
       const trimmed = code.trim();
       if (!trimmed) {
-        setError("请粘贴 platform.claude.com 上显示的授权码。");
+        setError(i18n.t("operationError.invalidCode"));
         return;
       }
       setError(null);

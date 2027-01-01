@@ -333,7 +333,7 @@ pub fn parse_claude_authorization_code_input(
             if state != expected_state {
                 return Err(OAuthErrorClassification {
                     kind: OAuthErrorKind::Unsupported,
-                    message: format!("state mismatch: expected {expected_state}, received {state}"),
+                    message: "state mismatch".to_string(),
                     retryable: false,
                     refresh_token_may_have_rotated: false,
                     immediate_relogin: false,

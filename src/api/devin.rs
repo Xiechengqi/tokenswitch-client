@@ -82,8 +82,24 @@ pub(super) async fn complete_login(
         let session = client
             .exchange(authorization, code)
             .await
-            .map_err(auth_error)?;
-        let identity = client.identity(&session).await.map_err(auth_error)?;
+            .map_err(|error| match error {
+                DevinAuthError::Status(
+                    StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                ) => ApiError::bad_request_code(
+                    "provider_oauth_code_rejected",
+                    auth_error(error).message,
+                ),
+                _ => auth_error(error),
+            })?;
+        let identity = client.identity(&session).await.map_err(|error| {
+            if matches!(error, DevinAuthError::MissingIdentity) {
+                return ApiError::bad_request_code(
+                    "provider_oauth_account_missing",
+                    error.to_string(),
+                );
+            }
+            auth_error(error)
+        })?;
         let id = devin::account_id(&identity.user_id, &identity.org_id);
         let (observed, fingerprint) = account_snapshot(state, &id).await;
         let status = verify_user_status(&client, &session, &identity.user_id, &fingerprint).await?;
@@ -231,7 +247,10 @@ async fn save_account(
 
 fn auth_error(error: DevinAuthError) -> ApiError {
     match error {
-        DevinAuthError::InvalidCode | DevinAuthError::InvalidToken => ApiError::bad_request(error),
+        DevinAuthError::InvalidCode => {
+            ApiError::bad_request_code("provider_oauth_code_invalid", error.to_string())
+        }
+        DevinAuthError::InvalidToken => ApiError::bad_request(error),
         DevinAuthError::Status(
             StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
         ) => ApiError::bad_request(

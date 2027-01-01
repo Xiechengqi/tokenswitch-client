@@ -6011,6 +6011,11 @@ pub(in crate::api) fn map_provider_command_error(
         crate::domain::providers::credentials::ProviderCommandError::Conflict { code, message } => {
             ApiError::conflict_code(code, message)
         }
+        crate::domain::providers::credentials::ProviderCommandError::BundleInUse {
+            reason,
+            message,
+        } => ApiError::conflict_code("tokenswitch_provider_bundle_in_use", message)
+            .with_details(json!({"reason":reason})),
         crate::domain::providers::credentials::ProviderCommandError::CredentialSource {
             share_id,
             source,

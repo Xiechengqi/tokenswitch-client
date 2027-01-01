@@ -24,8 +24,8 @@ import { Label } from "@/components/ui/label";
 import type { BackupEntry } from "@/lib/api/settings";
 import { useBackupManager } from "@/hooks/useBackupManager";
 import { CLIENT_MOVED_EVENT } from "@/lib/backupFiles";
-import { workspaceMessages } from "@/lib/providerErrors";
-import { extractErrorMessage } from "@/utils/errorUtils";
+import { httpResponseError } from "@/lib/providerErrors";
+import { extractErrorMessage, safeErrorDetail } from "@/utils/errorUtils";
 import { BackupDownloadDialog, BackupImportDialog } from "./BackupFileDialogs";
 
 const DOWNLOAD_REMINDER_MS = 30 * 24 * 60 * 60 * 1000;
@@ -179,7 +179,6 @@ export function BackupListSection({
   const intervalValue = String(backupIntervalHours ?? 12);
   const retainValue = String(backupRetainCount ?? 3);
   const restoreFailure = status?.lastRestoreFailure;
-  const restoreFailureText = restoreFailure?.code && workspaceMessages.get(restoreFailure.code);
   const downloadDue =
     !!status &&
     backups.length > 0 &&
@@ -306,7 +305,9 @@ export function BackupListSection({
       {restoreFailure && (
         <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
           {t("settings.backupManager.restoreFailedAtStart", {
-            reason: restoreFailureText ? t(restoreFailureText) : restoreFailure.reason,
+            reason: restoreFailure.code || !safeErrorDetail(restoreFailure.reason)
+              ? httpResponseError({ code: restoreFailure.code, error: restoreFailure.reason }, 400).message
+              : safeErrorDetail(restoreFailure.reason),
             time: formatDate(restoreFailure.atMs),
           })}
         </p>

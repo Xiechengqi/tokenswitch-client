@@ -207,7 +207,7 @@ interface ProviderBundleCardProps {
   onEditShare?: (field?: ShareFocus) => void;
   onDuplicate: () => void;
   sharePending?: boolean;
-  publishError?: string;
+  publishError?: { message: string; editAccount: boolean };
   shareActionDisabled?: boolean;
   onPrepareAccess: () => void;
   menuOpen?: boolean;
@@ -422,8 +422,17 @@ export function ProviderBundleCard({
               <button type="button" className="block max-w-full text-left text-sm font-medium text-amber-700 hover:underline dark:text-amber-400 [overflow-wrap:anywhere]"
                 onClick={blocked.open}>{blocked.text}</button>
             ) : <p className="text-sm font-medium text-amber-700 dark:text-amber-400 [overflow-wrap:anywhere]">{blocked.text}</p>)}
-            {shareRecoveryError(share?.routerSync?.code) ? null : !limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
-              <TenantPublishError detail={publishError || share?.routerSync?.message || share?.routerSync?.code}
+            {publishError && !onConnect && (!tenant || publishError.editAccount) ? (
+              <div role="alert" className="space-y-1 text-sm text-destructive [overflow-wrap:anywhere]">
+                <p>{publishError.message}</p>
+                {publishError.editAccount && canEdit && !expired && (
+                  <Button size="sm" variant="outline" onClick={onRepair} disabled={disabled}>
+                    {t("operationError.editAccount")}
+                  </Button>
+                )}
+              </div>
+            ) : shareRecoveryError(share?.routerSync?.code) ? null : !limits.stopped && tenant && !onConnect && (publishError || syncing || share?.routerSync?.status === "rejected") ? (
+              <TenantPublishError detail={publishError?.message || share?.routerSync?.message || share?.routerSync?.code}
                 disabled={disabled} retry={onPrepareAccess} />
             ) : !tenant && share?.routerSync?.status === "rejected" && (
               <p className="break-words text-xs text-destructive">

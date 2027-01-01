@@ -4,6 +4,8 @@ import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import i18n from "@/i18n";
+import { httpResponseError } from "@/lib/providerErrors";
 import { useClaudeOauth } from "./useClaudeOauth";
 import { useManagedAuth } from "./useManagedAuth";
 
@@ -13,6 +15,7 @@ const apiMocks = vi.hoisted(() => ({
   authPollForAccount: vi.fn(),
   authCancelLogin: vi.fn(),
   authSubmitOauthCallback: vi.fn(),
+  authSubmitOauthCode: vi.fn(),
   authLogout: vi.fn(),
   authRemoveAccount: vi.fn(),
   authSetDefaultAccount: vi.fn(),
@@ -292,6 +295,30 @@ describe("OAuth polling cancellation", () => {
     );
     expect(latest.pollingState).toBe("idle");
     expect(latest.deviceCode).toBeNull();
+    expect(latest.error).toBeNull();
+  });
+
+  it("keeps the Claude paste flow available after a wrong code and accepts a replacement", async () => {
+    await i18n.changeLanguage("zh");
+    let latest!: ReturnType<typeof useClaudeOauth>;
+    function Harness() {
+      latest = useClaudeOauth();
+      return null;
+    }
+    await act(async () => root.render(<QueryClientProvider client={queryClient}><Harness /></QueryClientProvider>));
+    await act(async () => latest.addAccount("web_paste"));
+    apiMocks.authSubmitOauthCode
+      .mockRejectedValueOnce(httpResponseError({ code: "provider_oauth_state_mismatch", error: "state mismatch" }, 400))
+      .mockResolvedValueOnce({ id: "account" });
+    await act(async () => latest.submitPasteCode("wrong"));
+    expect(latest.error).toMatch(/^这段授权码不是这次登录的/);
+    expect(latest.isWaitingPaste).toBe(true);
+    await act(async () => latest.submitPasteCode("  "));
+    expect(latest.error).toBe(i18n.t("operationError.invalidCode"));
+    await act(async () => latest.submitPasteCode("replacement"));
+    expect(apiMocks.authSubmitOauthCode).toHaveBeenCalledTimes(2);
+    expect(apiMocks.authSubmitOauthCode).toHaveBeenLastCalledWith("claude_oauth", "device-1", "replacement");
+    expect(latest.authState).toBe("idle");
     expect(latest.error).toBeNull();
   });
 

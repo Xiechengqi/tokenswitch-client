@@ -61,7 +61,7 @@ pub(crate) use error::{
     map_codex_active_account_selection_error, map_codex_device_error,
     map_codex_workspace_rebind_error, map_copilot_device_error, map_email_auth_error,
     map_grok_device_error, map_kimi_device_error, map_kiro_device_error, map_qoder_client_error,
-    map_share_patch_error, map_subscription_binding_error, map_trae_client_error, ErrorResponse,
+    map_share_patch_error, map_share_subscription_error, map_trae_client_error, ErrorResponse,
     InferenceApiError, InferenceSurface,
 };
 pub(in crate::api) use events::*;
@@ -8745,19 +8745,36 @@ fn redact_oauth_login_finish(mut finish: OAuthLoginFinish) -> OAuthLoginFinish {
 
 fn oauth_login_api_error(error: OAuthLoginError) -> ApiError {
     match error {
-        OAuthLoginError::Unsupported(message) | OAuthLoginError::RequestShape(message) => {
-            ApiError::not_implemented(message)
-        }
+        OAuthLoginError::Unsupported(message) => ApiError::not_implemented(message),
         OAuthLoginError::ReauthorizationMismatch => accounts::reauthorization_mismatch(),
         OAuthLoginError::PrincipalMismatch => ApiError::forbidden(error.to_string()),
-        error @ (OAuthLoginError::MissingCode
-        | OAuthLoginError::StateMismatch
-        | OAuthLoginError::ProviderMismatch) => ApiError::bad_request(error),
-        error @ (OAuthLoginError::Expired
+        OAuthLoginError::RequestShape(message) => {
+            let code = match message.as_str() {
+                "state mismatch" | "Grok callback state does not match the login session" => {
+                    "provider_oauth_state_mismatch"
+                }
+                "oauth callback state is required"
+                | "authorization code is empty; paste the full code from platform.claude.com"
+                | "authorization code format is invalid: missing code segment"
+                | "Grok authorization input is empty; paste the full callback URL, query string, or code"
+                | "Grok callback URL/query is missing code" => "provider_oauth_code_invalid",
+                _ => return ApiError::bad_request(message),
+            };
+            ApiError::bad_request_code(code, message)
+        }
+        OAuthLoginError::MissingCode => {
+            ApiError::bad_request_code("provider_oauth_code_invalid", error.to_string())
+        }
+        OAuthLoginError::StateMismatch | OAuthLoginError::ProviderMismatch => {
+            ApiError::bad_request_code("provider_oauth_state_mismatch", error.to_string())
+        }
+        OAuthLoginError::Expired
+        | OAuthLoginError::NotFound
         | OAuthLoginError::AlreadyConsumed
         | OAuthLoginError::Cancelled
-        | OAuthLoginError::InvalidTransition) => ApiError::conflict(error.to_string()),
-        OAuthLoginError::NotFound => ApiError::not_found(error.to_string()),
+        | OAuthLoginError::InvalidTransition => {
+            ApiError::conflict_code("provider_oauth_flow_expired", error.to_string())
+        }
     }
 }
 

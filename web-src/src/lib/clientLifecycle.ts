@@ -1,4 +1,5 @@
 import { apiFetch } from "./runtime";
+import { httpResponseError } from "./providerErrors";
 import { isRemoteWebMode } from "./api/auth";
 
 export type ClientAction = "shutdown" | "uninstall";
@@ -36,9 +37,7 @@ export async function lifecycleRequest<T>(
   });
   const data = await response.json().catch(() => null);
   if (!response.ok || !data?.operationId) {
-    const error = new Error(
-      data?.message || data?.error || `HTTP ${response.status}`,
-    );
+    const error = httpResponseError(data, response.status);
     error.name = data?.code ?? "Error";
     throw error;
   }

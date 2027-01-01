@@ -1,3 +1,4 @@
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { useState, useCallback } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
@@ -72,8 +73,8 @@ export function useStreamCheck(appId: AppId) {
         toast.error(
           t("streamCheck.error", {
             providerName: providerName,
-            error: String(e),
-            defaultValue: `${providerName} 检查出错: ${String(e)}`,
+            error: extractErrorMessage(e),
+            defaultValue: `${providerName} 检查出错: ${extractErrorMessage(e)}`,
           }),
         );
         return null;

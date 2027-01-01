@@ -36,3 +36,23 @@ export const extractErrorMessage = (error: unknown): string => {
 
   return "";
 };
+
+/** Only for protocol checks. Never render the unfiltered HTTP diagnostic. */
+export function errorDetail(error: unknown): string {
+  const detail = (error as { detail?: unknown } | null)?.detail;
+  return typeof detail === "string" ? detail : extractErrorMessage(error);
+}
+
+/** Check the whole diagnostic before shortening it so a partial credential cannot leak. */
+export function sensitiveErrorDetail(text: string): boolean {
+  // Short decimal status/exit codes are useful. Keep explicit OAuth fields private.
+  return /\bbearer\s+\S|(?:token|secret|password|api[_ -]?key|authorization|cookie|(?:\b|[_-])state|authorization[_ -]?code)["']?\s*[:=]|state mismatch: expected/i.test(text) ||
+    /(?:\b|[_-])code["']?\s*[:=](?!\s*\d{1,5}(?=$|[\s,;)}\]]|\.(?:\s|$)))/i.test(text) ||
+    /\b(?:sk[-_]|ksk_|gh[pousr]_|github_pat_|AIza|eyJ)[\w.-]{6,}|\b(?=[\w-]*\d)[\w-]{32,}\b|[\w-]+#[\w-]+/i.test(text);
+}
+
+export function safeErrorDetail(raw: string): string {
+  const text = raw.trim().replace(/^(?:(?:HttpResponse)?Error:\s*)+/i, "");
+  if (/<(?:!doctype|\/?[a-z][\w-]*\b)[^>]*>/i.test(text) || sensitiveErrorDetail(text)) return "";
+  return text.length > 200 ? text.slice(0, 200) + "…" : text;
+}

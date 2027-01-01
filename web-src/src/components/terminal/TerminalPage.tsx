@@ -8,6 +8,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "@fontsource/source-code-pro/latin-400.css";
 
+import { errorDetail, safeErrorDetail } from "@/utils/errorUtils";
 import { jsonFetch } from "@/lib/runtime";
 import { consumeAuthenticatedSse, isAbortError, type ServerSentEvent } from "@/lib/sse";
 
@@ -108,19 +109,17 @@ function parseTerminalMessage(event: ServerSentEvent): TerminalMessage | null {
 function readableError(error: unknown, fallback: string): string {
   if (typeof error === "string" && error.trim()) return error.trim();
   if (!(error instanceof Error) || !error.message.trim()) return fallback;
-  const message = error.message.trim();
+  const message = errorDetail(error).trim();
   if (message.startsWith("{")) {
     try {
-      const payload = JSON.parse(message) as {
-        error?: string;
-        message?: string;
-      };
-      return payload.error || payload.message || fallback;
+      const payload = JSON.parse(message);
+      const reason = payload.error || payload.message;
+      return typeof reason === "string" ? safeErrorDetail(reason) || fallback : fallback;
     } catch {
-      return message;
+      return error.message;
     }
   }
-  return message;
+  return error.message;
 }
 
 export default function TerminalPage(props: WindowProps) {

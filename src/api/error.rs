@@ -387,6 +387,51 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, error.to_string())
     }
 
+    pub(crate) fn invalid_import(reason: impl std::fmt::Display) -> Self {
+        let reason = reason.to_string();
+        Self::bad_request_code("account_import_invalid", &reason)
+            .with_details(json!({"reason": reason}))
+    }
+
+    pub(crate) fn import_without_credentials(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self::bad_request_code("account_import_invalid", &reason)
+            .with_details(json!({"reason": reason, "kind": "no_credentials"}))
+    }
+
+    pub(crate) fn account_import(self) -> Self {
+        if self.code.is_none() && self.status == StatusCode::BAD_REQUEST {
+            return Self::invalid_import(self.message);
+        }
+        self
+    }
+
+    // Admin authentication has already succeeded. A failed provider login
+    // must not invalidate the administrator's session.
+    pub(crate) fn login_input(mut self) -> Self {
+        if self.code.is_some() {
+            return self;
+        }
+        match self.status {
+            StatusCode::UNAUTHORIZED | StatusCode::GONE => {
+                if self.message.contains("denied") || self.message.contains("rejected") {
+                    self.status = StatusCode::BAD_REQUEST;
+                    self.code = Some("provider_oauth_code_rejected");
+                } else {
+                    self.status = StatusCode::GONE;
+                    self.code = Some("provider_oauth_flow_expired");
+                }
+            }
+            StatusCode::CONFLICT
+                if self.message.contains("expired") || self.message.contains("cancelled") =>
+            {
+                self.code = Some("provider_oauth_flow_expired");
+            }
+            _ => {}
+        }
+        self
+    }
+
     pub(crate) fn bad_request_code(code: &'static str, error: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -444,7 +489,20 @@ impl ApiError {
     }
 
     pub(crate) fn conflict(error: impl Into<String>) -> Self {
-        Self::new(StatusCode::CONFLICT, error.into())
+        let mut error = Self::new(StatusCode::CONFLICT, error.into());
+        error.code = match error.message.as_str() {
+            "Client restart in progress" => Some("client_restart_in_progress"),
+            "Client update in progress" | "Client update already in progress" => {
+                Some("client_update_in_progress")
+            }
+            "Codex account changed"
+            | "Muse account changed"
+            | "Muse Web account changed during quota inspection" => {
+                Some("tokenswitch_account_revision_conflict")
+            }
+            _ => None,
+        };
+        error
     }
 
     pub(crate) fn counter_repair(error: anyhow::Error) -> Self {
@@ -732,7 +790,26 @@ impl ApiError {
     }
 
     pub(crate) fn not_found(error: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, error.into())
+        let mut error = Self::new(StatusCode::NOT_FOUND, error.into());
+        error.code = match error.message.as_str() {
+            "provider not found"
+            | "Provider Bundle not found"
+            | "OpenAI OAuth Provider not found" => Some("tokenswitch_provider_not_found"),
+            "share not found" | "Share not found" => Some("tokenswitch_share_not_found"),
+            "account not found"
+            | "codex oauth account not found"
+            | "Muse Web account not found"
+            | "Devin Account was not found" => Some("tokenswitch_account_not_found"),
+            text if text.starts_with("provider not found: ") => {
+                Some("tokenswitch_provider_not_found")
+            }
+            text if text.starts_with("share not found: ") => Some("tokenswitch_share_not_found"),
+            text if text.starts_with("Codex account not found: ") => {
+                Some("tokenswitch_codex_account_not_found")
+            }
+            _ => None,
+        };
+        error
     }
 
     pub(crate) fn proxy(error: proxy::ProxyError) -> Self {
@@ -902,6 +979,9 @@ pub(crate) fn map_share_patch_error(
                         "ACCOUNT_RESET_NOT_READY" => "ACCOUNT_RESET_NOT_READY", _ => "QUOTA_HISTORY_INCOMPLETE" };
                     ApiError::unprocessable_code(code, message)
                 }
+                _ if message.starts_with("share subdomain is already ") => ApiError::bad_request_code("SHARE_SUBDOMAIN_CONFLICT", message),
+                _ if message.starts_with("share slug must be ") => ApiError::bad_request_code("share_subdomain_invalid", message),
+                _ if message.starts_with("provider already has ") => ApiError::bad_request_code("tokenswitch_provider_already_shared", message),
                 _ if message.contains("tokenPeriodAnchorAtMs") => ApiError::unprocessable_code("INVALID_TOKEN_PERIOD_ANCHOR", message),
                 _ => ApiError::bad_request(message),
             }
@@ -909,17 +989,48 @@ pub(crate) fn map_share_patch_error(
     }
 }
 
+pub(crate) fn map_share_subscription_error(
+    error: crate::domain::sharing::subscription_identity::SubscriptionBindingError,
+    shares: &crate::domain::sharing::shares::ShareStore,
+) -> ApiError {
+    use crate::domain::sharing::subscription_identity::SubscriptionBindingError;
+    if let SubscriptionBindingError::IdentityConflict {
+        existing_share_id, ..
+    } = &error
+    {
+        let name = shares
+            .get(existing_share_id)
+            .and_then(|share| share.display_name.as_deref());
+        return ApiError::conflict_code(error.code(), error.to_string())
+            .with_details(json!({"shareId":existing_share_id,"serviceName":name}));
+    }
+    map_subscription_binding_error(error)
+}
+
 pub(crate) fn map_subscription_binding_error(
     error: crate::domain::sharing::subscription_identity::SubscriptionBindingError,
 ) -> ApiError {
-    if matches!(
-        error,
-        crate::domain::sharing::subscription_identity::SubscriptionBindingError::UnverifiedIdentity { .. }
-    ) {
-        ApiError::unprocessable_code(error.code(), error.to_string())
-    } else {
-        ApiError::conflict_code(error.code(), error.to_string())
-    }
+    use crate::domain::sharing::subscription_identity::SubscriptionBindingError as Binding;
+    let result = match &error {
+        Binding::UnverifiedIdentity { .. } => {
+            ApiError::unprocessable_code(error.code(), error.to_string())
+        }
+        _ => ApiError::conflict_code(error.code(), error.to_string()),
+    };
+    // Several causes share the existing integrity code. Keep that API contract.
+    let reason = match error {
+        Binding::AccountMissing { .. } => "account_missing",
+        Binding::AccountBindingMissing { .. } | Binding::AccountTypeMismatch { .. } => {
+            "account_binding"
+        }
+        Binding::ProviderMissing { .. } => "provider_missing",
+        Binding::ShareNotFound(_) => "share_missing",
+        Binding::IdentityConflict {
+            existing_share_id, ..
+        } => return result.with_details(json!({"shareId":existing_share_id})),
+        _ => return result,
+    };
+    result.with_details(json!({"reason":reason}))
 }
 
 pub(crate) fn map_account_write_error(error: anyhow::Error) -> ApiError {
@@ -945,6 +1056,60 @@ pub(crate) fn map_codex_active_account_selection_error(
 mod retry_response_tests {
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn management_errors_preserve_api_messages() {
+        use super::{map_share_patch_error, ApiError};
+        use crate::domain::sharing::shares::SharePatchError;
+        for (message, code) in [
+            ("provider not found", "tokenswitch_provider_not_found"),
+            (
+                "Provider Bundle not found",
+                "tokenswitch_provider_not_found",
+            ),
+            ("account not found", "tokenswitch_account_not_found"),
+            ("share not found", "tokenswitch_share_not_found"),
+        ] {
+            let error = ApiError::not_found(message);
+            assert_eq!(error.code, Some(code));
+            assert_eq!(error.message, message);
+        }
+        for (message, code) in [
+            ("Client restart in progress", "client_restart_in_progress"),
+            (
+                "Client update already in progress",
+                "client_update_in_progress",
+            ),
+            (
+                "Codex account changed",
+                "tokenswitch_account_revision_conflict",
+            ),
+        ] {
+            assert_eq!(ApiError::conflict(message).code, Some(code));
+        }
+        for (message, code) in [
+            (
+                "provider already has share other",
+                "tokenswitch_provider_already_shared",
+            ),
+            (
+                "provider already has an active share",
+                "tokenswitch_provider_already_shared",
+            ),
+            (
+                "share subdomain is already used by other",
+                "SHARE_SUBDOMAIN_CONFLICT",
+            ),
+            (
+                "share slug must be 6-30 lowercase DNS characters without '--'",
+                "share_subdomain_invalid",
+            ),
+        ] {
+            let error = map_share_patch_error(SharePatchError::Invalid(message.into()));
+            assert_eq!(error.code, Some(code));
+            assert_eq!(error.message, message);
+        }
+    }
 
     #[tokio::test]
     async fn rate_limit_response_exposes_matching_header_and_json_delay() {

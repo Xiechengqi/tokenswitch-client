@@ -1,3 +1,4 @@
+import { extractErrorMessage } from "@/utils/errorUtils";
 import { checkReason } from "@/components/providers/healthExplanation";
 import { useQueryClient } from "@tanstack/react-query";
 import { providerHealthKeys } from "@/lib/query/providerHealth";
@@ -184,8 +185,8 @@ export function useModelTest(appId: AppId) {
         toast.error(
           t("streamCheck.error", {
             providerName,
-            error: String(e),
-            defaultValue: `${providerName} 检查出错: ${String(e)}`,
+            error: extractErrorMessage(e),
+            defaultValue: `${providerName} 检查出错: ${extractErrorMessage(e)}`,
           }),
         );
         return null;

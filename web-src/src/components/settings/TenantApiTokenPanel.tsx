@@ -41,7 +41,7 @@ export function TenantApiTokenPanel() {
       setVisibleToken(token);
       setTokenRevealed(false);
     } catch (error) {
-      toast.error(extractErrorMessage(error) || String(error));
+      toast.error(extractErrorMessage(error) || t("common.error"));
     } finally {
       setSaving(false);
     }

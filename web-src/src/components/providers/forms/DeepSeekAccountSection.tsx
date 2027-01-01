@@ -1,3 +1,4 @@
+import { errorDetail } from "@/utils/errorUtils";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
 import { authApi } from "@/lib/api";
@@ -178,7 +179,7 @@ export const DeepSeekAccountSection: React.FC<DeepSeekAccountSectionProps> = ({
       resetToken();
       accountForm.show(false);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorDetail(error);
       const failure =
         /DeepSeek verification failed \((invalid|blocked|network_error|unknown)\)/.exec(
           message,

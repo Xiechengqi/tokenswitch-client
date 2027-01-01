@@ -130,6 +130,7 @@ interface ProviderBundleEditorProps {
   bundle?: ProviderBundleView;
   duplicate?: boolean;
   repairAccountId?: string;
+  repairReason?: string;
   initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey";
   onCancel: () => void;
   onSaved: (bundle: ProviderBundleView, opened?: boolean, invitation?: ShareInvitation) => void;
@@ -335,6 +336,7 @@ function ActiveProviderBundleEditor({
   duplicate = false,
   initialSection,
   repairAccountId,
+  repairReason,
   onCancel,
   onSaved,
 }: ProviderBundleEditorProps & { workspaceId: (string | null | undefined)[] }) {
@@ -571,7 +573,7 @@ function ActiveProviderBundleEditor({
 
   useEffect(() => {
     if (initialSection === "repair") {
-      focusWhenRendered(editorRef.current, "bundle-card-repair", "start");
+      focusWhenRendered(editorRef.current, repairReason ? "bundle-repair-reason" : "bundle-card-repair", "start", bundleValidationFieldId({ field: "account" }));
     } else if (initialSection === "usageKey") {
       const slot = family && usageCredentialSlots(family)[0];
       if (slot) focusWhenRendered(editorRef.current, bundleValidationFieldId({ field: "credential", slot }), "center");
@@ -771,6 +773,10 @@ function ActiveProviderBundleEditor({
   const custom = family.endpointScope === "surface";
   const connectionCard = (
     <FlatCardsProvider value>
+      {repairReason && (
+        <p id="bundle-repair-reason" role="alert" tabIndex={-1}
+          className="text-sm text-destructive [overflow-wrap:anywhere]">{repairReason}</p>
+      )}
       {repairTarget && (
         <AccountRepair key={JSON.stringify([repairTarget.provider, repairTarget.id, repairTarget.authIdentityGeneration])}
           bound={repairTarget} catalogError={repairTarget === boundBuddy && modelCatalogs.buddyCatalog.error} />

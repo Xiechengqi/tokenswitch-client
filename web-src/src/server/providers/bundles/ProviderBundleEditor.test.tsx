@@ -179,7 +179,7 @@ describe("Provider editor disclosures", () => {
     const cancel = vi.fn();
     let visit = 0;
     const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
-      options: { initialSection?: "model" | import("./bundleShare").ShareFocus; duplicate?: boolean } = {}, remount=true) => {
+      options: { initialSection?: "model" | "repair" | import("./bundleShare").ShareFocus; duplicate?: boolean } = {}, remount=true) => {
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
@@ -782,6 +782,36 @@ describe("Provider editor disclosures", () => {
     } finally { await view.close(); }
   });
 
+  it.each([
+    ["revision", "这个服务刚在别处改过，这次没有保存。请先复制你填的内容，再重新打开编辑。"],
+    ["share", "分享刚在别处改过，这次没有保存分享设置。请先复制你填的内容，再重新打开编辑。"],
+    ["offline", "连不上 Client，不确定有没有保存。你填的内容还在，请检查网络后重试。"],
+    ["gateway", "连不上 Client，不确定有没有保存。你填的内容还在，请检查网络后重试。（HTTP 502）"],
+    ["readback", "不确定有没有保存。你填的内容还在，请核对最新配置后重试。"],
+  ])("preserves the draft and explains %s", async (cause, expected) => {
+    const view = editorFixture();
+    const bundle = fixture();
+    const offline = new TypeError("Failed to fetch");
+    await i18n.changeLanguage("zh");
+    mocks.upsertBundle.mockRejectedValue(cause === "revision" || cause === "share"
+      ? runtime.httpResponseError({ code: cause === "share" ? "tokenswitch_share_revision_conflict" : "tokenswitch_provider_revision_conflict" }, 409)
+      : cause === "gateway" ? new HttpResponseError("private", 502) : offline);
+    if (cause === "readback") mocks.getBundle.mockResolvedValue(bundle);
+    else mocks.getBundle.mockRejectedValue(offline);
+    try {
+      await view.render(bundle);
+      const name = view.container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+      await act(async () => inputValue(name, "Edited"));
+      await act(async () => saveButton().click());
+      expect(name.value).toBe("Edited");
+      expect(mocks.toastError).toHaveBeenCalledWith(expected);
+      expect(view.container.textContent).toContain(expected);
+    } finally {
+      await view.close();
+      await i18n.changeLanguage("en");
+    }
+  });
+
   it("validates before warning and checks metered impact again after a failed save", async () => {
     const view = editorFixture();
     mocks.validateBundleDraft.mockRejectedValueOnce(new Error("Invalid draft"));
@@ -930,8 +960,56 @@ describe("Provider editor disclosures", () => {
     }
   });
 
-  it.each(["ready", "blocked", "needsLimit", "stale"])("rechecks %s Claude resets before confirmation and never retries a claim", async (initialState) => {
+  it.each(["unverified", "missing"])("keeps %s account guidance and opens the affected service", async cause => {
+    if (cause === "unverified") history.replaceState(null, "", "/");
+    const bundle = claudeAccountBundle();
+    mocks.getBundles.mockResolvedValue([bundle]);
+    if (cause === "missing") {
+      mocks.accounts = [];
+      mocks.preflight.mockResolvedValue({ canShare: false, reason: "source_unverifiable" });
+    } else {
+      mocks.shareSave.mockRejectedValue(new HttpResponseError(i18n.t("operationError.unverified"), 422, {
+        code: "tokenswitch_subscription_identity_unverified",
+      }));
+    }
+    const message = i18n.t(cause === "missing" ? "operationError.missingAccount" : "operationError.unverified");
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><Bundles /></QueryClientProvider>));
+      await vi.waitFor(() => expect(control("connection.connect", container)).toBeTruthy());
+      await act(async () => control("connection.connect", container).click());
+      expect(container.querySelector('article [role="alert"]')?.textContent).toContain(message);
+      expect.soft(mocks.toastError).not.toHaveBeenCalled();
+      await act(async () => control("operationError.editAccount", container).click());
+      if (cause === "unverified") expect(new URLSearchParams(location.search).get("editBundle")).toBe(bundle.id);
+      const account = container.querySelector("#bundle-field-account")!;
+      expect(account).toBeTruthy();
+      const reason = Array.from(container.querySelectorAll('[role="alert"]')).find(node => node.textContent === message);
+      expect(reason?.compareDocumentPosition(account)! & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
+  it("allows explicit reselection after the same account ID changes identity", async () => {
     const view = editorFixture();
+    const bundle = claudeAccountBundle();
+    mocks.accounts[0].authIdentityGeneration = 4;
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "repair" });
+      const action = view.container.querySelector<HTMLButtonElement>("#bundle-field-account button[data-reselect]");
+      expect(action).toBeTruthy();
+      await act(async () => action!.click());
+      expect(view.container.querySelector("button[data-reselect]")).toBeNull();
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
+  function claudeAccountBundle() {
     const family = familyById("family.claude_oauth")!;
     const bundle = fixture();
     bundle.familyId = family.familyId;
@@ -945,6 +1023,12 @@ describe("Provider editor disclosures", () => {
     }]));
     mocks.accounts = [{ provider: "claude_oauth", id: "claude-a", login: "test@example.org",
       email: "test@example.org", authIdentityGeneration: 3 } as ManagedAuthAccount];
+    return bundle;
+  }
+
+  it.each(["ready", "blocked", "needsLimit", "stale"])("rechecks %s Claude resets before confirmation and never retries a claim", async (initialState) => {
+    const view = editorFixture();
+    const bundle = claudeAccountBundle();
     let canUse = false;
     const invoke = vi.spyOn(runtime, "invokeCommand").mockImplementation(async (name, args) => {
       if (name === "claude_limit_reset_status") {

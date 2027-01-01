@@ -4,6 +4,8 @@ import { KeyRound } from "lucide-react";
 import { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 
 import { ManagedAccountSection } from "@/components/providers/forms/ManagedAccountSection";
+import { Button } from "@/components/ui/button";
+import { managedAuthAccountLabel } from "@/lib/authBinding";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ProviderBundleView, ProviderDraftProbe } from "@/lib/api/providers";
@@ -101,6 +103,7 @@ export function ProviderConnectionSection({
       const profile = profileById(surface.profileId);
       return profile ? profileAllowsEndpointEditing(profile) : false;
     });
+  const selected = accounts.find(account => account.id === draft.accountId);
   const managed = credentialProfile?.credentialPolicy.mode === "managed_account";
   const custom = family.endpointScope === "surface";
   const slots = familyCredentialSlots(family);
@@ -214,6 +217,17 @@ export function ProviderConnectionSection({
                 "rounded-md border border-destructive p-3",
             )}
           >
+            {selected && draft.accountGeneration != null && selected.authIdentityGeneration != null &&
+              selected.authIdentityGeneration !== draft.accountGeneration && (
+              <div className="mb-3 space-y-2 text-sm">
+                <p className="text-destructive">{t("operationError.stale")}</p>
+                <Button type="button" data-reselect size="sm" variant="outline"
+                  className="h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                  onClick={() => setDraft(current => ({ ...current, accountGeneration: selected.authIdentityGeneration }))}>
+                  {t("operationError.reselect", { account: managedAuthAccountLabel(selected) })}
+                </Button>
+              </div>
+            )}
             <ManagedAccountSection
               providerType={credentialProfile.credentialPolicy.accountProviderType}
               selectedAccountId={draft.accountId || null}

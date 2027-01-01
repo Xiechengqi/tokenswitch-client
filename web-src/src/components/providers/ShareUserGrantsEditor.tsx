@@ -1,3 +1,4 @@
+import { errorDetail } from "@/utils/errorUtils";
 import { invokeCommand } from "@/lib/runtime";
 import { useProviderDetails, useProviderDisclosures } from "@/components/providers/providerDisclosures";
 import { preservesCapabilitySchedule, type ShareOperation } from "@/lib/share-capabilities";
@@ -482,9 +483,9 @@ export function ShareUserGrantsEditor({
     return email ? t("share.userLimit.accountReset.rowReason", { email, reason }) : reason;
   };
   const describeError = (error: unknown) => {
-    const text = errorText(error);
-    const code = accountResetCodeInText(text);
-    return code ? accountResetError(code) : text;
+    const code = accountResetCodeInText((error as { code?: string } | null)?.code ?? "")
+      ?? accountResetCodeInText(errorDetail(error));
+    return code ? accountResetError(code) : errorText(error);
   };
   const confirmAccountPreview = async (policies: Record<string, ShareUserPolicy>, intent: string) => {
     if (!shareId || configRevision == null) throw new Error(t("share.userLimit.accountReset.saveFirst"));

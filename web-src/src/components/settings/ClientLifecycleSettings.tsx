@@ -1,3 +1,4 @@
+import { errorDetail } from "@/utils/errorUtils";
 import { useEffect, useState } from "react";
 import { Copy, Download, Loader2, Power, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -127,7 +128,7 @@ function OperationDialog({
     if (!(reason instanceof Error)) return t("common.error");
     if (reason.name === "client_rental_active") return t("lifecycle.rented");
     if (reason.name === "client_listed") return t("lifecycle.stopSales");
-    if (reason.message.includes("Upgrade it first"))
+    if (errorDetail(reason).includes("Upgrade it first"))
       return t("lifecycle.upgrade");
     return reason.message;
   };

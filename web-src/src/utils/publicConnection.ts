@@ -1,3 +1,4 @@
+import { errorDetail, extractErrorMessage } from "@/utils/errorUtils";
 import type { TFunction } from "i18next";
 import type { ShareTunnelStatus } from "@/lib/api/share";
 
@@ -5,14 +6,14 @@ export function publicConnectionStopped(status?: string | null) {
   return status === "stopped";
 }
 
-export function waitingForConnection(message: string) {
-  return message.includes("waiting for the Client control tunnel before restoring Shares");
+export function waitingForConnection(error: unknown) {
+  return errorDetail(error).includes("waiting for the Client control tunnel before restoring Shares");
 }
 
-export function connectionError(message: string, t: TFunction) {
+export function connectionError(message: string | Error, t: TFunction) {
   return waitingForConnection(message)
     ? t("settings.share.clientTunnel.waiting")
-    : message;
+    : extractErrorMessage(message);
 }
 
 export function publicConnectionLabel(status: ShareTunnelStatus | undefined, t: TFunction) {

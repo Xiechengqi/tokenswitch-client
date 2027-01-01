@@ -2068,7 +2068,11 @@ async fn oauth_login_cancel_is_authenticated_idempotent_and_terminal() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(response).await["code"],
+        "provider_oauth_flow_expired"
+    );
 
     let response = app
         .clone()
@@ -2085,6 +2089,23 @@ async fn oauth_login_cancel_is_authenticated_idempotent_and_terminal() {
         .as_str()
         .unwrap()
         .to_string();
+    let response = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/web-api/invoke/auth_submit_oauth_code",
+            json!({"authProvider":"claude_oauth", "deviceCode":device_code, "code":"sample#previous"}),
+            Some(&token),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let failure = json_body(response).await;
+    assert_eq!(failure["code"], "provider_oauth_state_mismatch");
+    assert_eq!(failure["error"], "state mismatch");
+    assert!(!failure.to_string().contains(&device_code));
+    assert!(!failure.to_string().contains("previous"));
+
     let response = app
         .clone()
         .oneshot(json_request(
@@ -9101,10 +9122,9 @@ async fn provider_bundle_contract_is_atomic_idempotent_revisioned_and_shareable(
         .await
         .unwrap();
     assert_eq!(blocked_delete.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        json_body(blocked_delete).await["code"],
-        "tokenswitch_provider_bundle_in_use"
-    );
+    let blocked = json_body(blocked_delete).await;
+    assert_eq!(blocked["code"], "tokenswitch_provider_bundle_in_use");
+    assert_eq!(blocked["details"]["reason"], "referenced");
 
     state
         .mutate_shares_immediate(|shares| shares.delete("share-bundle-grok"))
@@ -10905,6 +10925,7 @@ async fn provider_bundle_share_save_is_atomic_and_server_derived() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(error["code"], "tokenswitch_provider_bundle_share_conflict");
+    assert_eq!(error["details"]["reason"], "pause_unsupported");
     reconcile_payload["params"]["enabled"] = json!(true);
     let in_flight = state
         .share_in_flight
@@ -16158,7 +16179,11 @@ async fn qoder_web_managed_auth_preserves_site_state_and_cancel_contract() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_eq!(
+        json_body(response).await["code"],
+        "provider_oauth_flow_expired"
+    );
 
     let response = app
         .clone()
@@ -16190,7 +16215,11 @@ async fn qoder_web_managed_auth_preserves_site_state_and_cancel_contract() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert_eq!(
+        json_body(response).await["code"],
+        "provider_oauth_flow_expired"
+    );
 
     let response = app
         .clone()

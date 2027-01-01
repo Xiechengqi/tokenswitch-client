@@ -44,12 +44,10 @@ export class BundleSaveUncertainError extends Error {
       "Provider save result is uncertain; review the latest configuration before retrying",
     );
     this.name = "BundleSaveUncertainError";
-    const describe = (error: unknown) => {
-      if (!(error instanceof HttpResponseError)) return "transport";
-      const code = error.code && /^[a-zA-Z0-9_-]{1,96}$/.test(error.code) ? ` (${error.code})` : "";
-      return `HTTP ${error.status}${code}`;
-    };
-    this.diagnostics = `${describe(writeError)} / ${latest ? "HTTP 200" : describe(readBackError)}`;
+    const statuses = [writeError, readBackError].flatMap(error =>
+      error instanceof HttpResponseError && error.status >= 400 && error.status <= 599 ? [`HTTP ${error.status}`] : [],
+    );
+    this.diagnostics = [...new Set(statuses)].join(" / ");
   }
 }
 

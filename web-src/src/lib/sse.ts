@@ -1,3 +1,4 @@
+import { responseError } from "./providerErrors";
 import { apiFetch } from "@/lib/runtime";
 
 export interface ServerSentEvent {
@@ -48,9 +49,9 @@ export async function consumeAuthenticatedSse(
     signal: options.signal,
   });
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
+    const error = await responseError(response);
     const delay = Number(response.headers.get("retry-after"));
-    throw new SseHttpError(body.trim() || `HTTP ${response.status}`, response.status,
+    throw new SseHttpError(error.message, response.status,
       Number.isFinite(delay) ? Math.min(60_000, Math.max(0, delay * 1000)) : 0);
   }
   if (!response.body) {

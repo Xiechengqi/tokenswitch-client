@@ -62,7 +62,8 @@ describe("structured HTTP errors", () => {
     ).rejects.toMatchObject({
       name: "HttpResponseError",
       status: 409,
-      message: "authentication mismatch",
+      detail: "authentication mismatch",
+      message: expect.stringContaining("authentication mismatch"),
       code: "tokenswitch_share_credential_source_mismatch",
       details: { reason: "auth_mismatch" },
       retryable: false,
@@ -75,7 +76,8 @@ describe("structured HTTP errors", () => {
     );
     await expect(jsonFetch("/web-api/invoke/example")).rejects.toMatchObject({
       status: 502,
-      message: "HTTP 502",
+      detail: "bad gateway",
+      message: expect.stringContaining("bad gateway"),
     });
     expect(new HttpResponseError("legacy", 409).code).toBeUndefined();
   });
