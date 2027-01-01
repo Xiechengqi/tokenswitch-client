@@ -46,7 +46,8 @@ import type {
   AccountResetPreview,
 } from "@/lib/api/share";
 import { shareApi } from "@/lib/api/share";
-import { isValidShareEmail, stageGrantPolicy, sharePolicyKey } from "@/utils/shareFormUtils";
+import type { TokenReference } from "./ShareTokenLimitField";
+import { formatTokenAmount, parseShareTokenLimit, isValidShareEmail, stageGrantPolicy, sharePolicyKey } from "@/utils/shareFormUtils";
 import {
   applyShareUserPolicyBatch,
   DEFAULT_USER_PARALLEL_LIMIT,
@@ -122,6 +123,7 @@ function fixedPeriodDurationMs(period: ShareTokenPeriod): number | undefined {
  */
 type ShareUserGrantsEditorProps = {
   initialEmail?: string;
+  reference?: TokenReference;
   grantCapabilities?: boolean;
   shareTokenLimit?: number;
   /** The Share's own concurrency total; unset when it has none. */
@@ -151,6 +153,26 @@ function toLocalDateTime(value: number | undefined) {
   if (!Number.isFinite(date.getTime())) return "";
   const pad = (part: number) => String(part).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function ExpiryPresets({ id, disabled, onChange }: {
+  id: string; disabled?: boolean; onChange: (value: string) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div id={id} role="group" aria-label={t("share.expiration")} className="flex flex-wrap gap-1.5">
+      {([[0, "permanent"], [7, "sevenDays"], [30, "thirtyDays"], [90, "ninetyDays"]] as const).map(([days, key]) => (
+        <Button key={key} type="button" size="sm" variant="outline" disabled={disabled} className="h-7 px-2 text-xs"
+          onClick={() => {
+            const date = new Date();
+            date.setDate(date.getDate() + days);
+            onChange(days ? toLocalDateTime(date.getTime()) : "");
+          }}>
+          {t("share.expiry." + key)}
+        </Button>
+      ))}
+    </div>
+  );
 }
 
 function toUtcDateTime(value?: number) {
@@ -347,10 +369,36 @@ function usdPolicyFor(draft: Pick<PolicyDraft, "allowedOperations" | "rejectUnpr
   };
 }
 
+function tokenAmount(draft: Pick<PolicyDraft, "quotaUnit" | "tokenLimit">) {
+  if (draft.quotaUnit !== "tokens") return undefined;
+  const amount = parseShareTokenLimit(draft.tokenLimit);
+  return amount === "unlimited" ? undefined : typeof amount === "number" ? amount : NaN;
+}
+
+function hasQuota(draft: PolicyDraft | BatchPolicyDraft) {
+  return !draft.quotaUnlimited && (draft.quotaUnit === "usdEquivalent"
+    ? parseValueLimitInput(draft.tokenLimit).ok : Number.isFinite(tokenAmount(draft)));
+}
+
+function comparableUsage(draft: PolicyDraft, grant?: ShareUserGrant) {
+  const quota = grant?.usageQuota;
+  if (!quota || grant?.policy.valueQuota || quota.period !== draft.tokenPeriod) return;
+  const now = Date.now();
+  if (quota.period !== "lifetime" && (quota.windowStartsAtMs == null || quota.windowEndsAtMs == null ||
+    now < quota.windowStartsAtMs || now >= quota.windowEndsAtMs)) return;
+  if (ANCHORED_PERIODS.has(quota.period) && quota.anchorAtMs !== parseUtcDateTime(draft.tokenPeriodAnchor)) return;
+  if (draft.usageAction === "clear") return quota.observedTokensUsed;
+  if (draft.usageAction === "set" && draft.consumedTokens.trim()) {
+    const target = Number(draft.consumedTokens);
+    return Number.isSafeInteger(target) && target >= 0 ? target : undefined;
+  }
+  return quota.effectiveTokensUsed;
+}
+
 function batchPatchFor(draft: BatchPolicyDraft): ShareUserPolicyBatchPatch {
   const parallelLimit = parseUserParallelLimit(draft.parallel);
   const amount = draft.quotaUnit === "usdEquivalent" ? parseValueLimitInput(draft.tokenLimit) : undefined;
-  const tokenLimit = draft.quotaUnit === "tokens" && draft.tokenLimit.trim() ? Number(draft.tokenLimit) : undefined;
+  const tokenLimit = tokenAmount(draft);
   const expiresAt = draft.expiresAt ? new Date(draft.expiresAt).getTime() : undefined;
   const periodAnchorAtMs = ANCHORED_PERIODS.has(draft.tokenPeriod) ? parseUtcDateTime(draft.tokenPeriodAnchor) : undefined;
   return {
@@ -377,6 +425,7 @@ function ShareParallelCeiling({ draft, shareLimit }: { draft: UserParallelDraft;
 
 export function ShareUserGrantsEditor({
   initialEmail = "",
+  reference,
   grantCapabilities,
   shareTokenLimit = -1,
   shareParallelLimit,
@@ -406,8 +455,7 @@ export function ShareUserGrantsEditor({
     [restricted, marketEmails],
   );
   const { t, i18n } = useTranslation();
-  // Usage reads compact; a configured limit, a rebase target and the
-  // projection compared against a limit read exactly, as they are entered.
+  // Table amounts read compactly. Rebase targets and projections stay exact.
   const tokens = (value: number | null | undefined) => formatShareTokens(value, i18n.language);
   const exactTokens = (value: number) => value.toLocaleString(i18n.language);
   const [policyPreview, setAccountPreview] = useState<AccountResetPreview>();
@@ -551,6 +599,8 @@ export function ShareUserGrantsEditor({
     [value],
   );
   const [filters, setFilters] = useState({ email: initialEmail, role: "all", unit: "all", expiry: "all" });
+  // Keep active filters visible until cleared, including a blocked-caller deep link.
+  const showFilters = grants.length >= 6 || !!filters.email || filters.role !== "all" || filters.unit !== "all" || filters.expiry !== "all";
   const [page, setPage] = useState(1);
   const pageSize = 25;
   const updateFilter = (key: keyof typeof filters, term: string) => {
@@ -598,11 +648,12 @@ export function ShareUserGrantsEditor({
     const email = draft.email.trim().toLowerCase();
     if (!isValidShareEmail(email)) return undefined;
     const parallelLimit = parseUserParallelLimit(draft.parallel);
-    if (Number.isNaN(parallelLimit)) return undefined;
+    const tokenLimit = tokenAmount(draft);
+    if (Number.isNaN(parallelLimit) || Number.isNaN(tokenLimit)) return undefined;
     const policy: ShareUserPolicy | undefined = draft.quotaUnit === "usdEquivalent" ? usdPolicyFor(draft) : {
       allowedOperations:draft.allowedOperations,
       parallelLimit,
-      tokenLimit: draft.tokenLimit.trim() ? Number(draft.tokenLimit) : undefined,
+      tokenLimit,
       tokenPeriod: draft.tokenPeriod,
       tokenPeriodAnchorAtMs: ANCHORED_PERIODS.has(draft.tokenPeriod) ? parseUtcDateTime(draft.tokenPeriodAnchor) : undefined,
       expiresAt: draft.expiresAt ? new Date(draft.expiresAt).getTime() : undefined,
@@ -612,9 +663,12 @@ export function ShareUserGrantsEditor({
   const batchUsdPolicies = (() => {
     const batchDraft = settledBatch;
     if (!batchDraft?.applyTokenLimit || !selectedEditableEmails.size) return undefined;
+    // A new Share has no revision to preview and no saved USD usage to convert.
+    if (!shareSaved && batchDraft.quotaUnit === "tokens" &&
+      ![...selectedEditableEmails].some(email => savedGrants[email]?.policy.valueQuota)) return undefined;
     const patch = batchPatchFor(batchDraft);
     const parallel = patch.parallelLimit?.value;
-    if (!patch.tokenLimit || (batchDraft.quotaUnit === "usdEquivalent" && !patch.tokenLimit.valueQuota) || anchorInvalid(batchDraft.tokenPeriod, patch.tokenLimit.periodAnchorAtMs)
+    if (!patch.tokenLimit || Number.isNaN(patch.tokenLimit.value) || (batchDraft.quotaUnit === "usdEquivalent" && !patch.tokenLimit.valueQuota) || anchorInvalid(batchDraft.tokenPeriod, patch.tokenLimit.periodAnchorAtMs)
       || Number.isNaN(parallel)
       || (patch.expiresAt?.value != null && !Number.isFinite(patch.expiresAt.value))) return undefined;
     // Preview the policy being asked for, not what staging keeps enforced.
@@ -810,17 +864,22 @@ export function ShareUserGrantsEditor({
     if (!draft.quotaUnlimited && blankMeansUnlimited(draft.quotaUnit, draft.tokenLimit)) {
       setAmountAttempted(true); showLimitError(""); return;
     }
+    const tokenLimit = tokenAmount(draft);
+    if (Number.isNaN(tokenLimit)) {
+      showLimitError("");
+      return;
+    }
     // Editing other fields of a user already on this period needs no new
     // projection; only a new period, a new limit or a usage edit does. Lifting
     // the limit does not either: there is nothing left to compare usage with.
     const previousGrant = editingEmail ? value[editingEmail] : undefined;
     const accountQuotaUnchanged = !!previousGrant && previousGrant.policy.tokenPeriod === "accountReset"
       && draft.usageAction === "unchanged" && (draft.quotaUnlimited || (!previousGrant.policy.valueQuota
-        && (previousGrant.policy.tokenLimit ?? null) === (draft.tokenLimit.trim() ? Number(draft.tokenLimit) : null)));
+        && (previousGrant.policy.tokenLimit ?? null) === (tokenLimit ?? null)));
     if (draft.tokenPeriod === "accountReset" && draft.quotaUnit === "tokens" && !accountQuotaUnchanged) {
       try {
         if (!await confirmAccountPreview({ [draft.email]: { tokenPeriod: "accountReset",
-          tokenLimit: draft.tokenLimit.trim() ? Number(draft.tokenLimit) : undefined } }, JSON.stringify(draft))) {
+          tokenLimit } }, JSON.stringify(draft))) {
           if (currentDraft.current === shown) setLimitsOpen(true);
           return;
         }
@@ -830,9 +889,6 @@ export function ShareUserGrantsEditor({
     if (draft.quotaUnit === "usdEquivalent" && !parseValueLimitInput(draft.tokenLimit).ok) {
       setAmountAttempted(true); showLimitError(""); return;
     }
-    const tokenLimit = draft.quotaUnit==="tokens" && draft.tokenLimit.trim()
-      ? Number(draft.tokenLimit)
-      : undefined;
     const expiresAt = draft.expiresAt
       ? new Date(draft.expiresAt).getTime()
       : undefined;
@@ -857,8 +913,6 @@ export function ShareUserGrantsEditor({
         consumedTokens < 0 ||
         (draft.tokenPeriod !== "accountReset" && consumedTokens < observedTokens));
     if (
-      tokenLimit === 0 ||
-      (tokenLimit != null && (!Number.isInteger(tokenLimit) || tokenLimit < 1)) ||
       (expiresAt != null && !Number.isFinite(expiresAt)) ||
       (anchored && (
         tokenPeriodAnchorAtMs == null ||
@@ -1026,6 +1080,11 @@ export function ShareUserGrantsEditor({
     if (batchDraft.applyTokenLimit && !batchDraft.quotaUnlimited && blankMeansUnlimited(batchDraft.quotaUnit, batchDraft.tokenLimit)) {
       setAmountAttempted(true); setBatchError(""); return;
     }
+    const tokenLimit = tokenAmount(batchDraft);
+    if (batchDraft.applyTokenLimit && Number.isNaN(tokenLimit)) {
+      setBatchError("");
+      return;
+    }
     const previewGrants = grants.filter((grant) => selectedEditableEmails.has(grant.email));
     const lifting = batchDraft.applyTokenLimit && batchDraft.quotaUnlimited && !batchDraft.applyConsumedTokens;
     const needsProjection = (grant: ShareUserGrant) =>
@@ -1035,7 +1094,7 @@ export function ShareUserGrantsEditor({
       try {
         const policies = Object.fromEntries(previewGrants.filter(needsProjection)
           .map((grant) => [grant.email, { ...grant.policy, tokenPeriod: "accountReset" as const,
-            tokenLimit: batchDraft.applyTokenLimit ? batchDraft.tokenLimit.trim() ? Number(batchDraft.tokenLimit) : undefined : grant.policy.tokenLimit }]));
+            tokenLimit: batchDraft.applyTokenLimit ? tokenLimit : grant.policy.tokenLimit }]));
         if (!await confirmAccountPreview(policies, JSON.stringify([batchDraft, [...selectedEditableEmails].sort()]))) return;
       } catch (error) { setBatchError(describeError(error)); return; }
     }
@@ -1045,9 +1104,6 @@ export function ShareUserGrantsEditor({
     if (batchDraft.applyConsumedTokens && (batchDraft.quotaUnit === "usdEquivalent" || previewGrants.some((g) => g.policy.valueQuota))) {
       setBatchError(t("share.userLimit.valueQuota.usageEditUnavailable")); return;
     }
-    const tokenLimit = batchDraft.quotaUnit==="tokens" && batchDraft.tokenLimit.trim()
-      ? Number(batchDraft.tokenLimit)
-      : undefined;
     const expiresAt = batchDraft.expiresAt
       ? new Date(batchDraft.expiresAt).getTime()
       : undefined;
@@ -1078,8 +1134,6 @@ export function ShareUserGrantsEditor({
         consumedTokens < 0 ||
         (!(batchDraft.applyTokenLimit ? batchDraft.tokenPeriod === "accountReset" : selectedGrants.every((grant) => grant.policy.tokenPeriod === "accountReset")) && consumedTokens < usageFloor));
     if (
-      (batchDraft.applyTokenLimit && tokenLimit != null &&
-        (!Number.isInteger(tokenLimit) || tokenLimit < 1)) ||
       (batchDraft.applyExpiresAt && expiresAt != null && !Number.isFinite(expiresAt)) || (batchDraft.applyTokenLimit && anchored && (
         tokenPeriodAnchorAtMs == null ||
         !Number.isFinite(tokenPeriodAnchorAtMs) ||
@@ -1233,8 +1287,8 @@ export function ShareUserGrantsEditor({
         setAmountAttempted(true);
         return;
       }
-      if ((quotaUnit === "tokens" && tokenLimit && (!Number.isInteger(Number(tokenLimit)) || Number(tokenLimit) < 1))
-        || anchorInvalid(tokenPeriod, parseUtcDateTime(tokenPeriodAnchor))) {
+      if (Number.isNaN(tokenAmount(settledSingle))) return;
+      if (anchorInvalid(tokenPeriod, parseUtcDateTime(tokenPeriodAnchor))) {
         setDraftError(t("share.userLimit.invalidPolicy"));
         return;
       }
@@ -1290,22 +1344,18 @@ export function ShareUserGrantsEditor({
               {t("common.cancel")}
             </Button>
           ) : null}
-          <Button
+          {selectableEmails.length >= 2 && <Button
             type="button"
             variant="outline"
             size="sm"
-            disabled={
-              disabled ||
-              selectableEmails.length === 0 ||
-              (selecting && selectedEditableEmails.size === 0)
-            }
+            disabled={disabled || (selecting && selectedEditableEmails.size === 0)}
             onClick={event => { opener.current = event.currentTarget; openBatchEdit(); }}
           >
             <Pencil className="mr-1.5 h-4 w-4" />
             {selecting
               ? t("share.userLimit.batchEditSelected", { count: selectedEditableEmails.size })
               : t("share.userLimit.batchEdit")}
-          </Button>
+          </Button>}
           <Button
             type="button"
             variant="outline"
@@ -1328,7 +1378,7 @@ export function ShareUserGrantsEditor({
           unavailable:valueStatus.diagnostics.unavailableAttempts,gaps:valueStatus.diagnostics.coverageGaps,checkpoints:valueStatus.diagnostics.dailyCheckpoints})}</p>
         {valueStatus.diagnostics.capacityWarning ? <p className="mt-1 text-destructive" role="status">{t("share.userLimit.valueQuota.capacityWarning")}</p>:null}
       </details>:null}
-      <div className="grid min-w-0 grid-cols-2 gap-2 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))]">
+      {showFilters && <div className="grid min-w-0 grid-cols-2 gap-2 md:grid-cols-[minmax(0,2fr)_repeat(3,minmax(0,1fr))]">
         <Input id="bundle-share-search" type="search" value={filters.email} aria-label={t("providerEdit.findEmail")}
           placeholder={t("providerEdit.findEmail")} onChange={e=>updateFilter("email",e.target.value)}
           className="col-span-2 min-w-0 md:col-span-1" />
@@ -1345,7 +1395,7 @@ export function ShareUserGrantsEditor({
             </SelectContent>
           </Select>
         ))}
-      </div>
+      </div>}
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span role="status">{t("providerEdit.results",{count:matchingGrants.length,total:grants.length})}</span>
         {selecting && <span>{t("providerEdit.matching",{count:selectableEmails.length})}</span>}
@@ -1392,6 +1442,16 @@ export function ShareUserGrantsEditor({
               // its own usage — USD → USD changes included.
               const scheduled = !malformed && grant.pendingValueQuota?.policy?.valueQuota ? grant.pendingValueQuota : undefined;
               const usdLimit = malformed ? undefined : grant.policy.valueQuota?.limitUsdMicros;
+              const quotaLabel = usdLimit
+                ? t("share.userLimit.valueQuota.equivalentAmount", { amount: valueLimitLabel(usdLimit) })
+                : enforcedPolicy.tokenLimit == null ? undefined : (
+                  <>
+                    <span aria-hidden="true" title={exactTokens(enforcedPolicy.tokenLimit)}>
+                      {formatTokenAmount(enforcedPolicy.tokenLimit, i18n.language)}
+                    </span>
+                    <span className="sr-only">{exactTokens(enforcedPolicy.tokenLimit)}</span>
+                  </>
+                );
               const rowStatus = usdLimit ? matchingValueStatus(valueStatus.items, grant) : undefined;
               // Corrections need a live USD window; only a Token-enforced user waiting for USD has none.
               const correctable = !!rowStatus && (!!usdLimit || rowStatus.meteringStatus !== "scheduled") && !!shareId && configRevision != null
@@ -1434,7 +1494,8 @@ export function ShareUserGrantsEditor({
                 </TableCell>
                 <TableCell className="px-3 py-2"><span className="block text-xs text-muted-foreground sm:hidden">{t("share.parallelLimit")}</span>{displayLimit(grant.policy.parallelLimit, unlimited)}</TableCell>
                 <TableCell className="px-3 py-2 align-top">
-                  <span className="block text-xs text-muted-foreground sm:hidden">{t("share.userLimit.quota")}</span>{malformed ? "—" : <>{usdLimit ? t("share.userLimit.valueQuota.equivalentAmount", { amount: valueLimitLabel(usdLimit) }) : enforcedPolicy.tokenLimit == null ? unlimited : exactTokens(enforcedPolicy.tokenLimit)} · {periodLabels[enforcedPolicy.tokenPeriod]}</>}
+                  <span className="block text-xs text-muted-foreground sm:hidden">{t("share.userLimit.quota")}</span>
+                  {malformed ? "—" : quotaLabel ? <>{quotaLabel} · {periodLabels[enforcedPolicy.tokenPeriod]}</> : t("share.userLimit.noQuotaLimit")}
                   {scheduled ? <ShareValueScheduledLine limitMicros={scheduled.policy.valueQuota!.limitUsdMicros} effectiveFromMs={scheduled.effectiveFromMs} /> : null}
                 </TableCell>
                 <TableCell className="px-3 py-2 align-top">
@@ -1554,21 +1615,7 @@ export function ShareUserGrantsEditor({
               </Button>
               {draftError && <p className="text-sm text-destructive" role="alert">{draftError}</p>}
               {limitsOpen && <div id="share-user-limits" onChange={() => setDraftError("")} className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2 [&>*]:min-w-0">
-              <div className="space-y-2">
-                <Label htmlFor="share-user-parallel">{t("share.parallelLimit")}</Label>
-                <Input id="share-user-parallel" inputMode="numeric" aria-label={t("share.parallelLimit")}
-                    placeholder={draft.parallel.unlimited ? undefined : t("share.userLimit.parallelDefault")}
-                    disabled={draft.parallel.unlimited}
-                    value={draft.parallel.unlimited ? "" : draft.parallel.input}
-                    onChange={(event) => setDraft({ ...draft, parallel: updateUserParallelInput(draft.parallel, event.target.value) })} />
-                  <div className="flex items-center gap-2">
-                  <Checkbox id="share-user-parallel-unlimited"
-                    checked={draft.parallel.unlimited} onCheckedChange={(checked) => setDraft({ ...draft, parallel: toggleUserParallelUnlimited(draft.parallel, checked === true) })} />
-                  <Label htmlFor="share-user-parallel-unlimited">{unlimited}</Label>
-                </div>
-                <ShareParallelCeiling draft={draft.parallel} shareLimit={shareParallelLimit} />
-              </div>
-              <div className="space-y-2">
+              <div className="space-y-2 sm:col-span-2">
                 <Label id="share-user-unit-label">{t("share.userLimit.valueQuota.unit")}</Label>
                 <ShareValueUnitToggle labelledBy="share-user-unit-label" readinessId="share-user-usd-readiness" value={draft.quotaUnit} usdDisabled={readiness.unavailable}
                   usdBlockedReason={shareSaved ? undefined : t("share.userLimit.valueQuota.saveFirst")}
@@ -1583,15 +1630,85 @@ export function ShareUserGrantsEditor({
                       ...(unitDrafts[unit] ?? {tokenLimit: "", usageAction: "unchanged", consumedTokens: ""})});
                   }} />
                 <ShareValueReadiness state={readiness} id="share-user-usd-readiness" />
-              </div>
-              <div className="space-y-2 sm:col-span-2">
                 <ShareValueLimitField id="share-user-token" unit={draft.quotaUnit} value={draft.tokenLimit}
                   label={draft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
+                  reference={reference} used={editingEmail ? comparableUsage(draft, value[editingEmail]) : undefined}
                   error={limitError(draft)}
                   onChange={(tokenLimit) => setDraft({ ...draft, tokenLimit, quotaUnlimited: blankMeansUnlimited(draft.quotaUnit, tokenLimit) })}
                   unlimited={draft.quotaUnlimited}
                   onUnlimitedChange={(quotaUnlimited) => { setAmountAttempted(false); setDraft({ ...draft, quotaUnlimited }); }} />
                 {singleUsdPolicies ? <ShareValuePreviewLine state={singlePreview} problemsOnly={draft.quotaUnlimited} calibrations={{[editedEmail]:{amount: draft.quotaUnit === "usdEquivalent" ? draft.consumedValue : draft.consumedTokens, reason: draft.valueReason}}} /> : null}
+              </div>
+              {hasQuota(draft) && <>
+              <div className="space-y-2 sm:col-span-2">
+                <Label id="share-user-period-label">{t("share.userLimit.period")}</Label>
+                <Select value={draft.tokenPeriod} onValueChange={(tokenPeriod: ShareTokenPeriod) => setDraft({
+                  ...draft,
+                  tokenPeriod,
+                  tokenPeriodAnchor: ANCHORED_PERIODS.has(tokenPeriod)
+                    ? (draft.tokenPeriodAnchor || toUtcDateTime())
+                    : "",
+                })}>
+                  <SelectTrigger aria-labelledby="share-user-period-label"><SelectValue>{periodLabels[draft.tokenPeriod]}</SelectValue></SelectTrigger>
+                  <SelectContent className="z-[130]">
+                    {(Object.keys(periodLabels) as ShareTokenPeriod[]).map((period) => <SelectItem key={period} value={period}
+                      disabled={period === "accountReset" && !accountSelectable && !savedOnAccountReset}>{periodOptionLabel(period)}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              {accountResetShown || draft.tokenPeriod === "accountReset" ? <ShareAccountResetStatus className="sm:col-span-2" preview={accountPreview}
+                cycle={draftCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
+              {ANCHORED_PERIODS.has(draft.tokenPeriod) ? (
+                <div className="space-y-2 sm:col-span-2">
+                  <Label htmlFor="share-user-period-anchor">
+                    {t("share.userLimit.anchor")}
+                  </Label>
+                  <Input
+                    id="share-user-period-anchor"
+                    type="datetime-local"
+                    aria-describedby="share-user-period-anchor-hint"
+                    step={60}
+                    min={toUtcDateTime(
+                      Date.now() -
+                        (fixedPeriodDurationMs(draft.tokenPeriod) ?? 0),
+                    )}
+                    max={toUtcDateTime()}
+                    value={draft.tokenPeriodAnchor}
+                    onChange={(event) => setDraft({ ...draft, tokenPeriodAnchor: event.target.value })}
+                  />
+                  <p id="share-user-period-anchor-hint" className="text-xs text-muted-foreground">
+                    {t("share.userLimit.anchorHint")}
+                  </p>
+                  {draftWindow ? (
+                    <p className="text-xs text-muted-foreground">
+                      {t("share.userLimit.currentWindow", {
+                        start: formatUtcWindow(draftWindow.start),
+                        end: formatUtcWindow(draftWindow.end),
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+              </>}
+              <div className="space-y-2">
+                <Label htmlFor="share-user-expiry">{t("share.expiration")}</Label>
+                <Input id="share-user-expiry" type="datetime-local" className="min-w-0" aria-describedby="share-user-expiry-hint" value={draft.expiresAt} onChange={(event) => setDraft({ ...draft, expiresAt: event.target.value })} />
+                <ExpiryPresets id="share-user-expiry-presets" onChange={expiresAt => setDraft({ ...draft, expiresAt })} />
+                <p id="share-user-expiry-hint" className="text-xs text-muted-foreground">{t("share.userLimit.expiryHint")}</p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="share-user-parallel">{t("share.parallelLimit")}</Label>
+                <Input id="share-user-parallel" inputMode="numeric" aria-label={t("share.parallelLimit")}
+                    placeholder={draft.parallel.unlimited ? undefined : t("share.userLimit.parallelDefault")}
+                    disabled={draft.parallel.unlimited}
+                    value={draft.parallel.unlimited ? "" : draft.parallel.input}
+                    onChange={(event) => setDraft({ ...draft, parallel: updateUserParallelInput(draft.parallel, event.target.value) })} />
+                  <div className="flex items-center gap-2">
+                  <Checkbox id="share-user-parallel-unlimited"
+                    checked={draft.parallel.unlimited} onCheckedChange={(checked) => setDraft({ ...draft, parallel: toggleUserParallelUnlimited(draft.parallel, checked === true) })} />
+                  <Label htmlFor="share-user-parallel-unlimited">{unlimited}</Label>
+                </div>
+                <ShareParallelCeiling draft={draft.parallel} shareLimit={shareParallelLimit} />
               </div>
               {grantCapabilities && !marketGrant && <GrantCapabilityFields shareId={shareId} revision={configRevision}
                 activePricingRevision={readiness.preview?.activePricingRevision}
@@ -1692,59 +1809,6 @@ export function ShareUserGrantsEditor({
                       {...correctionProps(editingValueStatus.policyEpoch)} /> : null}
                 </>}
               </div> : null}
-              <div className="space-y-2">
-                <Label id="share-user-period-label">{t("share.userLimit.period")}</Label>
-                <Select value={draft.tokenPeriod} onValueChange={(tokenPeriod: ShareTokenPeriod) => setDraft({
-                  ...draft,
-                  tokenPeriod,
-                  tokenPeriodAnchor: ANCHORED_PERIODS.has(tokenPeriod)
-                    ? (draft.tokenPeriodAnchor || toUtcDateTime())
-                    : "",
-                })}>
-                  <SelectTrigger aria-labelledby="share-user-period-label"><SelectValue>{periodLabels[draft.tokenPeriod]}</SelectValue></SelectTrigger>
-                  <SelectContent className="z-[130]">
-                    {(Object.keys(periodLabels) as ShareTokenPeriod[]).map((period) => <SelectItem key={period} value={period}
-                      disabled={period === "accountReset" && !accountSelectable && !savedOnAccountReset}>{periodOptionLabel(period)}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </div>
-              {accountResetShown || draft.tokenPeriod === "accountReset" ? <ShareAccountResetStatus className="sm:col-span-2" preview={accountPreview}
-                cycle={draftCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
-              {ANCHORED_PERIODS.has(draft.tokenPeriod) ? (
-                <div className="space-y-2 sm:col-span-2">
-                  <Label htmlFor="share-user-period-anchor">
-                    {t("share.userLimit.anchor")}
-                  </Label>
-                  <Input
-                    id="share-user-period-anchor"
-                    type="datetime-local"
-                    step={60}
-                    min={toUtcDateTime(
-                      Date.now() -
-                        (fixedPeriodDurationMs(draft.tokenPeriod) ?? 0),
-                    )}
-                    max={toUtcDateTime()}
-                    value={draft.tokenPeriodAnchor}
-                    onChange={(event) => setDraft({ ...draft, tokenPeriodAnchor: event.target.value })}
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("share.userLimit.anchorHint")}
-                  </p>
-                  {draftWindow ? (
-                    <p className="text-xs text-muted-foreground">
-                      {t("share.userLimit.currentWindow", {
-                        start: formatUtcWindow(draftWindow.start),
-                        end: formatUtcWindow(draftWindow.end),
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-              <div className="space-y-2">
-                <Label htmlFor="share-user-expiry">{t("share.expiration")}</Label>
-                <Input id="share-user-expiry" type="datetime-local" aria-describedby="share-user-expiry-hint" value={draft.expiresAt} onChange={(event) => setDraft({ ...draft, expiresAt: event.target.value })} />
-                <p id="share-user-expiry-hint" className="text-xs text-muted-foreground">{t("share.userLimit.expiryHint")}</p>
-              </div>
               </div>}
             </div>
           ) : null}
@@ -1774,13 +1838,139 @@ export function ShareUserGrantsEditor({
             </DialogTitle>
           </DialogHeader>
           {batchDraft ? (
-            <div className="grid gap-4 overflow-y-auto px-6 py-5 sm:grid-cols-2">
+            <div className="grid min-w-0 grid-cols-1 gap-4 overflow-y-auto px-6 py-5 [overflow-wrap:anywhere] sm:grid-cols-2 [&>*]:min-w-0">
 
               <p className="text-sm text-muted-foreground sm:col-span-2">
                 {t("share.userLimit.batchHint", {
                   count: selectedEditableEmails.size,
                 })}
               </p>
+              <div className="space-y-2 sm:col-span-2">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="share-user-batch-token-enabled"
+                    checked={batchDraft.applyTokenLimit}
+                    onCheckedChange={(checked) => setBatchDraft({
+                      ...batchDraft,
+                      applyTokenLimit: checked === true,
+                    })}
+                  />
+                  <Label htmlFor="share-user-batch-token-enabled">
+                    {batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
+                  </Label>
+                </div>
+                <ShareValueUnitToggle disabled={!batchDraft.applyTokenLimit} readinessId="share-batch-usd-readiness" value={batchDraft.quotaUnit} usdDisabled={readiness.unavailable}
+                  usdBlockedReason={shareSaved ? undefined : t("share.userLimit.valueQuota.saveFirst")}
+                  onChange={(unit) => { if (unit === batchDraft.quotaUnit) return; setAmountAttempted(false); setBatchDraft({...batchDraft, quotaUnit:unit, applyConsumedTokens:false,
+                    quotaUnlimited:blankMeansUnlimited(unit, batchDraft.unitDrafts?.[unit]?.tokenLimit ?? ""),
+                    ...(unit==="usdEquivalent"?{rejectUnpriced:true}:{}),
+                    unitDrafts:{...batchDraft.unitDrafts,[batchDraft.quotaUnit]:{tokenLimit:batchDraft.tokenLimit,consumedTokens:batchDraft.consumedTokens,usageAction:batchDraft.usageAction}},
+                    ...(batchDraft.unitDrafts?.[unit] ?? {tokenLimit:"",consumedTokens:"",usageAction:"unchanged"}),
+                    calibrationDrafts:{...batchDraft.calibrationDrafts,[batchDraft.quotaUnit]:batchDraft.calibrations ?? {}},calibrations:batchDraft.calibrationDrafts?.[unit] ?? {}}); }} />
+                {batchDraft.applyTokenLimit ? <ShareValueReadiness state={readiness} id="share-batch-usd-readiness" /> : null}
+                <ShareValueLimitField id="share-user-batch-token" reference={reference} labelHidden unit={batchDraft.quotaUnit} value={batchDraft.tokenLimit} disabled={!batchDraft.applyTokenLimit}
+                  label={batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
+                  error={batchDraft.applyTokenLimit ? limitError(batchDraft) : undefined}
+                  onChange={(tokenLimit) => setBatchDraft({ ...batchDraft, tokenLimit, quotaUnlimited: blankMeansUnlimited(batchDraft.quotaUnit, tokenLimit) })}
+                  unlimited={batchDraft.quotaUnlimited}
+                  onUnlimitedChange={(quotaUnlimited) => { setAmountAttempted(false); setBatchDraft({ ...batchDraft, quotaUnlimited }); }} />
+                {batchUsdPolicies ? <ShareValuePreviewLine state={batchPreview} problemsOnly={batchDraft.quotaUnlimited} calibrations={batchDraft.calibrations} /> : null}
+                {batchPreview.preview?.rows.filter(row => row.calibrationRequired).map(row => <div key={row.email} className="grid gap-2">
+                  <Label>{row.email} · {t("share.userLimit.valueQuota.conversionCalibrationRequired")}</Label>
+                  <Input inputMode="decimal" value={batchDraft.calibrations?.[row.email]?.amount ?? ""}
+                    onChange={event => setBatchDraft({...batchDraft, calibrations: {...batchDraft.calibrations, [row.email]: {amount: event.target.value, reason: batchDraft.calibrations?.[row.email]?.reason ?? ""}}})} />
+                  <Input maxLength={1000} aria-label={t("share.userLimit.valueQuota.reason")} placeholder={t("share.userLimit.valueQuota.reason")}
+                    value={batchDraft.calibrations?.[row.email]?.reason ?? ""}
+                    onChange={event => setBatchDraft({...batchDraft, calibrations: {...batchDraft.calibrations, [row.email]: {amount: batchDraft.calibrations?.[row.email]?.amount ?? "", reason: event.target.value}}})} />
+                </div>)}
+              </div>
+              {batchDraft.applyTokenLimit && hasQuota(batchDraft) && <>
+              <div className="space-y-2 sm:col-span-2">
+                {/* The period belongs to the quota: it changes only with "apply quota" checked. */}
+                <Label id="share-user-batch-period-label">{t("share.userLimit.period")}</Label>
+                <Select
+                  value={batchDraft.tokenPeriod}
+                  onValueChange={(tokenPeriod: ShareTokenPeriod) => setBatchDraft({
+                    ...batchDraft,
+                    tokenPeriod,
+                    tokenPeriodAnchor: ANCHORED_PERIODS.has(tokenPeriod)
+                      ? (batchDraft.tokenPeriodAnchor || toUtcDateTime())
+                      : "",
+                  })}
+                >
+                  <SelectTrigger aria-labelledby="share-user-batch-period-label"><SelectValue>{periodLabels[batchDraft.tokenPeriod]}</SelectValue></SelectTrigger>
+                  <SelectContent className="z-[130]">
+                    {(Object.keys(periodLabels) as ShareTokenPeriod[]).map((period) => (
+                      <SelectItem key={period} value={period} disabled={period === "accountReset" && !accountSelectable}>{periodOptionLabel(period)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              {accountResetShown || batchDraft.tokenPeriod === "accountReset" ? <ShareAccountResetStatus className="sm:col-span-2"
+                preview={accountPreview} cycle={batchCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
+              {ANCHORED_PERIODS.has(batchDraft.tokenPeriod) ? (
+                <div className="space-y-2 sm:col-span-2">
+                  <Label htmlFor="share-user-batch-period-anchor">
+                    {t("share.userLimit.anchor")}
+                  </Label>
+                  <Input
+                    id="share-user-batch-period-anchor"
+                    type="datetime-local"
+                    aria-describedby="share-user-batch-period-anchor-hint"
+                    step={60}
+                    min={toUtcDateTime(
+                      Date.now() -
+                        (fixedPeriodDurationMs(batchDraft.tokenPeriod) ?? 0),
+                    )}
+                    max={toUtcDateTime()}
+                    value={batchDraft.tokenPeriodAnchor}
+                    onChange={(event) => setBatchDraft({
+                      ...batchDraft,
+                      tokenPeriodAnchor: event.target.value,
+                    })}
+                  />
+                  <p id="share-user-batch-period-anchor-hint" className="text-xs text-muted-foreground">
+                    {t("share.userLimit.anchorHint")}
+                  </p>
+                  {batchWindow ? (
+                    <p className="text-xs text-muted-foreground">
+                      {t("share.userLimit.currentWindow", {
+                        start: formatUtcWindow(batchWindow.start),
+                        end: formatUtcWindow(batchWindow.end),
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+              </>}
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="share-user-batch-expiry-enabled"
+                    checked={batchDraft.applyExpiresAt}
+                    onCheckedChange={(checked) => setBatchDraft({
+                      ...batchDraft,
+                      applyExpiresAt: checked === true,
+                    })}
+                  />
+                  <Label htmlFor="share-user-batch-expiry-enabled">
+                    {t("share.expiration")}
+                  </Label>
+                </div>
+                <Input
+                  id="share-user-batch-expiry" type="datetime-local" className="min-w-0"
+                  aria-label={t("share.expiration")} aria-describedby="share-user-batch-expiry-hint"
+                  disabled={!batchDraft.applyExpiresAt}
+                  value={batchDraft.expiresAt}
+                  onChange={(event) => setBatchDraft({
+                    ...batchDraft,
+                    expiresAt: event.target.value,
+                  })}
+                />
+                <ExpiryPresets id="share-user-batch-expiry-presets" disabled={!batchDraft.applyExpiresAt}
+                  onChange={expiresAt => setBatchDraft({ ...batchDraft, expiresAt })} />
+                <p id="share-user-batch-expiry-hint" className="text-xs text-muted-foreground">{t("share.userLimit.expiryHint")}</p>
+              </div>
               <div className="space-y-2">
                 <div className="flex items-center gap-2">
                   <Checkbox
@@ -1809,71 +1999,6 @@ export function ShareUserGrantsEditor({
                   <ShareParallelCeiling draft={batchDraft.parallel} shareLimit={shareParallelLimit} />
                 ) : null}
               </div>
-              <div className="space-y-2">
-                <div className="flex items-center gap-2">
-                  <Checkbox
-                    id="share-user-batch-token-enabled"
-                    checked={batchDraft.applyTokenLimit}
-                    onCheckedChange={(checked) => setBatchDraft({
-                      ...batchDraft,
-                      applyTokenLimit: checked === true,
-                    })}
-                  />
-                  <Label htmlFor="share-user-batch-token-enabled">
-                    {batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
-                  </Label>
-                </div>
-                <ShareValueUnitToggle disabled={!batchDraft.applyTokenLimit} readinessId="share-batch-usd-readiness" value={batchDraft.quotaUnit} usdDisabled={readiness.unavailable}
-                  usdBlockedReason={shareSaved ? undefined : t("share.userLimit.valueQuota.saveFirst")}
-                  onChange={(unit) => { if (unit === batchDraft.quotaUnit) return; setAmountAttempted(false); setBatchDraft({...batchDraft, quotaUnit:unit, applyConsumedTokens:false,
-                    quotaUnlimited:blankMeansUnlimited(unit, batchDraft.unitDrafts?.[unit]?.tokenLimit ?? ""),
-                    ...(unit==="usdEquivalent"?{rejectUnpriced:true}:{}),
-                    unitDrafts:{...batchDraft.unitDrafts,[batchDraft.quotaUnit]:{tokenLimit:batchDraft.tokenLimit,consumedTokens:batchDraft.consumedTokens,usageAction:batchDraft.usageAction}},
-                    ...(batchDraft.unitDrafts?.[unit] ?? {tokenLimit:"",consumedTokens:"",usageAction:"unchanged"}),
-                    calibrationDrafts:{...batchDraft.calibrationDrafts,[batchDraft.quotaUnit]:batchDraft.calibrations ?? {}},calibrations:batchDraft.calibrationDrafts?.[unit] ?? {}}); }} />
-                {batchDraft.applyTokenLimit ? <ShareValueReadiness state={readiness} id="share-batch-usd-readiness" /> : null}
-                <ShareValueLimitField id="share-user-batch-token" labelHidden unit={batchDraft.quotaUnit} value={batchDraft.tokenLimit} disabled={!batchDraft.applyTokenLimit}
-                  label={batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit")}
-                  error={batchDraft.applyTokenLimit ? limitError(batchDraft) : undefined}
-                  onChange={(tokenLimit) => setBatchDraft({ ...batchDraft, tokenLimit, quotaUnlimited: blankMeansUnlimited(batchDraft.quotaUnit, tokenLimit) })}
-                  unlimited={batchDraft.quotaUnlimited}
-                  onUnlimitedChange={(quotaUnlimited) => { setAmountAttempted(false); setBatchDraft({ ...batchDraft, quotaUnlimited }); }} />
-                {batchUsdPolicies ? <ShareValuePreviewLine state={batchPreview} problemsOnly={batchDraft.quotaUnlimited} calibrations={batchDraft.calibrations} /> : null}
-                {batchPreview.preview?.rows.filter(row => row.calibrationRequired).map(row => <div key={row.email} className="grid gap-2">
-                  <Label>{row.email} · {t("share.userLimit.valueQuota.conversionCalibrationRequired")}</Label>
-                  <Input inputMode="decimal" value={batchDraft.calibrations?.[row.email]?.amount ?? ""}
-                    onChange={event => setBatchDraft({...batchDraft, calibrations: {...batchDraft.calibrations, [row.email]: {amount: event.target.value, reason: batchDraft.calibrations?.[row.email]?.reason ?? ""}}})} />
-                  <Input maxLength={1000} aria-label={t("share.userLimit.valueQuota.reason")} placeholder={t("share.userLimit.valueQuota.reason")}
-                    value={batchDraft.calibrations?.[row.email]?.reason ?? ""}
-                    onChange={event => setBatchDraft({...batchDraft, calibrations: {...batchDraft.calibrations, [row.email]: {amount: batchDraft.calibrations?.[row.email]?.amount ?? "", reason: event.target.value}}})} />
-                </div>)}
-              </div>
-              <div className="space-y-2">
-                {/* The period belongs to the quota: it changes only with "apply quota" checked. */}
-                <Label id="share-user-batch-period-label">{t("share.userLimit.period")}</Label>
-                <Select
-                  value={batchDraft.tokenPeriod}
-                  disabled={!batchDraft.applyTokenLimit}
-                  onValueChange={(tokenPeriod: ShareTokenPeriod) => setBatchDraft({
-                    ...batchDraft,
-                    tokenPeriod,
-                    tokenPeriodAnchor: ANCHORED_PERIODS.has(tokenPeriod)
-                      ? (batchDraft.tokenPeriodAnchor || toUtcDateTime())
-                      : "",
-                  })}
-                >
-                  <SelectTrigger aria-labelledby="share-user-batch-period-label"><SelectValue>{periodLabels[batchDraft.tokenPeriod]}</SelectValue></SelectTrigger>
-                  <SelectContent className="z-[130]">
-                    {(Object.keys(periodLabels) as ShareTokenPeriod[]).map((period) => (
-                      <SelectItem key={period} value={period} disabled={period === "accountReset" && !accountSelectable}>{periodOptionLabel(period)}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {!batchDraft.applyTokenLimit ? <p className="text-xs text-muted-foreground">{t("share.userLimit.batchPeriodHint", {
-                  label: batchDraft.quotaUnit === "usdEquivalent" ? t("share.userLimit.valueQuota.limit") : t("share.tokenLimit") })}</p> : null}
-              </div>
-              {batchDraft.applyTokenLimit && (accountResetShown || batchDraft.tokenPeriod === "accountReset") ? <ShareAccountResetStatus className="sm:col-span-2"
-                preview={accountPreview} cycle={batchCycle} saveFirst={!shareSaved} loadFailed={accountLoadFailed} onRetry={refreshAccountReset} onRecheck={disabled ? undefined : recheckLedger} checking={checkingLedger || previewBusy} /> : null}
               <div className="space-y-2 sm:col-span-2">
                 <div className="flex items-center gap-2">
                   <Checkbox
@@ -1920,64 +2045,6 @@ export function ShareUserGrantsEditor({
                 <p className="text-xs text-muted-foreground">
                   {t("share.userLimit.batchConsumedHint")}
                 </p>
-              </div>
-              {batchDraft.applyTokenLimit && ANCHORED_PERIODS.has(batchDraft.tokenPeriod) ? (
-                <div className="space-y-2 sm:col-span-2">
-                  <Label htmlFor="share-user-batch-period-anchor">
-                    {t("share.userLimit.anchor")}
-                  </Label>
-                  <Input
-                    id="share-user-batch-period-anchor"
-                    type="datetime-local"
-                    step={60}
-                    min={toUtcDateTime(
-                      Date.now() -
-                        (fixedPeriodDurationMs(batchDraft.tokenPeriod) ?? 0),
-                    )}
-                    max={toUtcDateTime()}
-                    value={batchDraft.tokenPeriodAnchor}
-                    onChange={(event) => setBatchDraft({
-                      ...batchDraft,
-                      tokenPeriodAnchor: event.target.value,
-                    })}
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    {t("share.userLimit.anchorHint")}
-                  </p>
-                  {batchWindow ? (
-                    <p className="text-xs text-muted-foreground">
-                      {t("share.userLimit.currentWindow", {
-                        start: formatUtcWindow(batchWindow.start),
-                        end: formatUtcWindow(batchWindow.end),
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-              <div className="space-y-2 sm:col-span-2">
-                <div className="flex items-center gap-2">
-                  <Checkbox
-                    id="share-user-batch-expiry-enabled"
-                    checked={batchDraft.applyExpiresAt}
-                    onCheckedChange={(checked) => setBatchDraft({
-                      ...batchDraft,
-                      applyExpiresAt: checked === true,
-                    })}
-                  />
-                  <Label htmlFor="share-user-batch-expiry-enabled">
-                    {t("share.expiration")}
-                  </Label>
-                </div>
-                <Input
-                  type="datetime-local"
-                  aria-label={t("share.expiration")}
-                  disabled={!batchDraft.applyExpiresAt}
-                  value={batchDraft.expiresAt}
-                  onChange={(event) => setBatchDraft({
-                    ...batchDraft,
-                    expiresAt: event.target.value,
-                  })}
-                />
               </div>
               {batchError ? (
                 <p className="text-sm text-destructive sm:col-span-2">{batchError}</p>

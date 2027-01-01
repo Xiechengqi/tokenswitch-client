@@ -1,3 +1,4 @@
+import { parseShareTokenLimit } from "@/utils/shareFormUtils";
 import type { ShareRouterSync } from "@/lib/api/share";
 import { usageKeys } from "@/lib/query/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
@@ -164,7 +165,7 @@ export function useProviderSave({
       openShare(
         shareDraft.subdomain && !isValidShareSlug(shareDraft.subdomain)
           ? "bundle-share-subdomain"
-          : shareLimitState(shareDraft.tokenLimit, shareDraft.baseline?.tokenLimit) === "invalid"
+          : parseShareTokenLimit(shareDraft.tokenLimit, shareDraft.baseline?.tokenLimit) === "invalid"
             ? "bundle-share-token-limit"
             : shareLimitState(shareDraft.parallelLimit, shareDraft.baseline?.parallelLimit) === "invalid"
               ? "bundle-share-parallel-limit"

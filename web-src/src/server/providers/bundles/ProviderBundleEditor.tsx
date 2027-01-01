@@ -877,6 +877,7 @@ function ActiveProviderBundleEditor({
           />
         )}
         <ProviderShareSection
+          bundleId={savedBundle?.id}
           initialEmail={typeof initialSection === "object" ? initialSection.email : undefined}
           limits={limits}
           onConnect={!shareDirty && canConnect(existingShare) ? () => setConnecting(true) : undefined}

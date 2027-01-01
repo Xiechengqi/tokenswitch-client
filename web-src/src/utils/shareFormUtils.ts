@@ -1,3 +1,4 @@
+import { formatShareTokens } from "./shareUtils";
 import { preservesCapabilitySchedule } from "@/lib/share-capabilities";
 import type { ShareBindings } from "@/lib/api";
 import type { ShareUserGrant, ShareUserGrantMap, ShareUserPolicy } from "@/lib/api/share";
@@ -108,5 +109,28 @@ export const SHARE_EXPIRY_PRESETS = [
   { labelKey: "share.expiry.thirtyDays", value: 30 * 24 * 3600 },
 ] as const;
 
-export const SHARE_TOKEN_PRESETS = [10000, 50000, 100000, 500000] as const;
+export const SHARE_TOKEN_PRESETS = [10_000_000, 50_000_000, 100_000_000, 500_000_000] as const;
+
+const TOKEN_PLACES: Record<string, number> = { K: 3, M: 6, B: 9, 万: 4, 萬: 4, 亿: 8, 億: 8 };
+
+export function parseShareTokenLimit(value: string, saved?: string): number | "unlimited" | "invalid" | "legacy" {
+  const text = value.trim();
+  if (!text) return "unlimited";
+  if (text === "0" && saved === "0") return "legacy";
+  const match = /^(\d+|\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+)(?:\.(\d+))?\s*([KMB万萬亿億])?$/i.exec(text);
+  if (!match) return "invalid";
+  // Shift the decimal point as text. Even a tiny nonzero remainder must fail
+  // before conversion to Number can round it into a valid integer.
+  const places = match[3] ? TOKEN_PLACES[match[3].toUpperCase()] : 0;
+  const fraction = match[2] ?? "";
+  if (/[1-9]/.test(fraction.slice(places))) return "invalid";
+  const digits = match[1].replace(/[, ]/g, "") + fraction.slice(0, places).padEnd(places, "0");
+  const amount = Number(digits);
+  return Number.isSafeInteger(amount) && amount >= 1 ? amount : "invalid";
+}
+
+export function formatTokenAmount(amount: number, language: string): string {
+  return formatShareTokens(amount, language).replace(/\.(\d*?)0+(?=\D|$)/, (_, digits) => digits ? "." + digits : "");
+}
+
 export const DEFAULT_SHARE_TOKEN_LIMIT_FALLBACK = 100000;

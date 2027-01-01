@@ -11,6 +11,7 @@ import * as runtime from "@/lib/runtime";
 import { HttpResponseError } from "@/lib/runtime";
 import { OWNER_SCOPE, WorkspaceScope, type WorkspaceScopeValue } from "@/lib/workspaceScope";
 import { normalizeShareRecord } from "@/utils/shareRecordNormalize";
+import { formatTokenAmount } from "@/utils/shareFormUtils";
 import { formatShareTokens } from "@/utils/shareUtils";
 import { visitSection } from "./editorTestUtils";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
@@ -22,7 +23,7 @@ function Bundles() {
 }
 
 const mocks = vi.hoisted(() => ({
-  connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
+  overview: vi.fn(), connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
   getCredential:vi.fn(), upsertBundle: vi.fn(), getBundle: vi.fn(), shareSave: vi.fn(), toastError: vi.fn(), onSaved: vi.fn(),
   toastSuccess: vi.fn(), toastWarning: vi.fn(),
   validateBundleDraft: vi.fn(), checkBundleDraft: vi.fn(), previewGrant: vi.fn(), preflight: vi.fn(),
@@ -34,6 +35,7 @@ const mocks = vi.hoisted(() => ({
   streamFirstByteTimeoutSeconds: 300,
   accounts: [] as ManagedAuthAccount[],
 }));
+vi.mock("@/lib/api/usage", () => ({ usageApi: { overview: mocks.overview } }));
 vi.mock("@/lib/query/providerHealth", () => ({ useProviderHealth: () => ({}), useProviderHealthMap: () => ({}) }));
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess, warning: mocks.toastWarning } }));
 vi.mock("@/lib/api/providers", () => ({ providersApi: {
@@ -160,6 +162,7 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/?embed=1");
   localStorage.clear();
   vi.resetAllMocks();
+  mocks.overview.mockRejectedValue(new Error("offline"));
   mocks.accounts = [];
   mocks.shares = [];
   mocks.streamFirstByteTimeoutSeconds = 300;
@@ -360,9 +363,126 @@ describe("Provider editor disclosures", () => {
       for (const [initialSection, id] of [[{ email }, "search"], ["addUser", "add"], ["parallel", "parallel-limit"], ["ownerOnly", "owner-only"]] as const) {
         await view.render(bundle, OWNER_SCOPE, { initialSection });
         await vi.waitFor(() => expect(document.activeElement?.id).toBe("bundle-share-" + id));
-        expect(view.container.querySelector<HTMLInputElement>("#bundle-share-search")?.value).toBe(id === "search" ? email : "");
+        expect(view.container.querySelector<HTMLInputElement>("#bundle-share-search")?.value).toBe(id === "search" ? email : undefined);
       }
     } finally { mocks.realGrants = false; await view.close(); }
+  });
+
+  it.each([12345678, 0, -1])("opens saved limit %i without rounding or marking it dirty", async tokenLimit => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    Object.assign(mocks.shares![0], { tokenLimit, status: "active", tokensUsed: 0 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "quota" });
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+      expect(field.value).toBe(tokenLimit < 0 ? "" : String(tokenLimit));
+      expect(saveButton().disabled).toBe(true);
+      if (!tokenLimit) expect(view.container.textContent).toContain(i18n.t("provider.share.limitLegacyZero"));
+      if (tokenLimit > 0) {
+        await act(async () => inputValue(field, "12,345,678"));
+        expect(saveButton().disabled).toBe(true);
+      }
+    } finally { await view.close(); }
+  });
+
+  it.each([20, 19, 0, null])("reads seven days once and estimates only with enough usage (%s)", async successCount => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    if (successCount != null) mocks.overview.mockResolvedValue({ data: { metrics: {
+      successCount, processedTokens: successCount * 160000,
+    } } });
+    mocks.realGrants = true;
+    try {
+      await view.render(bundle);
+      expect(mocks.overview).not.toHaveBeenCalled();
+      await visitSection(view.container, "access");
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+      const note = () => document.getElementById(field.getAttribute("aria-describedby")!)!;
+      const hint = i18n.t("provider.share.tokenLimitHint");
+      for (const input of ["", "50x"]) {
+        await act(async () => inputValue(field, input));
+        expect(note().textContent).toContain(hint);
+      }
+      await act(async () => inputValue(field, "50 M"));
+      expect(note().textContent).not.toContain(hint);
+      const reference = document.getElementById(field.id + "-reference");
+      if (successCount === 20) {
+        expect(reference?.textContent).toContain(i18n.t("share.userLimit.recentUsage", {
+          total: i18n.language.startsWith("en") ? "3.2M" : "320 万",
+          average: i18n.language.startsWith("en") ? "160K" : "16 万",
+        }));
+        expect(note().textContent).toContain("312");
+        await act(async () => inputValue(field, "1M"));
+        expect(note().querySelector(".text-warning")?.textContent).toContain("6");
+      } else {
+        expect(note().textContent).not.toContain("312");
+        if (successCount === null) expect(reference).toBeNull();
+        else expect(reference?.textContent).toBe(i18n.t("share.userLimit.typicalUsage"));
+      }
+      await visitSection(view.container, "connection");
+      await visitSection(view.container, "access");
+      await act(async () => document.getElementById("bundle-share-add")!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-controls="share-user-limits"]')!.click());
+      expect(document.getElementById("share-user-token-reference")?.textContent).toBe(reference?.textContent);
+      expect(mocks.overview).toHaveBeenCalledOnce();
+      const query = mocks.overview.mock.calls[0][0];
+      expect(query.bundleId).toBe(bundle.id);
+      expect(query.toMs - query.fromMs).toBe(7 * 86400000);
+    } finally { mocks.realGrants = false; await view.close(); }
+  });
+
+  it("estimates remaining requests, including a pending reset and a positive remainder below one request", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    mocks.shares![0].tokensUsed = 49_000_000;
+    mocks.overview.mockResolvedValue({ data: { metrics: { successCount: 20, processedTokens: 3_200_000 } } });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "quota" });
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+      const live = document.querySelector("#bundle-share-token-limit-note [aria-live]")!;
+      const format = (value: number) => formatTokenAmount(value, i18n.language);
+      await act(async () => inputValue(field, "50M"));
+      expect.soft(live.querySelector(".text-warning")?.textContent).toBe(i18n.t("share.userLimit.remainingEstimate", {
+        value: format(50_000_000), requests: "6",
+      }));
+      expect(field.parentElement?.textContent).toContain("(98%)");
+      await act(async () => control("shareLimits.clear", view.container).click());
+      expect(live.textContent).toBe(i18n.t("share.userLimit.requestEstimate", { value: format(50_000_000), requests: "312" }));
+      expect(live.querySelector(".text-warning")).toBeNull();
+      await act(async () => control("shareLimits.undo", view.container).click());
+      await act(async () => inputValue(field, "49,000,001"));
+      expect.soft(live.querySelector(".text-warning")?.textContent).toBe(i18n.t("share.userLimit.belowOneRequest", {
+        value: format(49_000_001),
+      }));
+      for (const input of ["49M", "1"]) {
+        await act(async () => inputValue(field, input));
+        expect.soft(live.textContent).toBe(i18n.t("provider.share.quotaStop", { used: format(49_000_000) }));
+        expect.soft(field.parentElement?.textContent).not.toContain("%");
+      }
+    } finally { await view.close(); }
+  });
+
+  it("warns at the total already used until the clear is staged", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    stoppedShare(bundle);
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "quota" });
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-share-token-limit")!;
+      const warning = () => document.getElementById(field.id + "-stop");
+      await act(async () => inputValue(field, "4,070"));
+      expect(warning()?.classList.contains("text-warning")).toBe(true);
+      expect(saveButton().disabled).toBe(false);
+      await act(async () => control("shareLimits.clear", view.container).click());
+      expect(warning()).toBeNull();
+      await act(async () => control("shareLimits.undo", view.container).click());
+      expect(warning()).toBeTruthy();
+      await act(async () => inputValue(field, "4071"));
+      expect(warning()).toBeNull();
+    } finally { await view.close(); }
   });
 
   it("focuses the total limit and offers one save to resume after raising or clearing it", async () => {
@@ -376,7 +496,7 @@ describe("Provider editor disclosures", () => {
       await vi.waitFor(() => expect(document.activeElement?.id).toBe(field.id));
       expect(view.container.textContent).toContain(i18n.t("shareLimits.quota"));
       expect(view.container.textContent).toContain(i18n.t("shareLimits.total", { used: "4,070", limit: "3,140" }));
-      expect(view.container.textContent).toContain("129.6%");
+      expect(view.container.textContent).not.toContain("129.6%");
       await act(async () => inputValue(field, "100000"));
       expect(control("shareLimits.saveResume")).toBeTruthy();
       expect(view.container.textContent).toContain(i18n.t("shareLimits.ready"));
@@ -653,7 +773,8 @@ describe("Provider editor disclosures", () => {
       mocks.shares![0].tokensUsed = 810_703;
       await view.render(bundle);
       await openPanel(view.container, "#bundle-card-share");
-      expect(totalLimit(view.container).parentElement?.textContent).toContain("810,703");
+      const used = totalLimit(view.container).parentElement?.querySelector('[title="810,703"]');
+      expect(used?.textContent).toBe(formatTokenAmount(810_703, i18n.language));
       await act(async () => inputValue(totalLimit(view.container), "800000"));
       await act(async () => saveButton().click());
       expect(document.querySelector('[role="dialog"]')).toBeNull();

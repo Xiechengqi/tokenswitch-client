@@ -7,7 +7,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { formatShareTokens } from "@/utils/shareUtils";
+import { ShareTokenLimitField, type TokenReference } from "./ShareTokenLimitField";
 import { SERVER_STORAGE_SETTINGS_SECTION, serverSettingsSectionUrl } from "@/lib/serverView";
 import {
   formatValueTime, valueCheckBlocker, valueErrorMessage, valueFailedChecks, valueReadinessRoots, valueReadinessSummary, VALUE_CHECK_ORDER, valueInvalidRowMessage, valueLimitLabel, valuePreviewBlocker, valueQuotaAvailability, valueRowKind,
@@ -136,38 +136,39 @@ export function ShareValueReadiness({ state, id }: { state: ReturnType<typeof us
 }
 
 /** Amount for either unit. USD gets a `$` prefix, a `10.00` placeholder and a specific inline error. */
-export function ShareValueLimitField({ id, unit, value, onChange, error, disabled, label, labelHidden, unlimited, onUnlimitedChange }: {
+export function ShareValueLimitField({ id, unit, value, onChange, error, disabled, label, labelHidden, unlimited, onUnlimitedChange, reference, used }: {
+  reference?: TokenReference; used?: number;
   id: string; unit: ShareQuotaUnit; value: string; onChange: (value: string) => void; error?: string; disabled?: boolean;
   label: string; labelHidden?: boolean;
   /** Ticked: the field shows blank whatever was typed; typing unticks it. */
   unlimited: boolean; onUnlimitedChange: (unlimited: boolean) => void;
 }) {
-  const { t, i18n } = useTranslation();
-  const usd = unit === "usdEquivalent";
-  // Token amounts are typed as whole Tokens; echo them in the unit the tables use.
-  const tokenCount = !usd && !unlimited && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
-  const echo = tokenCount != null && Number.isSafeInteger(tokenCount) && tokenCount >= 10_000
-    ? t("share.userLimit.tokenEcho", { value: formatShareTokens(tokenCount, i18n.language) }) : undefined;
+  const { t } = useTranslation();
+  if (unit === "tokens") return <div className="space-y-1.5">
+    <label htmlFor={id} className={cn("text-sm font-medium leading-none", labelHidden && "sr-only")}>{label}</label>
+    <ShareTokenLimitField id={id} value={value} disabled={disabled} user={{ unlimited, onUnlimitedChange, error }}
+      onChange={onChange} reference={reference} used={used} />
+  </div>;
   return <div className="space-y-1.5">
-    <div className={cn("flex items-center gap-1", labelHidden && !usd && "sr-only")}>
+    <div className="flex items-center gap-1">
       <label htmlFor={id} className={cn("text-sm font-medium leading-none", labelHidden && "sr-only")}>{label}</label>
-      {usd ? <ShareValueInfo label={t("share.userLimit.valueQuota.details")}>
+      <ShareValueInfo label={t("share.userLimit.valueQuota.details")}>
         <p>{t("share.userLimit.valueQuota.hint")}</p><p>{t("share.userLimit.valueQuota.start")}</p>
-      </ShareValueInfo> : null}
+      </ShareValueInfo>
     </div>
     <div className="relative">
-      {usd ? <span aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">US$</span> : null}
-      <Input id={id} type="text" inputMode="decimal" disabled={disabled} className={cn(usd && "pl-11")}
-        placeholder={usd && !unlimited ? t("share.userLimit.valueQuota.amountPlaceholder") : t("share.unlimited", { defaultValue: "无限" })}
-        aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined}
+      <span aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">US$</span>
+      <Input id={id} type="text" inputMode="decimal" disabled={disabled} className="pl-11"
+        placeholder={!unlimited ? t("share.userLimit.valueQuota.amountPlaceholder") : t("share.unlimited", { defaultValue: "无限" })}
+        aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-hint ${id}-error` : `${id}-hint`}
         value={unlimited ? "" : value} onChange={(event) => onChange(event.target.value)} />
     </div>
     <div className="flex items-center gap-2">
       <Checkbox id={`${id}-unlimited`} aria-label={`${label}: ${t("share.unlimited", { defaultValue: "无限" })}`} checked={unlimited && !disabled} disabled={disabled} onCheckedChange={(checked) => onUnlimitedChange(checked === true)} />
       <label htmlFor={`${id}-unlimited`} className="text-sm font-medium leading-none">{t("share.unlimited", { defaultValue: "无限" })}</label>
     </div>
-    {error ? <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>
-      : echo ? <p className="text-xs text-muted-foreground">{echo}</p> : null}
+    {error && <p id={`${id}-error`} className="text-xs text-destructive">{error}</p>}
+    <p id={`${id}-hint`} className="text-xs text-muted-foreground">{t("share.userLimit.limitHint")}</p>
   </div>;
 }
 

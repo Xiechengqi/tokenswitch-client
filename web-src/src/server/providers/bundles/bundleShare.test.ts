@@ -439,6 +439,16 @@ describe("Provider Bundle sharing", () => {
     ).toBe(PERMANENT_EXPIRES_AT);
   });
 
+  it("sends the same integer for shorthand and plain Tokens, never shorthand concurrency", async () => {
+    const draft = createBundleShareDraft();
+    for (const tokenLimit of ["50000000", "5000萬", "50 M", "50,000,000"]) {
+      await saveBundleShare("bundle-1", { ...draft, tokenLimit });
+      expect(shareApiMock.saveProviderBundleShare.mock.calls.at(-1)?.[0].tokenLimit).toBe(50000000);
+    }
+    expect(() => prepareBundleShare({ ...draft, tokenLimit: "1e3" })).toThrow();
+    expect(() => prepareBundleShare({ ...draft, parallelLimit: "1K" })).toThrow();
+  });
+
   it("refuses a zero Share-wide limit instead of saving a Share that stops at once", async () => {
     for (const field of ["tokenLimit", "parallelLimit"] as const) {
       const draft = createBundleShareDraft();

@@ -15,6 +15,7 @@ import {
   buildShareUserGrants,
   isValidShareEmail,
   normalizeShareEmails,
+  parseShareTokenLimit,
   sharePolicyKey,
 } from "@/utils/shareFormUtils";
 import {
@@ -305,7 +306,7 @@ export function bundleShareGrantHandlers(
 }
 
 /**
- * A Share-wide Token or concurrency limit as typed: empty is unlimited, a
+ * A Share-wide concurrency limit as typed: empty is unlimited, a
  * whole number from 1 is the limit, and anything else (0 included) is
  * invalid. 0 would stop the Share at its first request, so it is refused
  * rather than read as "unlimited" in one place and "none" in another.
@@ -333,12 +334,11 @@ export function shareLimitState(
   return Number.isSafeInteger(stored) && stored >= 0 ? "legacy" : parsed;
 }
 
-function shareLimitValue(value: string, fallback: number, saved?: string): number {
-  const parsed = shareLimitState(value, saved);
+function shareLimitValue(parsed: ReturnType<typeof shareLimitState>, fallback: number): number {
   if (parsed === "invalid") {
     throw new Error(i18n.t("provider.share.limitInvalid"));
   }
-  if (parsed === "legacy") return Number(value.trim());
+  if (parsed === "legacy") return 0;
   return parsed === "unlimited" ? fallback : parsed;
 }
 
@@ -366,9 +366,9 @@ function expiresAt(draft: ProviderBundleShareDraft): string {
 
 export function bundleShareLimits(draft: ProviderBundleShareDraft, share?: ShareRecord) {
   const saved = shareLimitStatus(share);
-  const value = shareLimitState(draft.tokenLimit, draft.baseline?.tokenLimit);
+  const value = parseShareTokenLimit(draft.tokenLimit, draft.baseline?.tokenLimit);
   const next = shareLimitStatus({
-    tokenLimit: value === "unlimited" ? -1 : Number(draft.tokenLimit),
+    tokenLimit: value === "invalid" ? undefined : shareLimitValue(value, UNLIMITED_TOKEN_LIMIT),
     tokensUsed: draft.clearTotal ? 0 : saved.used,
     expiresAt: expiresAt(draft),
   });
@@ -386,10 +386,13 @@ export function prepareBundleShare(draft: ProviderBundleShareDraft) {
   ) {
     throw new Error(i18n.t("share.validation.invalidEmail"));
   }
+  const tokenLimit = shareLimitValue(parseShareTokenLimit(draft.tokenLimit, draft.baseline?.tokenLimit), UNLIMITED_TOKEN_LIMIT);
+  // Existing capability consent compares the blank draft as Number("") (0).
+  const contextLimit = tokenLimit === UNLIMITED_TOKEN_LIMIT ? 0 : tokenLimit;
   if (
     (capabilityIntent(draft.capabilityPolicy) !== capabilityIntent(draft.baseline?.capabilityPolicy) ||
       (!!draft.capabilityPolicy?.allowedOperations.length &&
-        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, Number(draft.tokenLimit)) !==
+        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, contextLimit) !==
           capabilityQuotaContext(
             draft.baseline?.capabilityPolicy,
             draft.baseline?.userGrants ?? {},
@@ -397,7 +400,7 @@ export function prepareBundleShare(draft: ProviderBundleShareDraft) {
           ))) &&
     (!draft.capabilityConsent ||
       draft.capabilityConsentScope !==
-        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, Number(draft.tokenLimit)))
+        capabilityQuotaContext(draft.capabilityPolicy, draft.userGrants, contextLimit))
   ) {
     throw new Error(i18n.t("providerEdit.grantPreview"));
   }
@@ -405,11 +408,9 @@ export function prepareBundleShare(draft: ProviderBundleShareDraft) {
   if (subdomain && !isValidShareSlug(subdomain) && (draft.enabled || draft.baseline)) {
     throw new Error(i18n.t("share.validation.invalidShareSlug"));
   }
-  const tokenLimit = shareLimitValue(draft.tokenLimit, UNLIMITED_TOKEN_LIMIT, draft.baseline?.tokenLimit);
   const parallelLimit = shareLimitValue(
-    draft.parallelLimit,
+    shareLimitState(draft.parallelLimit, draft.baseline?.parallelLimit),
     UNLIMITED_PARALLEL_LIMIT,
-    draft.baseline?.parallelLimit,
   );
   const expiry = expiresAt(draft);
   const userGrants = Object.keys(draft.userGrants).length ? draft.userGrants : undefined;

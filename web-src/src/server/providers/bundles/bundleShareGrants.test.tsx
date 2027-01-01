@@ -3,6 +3,7 @@ import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { shareApi, type AccountResetPreview, type ShareUserGrantMap, type ShareUserPolicy } from "@/lib/api/share";
 import { ShareUserGrantsEditor } from "@/components/providers/ShareUserGrantsEditor";
+import { formatTokenAmount } from "@/utils/shareFormUtils";
 import { grantCapabilityEdits } from "@/lib/grant-capability-preview";
 import {
   bundleShareGrantHandlers,
@@ -102,6 +103,42 @@ describe("adding a user from the email field", () => {
     });
   });
 
+  it("offers shortcuts in field order and keeps the period when the limit is lifted", async () => {
+    await withDialog({ tokenPeriod: "day" }, false, async (input, change) => {
+      await act(async () => typeInto(input, "new@example.com"));
+      await act(async () => document.querySelector<HTMLButtonElement>('[aria-controls="share-user-limits"]')!.click());
+      const field = (id: string) => document.getElementById("share-user-" + id) as HTMLInputElement;
+      expect(field("period-label")).toBeNull();
+      expect(field("token").labels?.length).toBe(1);
+      const presets = field("token-presets").querySelectorAll("button");
+      expect(presets).toHaveLength(5);
+      await act(async () => presets[2].click());
+      expect(field("token").value).toBe("50000000");
+      expect([...field("limits").querySelectorAll("#share-user-token, #share-user-period-label, #share-user-expiry, #share-user-parallel")]
+        .map(el => el.id)).toEqual(["share-user-token", "share-user-period-label", "share-user-expiry", "share-user-parallel"]);
+      const expiry = field("expiry-presets").querySelectorAll("button");
+      for (const [index, days] of [7, 30, 90].entries()) {
+        const date = new Date();
+        date.setDate(date.getDate() + days);
+        await act(async () => expiry[index + 1].click());
+        expect(Math.abs(new Date(field("expiry").value).getTime() - date.getTime())).toBeLessThan(60000);
+      }
+      await act(async () => expiry[0].click());
+      expect(field("expiry").value).toBe("");
+      await act(async () => typeInto(field("token"), "9007199254740993"));
+      await act(async () => { enter(input); });
+      expect(change).not.toHaveBeenCalled();
+      expect(field("token").getAttribute("aria-invalid")).toBe("true");
+      await act(async () => presets[0].click());
+      expect(field("period-label")).toBeNull();
+      await act(async () => { enter(input); });
+      const policy = change.mock.calls[0][0]["new@example.com"].policy;
+      expect(policy.tokenPeriod).toBe("day");
+      expect(policy.tokenLimit).toBeUndefined();
+      expect(policy.expiresAt).toBeUndefined();
+    });
+  });
+
   it("opens collapsed limits to show an error on Enter", async () => {
     await withDialog({ tokenPeriod: "accountReset" }, false, async (input, change) => {
       await act(async () => typeInto(input, "new@example.com"));
@@ -168,6 +205,84 @@ describe("adding a user from the email field", () => {
 });
 
 describe("Provider Bundle share user grants", () => {
+  it("keeps an active filter clearable below six and excludes protected rows from batch eligibility", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const render = (count: number) => act(async () => {
+      const grants = Object.fromEntries(Array.from({ length: count }, (_, i) => {
+        const email = i + "@example.com";
+        return [email, { ...GRANT["friend@example.com"], email, manager: i ? "routerShareMarket" : "manual" }];
+      }));
+      root.render(<ShareUserGrantsEditor value={grants} ownerEmail="" defaultPolicy={{ tokenPeriod: "lifetime" }} onChange={vi.fn()} />);
+    });
+    try {
+      await render(6);
+      expect(container.textContent).not.toContain(i18n.t("share.userLimit.batchEdit"));
+      expect(container.textContent).toContain(i18n.t("share.userLimit.noQuotaLimit"));
+      const search = () => container.querySelector<HTMLInputElement>("#bundle-share-search");
+      await act(async () => typeInto(search()!, "5@"));
+      await render(5);
+      expect(search()?.value).toBe("5@");
+      await act(async () => typeInto(search()!, ""));
+      expect(search()).toBeNull();
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(5);
+    } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+
+  it("shows a compact user quota with the exact amount in its title and screen reader text", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const grant = GRANT["friend@example.com"];
+    try {
+      await act(async () => root.render(<ShareUserGrantsEditor value={{ [grant.email]: {
+        ...grant, policy: { tokenPeriod: "lifetime", tokenLimit: 20_000_000 },
+      } }} ownerEmail="" defaultPolicy={{ tokenPeriod: "lifetime" }} onChange={vi.fn()} />));
+      const exact = (20_000_000).toLocaleString(i18n.language);
+      const amount = container.querySelector(`tbody [title="${exact}"]`);
+      expect(amount?.textContent).toBe(formatTokenAmount(20_000_000, i18n.language));
+      expect(amount?.getAttribute("aria-hidden")).toBe("true");
+      expect(amount?.parentElement?.querySelector(".sr-only")?.textContent).toBe(exact);
+      expect(amount?.parentElement?.textContent).toContain(i18n.t("share.userLimit.periodLifetime"));
+    } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+
+  it.each(["lifetime", "day", undefined] as const)("compares only reliable usage for the edited period (%s)", async period => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const grant = GRANT["friend@example.com"];
+    const change = vi.fn();
+    try {
+      await act(async () => root.render(<ShareUserGrantsEditor onChange={change}
+        reference={{ total: 2_000_000, average: 100_000 }} value={{ [grant.email]: {
+        ...grant, policy: { tokenPeriod: "lifetime", tokenLimit: 12345678 },
+        usageQuota: period && { period, effectiveTokensUsed: 152000, observedTokensUsed: 150000,
+          manualOffsetTokens: 2000, observedRequestsCount: 1, rebaseApplies: true },
+      } }} ownerEmail="" defaultPolicy={{ tokenPeriod: "lifetime" }} />));
+      await act(async () => container.querySelector<HTMLButtonElement>('button[title="' + i18n.t("common.edit") + '"]')!.click());
+      const field = document.querySelector<HTMLInputElement>("#share-user-token")!;
+      expect(field.value).toBe("12345678");
+      const warning = () => document.getElementById("share-user-token-stop");
+      const live = document.querySelector("#share-user-token-note [aria-live]")!;
+      const comparable = period === "lifetime";
+      await act(async () => typeInto(field, "2M"));
+      expect.soft(live.textContent).toBe(i18n.t(comparable ? "share.userLimit.remainingEstimate" : "share.userLimit.requestEstimate", {
+        value: formatTokenAmount(2_000_000, i18n.language), requests: comparable ? "18" : "20",
+      }));
+      expect.soft(!!live.querySelector(".text-warning")).toBe(comparable);
+      await act(async () => typeInto(field, "15.2万"));
+      expect(!!warning()).toBe(comparable);
+      if (comparable) expect.soft(live.textContent).toBe(warning()?.textContent);
+      await act(async () => typeInto(field, "152,001"));
+      expect(warning()).toBeNull();
+      if (comparable) expect.soft(live.textContent).toBe(i18n.t("share.userLimit.belowOneRequest", {
+        value: formatTokenAmount(152001, i18n.language),
+      }));
+      await act(async () => typeInto(field, "150k"));
+      await act(async () => findButton(i18n.t("common.done")).click());
+      expect(change.mock.calls[0][0][grant.email].policy.tokenLimit).toBe(150000);
+    } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+
   it("batches every editable match across pages and drops selected rows when filtering", async () => {
     const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
@@ -221,7 +336,13 @@ describe("Provider Bundle share user grants", () => {
       await act(async () =>
         typeInto(document.querySelector<HTMLInputElement>("#share-user-batch-parallel")!, "19"),
       );
+      await act(async () => document.getElementById("share-user-batch-token-enabled")!.click());
+      expect(document.getElementById("share-user-batch-period-label")).toBeNull();
+      await act(async () => typeInto(document.querySelector<HTMLInputElement>("#share-user-batch-token")!, "1.2億"));
+      expect(document.getElementById("share-user-batch-period-label")).toBeTruthy();
       await act(async () => findButton(i18n.t("share.userLimit.batchApply", { count: 27 })).click());
+      expect(latest["match0@example.com"].policy.tokenLimit).toBe(120000000);
+      expect(latest["match1@example.com"].policy.tokenLimit).toBeUndefined();
       for (const [email, grant] of Object.entries(latest)) {
         const excluded = ["other30", "match1", "match2", "match3"].includes(email.split("@")[0]);
         expect(grant.policy.parallelLimit, email).toBe(excluded ? 2 : 19);
@@ -386,8 +507,12 @@ describe("Provider Bundle share user grants", () => {
       await act(async () => typeInto(field("consumed-tokens"), "230"));
       await submit(i18n.t("common.done"));
       expect(latest.userUsageEdits[email]).toEqual({ action: "set", targetTokens: 230, period: "day", source: "manual" });
+      expect(container.textContent).not.toContain(i18n.t("share.userLimit.batchEdit"));
+      await act(async () => document.getElementById("bundle-share-add")!.click());
+      await act(async () => typeInto(field("email"), "second@example.com"));
+      await submit(i18n.t("common.add"));
       await act(async () => findButton(i18n.t("share.userLimit.batchEdit")).click());
-      await act(async () => container.querySelector<HTMLButtonElement>('thead button[role="checkbox"]')!.click());
+      await act(async () => container.querySelector<HTMLButtonElement>('tbody button[role="checkbox"]')!.click());
       await act(async () => findButton(i18n.t("share.userLimit.batchEditSelected", { count: 1 })).click());
       await act(async () => field("batch-consumed-enabled").click());
       await act(async () => findButton(i18n.t("share.userLimit.clearRebase")).click());
@@ -640,9 +765,11 @@ describe("lifting a USD-equivalent limit", () => {
       const row = Array.from(container.querySelectorAll("tbody tr")).find((row) => row.textContent?.includes(email))!;
       await act(async () => row.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("common.edit")}"]`)!.click());
       expect(checkbox().getAttribute("aria-checked")).toBe("false");
+      expect(document.getElementById("share-user-period-label")).toBeTruthy();
       expect(amount().value).toBe("700");
       await act(async () => checkbox().click());
       expect(checkbox().getAttribute("aria-checked")).toBe("true");
+      expect(document.getElementById("share-user-period-label")).toBeNull();
       expect(amount().value).toBe("");
       // Typing an amount, or unticking, brings a limit back.
       await act(async () => checkbox().click());

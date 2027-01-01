@@ -1,3 +1,4 @@
+import { parseShareTokenLimit } from "@/utils/shareFormUtils";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ShareRecord } from "@/lib/api/share";
 import { stableStringify } from "@/lib/stableStringify";
@@ -19,7 +20,11 @@ export function useProviderDraft(initial: () => ProviderBundleEditorDraft, share
   const saved = useMemo(() => providerDraftFingerprint(baseline), [baseline]);
   const current = useMemo(() => providerDraftFingerprint(draft), [draft]);
   const savedShare = useMemo(() => stableStringify(shareBaseline), [shareBaseline]);
-  const currentShare = useMemo(() => stableStringify(shareDraft), [shareDraft]);
+  const currentShare = useMemo(() => {
+    const amount = parseShareTokenLimit(shareDraft.tokenLimit);
+    const tokenLimit = typeof amount === "number" ? String(amount) : amount === "unlimited" ? "" : shareDraft.tokenLimit;
+    return stableStringify({ ...shareDraft, tokenLimit });
+  }, [shareDraft]);
   const providerDirty = current !== saved;
   const shareDirty = currentShare !== savedShare;
   const dirty = providerDirty || shareDirty || shareSavePending;
