@@ -7,7 +7,7 @@ import { fmtInt, getLocaleFromLanguage, outcomeLabelKey, usageModel, type UsageL
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
-export function RequestOutcome({ row }: { row: UsageRequest }) {
+export function RequestOutcome({ row, showStatus = true }: { row: UsageRequest; showStatus?: boolean }) {
   const { t } = useTranslation();
   const reason = t(outcomeLabelKey(row), t("usage.failureClass.unknown"));
   const limit = row.shareBlock?.limit;
@@ -16,7 +16,7 @@ export function RequestOutcome({ row }: { row: UsageRequest }) {
   return (
     <span className={color}>
       {limit == null ? reason : t("usage.resultWithLimit", { reason, limit })}
-      {row.statusCode > 0 && <span className="whitespace-nowrap text-xs text-muted-foreground"> ({row.statusCode})</span>}
+      {showStatus && row.statusCode > 0 && <span className="whitespace-nowrap text-xs text-muted-foreground"> ({row.statusCode})</span>}
     </span>
   );
 }

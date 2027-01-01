@@ -18,7 +18,7 @@ export interface UsageApiQuery extends UsageFilters {
   toMs: number;
 }
 
-function queryString(query: UsageApiQuery, extra: Record<string, unknown> = {}): string {
+function queryString(query: Partial<UsageApiQuery>, extra: Record<string, unknown> = {}): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries({ ...query, ...extra })) {
     if (value !== undefined && value !== null && value !== "") {
@@ -50,10 +50,10 @@ export const usageApi = {
     usageGet<ShareUsage[]>("/web-api/usage/shares", query),
   clients: (query: UsageApiQuery) =>
     usageGet<ClientUsage[]>("/web-api/usage/clients", query),
-  requests: (query: UsageApiQuery, cursor?: string, limit = 50) =>
+  requests: (query: Partial<UsageApiQuery>, cursor?: string, limit = 50, signal?: AbortSignal) =>
     jsonFetch<UsageRequestPage>(
       `/web-api/usage/requests?${queryString(query, { cursor, limit })}`,
-      { cache: "no-store" },
+      { cache: "no-store", signal },
     ),
   request: (requestId: string) =>
     jsonFetch<UsageResponse<UsageRequest>>(

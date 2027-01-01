@@ -1,3 +1,6 @@
+import type { ServerNavigation } from "@/hooks/useServerNavigation";
+import { connectionBaseline, findConnectionFailure } from "./connectionHistory";
+import { ConnectionFailure, ConnectionRoute, RouterAdvice, type TestResult } from "./ConnectionDiagnosis";
 import type { ReactNode } from "react";
 import type { ProviderBundleView } from "@/lib/api/providers";
 import { useEffect, useRef, useState } from "react";
@@ -83,12 +86,16 @@ export function ShareConnectionDialog({
   bundle,
   diagnostics,
   diagnose,
+  navigation,
+  onOpenShareSettings,
   close,
 }: {
   share: ShareRecord;
   bundle?: ProviderBundleView;
   diagnostics?: ConnectionDiagnostics;
   diagnose?: boolean;
+  navigation?: ServerNavigation;
+  onOpenShareSettings?: () => void;
   close: () => void;
 }) {
   const { t } = useTranslation();
@@ -224,6 +231,8 @@ export function ShareConnectionDialog({
             bundle={bundle}
             diagnostics={diagnostics}
             diagnose={diagnose}
+            navigation={navigation}
+            onOpenShareSettings={onOpenShareSettings}
             info={info}
             snippet={snippet}
             close={close}
@@ -282,6 +291,8 @@ function ConnectionPanel({
   bundle,
   diagnostics,
   diagnose,
+  navigation,
+  onOpenShareSettings,
   info,
   snippet,
   close,
@@ -297,6 +308,8 @@ function ConnectionPanel({
   bundle?: ProviderBundleView;
   diagnostics?: ConnectionDiagnostics;
   diagnose?: boolean;
+  navigation?: ServerNavigation;
+  onOpenShareSettings?: () => void;
   snippet: Snippet;
   close: () => void;
 }) {
@@ -304,9 +317,10 @@ function ConnectionPanel({
   const [busy, setBusy] = useState(false);
   const [key, setKey] = useState("");
   const [shareScoped, setShareScoped] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReactNode>();
   const [copied, setCopied] = useState<string>();
-  const [test, setTest] = useState<ConnectionResult>();
+  const [test, setTest] = useState<TestResult>();
+  const zen = bundle?.familyId === "family.opencode_zen";
   const [catalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
   const [tab, setTab] = useState<"setup" | "test" | "models">(remote && diagnose ? "test" : "setup");
   const [search, setSearch] = useState("");
@@ -424,11 +438,17 @@ function ConnectionPanel({
     request.current = controller;
     try {
       const action = next === "models" || next === "refresh" || next === "test" ? next : "key";
+      const baseline = action === "test" && !zen
+        ? await connectionBaseline(info.shareId, snippet.app, controller.signal) : undefined;
+      if (controller.signal.aborted) return;
       const data = await connectionAction(info, snippet.app, action, controller.signal,
         action === "test" && manualZen ? choice?.id : undefined);
       if (action === "key") setShareScoped(data.shareScoped === true);
-      if (action === "test") setTest(data);
-      else if (action !== "key")
+      if (action === "test") {
+        const record = baseline && !data.success
+          ? await findConnectionFailure(baseline, data.status, controller.signal) : undefined;
+        if (!controller.signal.aborted) setTest({ ...data, record });
+      } else if (action !== "key")
         setCatalog(
           data.apps?.find((a) => a.app === snippet.app) ?? {
             app: snippet.app,
@@ -447,8 +467,15 @@ function ConnectionPanel({
         setChoiceId("");
         setListError(status);
         setChoices([]);
-      } else {
+      } else if (zen) {
         setError(t("connection.unavailable") + (status ? " · HTTP " + status : ""));
+      } else if (next === "test") {
+        setTest({ success: false, routerError: true, status });
+      } else {
+        setError(<>
+          <RouterAdvice status={status} onOpenShareSettings={onOpenShareSettings} />
+          {!!status && <p className="mt-1 font-mono text-xs text-muted-foreground">HTTP {status}</p>}
+        </>);
       }
     } finally {
       if (!controller.signal.aborted) setBusy(false);
@@ -700,17 +727,21 @@ function ConnectionPanel({
           <div className="space-y-4">
             <div>
               <FieldLabel>{t("connection.route")}</FieldLabel>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {["Router", "Client", bundle?.name ?? info.subdomain].map((node, index) => (
-                  <span key={index} className="contents">
-                    {index > 0 && <ArrowRight className="size-3.5 text-muted-foreground" />}
-                    <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-1 text-xs font-medium">
-                      {index === 2 && <AppIcon app={snippet.app} />}
-                      <span className="truncate">{node}</span>
+              {!zen ? (
+                <ConnectionRoute service={bundle?.name ?? info.subdomain} busy={busy} result={test} />
+              ) : (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {["Router", "Client", bundle?.name ?? info.subdomain].map((node, index) => (
+                    <span key={index} className="contents">
+                      {index > 0 && <ArrowRight className="size-3.5 text-muted-foreground" />}
+                      <span className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-1 text-xs font-medium">
+                        {index === 2 && <AppIcon app={snippet.app} />}
+                        <span className="truncate">{node}</span>
+                      </span>
                     </span>
-                  </span>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
             <Callout tone="warning" icon={AlertTriangle}>
               {charge}
@@ -766,7 +797,7 @@ function ConnectionPanel({
             )}
             <Button disabled={busy || (manualZen && !choice)} onClick={() => void run("test")}>
               {busy ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-              {busy ? t("common.loading") : t("connection.start")}
+              {busy ? t(zen ? "common.loading" : "connection.testing") : t("connection.start")}
             </Button>
             {test && (
               <div
@@ -781,12 +812,18 @@ function ConnectionPanel({
                 ) : (
                   <XCircle className="mt-0.5 size-5 shrink-0 text-danger" />
                 )}
-                <div className="min-w-0 space-y-1">
-                  <p className="font-medium">{t(test.success ? "connection.ok" : "connection.failed")}</p>
+                <div className="min-w-0 flex-1 space-y-2 [overflow-wrap:anywhere]">
+                  {test.record ? (
+                    <ConnectionFailure request={test.record} navigation={navigation} />
+                  ) : test.record === null || test.routerError ? (
+                    <RouterAdvice status={test.status} noRecord={test.record === null} onOpenShareSettings={onOpenShareSettings} />
+                  ) : (
+                    <p className="font-medium">{t(test.success ? "connection.ok" : "connection.failed")}</p>
+                  )}
                   <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-xs text-muted-foreground">
                     {!!test.status && <span>HTTP {test.status}</span>}
                     {test.durationMs !== undefined && <span>{test.durationMs} ms</span>}
-                    {test.failure && <span className="break-all">{test.failure}</span>}
+                    {zen && test.failure && <span className="break-all">{test.failure}</span>}
                   </div>
                 </div>
               </div>

@@ -15,7 +15,7 @@ import type { AppId } from "@/lib/api";
  * 刻意 **不** 重置故障转移熔断器——可达 ≠ 配置正确，一个端口通但鉴权废的供应商
  * 不应被误判为"健康"而切回线上。熔断器只由真实转发流量驱动（见 proxy/forwarder.rs）。
  */
-export function useStreamCheck(appId: AppId) {
+export function useStreamCheck(appId: AppId, failureDisplay: "toast" | "inline" = "toast") {
   const { t } = useTranslation();
   const [checkingIds, setCheckingIds] = useState<Set<string>>(new Set());
 
@@ -30,6 +30,7 @@ export function useStreamCheck(appId: AppId) {
       try {
         const result = await streamCheckProvider(appId, providerId, signal);
         if (signal?.aborted) return null;
+        if (!result.success && failureDisplay === "inline") return result;
 
         if (result.status === "operational") {
           toast.success(
@@ -69,7 +70,7 @@ export function useStreamCheck(appId: AppId) {
 
         return result;
       } catch (e) {
-        if (signal?.aborted) return null;
+        if (signal?.aborted || failureDisplay === "inline") return null;
         toast.error(
           t("streamCheck.error", {
             providerName: providerName,
@@ -86,7 +87,7 @@ export function useStreamCheck(appId: AppId) {
         });
       }
     },
-    [appId, t],
+    [appId, failureDisplay, t],
   );
 
   const isChecking = useCallback(

@@ -3,6 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { usageApi } from "@/lib/api/usage";
+import { shareKeys } from "@/lib/query/share";
+import { providerBundleKeys } from "@/lib/query/providerBundles";
+import type { UsageRequest } from "@/types/usage";
 import i18n from "@/i18n";
 import { WorkspaceScope } from "@/lib/workspaceScope";
 import { shareApi, type ShareRecord, type ConnectInfo } from "@/lib/api/share";
@@ -63,6 +67,7 @@ beforeEach(async () => {
   await i18n.changeLanguage("en");
   auth.actor = "session";
   auth.remote = true;
+  vi.spyOn(usageApi, "requests").mockResolvedValue(page());
   vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue(info);
   Object.defineProperty(navigator, "clipboard", {
     value: { writeText: copy },
@@ -75,6 +80,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   client.clear();
   document.body.replaceChildren();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
@@ -512,4 +518,155 @@ it("opens diagnostics on the saved test interface", async () => {
   auth.remote = false;
   await render(false, { testApp: "claude", surfaces: {} } as ProviderBundleView, true);
   expect(button("Claude Code").getAttribute("aria-pressed")).toBe("true");
+});
+
+const failed = {
+  app: "codex", shareId: share.id, requestId: "new", startedAtMs: 101, statusCode: 502,
+  bundleId: "b", supportedApps: ["codex"], outcome: "upstream_error",
+  failureClass: "service", serviceFailureReason: "network", profileId: "codex.custom_http",
+} as UsageRequest;
+
+function page(...data: UsageRequest[]) {
+  return { data, meta: { generatedAtMs: 100, fromMs: 0, toMs: 101, total: data.length } };
+}
+
+function route() {
+  return Array.from(document.querySelectorAll('[role="listitem"]'), node => node.getAttribute("aria-label"));
+}
+
+async function diagnostics() {
+  client.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } });
+  client.setQueryData(providerBundleKeys.all, [{ id: "b", familyId: "family.custom_http", surfaces: {} }]);
+  client.setQueryData(shareKeys.list(), [{ ...share, bindings: { codex: "b" } }]);
+  await render(false, undefined, true);
+}
+
+async function start(status?: number, success = false) {
+  auth.send.mockResolvedValueOnce(Response.json({ success, status, durationMs: 76, failure: "tokenswitch_internal" }));
+  await act(async () => button(i18n.t("connection.start")).click());
+}
+
+it("waits for a newer matching failure, ignoring old, unrelated and pending requests", async () => {
+  const old = { ...failed, startedAtMs: 99, requestId: "old", serviceFailureReason: "auth" } as UsageRequest;
+  const unrelated = [old, { ...failed, statusCode: 400 }, { ...failed, shareId: "other" },
+    { ...failed, app: "claude" }, { ...failed, outcome: "pending" }] as UsageRequest[];
+  const requests = vi.mocked(usageApi.requests).mockResolvedValueOnce(page(old))
+    .mockResolvedValueOnce(page(...unrelated)).mockResolvedValue(page(...unrelated, failed));
+  await diagnostics();
+  vi.useFakeTimers();
+  await start(502);
+  expect(requests.mock.calls[0][0]).toEqual({ shareId: share.id, app: "codex" });
+  expect(requests.mock.invocationCallOrder[0]).toBeLessThan(auth.send.mock.invocationCallOrder[0]);
+  expect(button(i18n.t("connection.testing")).disabled).toBe(true);
+  expect(route()).toEqual(["Router", "Client", host].map(name => name + " · " + i18n.t("connection.testing")));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(document.body.textContent).toContain(i18n.t("usage.serviceFailure.network"));
+  expect(document.body.textContent).toContain(i18n.t("health.advice.address"));
+  expect(document.body.textContent).toContain("76 ms");
+  expect(document.body.textContent).not.toContain("tokenswitch_internal");
+  expect(button(i18n.t("usage.openService"))).toBeTruthy();
+  expect(route()).toEqual([passed("Router"), passed("Client"), broken(host)]);
+  expect(auth.send).toHaveBeenCalledOnce();
+});
+
+const passed = (name: string) => name + " · " + i18n.t("connection.stagePassed");
+const broken = (name: string) => name + " · " + i18n.t("connection.stageFailed");
+const idle = (name: string) => name + " · " + i18n.t("connection.untested");
+
+it("stops at Client and explains the share limit", async () => {
+  vi.mocked(usageApi.requests).mockResolvedValueOnce(page()).mockResolvedValue(page({
+    ...failed, failureClass: "blocked", shareBlock: { reason: "share_exhausted", limit: 20 },
+  }));
+  await diagnostics();
+  await start(502);
+  expect(route()).toEqual([passed("Router"), broken("Client"), idle(host)]);
+  expect(document.body.textContent).toContain(i18n.t("usage.blockReason.share_exhausted"));
+  expect(document.body.textContent).toContain(i18n.t("usage.blockAction.share_exhausted"));
+  expect(button(i18n.t("usage.openService"))).toBeTruthy();
+});
+
+it("marks all stages passed without looking up the successful result", async () => {
+  await diagnostics();
+  expect(route()).toEqual([idle("Router"), idle("Client"), idle(host)]);
+  await start(200, true);
+  expect(route()).toEqual([passed("Router"), passed("Client"), passed(host)]);
+  expect(usageApi.requests).toHaveBeenCalledOnce();
+});
+
+it.each([
+  [401, "keyExpired"], [403, "denied"], [429, "limited"], [502, "disconnected"],
+  [503, "disconnected"], [504, "disconnected"], [undefined, "disconnected"], [400, "retryLater"],
+] as const)("times out with Router advice for an unmatched %s", async (status, advice) => {
+  vi.mocked(usageApi.requests).mockResolvedValue(page({ ...failed, startedAtMs: 90, statusCode: status ?? 0 }));
+  await diagnostics();
+  vi.useFakeTimers();
+  await start(status);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+  expect(button(i18n.t("connection.start")).disabled).toBe(false);
+  expect(route()).toEqual([broken("Router"), idle("Client"), idle(host)]);
+  expect(document.body.textContent).toContain(i18n.t("connection.noRecord"));
+  expect(document.body.textContent).toContain(i18n.t("connection." + advice));
+  if (status) expect(document.body.textContent).toContain("HTTP " + status);
+  expect(auth.send).toHaveBeenCalledOnce();
+});
+
+it.each([401, 403, 404, 409, 502, 0])("explains Router action errors on both tabs (%s)", async status => {
+  await diagnostics();
+  for (const label of ["connection.start", "connection.models"]) {
+    if (status) auth.send.mockResolvedValueOnce(Response.json({}, { status }));
+    else auth.send.mockRejectedValueOnce(new Error("private"));
+    await act(async () => button(i18n.t(label)).click());
+    const reason = status === 401 || status === 403 ? "loginRequired" : status === 404 || status === 409 ? "shareChanged" : "disconnected";
+    expect(document.body.textContent).toContain(i18n.t("connection." + reason));
+    expect(document.body.textContent).not.toContain(i18n.t("connection.noRecord"));
+    if (label === "connection.start") expect(route()).toEqual([broken("Router"), idle("Client"), idle(host)]);
+  }
+  expect(usageApi.requests).toHaveBeenCalledOnce();
+});
+
+it.each(["before", "after"])("falls back quietly if history is unavailable %s the test", async when => {
+  const requests = vi.mocked(usageApi.requests);
+  if (when === "after") requests.mockResolvedValueOnce(page());
+  requests.mockRejectedValue(new Error("private"));
+  await diagnostics();
+  await start(400);
+  expect(requests).toHaveBeenCalledTimes(when === "after" ? 2 : 1);
+  expect(document.body.textContent).toContain(i18n.t("connection.failed"));
+  expect(document.body.textContent).not.toMatch(/tokenswitch_internal|private/);
+  expect(document.body.textContent).not.toContain(i18n.t("connection.noRecord"));
+});
+
+it.each(["close", "switch", "logout"])("aborts the delayed history lookup on %s", async action => {
+  let finish!: (result: ReturnType<typeof page>) => void;
+  const requests = vi.mocked(usageApi.requests).mockResolvedValueOnce(page())
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await diagnostics();
+  await start(502);
+  const signal = requests.mock.calls[1][3]!;
+  await act(async () => {
+    if (action === "switch") button("Claude Code").click();
+    if (action === "close") {
+      close.mockImplementationOnce(() => root.render(null));
+      button(i18n.t("common.close")).click();
+    }
+    if (action === "logout") window.dispatchEvent(new Event("tokenswitch-client-auth-expired"));
+  });
+  expect(signal.aborted).toBe(true);
+  await act(async () => finish(page(failed)));
+  expect(document.body.textContent).not.toContain(i18n.t("usage.serviceFailure.network"));
+  expect(document.body.textContent).not.toContain("HTTP 502");
+});
+
+it.each(["before", "after"])("bounds a stalled history query %s the test", async when => {
+  const requests = vi.mocked(usageApi.requests);
+  if (when === "after") requests.mockResolvedValueOnce(page());
+  requests.mockImplementationOnce(() => new Promise(() => {}));
+  await diagnostics();
+  vi.useFakeTimers();
+  await start(502);
+  await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+  expect(auth.send).toHaveBeenCalledOnce();
+  expect(requests.mock.calls.at(-1)![3]?.aborted).toBe(true);
+  expect(button(i18n.t("connection.start")).disabled).toBe(false);
+  expect(document.body.textContent).toContain(i18n.t(when === "before" ? "connection.failed" : "connection.noRecord"));
 });

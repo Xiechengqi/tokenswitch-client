@@ -20,6 +20,7 @@ export type EditorTarget =
 interface Page {
   panel?: Panel;
   editor?: EditorTarget;
+  connectionRequest?: string;
   dialog?: { id: string; diagnose?: boolean };
   popup?: { menu: string } | "delete" | "overwrite" | "invitation";
 }
@@ -142,9 +143,11 @@ export function useServerNavigation() {
         return;
       }
       const target = stack.pages[index] ?? readPage();
+      const withinEditor = current.editor && current.editor === target.editor &&
+        (current.connectionRequest || target.connectionRequest);
       // A guard calls allow synchronously when clean, later on discard, or
       // never while saving. Undo a blocked traversal without losing Forward.
-      if (!stack.pending && delta) {
+      if (!stack.pending && delta && !withinEditor) {
         const guard = current.panel?.kind === "settings"
           ? settingsRef.current?.requestClose : leaveRef.current;
         if (guard) {

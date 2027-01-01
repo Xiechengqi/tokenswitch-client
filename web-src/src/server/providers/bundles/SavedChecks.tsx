@@ -108,8 +108,9 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
     zen && resource?.runtime?.modelPolicy.mode === "passthrough" && !resource.runtime.testModel;
   const network = resource && supportsConnectivity(resource) ? resource : undefined;
   const model = resource && !needsZenModel && supportsModelTest(resource) ? resource : undefined;
-  const { checkProvider, isChecking } = useStreamCheck(app);
-  const modelTest = useModelTest(app);
+  const failureDisplay = zen ? "toast" : "inline";
+  const { checkProvider, isChecking } = useStreamCheck(app, failureDisplay);
+  const modelTest = useModelTest(app, failureDisplay);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
   const [results, setResults] = useState<Partial<Record<CheckKind, StreamCheckResult | null>>>({});
@@ -174,7 +175,7 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
           {health.status === "unhealthy" && <p>{healthAdvice(health, resource, t)}</p>}
           <p className="text-muted-foreground">{healthDetails(health, t).join(" · ")}</p>
           {role === "owner" && health.status === "unhealthy" && health.failure_reason !== "response" && health.last_error && (
-            <pre className="select-text whitespace-pre-wrap break-all rounded bg-muted p-2">{health.last_error}</pre>
+            <RawError key={health.checked_at} message={health.last_error} />
           )}
         </section>
       )}
@@ -240,6 +241,16 @@ function AppChecks({ bundle, app }: { bundle: ProviderBundleView; app: CoreProvi
   );
 }
 
+function RawError({ message }: { message: string }) {
+  const { t } = useTranslation();
+  return (
+    <details className="min-w-0 basis-full">
+      <summary className="cursor-pointer text-muted-foreground">{t("connection.viewRaw")}</summary>
+      <pre className="mt-1 select-text whitespace-pre-wrap break-all rounded bg-muted p-2">{message}</pre>
+    </details>
+  );
+}
+
 function CheckResult({ kind, result, profileId }: { kind: CheckKind; result: StreamCheckResult | null; profileId?: string | null }) {
   const { t } = useTranslation();
   const ok = !!result?.success;
@@ -256,18 +267,18 @@ function CheckResult({ kind, result, profileId }: { kind: CheckKind; result: Str
         {ok ? <CheckCircle2 className="size-3.5" /> : <XCircle className="size-3.5" />}
         {t(ok ? (kind === "network" ? "bundleActions.reachable" : "connection.ok") : "connection.failed")}
       </span>
-      {!ok && reason !== "unknown" && <span>{t(`usage.serviceFailure.${reason}`)}</span>}
-      {!ok && reason === "response" && (
+      {!ok && <span>{t(`usage.serviceFailure.${reason}`)}</span>}
+      {!ok && (
         <span className="basis-full [overflow-wrap:anywhere]">{serviceAdvice(reason, { profileId }, t)}</span>
       )}
       <span className="flex min-w-0 flex-wrap gap-x-3 font-mono text-muted-foreground">
         {result?.httpStatus && <span>HTTP {result.httpStatus}</span>}
         {result?.modelUsed && <span className="break-all">{result.modelUsed}</span>}
         {result?.responseTimeMs != null && <span>{result.responseTimeMs} ms</span>}
-        {!ok && result?.errorCategory && reason === "unknown" && <span className="break-all">{result.errorCategory}</span>}
       </span>
-      {!ok && reason === "unknown" && result?.message && (
-        <span className="basis-full break-all font-mono text-muted-foreground">{result.message}</span>
+      {/* Keep response payloads and model errors that were never shown out of the DOM. */}
+      {!ok && result?.message && !result.errorCategory?.startsWith("upstream_response_") && reason !== "model" && (
+        <RawError message={result.message} />
       )}
     </div>
   );

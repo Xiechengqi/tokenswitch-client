@@ -148,12 +148,29 @@ it("lets standalone diagnostics pick an App and defaults to the automatic probe 
   expect(container.textContent).not.toContain("gpt-test");
 });
 
+it("keeps the original network and rate-limit messages available below the advice", async () => {
+  mocks.network.mockResolvedValue({ success: false, errorCategory: "network", message: "DNS lookup failed" });
+  mocks.test.mockResolvedValue({ success: false, errorCategory: "rateLimit", message: "Rate limit reached" });
+  await render("codex");
+  for (const run of runButtons()) await act(async () => run.click());
+  expect(Array.from(container.querySelectorAll("details:not([open]) pre"), el => el.textContent))
+    .toEqual(["DNS lookup failed", "Rate limit reached"]);
+  expect(container.textContent).toContain(i18n.t("health.advice.address"));
+  expect(container.textContent).toContain(i18n.t("health.advice.rate_limit"));
+});
+
 it("shows why a reachability check failed when there is no translated reason", async () => {
   mocks.network.mockResolvedValue({ success: false, message: "Connection failed: dns error" });
   await render("codex");
   await act(async () => runButtons()[0].click());
   expect(container.textContent).toContain(i18n.t("connection.failed"));
   expect(container.textContent).toContain("Connection failed: dns error");
+  const raw = container.querySelector("details");
+  expect(raw?.open).toBe(false);
+  expect(raw?.querySelector("summary")?.textContent).toBe(i18n.t("connection.viewRaw"));
+  expect(raw?.textContent).toContain("dns error");
+  expect(container.textContent).toContain(i18n.t("health.advice.unknown"));
+  expect(raw?.textContent).not.toContain(i18n.t("health.advice.unknown"));
 });
 
 it("shows the saved check and selectable error for the selected interface only", async () => {
@@ -172,6 +189,7 @@ it("shows the saved check and selectable error for the selected interface only",
     new Date(Number(last.checked_at)).toLocaleString(), "last-model", "HTTP: 200", "317 ms", last.last_error]) {
     expect(detail()?.textContent).toContain(expected);
   }
+  expect(detail()?.querySelector("pre")?.closest("details")?.open).toBe(false);
   expect(detail()?.querySelector("pre")?.classList.contains("select-text")).toBe(true);
   for (const app of ["Claude", "Gemini"]) {
     await act(async () => Array.from(container.querySelectorAll<HTMLButtonElement>(`[aria-label="${i18n.t("usage.surface")}"] button`))

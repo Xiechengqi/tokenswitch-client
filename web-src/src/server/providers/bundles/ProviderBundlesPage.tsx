@@ -34,7 +34,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { LoaderCircle, Plus, RefreshCw } from "lucide-react";
+import { LoaderCircle, Plus, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 
 import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
@@ -522,8 +522,10 @@ export function ProviderBundlesPage({
     return (
       <OpenAccountService.Provider value={editAccountService}>
       {overview}
+      {/* A nested request adds a history entry without replacing the current draft. */}
       <ProviderBundleEditor
-        key={navigation.index}
+        key={page.connectionRequest ? navigation.index - 1 : navigation.index}
+        navigation={navigation}
         leaveRef={leaveRef}
         bundles={bundles}
         repairReason={!tenant && editing.mode === "edit" && editing.initialSection === "repair" &&
@@ -826,14 +828,18 @@ export function ProviderBundlesPage({
       )}
       {active &&
         (connection && canConnect(connection) ? (
-          <ShareConnectionDialog
-            key={active.id + ":" + active.revision + ":" + connection.id}
-            share={connection}
-            bundle={active}
-            diagnostics={upstreamChecks}
-            diagnose={dialog?.diagnose}
-            close={close}
-          />
+          <OpenAccountService.Provider value={editAccountService}>
+            <ShareConnectionDialog
+              navigation={navigation}
+              onOpenShareSettings={onOpenShareSettings}
+              key={active.id + ":" + active.revision + ":" + connection.id}
+              share={connection}
+              bundle={active}
+              diagnostics={upstreamChecks}
+              diagnose={dialog?.diagnose}
+              close={close}
+            />
+          </OpenAccountService.Provider>
         ) : (
           <Dialog
             open
@@ -841,13 +847,17 @@ export function ProviderBundlesPage({
               if (!open) close();
             }}
           >
-            <DialogContent className="overflow-y-auto rounded-lg p-4">
-              <DialogHeader>
+            <DialogContent className="w-[calc(100%-1rem)] overflow-hidden rounded-xl">
+              <DialogHeader className="relative space-y-1 py-4 pl-5 pr-14 text-left">
                 <DialogTitle className="break-all">{active.name}</DialogTitle>
                 <DialogDescription>{t("bundleActions.upstream")}</DialogDescription>
-                <DialogClose>{t("common.close")}</DialogClose>
+                <DialogClose asChild>
+                  <Button variant="ghost" size="icon" className="absolute right-3 top-3" aria-label={t("common.close")}>
+                    <X className="size-4" />
+                  </Button>
+                </DialogClose>
               </DialogHeader>
-              {checks}
+              <div className="min-h-0 overflow-y-auto p-5">{checks}</div>
             </DialogContent>
           </Dialog>
         ))}

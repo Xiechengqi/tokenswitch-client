@@ -1,3 +1,4 @@
+import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import { ShareConnectionDialog } from "@/components/ShareConnectionDialog";
 import { canConnect } from "@/lib/shareConnection";
 import { draftModelSummary, providerChangeWarnings } from "./modelPolicySummary";
@@ -124,6 +125,7 @@ import { connectionIssue, useDraftCheck, withCheckedTestModels } from "./useDraf
 import { bundleReadiness } from "./bundleReadiness";
 
 interface ProviderBundleEditorProps {
+  navigation?: ServerNavigation;
   leaveRef?: React.Ref<(leave: () => void) => void>;
   initialFamilyId?: string;
   onCreateGrok?: () => void;
@@ -330,6 +332,8 @@ export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
 }
 
 function ActiveProviderBundleEditor({
+  navigation,
+  onOpenShareSettings,
   leaveRef,
   initialFamilyId,
   workspaceId,
@@ -866,6 +870,11 @@ function ActiveProviderBundleEditor({
           <ShareConnectionDialog
             share={existingShare}
             bundle={savedBundle}
+            navigation={navigation}
+            onOpenShareSettings={onOpenShareSettings && (() => {
+              setConnecting(false);
+              closeGuard.requestLeave(onOpenShareSettings);
+            })}
             close={() => setConnecting(false)}
           />
         )}

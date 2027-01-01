@@ -22,6 +22,10 @@ import { UsageDateRangePicker } from "@/components/usage/UsageDateRangePicker";
 import { ServerEvents } from "@/hooks/useServerEvent";
 import { shareApi } from "@/lib/api/share";
 import { usageKeys } from "@/lib/query/usage";
+import { toast } from "sonner";
+import * as checks from "@/server/providers/bundles/bundleChecks";
+import * as probes from "@/lib/api/model-test";
+import * as connection from "@/lib/shareConnection";
 import { usageApi } from "@/lib/api/usage";
 import type { ProviderBundleUsage, UsageRequest, UsageResponse } from "@/types/usage";
 import * as settingsHook from "@/hooks/useSettings";
@@ -929,6 +933,78 @@ describe("Home request history", () => {
     await settle();
     expect(api).toHaveBeenCalledTimes(2);
     expect(cards()).toEqual(before);
+  });
+
+  it("keeps the service diagnosis close icon in the header", async () => {
+    history(summary(bundle.id, 8, 8, true));
+    await mount("owner", [bundle]);
+    await settle();
+    await navigate(i18n.t("bundleActions.diagnostics"));
+    const close = dialog().querySelector(`button[aria-label="${i18n.t("common.close")}"]`);
+    expect(close?.querySelector("svg")).toBeTruthy();
+    expect(close?.textContent).toBe("");
+    await closeDialog();
+  });
+
+  it("keeps raw service errors inside closed disclosures, including when checks finish", async () => {
+    const message = '{"error":"diagnostic response"}';
+    const failure = { status: "failed", success: false, message } as probes.StreamCheckResult;
+    vi.spyOn(checks, "supportsConnectivity").mockReturnValue(true);
+    vi.spyOn(checks, "supportsModelTest").mockReturnValue(true);
+    vi.spyOn(probes, "streamCheckProvider").mockResolvedValue(failure);
+    vi.spyOn(probes, "modelTestProvider").mockResolvedValue(failure);
+    const errors = vi.spyOn(toast, "error");
+    history(summary(bundle.id, 8, 8, true));
+    await mount("owner", [{ ...bundle, surfaces: { codex: {
+      app: "codex", provider: { id: bundle.id, name: bundle.name, settingsConfig: {} },
+    } } }]);
+    await settle();
+    await navigate(i18n.t("bundleActions.diagnostics"));
+    const run = Array.from(dialog().querySelectorAll("button")).filter(b => b.textContent === i18n.t("upstreamChecks.run"));
+    for (const button of run) await act(async () => button.click());
+    expect(Array.from(dialog().querySelectorAll("details:not([open]) pre"), el => el.textContent)).toEqual([message, message]);
+    expect(errors.mock.calls.flat().join(" ")).not.toContain(message);
+  });
+
+  it("returns from request details to the same failed test and links to the editor and connection settings", async () => {
+    vi.spyOn(auth, "isRemoteWebMode").mockReturnValue(true);
+    window.history.replaceState(null, "", "/");
+    history(summary(bundle.id, 8, 8, true));
+    vi.spyOn(shareApi, "getConnectInfo").mockResolvedValue({
+      shareId: share.id, subdomain: share.subdomain, routerDomain: "example.test",
+      tunnelUrl: "https://example.test", note: "", snippets: [{ app: "codex", title: "Codex", env: {} }],
+    });
+    const row = { requestId: "test-record", app: "codex", startedAtMs: 11, bundleId: bundle.id,
+      supportedApps: ["codex"], statusCode: 400, outcome: "upstream_error", shareId: share.id,
+      failureClass: "service", serviceFailureReason: "response" } as UsageRequest;
+    const meta = { generatedAtMs: 10, toMs: 11, fromMs: 0, total: 0 };
+    vi.spyOn(usageApi, "requests").mockResolvedValueOnce({ data: [], meta }).mockResolvedValue({ data: [row], meta });
+    const request = vi.spyOn(usageApi, "request").mockResolvedValue({ data: row, meta });
+    vi.spyOn(connection, "connectionAction").mockResolvedValueOnce({ success: false, status: 400 })
+      .mockRejectedValue(new connection.ConnectionActionError(502));
+    const service = { ...bundle, revision: 1, transport: {}, modelPolicyScope: "global" };
+    await mount("owner", [service], [share]);
+    await settle();
+    await navigate(i18n.t("bundleActions.diagnostics"));
+    const click = async (key: string) => {
+      await act(async () => Array.from(dialog().querySelectorAll("button")).find(b => b.textContent === i18n.t(key))!.click());
+      await settle();
+    };
+    await click("connection.start");
+    await click("connection.viewRequest");
+    expect(request).toHaveBeenCalledWith(row.requestId);
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(2);
+    expect(location.href + JSON.stringify(window.history.state)).not.toContain(row.requestId);
+    await traverse("back");
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
+    expect(dialog().textContent).toContain(i18n.t("usage.serviceFailure.response"));
+    await click("usage.openService");
+    expect(location.search).toContain("editBundle=" + bundle.id);
+    await traverse("back");
+    await click("connection.start");
+    await click("share.openShareSettings");
+    expect(location.search).toContain("tab=connection");
+    expect(location.search).toContain("view=settings");
   });
 
   it("opens diagnostics from the failure badge and filtered history from the summary", async () => {

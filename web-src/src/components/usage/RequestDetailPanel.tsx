@@ -17,7 +17,7 @@ import { useFailureServices } from "./useFailureServices";
 
 interface Selection {
   requestId: string;
-  trigger: HTMLTableRowElement;
+  trigger: HTMLElement;
 }
 
 export function useRequestDetail() {
@@ -38,7 +38,7 @@ function Detail({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
-function FailureAction({ request, onClose }: { request: UsageRequest; onClose: () => void }) {
+export function FailureAction({ request, onClose }: { request: UsageRequest; onClose?: () => void }) {
   const { t } = useTranslation();
   const { edit, serviceFor } = useFailureServices();
   const block = request.shareBlock;
@@ -66,7 +66,7 @@ function FailureAction({ request, onClose }: { request: UsageRequest; onClose: (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="min-w-0 flex-[1_1_16rem]"><span className="sr-only">{t("usage.blockAdvice")} </span>{advice}</p>
       {bundle && !restarted && !stopped && (
-        <Button size="sm" onClick={() => { onClose(); edit(bundle); }}>{t("usage.openService")}</Button>
+        <Button size="sm" onClick={() => { onClose?.(); edit(bundle); }}>{t("usage.openService")}</Button>
       )}
     </div>
   );
