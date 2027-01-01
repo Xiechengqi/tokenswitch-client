@@ -1489,6 +1489,9 @@
     "reasoningAuto": "auto 使用最终选中模型的目录默认推理档位。"
   },
   "providerBundle": {
+    "privateName": "只有你自己看得到，别人看到的是 {{brand}}。",
+    "publicName": "分享后，别人也能看到这个名字。",
+    "sameName": "已有同名服务",
     "authAdvanced": "高级兼容设置（通常无需修改）",
     "authRecommended": "使用协议推荐配置",
     "authAutomatic": "认证已按上游协议自动配置，无需手动选择。",

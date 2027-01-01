@@ -43,6 +43,12 @@ vi.mock("@/lib/query/usage", () => ({
 
 beforeAll(() => i18n.changeLanguage("zh"));
 
+it("keeps the service name available when a narrow column truncates it", () => {
+  const table = document.createElement("div");
+  table.innerHTML = renderToStaticMarkup(<ProviderStatsTable {...props} />);
+  expect(table.querySelector("tbody .truncate")?.getAttribute("title")).toBe("Unique");
+});
+
 it.each([true, false])("shows the full backend breakdown and uses a single total for old rows, compact=%s", compact => {
   const html = renderToStaticMarkup(<ClientStatsTable {...props} compact={compact} />);
   expect(html).not.toMatch(/upstream_error|tokenswitch_forward_failed/);

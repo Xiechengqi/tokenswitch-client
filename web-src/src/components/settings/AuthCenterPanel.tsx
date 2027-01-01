@@ -311,7 +311,7 @@ export function AuthCenterPanel({
         <div className="flex min-w-0 flex-wrap gap-2 text-xs text-muted-foreground sm:ml-auto">
           {services.isError ? t("accounts.unknown") : !services.isSuccess ? t("accounts.loading") :
             usedBy.length ? usedBy.map(bundle => (
-              <button key={bundle.id} type="button" className="min-w-0 text-left text-primary underline"
+              <button key={bundle.id} type="button" className="min-w-0 max-w-full truncate text-left text-primary underline" title={bundle.name}
                 onClick={() => openService(bundle)}>{bundle.name}</button>
             )) : t("accounts.unused")}
         </div>

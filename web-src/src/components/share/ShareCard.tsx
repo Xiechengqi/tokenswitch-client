@@ -128,7 +128,7 @@ export function ShareCard({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-2 sm:flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-semibold">{name}</h3>
+              <h3 className="max-w-full truncate text-lg font-semibold" title={name}>{name}</h3>
               <ShareDisplayStatusBadge status={displayStatus} />
               {service && <BundleHealth bundle={service.bundle} usage={service.usage} expired={service.expired} />}
               {apps.map(app => <Badge key={app} variant="outline">{t(`usage.appFilter.${app}`)}</Badge>)}

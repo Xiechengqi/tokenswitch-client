@@ -4263,13 +4263,11 @@ impl ShareStore {
                 continue;
             }
 
-            let fingerprint = runtime_metadata_fingerprint_for_share(share, providers);
-            let current_fingerprint = share
-                .runtime_snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.get("runtimeMetadataFingerprint"))
-                .and_then(Value::as_str);
-            if current_fingerprint == Some(fingerprint.as_str()) {
+            let (fingerprint, revisions) = runtime_snapshot_keys(share, providers);
+            if share.runtime_snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot["runtimeMetadataFingerprint"] == fingerprint
+                    && snapshot["providerRevisions"] == revisions
+            }) {
                 continue;
             }
 
@@ -4493,7 +4491,7 @@ fn runtime_snapshot_for_share(
         let runtime_plan = providers.runtime_plan(item.app, &item.provider.id);
         crate::domain::health::provider_health_for_plan(item, usage, runtime_plan.as_deref())
     });
-    let last_request = usage
+    let mut last_request = usage
         .select_logs(&crate::domain::usage::history::UsageSelection {
             app: Some(share.app),
             provider_id: Some(share.provider_id.clone()),
@@ -4504,12 +4502,26 @@ fn runtime_snapshot_for_share(
         .ok()
         .and_then(|logs| logs.into_iter().next());
 
+    if let Some(log) = &mut last_request {
+        log.provider_name = crate::domain::providers::presentation::public_provider_name(
+            log.family_id.as_deref().or_else(|| {
+                provider.and_then(|item| {
+                    crate::domain::providers::bundle::bundle_family_id(&item.provider)
+                })
+            }),
+            log.profile_id.as_deref().or_else(|| {
+                provider.and_then(|item| item.resource.profile_id.as_ref().map(|id| id.as_str()))
+            }),
+            &log.provider_name,
+        );
+    }
+    let (fingerprint, revisions) = runtime_snapshot_keys(share, providers);
     json!({
         "shareId": share.id,
         "app": share.app,
         "providerId": share.provider_id,
         "providerType": share.provider_type,
-        "providerName": provider.map(|item| item.provider.name.clone()),
+        "providerName": provider.map(|item| item.public_name()),
         "accountEmail": descriptor.upstream_provider.as_ref().and_then(|item| item.account_email.clone()).or_else(|| share.account_email.clone()),
         "subscriptionLevel": descriptor.upstream_provider.as_ref().and_then(|item| item.subscription_level.clone()).or_else(|| share.subscription_level.clone()),
         "subscriptionExpiresAt": descriptor.upstream_provider.as_ref().and_then(|item| item.subscription_expires_at.clone()),
@@ -4524,12 +4536,14 @@ fn runtime_snapshot_for_share(
         "appProviders": descriptor.app_providers,
         "appAvailability": descriptor.app_availability,
         "modelHealth": descriptor.model_health,
-        "runtimeMetadataFingerprint": runtime_metadata_fingerprint_for_share(share, providers),
+        "runtimeMetadataFingerprint": fingerprint,
+        "providerRevisions": revisions,
         "updatedAtMs": now_ms(),
     })
 }
 
-fn runtime_metadata_fingerprint_for_share(share: &Share, providers: &ProviderStore) -> String {
+// Display revisions invalidate the local snapshot without changing runtime identity.
+fn runtime_snapshot_keys(share: &Share, providers: &ProviderStore) -> (String, Value) {
     let mut bindings = if share.bindings.is_empty() {
         vec![(share.app, share.provider_id.clone())]
     } else {
@@ -4540,6 +4554,7 @@ fn runtime_metadata_fingerprint_for_share(share: &Share, providers: &ProviderSto
             .collect::<Vec<_>>()
     };
     bindings.sort();
+    let mut revisions = Vec::new();
     let signatures = bindings
         .into_iter()
         .map(|(app, provider_id)| {
@@ -4556,10 +4571,10 @@ fn runtime_metadata_fingerprint_for_share(share: &Share, providers: &ProviderSto
                         })
                         .map(|provider| provider.resource.revision)
                 });
+            revisions.push(provider_revision);
             json!({
                 "app": app,
                 "providerId": provider_id,
-                "providerRevision": provider_revision,
                 "runtimeFingerprint": plan.as_ref().map(|plan| plan.runtime_fingerprint.as_str()).unwrap_or("missing-runtime-plan"),
                 "healthFingerprint": plan.as_ref().map(|plan| plan.health_fingerprint()).unwrap_or_else(|| "missing-runtime-plan".to_string()),
             })
@@ -4567,7 +4582,7 @@ fn runtime_metadata_fingerprint_for_share(share: &Share, providers: &ProviderSto
         .collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&signatures)
         .expect("Share runtime metadata fingerprint input is serializable");
-    hex::encode(Sha256::digest(bytes))
+    (hex::encode(Sha256::digest(bytes)), json!(revisions))
 }
 
 fn subscription_expiry_fingerprint(snapshot: Option<&Value>) -> Vec<String> {
@@ -7589,6 +7604,7 @@ mod tests {
 
     #[test]
     fn provider_runtime_snapshot_reconciliation_is_idempotent_and_tracks_defaults() {
+        use crate::domain::usage::store::{TokenUsage, UsageLog, UsageModelMetadata};
         let mut providers = ProviderStore::default();
         providers.upsert_with_resource(
             AppKind::Codex,
@@ -7622,7 +7638,17 @@ mod tests {
         let original = store.upsert(input).unwrap();
         let provider_keys =
             BTreeSet::from([(AppKind::Codex, "runtime-defaults-provider".to_string())]);
-        let usage = UsageStore::default();
+        let mut usage = UsageStore::default();
+        usage.push(UsageLog::new(
+            AppKind::Codex,
+            original.provider_id.clone(),
+            "Private".into(),
+            ProviderType::Codex,
+            200,
+            1,
+            UsageModelMetadata::default(),
+            TokenUsage::default(),
+        ));
 
         let first = store.reconcile_runtime_snapshots_for_providers(
             &provider_keys,
@@ -7639,6 +7665,26 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(first_share.config_revision, original.config_revision);
+        let snapshot = first_share.runtime_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot["providerName"], "OpenAI API Key");
+        assert_eq!(snapshot["lastRequest"]["providerName"], "OpenAI API Key");
+        providers.providers[0].provider.name = "Another private name".into();
+        providers.providers[0].resource.revision += 1;
+        providers.rebuild_runtime_index(&accounts).unwrap();
+        store.reconcile_runtime_snapshots_for_providers(
+            &provider_keys,
+            &providers,
+            Some(&accounts),
+            &usage,
+        );
+        let renamed = store
+            .get("runtime-defaults-share")
+            .unwrap()
+            .runtime_snapshot
+            .as_ref()
+            .unwrap();
+        assert_eq!(renamed["runtimeMetadataFingerprint"], first_fingerprint);
+        assert!(!renamed.to_string().contains("Another private name"));
 
         let repeated = store.reconcile_runtime_snapshots_for_providers(
             &provider_keys,

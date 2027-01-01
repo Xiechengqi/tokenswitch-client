@@ -85,7 +85,7 @@ import {
   duplicateProviderBundleDraft,
   editProviderBundleDraft,
   normalizeRequestFilter,
-  providerBundleIdentityEditable,
+  providerBundleWebsiteEditable,
   resolvePersistedClaudeControlTarget,
   resolvePersistedCodexControlTarget,
   type BundleValidationField,
@@ -128,6 +128,7 @@ interface ProviderBundleEditorProps {
   initialFamilyId?: string;
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
+  bundles?: ProviderBundleView[];
   duplicate?: boolean;
   repairAccountId?: string;
   repairReason?: string;
@@ -333,6 +334,7 @@ function ActiveProviderBundleEditor({
   initialFamilyId,
   workspaceId,
   bundle,
+  bundles = [],
   duplicate = false,
   initialSection,
   repairAccountId,
@@ -343,13 +345,15 @@ function ActiveProviderBundleEditor({
   const { t } = useTranslation();
   const initialFamily = (initialFamilyId && familyById(initialFamilyId)) || recommendedFamily();
   const sharesQuery = useSharesQuery();
+  const existingNames = bundles.map(item => item.name);
+  const nameEdited = useRef(false);
   const state = useProviderDraft(
     () =>
       bundle
         ? duplicate
-          ? duplicateProviderBundleDraft(bundle)
+          ? duplicateProviderBundleDraft(bundle, existingNames)
           : editProviderBundleDraft(bundle)
-        : createDraftForSelectedFamily(initialFamily),
+        : createDraftForSelectedFamily(initialFamily, existingNames),
     sharesQuery.data,
   );
   const {
@@ -369,7 +373,7 @@ function ActiveProviderBundleEditor({
   } = state;
   const persisted = (Boolean(bundle) && !duplicate) || draft.expectedRevision !== undefined;
   const family = familyById(draft.familyId) ?? initialFamily;
-  const identityEditable = providerBundleIdentityEditable(family);
+  const websiteEditable = providerBundleWebsiteEditable(family);
   // New and duplicate drafts have their own UUID, which is retained on save.
   const disclosures = useDisclosurePreferences(
     `provider-disclosures:v1:${JSON.stringify([...workspaceId, draft.id])}`,
@@ -547,6 +551,9 @@ function ActiveProviderBundleEditor({
       if (draft.accountGeneration != null) return;
       const account = accounts.find((item) => item.id === draft.accountId);
       if (account?.authIdentityGeneration == null) return;
+      if (state.baseline.accountId === account.id) {
+        state.setInitialAccount(account.id, account.authIdentityGeneration);
+      }
       setDraft((current) => {
         if (current.accountId !== account.id || current.accountGeneration != null) {
           return current;
@@ -558,9 +565,10 @@ function ActiveProviderBundleEditor({
       });
       return;
     }
+    if (persisted) return;
     const preferred = preferredManagedAccount(accounts);
     if (!preferred) return;
-    if (!persisted) state.setInitialAccount(preferred.id, preferred.authIdentityGeneration);
+    state.setInitialAccount(preferred.id, preferred.authIdentityGeneration);
     setDraft((current) => {
       if (current.accountId) return current;
       return {
@@ -620,7 +628,8 @@ function ActiveProviderBundleEditor({
     setAttempted(false);
     setPicked(true);
     setShareAccessError(null);
-    resetProvider(createDraftForSelectedFamily(next));
+    const initial = createDraftForSelectedFamily(next, existingNames);
+    resetProvider(nameEdited.current ? { ...initial, name: draft.name } : initial, initial);
     setMergingPolicies(false);
     resetShare(createBundleShareDraft(undefined, true));
     setSaveError(null);
@@ -784,6 +793,11 @@ function ActiveProviderBundleEditor({
       <AccountLoginExpired.Provider value={loginExpired}>
         <ProviderConnectionSection
           state={state}
+          duplicateName={bundles.some(item => item.id !== draft.id && item.name.trim() === draft.name.trim())}
+          onNameChange={(name) => {
+            nameEdited.current = true;
+            setDraft(current => ({ ...current, name }));
+          }}
           family={family}
           accounts={accounts}
           validationState={validationState}
@@ -947,13 +961,13 @@ function ActiveProviderBundleEditor({
     <ConfigCard
       icon={<NotebookPen className="h-4 w-4 text-muted-foreground" />}
       id="bundle-card-identity"
-      title={t(identityEditable ? "providerSetup.basics" : "serverProviderForm.basic.notes")}
-      summary={[identityEditable && draft.websiteUrl, draft.notes].filter(Boolean).join(" · ")}
+      title={t(websiteEditable ? "providerSetup.basics" : "serverProviderForm.basic.notes")}
+      summary={[websiteEditable && draft.websiteUrl, draft.notes].filter(Boolean).join(" · ")}
       open={disclosures.values.identity === true}
       onOpenChange={(open) => setCardOpen("identity", open)}
     >
       <div className="space-y-4">
-        {identityEditable && (
+        {websiteEditable && (
           <div className="space-y-1.5">
             <Label htmlFor="bundle-field-website">{t("serverProviderForm.basic.website")}</Label>
             <Input
@@ -965,7 +979,7 @@ function ActiveProviderBundleEditor({
           </div>
         )}
         <div className="space-y-1.5">
-          <Label className={identityEditable ? undefined : "sr-only"} htmlFor="bundle-field-notes">
+          <Label className={websiteEditable ? undefined : "sr-only"} htmlFor="bundle-field-notes">
             {t("serverProviderForm.basic.notes")}
           </Label>
           <Textarea
@@ -1171,19 +1185,19 @@ function ActiveProviderBundleEditor({
             id="bundle-title"
             tabIndex={-1}
             className="scroll-mt-24 truncate text-lg font-semibold focus-visible:outline-none"
-            title={draft.name}
+            title={showFamilyStep ? undefined : draft.name}
           >
-            {persisted ? draft.name || title : t(tenant ? "provider.tenantTitle" : "providerBundle.create")}
+            {showFamilyStep ? t(tenant ? "provider.tenantTitle" : "providerBundle.create") : draft.name.trim() || title}
           </h1>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span className={showFamilyStep ? "break-words" : "truncate"}>
               {showFamilyStep
                 ? t(tenant ? "provider.tenantHint" : "providerSetup.pickHint")
-                : !persisted || draft.name !== title
+                : draft.name.trim() && draft.name.trim() !== title
                   ? title
-                  : t("providerBundle.edit")}
+                  : t(persisted ? "providerBundle.edit" : tenant ? "provider.tenantTitle" : "providerBundle.create")}
             </span>
-            {!showFamilyStep && !identityEditable && /^https?:\/\//i.test(draft.websiteUrl) && (
+            {!showFamilyStep && !websiteEditable && /^https?:\/\//i.test(draft.websiteUrl) && (
               <a
                 className="max-w-full truncate underline underline-offset-2 focus-visible:outline-offset-[-2px]"
                 target="_blank"

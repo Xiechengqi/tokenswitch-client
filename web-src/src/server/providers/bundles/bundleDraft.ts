@@ -383,21 +383,18 @@ function sourceSurface(
   return source;
 }
 
-export function providerBundleIdentityEditable(
+export function providerBundleWebsiteEditable(
   family: ProviderFamilySpec,
 ): boolean {
   return profileById(family.credentialProfileId)?.formComposition === "custom";
 }
 
-function canonicalBundleIdentity(family: ProviderFamilySpec): {
-  name: string;
-  websiteUrl: string;
-} {
+function bundleWebsite(family: ProviderFamilySpec, websiteUrl?: string): string {
+  if (providerBundleWebsiteEditable(family)) return websiteUrl ?? "";
   const profile = profileById(family.credentialProfileId);
   if (!profile)
     throw new Error(`Unknown profile ${family.credentialProfileId}`);
-  const preset = createDraftForProfile(profile);
-  return { name: family.label, websiteUrl: preset.websiteUrl };
+  return createDraftForProfile(profile).websiteUrl;
 }
 
 function modelControlProfilesForFamily(
@@ -740,8 +737,19 @@ export const passthroughProbes: Record<string, Partial<Record<CoreProviderApp, s
   "family.openrouter": { claude: "anthropic/claude-haiku-4.5", codex: "openai/gpt-5.6-luna" },
 };
 
+function availableName(base: string, existing: readonly string[]) {
+  const names = new Set(existing.map(name => name.trim()));
+  if (!names.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const suffix = " " + n;
+    const candidate = base.slice(0, 60 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + suffix;
+    if (!names.has(candidate)) return candidate;
+  }
+}
+
 export function createProviderBundleDraft(
   family: ProviderFamilySpec,
+  existingNames: readonly string[] = [],
 ): ProviderBundleEditorDraft {
   const id = crypto.randomUUID();
   const surfaces = family.surfaces.map((surface) =>
@@ -776,9 +784,7 @@ export function createProviderBundleDraft(
   const draft: ProviderBundleEditorDraft = {
     id,
     familyId: family.familyId,
-    name: providerBundleIdentityEditable(family)
-      ? sourcePreset.name
-      : family.label,
+    name: availableName(family.label, existingNames),
     websiteUrl: sourcePreset.websiteUrl,
     notes: "",
     icon: sourcePreset.icon,
@@ -827,9 +833,6 @@ export function editProviderBundleDraft(
   const sourceResource = bundle.surfaces[source.app];
   const binding = sourceResource?.provider.meta?.authBinding;
   const model = initialBundleModel(family, surfaces);
-  const identity = providerBundleIdentityEditable(family)
-    ? { name: bundle.name, websiteUrl: bundle.websiteUrl ?? "" }
-    : canonicalBundleIdentity(family);
   const secrets = Object.fromEntries(
     credentialSlotsForFamily(family).map(({ pointer }) => {
       const actual = configuredSlot(bundle.credentialSlots, pointer) ?? pointer;
@@ -846,8 +849,8 @@ export function editProviderBundleDraft(
   const draft: ProviderBundleEditorDraft = {
     id: bundle.id,
     familyId: bundle.familyId,
-    name: identity.name,
-    websiteUrl: identity.websiteUrl,
+    name: bundle.name,
+    websiteUrl: bundleWebsite(family, bundle.websiteUrl),
     notes: bundle.notes ?? "",
     icon: resolveBundleIcon(bundle.familyId, bundle.icon),
     iconColor: bundle.iconColor,
@@ -901,15 +904,14 @@ export function editProviderBundleDraft(
 
 export function duplicateProviderBundleDraft(
   bundle: ProviderBundleView,
+  existingNames: readonly string[] = [],
 ): ProviderBundleEditorDraft {
   const source = editProviderBundleDraft(bundle);
-  const family = familyById(bundle.familyId);
-  if (!family) throw new Error(`Unknown family ${bundle.familyId}`);
   const id = crypto.randomUUID();
   return {
     ...source,
     id,
-    name: providerBundleIdentityEditable(family) ? `${source.name} copy` : source.name,
+    name: availableName(source.name.trim(), [...existingNames, source.name]),
     expectedRevision: undefined,
     clientRequestId: crypto.randomUUID(),
     shared: source.shared && {
@@ -1643,14 +1645,11 @@ export function toProviderBundleWriteDraft(
   draft = normalizeBundleTestApp(draft);
   const family = familyById(draft.familyId);
   if (!family) throw new Error(`Unknown family ${draft.familyId}`);
-  const identity = providerBundleIdentityEditable(family)
-    ? { name: draft.name.trim(), websiteUrl: draft.websiteUrl.trim() }
-    : canonicalBundleIdentity(family);
   return {
     id: draft.id,
     familyId: draft.familyId,
-    name: identity.name,
-    websiteUrl: identity.websiteUrl || undefined,
+    name: draft.name.trim(),
+    websiteUrl: bundleWebsite(family, draft.websiteUrl.trim()) || undefined,
     notes: draft.notes.trim() || undefined,
     icon: draft.icon,
     iconColor: draft.iconColor,

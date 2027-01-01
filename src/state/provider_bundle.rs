@@ -585,6 +585,58 @@ fn rebind_preview(
 }
 
 impl ServerStateInner {
+    /// A display edit must not reconstruct credentials, model policy or a
+    /// managed binding from the editor's (possibly stale) account catalog.
+    pub(crate) async fn rename_provider_bundle_command(
+        self: &Arc<Self>,
+        id: String,
+        expected_revision: u64,
+        name: String,
+    ) -> anyhow::Result<Result<ProviderBundleView, ProviderCommandError>> {
+        if name.trim().is_empty() || name != name.trim() {
+            return Ok(Err(bundle_invalid(
+                "Provider Bundle name must be non-empty and trimmed",
+            )));
+        }
+        let guard = self.reference_mutations.clone().lock_owned().await;
+        let accounts = self.accounts.read().await.clone();
+        self.commit_provider_change_under_reference_guard(guard, move |store| {
+            let mut surfaces = store
+                .providers
+                .iter_mut()
+                .filter(|stored| {
+                    stored.has_current_client_profile()
+                        && !stored.provider_type.is_retired()
+                        && !stored.provider_type.is_archived()
+                        && is_explicit_bundle_surface(&stored.provider)
+                        && provider_bundle_id(&stored.provider) == Some(id.as_str())
+                })
+                .collect::<Vec<_>>();
+            let revision = surfaces
+                .iter()
+                .map(|s| s.resource.revision)
+                .max()
+                .ok_or(ProviderCommandError::NotFound)?;
+            if revision != expected_revision {
+                return Err(provider_revision_conflict(expected_revision, revision));
+            }
+            let changed = surfaces.iter().any(|s| s.provider.name != name);
+            if changed {
+                for stored in &mut surfaces {
+                    stored.provider.name.clone_from(&name);
+                    stored.resource.revision = revision.saturating_add(1);
+                }
+            }
+            let bundle = provider_bundle_views_from_store(store, &accounts)
+                .map_err(bundle_invalid)?
+                .into_iter()
+                .find(|bundle| bundle.id == id)
+                .ok_or(ProviderCommandError::NotFound)?;
+            Ok((bundle, changed))
+        })
+        .await
+    }
+
     pub async fn upsert_provider_bundle_command(
         self: &Arc<Self>,
         draft: ProviderBundleWriteDraft,

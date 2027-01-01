@@ -19,7 +19,7 @@ import {
   modelPoliciesForFamily,
   normalizeBundleTestApp,
   perAppModelPoliciesDiffer,
-  providerBundleIdentityEditable,
+  providerBundleWebsiteEditable,
   requiresPerAppModelPolicy,
   resolvePersistedClaudeControlTarget,
   resolvePersistedCodexControlTarget,
@@ -671,15 +671,32 @@ describe("Provider Bundle drafts", () => {
     expect(toProviderBundleWriteDraft(draft).modelPolicy).toBe("single");
   });
 
-  it("keeps preset identity canonical while Custom HTTP remains editable", () => {
+  it("round-trips imported and long names on unrelated changes", () => {
+    for (const name of ["Kimi 会员", "x".repeat(78)]) {
+      const draft = editProviderBundleDraft({ ...openAiOAuthBundle(), name });
+      expect(draft.name).toBe(name);
+      draft.notes = "other change";
+      expect(toProviderBundleWriteDraft(draft).name).toBe(name);
+    }
+  });
+
+  it("numbers new services and copies at the first gap", () => {
+    const family = familyById("family.openai_oauth")!;
+    const names = [family.label, family.label + " 3"];
+    expect(createProviderBundleDraft(family, names).name).toBe(family.label + " 2");
+    const source = { ...openAiOAuthBundle(), name: "My plan" };
+    expect(duplicateProviderBundleDraft(source, ["My plan", "My plan 2"]).name).toBe("My plan 3");
+  });
+
+  it("keeps preset websites canonical and accepts local service names", () => {
     const presetFamily = familyById("family.nvidia")!;
     const preset = createProviderBundleDraft(presetFamily);
-    preset.name = "Renamed NVIDIA";
+    preset.name = "  Renamed NVIDIA  ";
     preset.websiteUrl = "https://example.invalid";
 
-    expect(providerBundleIdentityEditable(presetFamily)).toBe(false);
+    expect(providerBundleWebsiteEditable(presetFamily)).toBe(false);
     expect(toProviderBundleWriteDraft(preset)).toMatchObject({
-      name: "NVIDIA",
+      name: "Renamed NVIDIA",
       websiteUrl: "https://build.nvidia.com",
     });
 
@@ -687,7 +704,7 @@ describe("Provider Bundle drafts", () => {
     const custom = createProviderBundleDraft(customFamily);
     custom.name = "Private gateway";
     custom.websiteUrl = "https://gateway.example";
-    expect(providerBundleIdentityEditable(customFamily)).toBe(true);
+    expect(providerBundleWebsiteEditable(customFamily)).toBe(true);
     expect(toProviderBundleWriteDraft(custom)).toMatchObject({
       name: "Private gateway",
       websiteUrl: "https://gateway.example",
@@ -726,7 +743,7 @@ describe("Provider Bundle drafts", () => {
     }
 
     expect(draft).toMatchObject({
-      name: "Custom Provider",
+      name: "Custom",
       websiteUrl: "",
       icon: "custom",
       iconColor: undefined,
@@ -1274,7 +1291,7 @@ describe("Provider Bundle drafts", () => {
     const family = familyById("family.custom_http")!;
     const draft = createDraftForSelectedFamily(family);
     expect(draft).toMatchObject({
-      name: "Custom Provider",
+      name: "Custom",
       icon: "custom",
       websiteUrl: "",
       testApp: "codex",
@@ -1300,7 +1317,7 @@ describe("Provider Bundle drafts", () => {
       authScheme: "bearer",
     });
     expect(toProviderBundleWriteDraft(draft)).toMatchObject({
-      name: "Custom Provider",
+      name: "Custom",
       icon: "custom",
     });
   });

@@ -179,7 +179,7 @@ describe("Provider editor disclosures", () => {
     const cancel = vi.fn();
     let visit = 0;
     const render = async (bundle: ProviderBundleView, scope: WorkspaceScopeValue = OWNER_SCOPE,
-      options: { initialSection?: "model" | "repair" | import("./bundleShare").ShareFocus; duplicate?: boolean } = {}, remount=true) => {
+      options: { bundles?: ProviderBundleView[]; initialSection?: "model" | "repair" | import("./bundleShare").ShareFocus; duplicate?: boolean } = {}, remount=true) => {
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
         <ProviderBundleEditor key={remount?++visit:visit} bundle={bundle} {...options} onSaved={mocks.onSaved} onCancel={cancel} />
       </WorkspaceScope.Provider></QueryClientProvider>));
@@ -1107,6 +1107,56 @@ describe("Provider editor disclosures", () => {
     return bundle;
   }
 
+  it("renames a preset with expired login without rewriting settings or sharing", async () => {
+    const view = editorFixture();
+    const bundle = { ...codexBundle(true), name: "My subscription" };
+    const usageKey = ["usage", "request", "previous"];
+    const healthKey = ["share", "health"];
+    view.client.setQueryData(healthKey, { shares: [{ id: "share", name: bundle.name }] });
+    view.client.setQueryData(usageKey, { data: { bundleId: bundle.id, providerName: bundle.name } });
+    mocks.accounts = [{ id: "openai-account", provider: "codex_oauth", requiresReauthorization: true } as ManagedAuthAccount];
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, name: "Second", revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { bundles: [bundle, { ...bundle, id: "other", name: "Second" }] });
+      const field = view.container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+      const title = () => view.container.querySelector("#bundle-title")?.textContent;
+      expect(field?.value).toBe(bundle.name);
+      expect(field.maxLength).toBe(60);
+      expect(title()).toBe(bundle.name);
+      expect(view.container.textContent).toContain(i18n.t("providerBundle.privateName", { brand: "OpenAI OAuth" }));
+      const warning = i18n.t("providerBundle.sameName");
+      expect(view.container.textContent).not.toContain(warning);
+      await act(async () => inputValue(field, "   "));
+      await act(async () => control("common.save", view.container).click());
+      expect(field.getAttribute("aria-invalid")).toBe("true");
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+      await act(async () => inputValue(field, " Second "));
+      expect(title()).toBe("Second");
+      expect(view.container.textContent).toContain(warning);
+      await act(async () => control("common.save", view.container).click());
+      expect(mocks.upsertBundle).toHaveBeenCalledWith({ id: bundle.id, expectedRevision: 1, name: "Second" });
+      expect(view.client.getQueryState(usageKey)?.isInvalidated).toBe(true);
+      expect(view.client.getQueryState(healthKey)?.isInvalidated).toBe(true);
+      expect(mocks.shareSave).not.toHaveBeenCalled();
+    } finally {
+      await view.close();
+    }
+  });
+
+  it("numbers custom copies and explains public names only in the owner workspace", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    try {
+      await view.render(bundle, OWNER_SCOPE, { duplicate: true, bundles: [bundle] });
+      expect(view.container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom 2");
+      expect(view.container.textContent).toContain(i18n.t("providerBundle.publicName"));
+      await view.render(bundle, { role: "tenant", leaseId: "lease", commands: null });
+      expect(view.container.textContent).not.toContain(i18n.t("providerBundle.publicName"));
+    } finally {
+      await view.close();
+    }
+  });
+
   it("changes the connection dot and active Codex badge together when login expires and recovers", async () => {
     const view = editorFixture();
     const bundle = codexBundle(true);
@@ -1241,6 +1291,7 @@ describe("Provider editor disclosures", () => {
       expect(container.querySelector("#bundle-section-family")).toBeNull();
       await openPanel(container, "#bundle-card-identity");
       await act(async () => inputValue(notes()!, "keep this"));
+      await act(async () => inputValue(container.querySelector("#bundle-field-name")!, "Work"));
       await act(async () => control("providerSetup.changeType").click());
       expect(picked()).toHaveLength(1);
       const search = container.querySelector<HTMLInputElement>("#bundle-section-family input")!;
@@ -1259,6 +1310,7 @@ describe("Provider editor disclosures", () => {
       await act(async () => control("providerEdit.switchConfirm").click());
       await openPanel(container, "#bundle-card-identity");
       expect(notes()?.value).toBe("");
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Work");
       expect(mocks.upsertBundle).not.toHaveBeenCalled();
     } finally {
       await view.close();
@@ -1292,7 +1344,7 @@ describe("Provider editor disclosures", () => {
       await act(async () => control("providerSetup.changeType").click());
       await act(async () => inputValue(container.querySelector<HTMLInputElement>("#bundle-section-family input")!, "硅基流动"));
       await act(async () => control("providerGuide.useCustom").click());
-      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom Provider");
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom");
     } finally {
       await view.close();
     }
@@ -2042,7 +2094,7 @@ describe("Provider Bundle editor save stages", () => {
         expect(container.querySelector("input")).toBeNull();
         expect(mocks.getBundleDeletePreview).toHaveBeenCalledWith(bundle.id);
         await act(async () => button("cursorRetirement.create")!.click());
-        expect(container.querySelector("#bundle-field-name")).toBeNull();
+        expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe(familyById("family.grok_oauth")!.label);
         expect(container.textContent).toContain(familyById("family.grok_oauth")!.label);
         expect(container.textContent).not.toContain("old-cursor-account");
         expect(mocks.upsertBundle).not.toHaveBeenCalled();
@@ -2119,8 +2171,8 @@ describe("Provider Bundle editor save stages", () => {
       const custom = container.querySelector<HTMLButtonElement>('#bundle-section-family [role="group"] button')!;
       expect(custom.textContent).toContain(i18n.t("providerBundle.familyCustom"));
       await act(async () => custom.click());
-      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom Provider");
-      expect(container.querySelector('[title="Custom Provider"]')?.querySelectorAll("svg circle").length).toBe(3);
+      expect(container.querySelector<HTMLInputElement>("#bundle-field-name")?.value).toBe("Custom");
+      expect(container.querySelector('[title="Custom"]')?.querySelectorAll("svg circle").length).toBe(3);
       expect(container.querySelector("#provider-bundle-quick-preset")).toBeNull();
       expect(container.querySelector("#provider-bundle-quick-preset-hint")).toBeNull();
       expect(container.textContent).not.toContain("Anthropic Bearer Relay");

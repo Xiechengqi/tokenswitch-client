@@ -9,6 +9,7 @@ use crate::domain::usage::query::{
 };
 use crate::domain::usage::store::{UsageLog, UsageStore};
 use crate::infra::{resident_memory, resources};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -257,6 +258,79 @@ async fn other_dashboard_report<T: Send + 'static>(
         .map_err(dashboard_error)
 }
 
+struct UsageNames<'a> {
+    bundles: HashMap<&'a str, &'a String>,
+    shares: HashMap<&'a str, &'a String>,
+}
+
+impl UsageNames<'_> {
+    fn bundle(&self, id: &str, name: &mut String) {
+        if let Some(current) = self.bundles.get(id) {
+            name.clone_from(current);
+        }
+    }
+
+    fn share(&self, id: &str, name: &mut Option<String>) {
+        if let Some(&current) = self.shares.get(id) {
+            *name = Some(current.clone());
+        }
+    }
+
+    fn request(&self, log: &mut UsageLog) {
+        self.bundle(&log.bundle_id, &mut log.provider_name);
+        if let Some(id) = &log.share_id {
+            self.share(id, &mut log.share_name);
+        }
+    }
+}
+
+// Match the Share card: multiple App bindings can point at one service.
+// A standalone Share or an ambiguous binding keeps the Share's own name.
+fn usage_share_name<'a>(share: &'a Share, bundles: &HashMap<&str, &'a String>) -> &'a String {
+    let own = share
+        .display_name
+        .as_ref()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(&share.id);
+    if share.bindings.is_empty() {
+        return bundles
+            .get(share.provider_id.as_str())
+            .copied()
+            .unwrap_or(own);
+    }
+    let mut matches = share
+        .bindings
+        .iter()
+        .filter_map(|binding| bundles.get_key_value(binding.provider_id.as_str()));
+    match matches.next() {
+        Some((id, &name)) if matches.all(|(other, _)| other == id) => name,
+        _ => own,
+    }
+}
+
+// Use one workspace snapshot for both names. Missing IDs keep the logged name.
+// Only the returned rows change, never the accounting or export records.
+async fn resolve_usage_names(state: &ServerState, apply: impl FnOnce(&UsageNames<'_>)) {
+    let providers = state.providers.read().await;
+    let shares = state.shares.read().await;
+    let bundles = providers
+        .providers
+        .iter()
+        .filter(|stored| stored.has_current_client_profile())
+        .filter_map(|stored| {
+            crate::domain::providers::bundle::bundle_id(&stored.provider)
+                .map(|id| (id, &stored.provider.name))
+        })
+        .collect();
+    let shares = shares
+        .shares
+        .iter()
+        .filter(|share| share.status != "deleted")
+        .map(|share| (share.id.as_str(), usage_share_name(share, &bundles)))
+        .collect();
+    apply(&UsageNames { bundles, shares });
+}
+
 pub(in crate::api) async fn usage_overview(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -269,6 +343,15 @@ pub(in crate::api) async fn usage_overview(
     if !data.blocked_callers.is_empty() {
         resolve_blocked_callers(&mut data, &state, now_ms() as i64).await;
     }
+    resolve_usage_names(&state, |names| {
+        for row in &mut data.service_failures {
+            names.bundle(&row.bundle_id, &mut row.provider_name);
+        }
+        for row in &mut data.blocked_callers {
+            names.share(&row.share_id, &mut row.share_name);
+        }
+    })
+    .await;
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
 }
 
@@ -389,8 +472,17 @@ pub(in crate::api) async fn usage_facets(
 ) -> Result<DashboardReply<UsageFacetsResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
+    let DashboardReply(mut data, slot) =
         dashboard_report(&state, query, FacetsReport::default()).await?;
+    resolve_usage_names(&state, |names| {
+        for row in &mut data.bundles {
+            names.bundle(&row.bundle_id, &mut row.provider_name);
+        }
+        for row in &mut data.shares {
+            names.share(&row.share_id, &mut row.share_name);
+        }
+    })
+    .await;
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
 }
 
@@ -402,10 +494,16 @@ pub(in crate::api) async fn usage_provider_bundles(
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
     let runtime = state.providers.read().await.runtime_index.clone();
-    let DashboardReply(data, slot) = other_dashboard_report(&state, move |usage| {
+    let DashboardReply(mut data, slot) = other_dashboard_report(&state, move |usage| {
         usage.query_provider_bundles(&query, &runtime)
     })
     .await?;
+    resolve_usage_names(&state, |names| {
+        for row in &mut data {
+            names.bundle(&row.bundle_id, &mut row.provider_name);
+        }
+    })
+    .await;
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
 }
 
@@ -440,8 +538,14 @@ pub(in crate::api) async fn usage_shares(
 ) -> Result<DashboardReply<UsageSharesResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
+    let DashboardReply(mut data, slot) =
         other_dashboard_report(&state, move |usage| usage.query_shares(&query)).await?;
+    resolve_usage_names(&state, |names| {
+        for row in &mut data {
+            names.share(&row.share_id, &mut row.share_name);
+        }
+    })
+    .await;
     Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
 }
 
@@ -459,7 +563,7 @@ pub(in crate::api) async fn usage_requests(
     let (query, meta) = usage_query(params)?;
     let DashboardReply(page, slot) =
         dashboard_report(&state, query, RequestsReport::new(cursor, limit)).await?;
-    let (data, next_cursor, total) = page.map_err(|error| match error {
+    let (mut data, next_cursor, total) = page.map_err(|error| match error {
         crate::domain::usage::query::UsageCursorError::NotFound => ApiError::bad_request(
             "cursor does not identify a request in the current filtered range",
         ),
@@ -467,6 +571,12 @@ pub(in crate::api) async fn usage_requests(
             ApiError::internal(anyhow::anyhow!("Usage history is unavailable"))
         }
     })?;
+    resolve_usage_names(&state, |names| {
+        for log in &mut data {
+            names.request(log);
+        }
+    })
+    .await;
     Ok(DashboardReply(
         UsageRequestPageResponse {
             data: data.into_iter().map(Into::into).collect(),
@@ -497,7 +607,8 @@ pub(in crate::api) async fn usage_request_detail(
         }))
     })
     .await?;
-    let log = log.ok_or_else(|| ApiError::not_found("usage request not found"))?;
+    let mut log = log.ok_or_else(|| ApiError::not_found("usage request not found"))?;
+    resolve_usage_names(&state, |names| names.request(&mut log)).await;
     let generated_at_ms = now_ms();
     Ok(DashboardReply(
         UsageDataResponse {

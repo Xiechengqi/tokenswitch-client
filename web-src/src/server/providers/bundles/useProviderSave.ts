@@ -1,4 +1,5 @@
 import type { ShareRouterSync } from "@/lib/api/share";
+import { usageKeys } from "@/lib/query/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import { GrantReviewCancelled } from "@/lib/grant-capability-preview";
 import { isShareRevisionConflict } from "@/lib/providerErrors";
@@ -32,6 +33,8 @@ import {
   applyBundleProviderSave,
   BundleSaveUncertainError,
   prepareBundleProviderSave,
+  providerDraftFingerprint,
+  renameBundle,
   reconcileBundleSaveDraft,
   type BundleSaveConfirmation,
 } from "./bundleSave";
@@ -125,7 +128,12 @@ export function useProviderSave({
     setPublishError(undefined);
     setSaveError(null);
     setLocalShareError(null);
-    const nextValidation = firstBundleValidationIssue(draft);
+    // A preset's local name has no Share settings to publish. Custom names
+    // are public and keep the existing Share preflight and sync sequence.
+    const localRename = savedBundle && draft.familyId !== "family.custom_http" &&
+      providerDirty && !state.shareDirty && !state.shareSavePending &&
+      providerDraftFingerprint({ ...draft, name: state.baseline.name }) === providerDraftFingerprint(state.baseline);
+    const nextValidation = localRename && draft.name.trim() ? null : firstBundleValidationIssue(draft);
     setValidation(nextValidation);
     if (nextValidation) {
       setSaveConfirmation(null);
@@ -145,7 +153,9 @@ export function useProviderSave({
     if (confirmation?.shareDraft !== shareDraft) confirmation = undefined;
     let prepared;
     try {
-      prepared = confirmation?.prepared ?? prepareBundleShare(effectiveShare);
+      prepared = localRename && savedBundle
+        ? { rename: savedBundle.revision }
+        : confirmation?.prepared ?? prepareBundleShare(effectiveShare);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setSaveConfirmation(null);
@@ -169,7 +179,26 @@ export function useProviderSave({
     setSubdomainError(null);
     const session = readWebSessionToken();
     let providerSaved = false;
+    const refreshName = (saved: ProviderBundleView) => {
+      if (!savedBundle || saved.name === savedBundle.name) return;
+      void queryClient.invalidateQueries({ queryKey: usageKeys.all });
+      void queryClient.invalidateQueries({ queryKey: shareKeys.health() });
+    };
+    const acceptBundle = (saved: ProviderBundleView) => {
+      refreshName(saved);
+      setSavedBundle(saved);
+      setSaveConfirmation(null);
+      resetProvider(editProviderBundleDraft(saved));
+    };
     try {
+      if ("rename" in prepared) {
+        const saved = await renameBundle(draft.id, prepared.rename, draft.name.trim());
+        acceptBundle(saved);
+        await queryClient.invalidateQueries({ queryKey: ["provider-bundles"] });
+        toast.success(t(tenant ? "provider.tenantSaved" : "providerBundle.saved"));
+        onSaved(saved);
+        return;
+      }
       if (draft.familyId === "family.custom_http" && (!confirmation || confirmation.preview)) {
         await providersApi.validateBundleDraft(toProviderBundleWriteDraft(draft), shareDraft.enabled);
       }
@@ -188,10 +217,8 @@ export function useProviderSave({
       }
       const saved = result.bundle;
       providerSaved = true;
-      setSavedBundle(saved);
+      acceptBundle(saved);
       setStage("share");
-      setSaveConfirmation(null);
-      resetProvider(editProviderBundleDraft(saved));
       setShareSavePending(true);
       const savedShare = await saveBundleShare(saved.id, effectiveShare, existingShare, {
         providerRevision: saved.revision,
@@ -256,7 +283,8 @@ export function useProviderSave({
         if (recovered) {
           setSavedBundle(latest);
           resetProvider(recovered, editProviderBundleDraft(latest));
-          setShareSavePending(true);
+          if (!localRename) setShareSavePending(true);
+          refreshName(latest);
         }
       }
       await Promise.allSettled([

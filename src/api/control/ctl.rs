@@ -808,7 +808,7 @@ pub(crate) async fn refresh_share_usage_item(
     provider: &StoredProvider,
 ) -> ControlRefreshShareUsageItem {
     let provider_id = provider.provider.id.clone();
-    let provider_name = Some(provider.provider.name.clone());
+    let provider_name = Some(provider.public_name());
     if let Some((_, reason)) = provider.provider_type.retirement() {
         return ControlRefreshShareUsageItem {
             app: app.as_str().to_string(),

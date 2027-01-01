@@ -2577,7 +2577,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
     if surfaces.is_empty() {
         return Err(ApiError::not_found("Provider Bundle not found"));
     }
-    let bundle_name = surfaces[0].provider.name.clone();
+    let bundle_name = surfaces[0].public_name();
     let bundle_keys = surfaces
         .iter()
         .map(|stored| (stored.app, stored.provider.id.clone()))
@@ -3398,6 +3398,17 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
     };
 
     let config = state.config.read().await;
+    let service_names = state
+        .providers
+        .read()
+        .await
+        .providers
+        .iter()
+        .filter_map(|stored| {
+            crate::domain::providers::bundle::bundle_id(&stored.provider)
+                .map(|id| (id.to_owned(), stored.provider.name.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
     let shares_store = state.shares.read().await;
     let ui_settings = state.ui_settings.read().await;
     let router_domain = ui_settings
@@ -3486,11 +3497,10 @@ pub(in crate::api) async fn web_share_health_status(state: &ServerState) -> Valu
         share_levels.push(level);
         share_items.push(json!({
             "id": share.id,
-            "name": share
-                .display_name
-                .clone()
+            "name": service_names.get(&share.provider_id)
+                .or(share.display_name.as_ref())
                 .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| share.id.clone()),
+                .unwrap_or(&share.id),
             "status": level.as_str(),
             "shareStatus": share.status,
             "enabled": share.enabled,

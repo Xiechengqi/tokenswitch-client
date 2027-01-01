@@ -62,7 +62,8 @@ export function useProviderDraft(initial: () => ProviderBundleEditorDraft, share
     });
   }
   function setInitialAccount(accountId: string, accountGeneration?: number) {
-    setBaseline((current) => (current.accountId ? current : { ...current, accountId, accountGeneration }));
+    setBaseline((current) => (current.accountId && (current.accountId !== accountId || current.accountGeneration != null)
+      ? current : { ...current, accountId, accountGeneration }));
   }
   function resetProvider(next: ProviderBundleEditorDraft, original = next) {
     probeModels.current = {};

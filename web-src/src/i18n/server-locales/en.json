@@ -1489,6 +1489,9 @@
     "reasoningAuto": "auto uses the catalog default of the model selected for the request."
   },
   "providerBundle": {
+    "privateName": "Only you see this name. Others see {{brand}}.",
+    "publicName": "Others can see this name when you share the service.",
+    "sameName": "Another service has this name.",
     "authAdvanced": "Advanced compatibility (usually unnecessary)",
     "authRecommended": "Use protocol recommendations",
     "authAutomatic": "Authentication is configured automatically for the upstream protocol.",

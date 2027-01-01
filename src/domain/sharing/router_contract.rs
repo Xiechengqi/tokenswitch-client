@@ -1921,7 +1921,7 @@ fn upstream_provider(
     ShareUpstreamProvider {
         kind: provider_type_id.clone(),
         app: app.to_string(),
-        provider_name: Some(provider.provider.name.clone()),
+        provider_name: Some(provider.public_name()),
         provider_type: Some(provider_type_id.clone()),
         account_label: account_context.account_label,
         account_email: account_context.account_email,
@@ -1984,7 +1984,7 @@ fn app_provider(input: AppProviderInput<'_>) -> ShareAppProvider {
     ShareAppProvider {
         gemini_ingress: provider.gemini_ingress(),
         id: provider.provider.id.clone(),
-        name: provider.provider.name.clone(),
+        name: provider.public_name(),
         app: app.to_string(),
         bundle_id: crate::domain::providers::bundle::bundle_id(&provider.provider)
             .map(str::to_string),
@@ -2780,6 +2780,34 @@ mod tests {
         let descriptor = descriptor_for_share_with_usage(&share, &providers, None);
         let provider = descriptor.app_providers.codex.first().unwrap();
 
+        let brand = "Grok / Grok Build (OAuth)";
+        assert_eq!(provider.name, brand);
+        assert_eq!(
+            provider.provider_identity.as_ref().unwrap().display_name,
+            brand
+        );
+        assert_eq!(
+            descriptor
+                .upstream_provider
+                .as_ref()
+                .unwrap()
+                .provider_name
+                .as_deref(),
+            Some(brand)
+        );
+        assert_eq!(
+            descriptor
+                .app_runtimes
+                .codex
+                .as_ref()
+                .unwrap()
+                .provider_name
+                .as_deref(),
+            Some(brand)
+        );
+        assert!(!serde_json::to_string(&descriptor)
+            .unwrap()
+            .contains("provider 1"));
         assert_eq!(descriptor.contract_version, 7);
         assert_eq!(provider.bundle_id.as_deref(), Some("p1"));
         assert_eq!(provider.supported_apps, ["claude", "codex"]);

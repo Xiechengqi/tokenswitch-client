@@ -9,7 +9,7 @@
     },
     {
       "path": "src/api/invoke/dispatch.rs",
-      "sha256": "c3b2cee0b931263579d712bcdaac170268ed1b45073aab966d07d685ab1fb75b"
+      "sha256": "0502899bc9d6021e077559e11fd6a49002dcf48066e8530ce7982f7305c0380c"
     },
     {
       "path": "src/api/providers.rs",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "a74c72c5e3d65d7a4d78c4adda5ac774e7077d440400ba26cf69fd0b491b97ab"
+      "sha256": "1b763f551b17a5615a62c5755c5466bdb6bde76e107bf5fe7978f4bcfdc81c96"
     },
     {
       "path": "src/state/antigravity_retirement.rs",
@@ -65,7 +65,7 @@
     },
     {
       "path": "src/state/provider_bundle.rs",
-      "sha256": "d6c53a554bb674ca577d2ac148368a9a292e10d725f1269416f1646edf5f6284"
+      "sha256": "39dd96447dcef366a80ab981b56ae51729ce36f57303125b78fc7ad5be482ef4"
     }
   ],
   "entries": [
@@ -168,7 +168,7 @@
     {
       "id": "bundle-upsert",
       "source": "src/api/providers.rs::create_provider_bundle|update_provider_bundle|src/api/invoke/dispatch.rs::upsert_provider_bundle",
-      "currentBehavior": "REST and Web runtime saves validate complete typed Bundle drafts and commit all Surfaces through one coordinator; ordinary updates reject binding changes, and creation retries preserve request identity and content checks",
+      "currentBehavior": "REST and Web runtime saves validate complete typed Bundle drafts. Web name-only edits require the current revision and update only display names and revisions. Both commit all Surfaces through one coordinator. Ordinary updates reject binding changes and creation retries preserve request identity and content checks",
       "targetCommand": "retain provider_commands::upsert_provider_bundle over the shared commit coordinator",
       "closePhase": "phase-3",
       "closureStatus": "closed",
@@ -178,6 +178,7 @@
         "src/api/providers.rs::update_provider_bundle",
         "src/api/invoke/dispatch.rs::upsert_provider_bundle",
         "src/state/provider_bundle.rs::upsert_provider_bundle_command",
+        "src/state/provider_bundle.rs::rename_provider_bundle_command",
         "src/state/provider_bundle.rs::apply_bundle_candidate"
       ]
     },

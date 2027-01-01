@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::providers::model::AppKind;
 use crate::domain::providers::registry::{provider_registry, OperationSupport};
 use crate::domain::providers::runtime::ProviderRuntimePlan;
-use crate::domain::providers::store::StoredProvider;
+use crate::domain::providers::store::{ProviderStore, StoredProvider};
 use crate::domain::usage::store::{UsageLog, UsageStore};
 use crate::domain::usage::traffic::{failure_reason_for_code, FailureReason};
 use crate::infra::time::now_ms;
@@ -372,6 +372,43 @@ impl ProviderHealthStore {
 
     pub fn get(&self, app: AppKind, provider_id: &str) -> Option<&ProviderHealthSnapshot> {
         self.snapshots.get(&provider_health_key(app, provider_id))
+    }
+
+    /// Carry an accepted observation across a Bundle rename only when both
+    /// plans match it. In-flight results still have to pass the revision fence.
+    pub(crate) fn carry_renamed_bundles(
+        &mut self,
+        before: &ProviderStore,
+        after: &ProviderStore,
+    ) -> bool {
+        let mut changed = false;
+        for stored in &after.providers {
+            let id = &stored.provider.id;
+            let Some(snapshot) = self.snapshots.get_mut(&provider_health_key(stored.app, id))
+            else {
+                continue;
+            };
+            if snapshot.provider_revision == stored.resource.revision
+                || !crate::domain::providers::bundle::is_explicit_bundle_surface(&stored.provider)
+                || !before.providers.iter().any(|old| {
+                    old.app == stored.app
+                        && old.provider.id == *id
+                        && old.provider.name != stored.provider.name
+                        && old.resource.revision == snapshot.provider_revision
+                })
+            {
+                continue;
+            }
+            if [before, after].iter().all(|store| {
+                store
+                    .runtime_plan(stored.app, id)
+                    .is_some_and(|plan| plan.health_fingerprint() == snapshot.runtime_fingerprint)
+            }) {
+                snapshot.provider_revision = stored.resource.revision;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn retain_providers(&mut self, providers: &[StoredProvider]) -> bool {

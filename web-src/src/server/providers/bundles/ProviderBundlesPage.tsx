@@ -58,7 +58,7 @@ import {
   useSharesQuery,
 } from "@/lib/query";
 import { cn } from "@/lib/utils";
-import { useProviderBundles, useUsageOverview } from "@/lib/query/usage";
+import { usageKeys, useProviderBundles, useUsageOverview } from "@/lib/query/usage";
 import { HttpResponseError } from "@/lib/runtime";
 import type { UsageEntry } from "@/types/usage";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
@@ -525,6 +525,7 @@ export function ProviderBundlesPage({
       <ProviderBundleEditor
         key={navigation.index}
         leaveRef={leaveRef}
+        bundles={bundles}
         repairReason={!tenant && editing.mode === "edit" && editing.initialSection === "repair" &&
           publishErrors[editing.bundle.id]?.editAccount ? publishErrors[editing.bundle.id].message : undefined}
         repairAccountId={editing.mode === "edit" ? editing.repairAccountId : undefined}
@@ -569,6 +570,8 @@ export function ProviderBundlesPage({
       }
       await providersApi.deleteBundle(bundle.id, bundle.revision,
         share ? [share.id, share.configRevision ?? 0] : undefined);
+      void queryClient.invalidateQueries({ queryKey: usageKeys.all });
+      void queryClient.invalidateQueries({ queryKey: shareKeys.health() });
       await queryClient.invalidateQueries({ queryKey: providerBundleKeys.all });
       close();
       toast.success(

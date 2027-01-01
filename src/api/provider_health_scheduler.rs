@@ -1118,7 +1118,7 @@ pub(crate) async fn check_share_binding(
     Ok(ShareBindingHealthCheck {
         result: probe.result,
         provider_id: provider.provider.id.clone(),
-        provider_name: provider.provider.name.clone(),
+        provider_name: provider.public_name(),
         quota_blocked: false,
     })
 }
@@ -1276,7 +1276,7 @@ async fn check_share_binding_group(
                 check: ShareBindingHealthCheck {
                     result: result.clone(),
                     provider_id: provider.provider.id.clone(),
-                    provider_name: provider.provider.name.clone(),
+                    provider_name: provider.public_name(),
                     quota_blocked,
                 },
                 model_probe: model_probe.clone(),
@@ -1396,7 +1396,7 @@ async fn check_share_binding_group(
             check: ShareBindingHealthCheck {
                 result: result.clone(),
                 provider_id: provider.provider.id.clone(),
-                provider_name: provider.provider.name.clone(),
+                provider_name: provider.public_name(),
                 quota_blocked: false,
             },
             model_probe: model_probe.clone(),
@@ -1968,7 +1968,7 @@ async fn record_quota_block_with_identity(
     Ok(ShareBindingHealthCheck {
         result,
         provider_id: provider.provider.id.clone(),
-        provider_name: provider.provider.name.clone(),
+        provider_name: provider.public_name(),
         quota_blocked: true,
     })
 }
@@ -1995,6 +1995,13 @@ fn health_usage_log(
         },
         Default::default(),
     );
+    log.family_id =
+        crate::domain::providers::bundle::bundle_family_id(&provider.provider).map(str::to_owned);
+    log.profile_id = provider
+        .resource
+        .profile_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
     log.provider_health_fingerprint = health_fingerprint.map(str::to_string);
     log.provider_health_result = Some(UsageProviderHealthResult {
         retry_at_s: result
@@ -2627,6 +2634,44 @@ mod tests {
                 assert_eq!(calls.load(Ordering::SeqCst), 1, "{order}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn single_and_batch_router_checks_use_the_brand_including_replay() {
+        let (state, _, server) = network_fixture().await;
+        let config = ProviderHealthCheckConfig::default();
+        let mut provider = state.providers_snapshot().await.providers.remove(0);
+        provider
+            .provider
+            .extra
+            .insert("familyId".into(), json!("family.openai_api_key"));
+        let share = state.shares.read().await.shares[0].clone();
+        let single = check_share_binding(
+            &state,
+            &share,
+            &provider,
+            &AccountStore::default(),
+            &config,
+            "tokenswitch-router-probe",
+        )
+        .await
+        .unwrap();
+        assert_eq!(single.provider_name, "OpenAI API Key");
+        for _ in 0..2 {
+            let batch = check_share_bindings_batch(
+                &state,
+                vec![BatchShareBindingTarget {
+                    share: share.clone(),
+                    provider: provider.clone(),
+                }],
+                &config,
+                "tokenswitch-router-cycle:utc-1800",
+            )
+            .await
+            .unwrap();
+            assert_eq!(batch[0].check.provider_name, "OpenAI API Key");
+        }
+        server.abort();
     }
 
     #[tokio::test]

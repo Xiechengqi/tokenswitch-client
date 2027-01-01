@@ -903,7 +903,7 @@ export const providersApi = {
   },
 
   async upsertBundle(
-    bundle: ProviderBundleWriteDraft,
+    bundle: ProviderBundleWriteDraft | { id: string; expectedRevision: number; name: string },
   ): Promise<ProviderBundleView> {
     return await invokeCommand("upsert_provider_bundle", { bundle });
   },

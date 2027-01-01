@@ -408,12 +408,29 @@ async fn web_invoke_dispatch(
         }
         "upsert_provider_bundle" => {
             require_provider_write_contract(state, headers)?;
-            let draft = web_arg_value(&args, "bundle")?;
-            let bundle = state
-                .upsert_provider_bundle_command(draft)
-                .await
-                .map_err(ApiError::provider_write)?
-                .map_err(map_provider_command_error)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Rename {
+                id: String,
+                expected_revision: u64,
+                name: String,
+            }
+            let bundle = if args["bundle"].get("familyId").is_none() {
+                let rename: Rename = web_arg_value(&args, "bundle")?;
+                state
+                    .rename_provider_bundle_command(
+                        rename.id,
+                        rename.expected_revision,
+                        rename.name,
+                    )
+                    .await
+            } else {
+                state
+                    .upsert_provider_bundle_command(web_arg_value(&args, "bundle")?)
+                    .await
+            }
+            .map_err(ApiError::provider_write)?
+            .map_err(map_provider_command_error)?;
             Ok(json!(bundle))
         }
         "rebind_custom_provider_bundle" => {

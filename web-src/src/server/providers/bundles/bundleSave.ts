@@ -135,6 +135,10 @@ async function writeProvider(
   }
 }
 
+export function renameBundle(id: string, expectedRevision: number, name: string) {
+  return writeProvider(id, () => providersApi.upsertBundle({ id, expectedRevision, name }));
+}
+
 // Ignore transient picker state (e.g. an empty denylist) without losing
 // incomplete field edits that cannot yet be converted into a write request.
 export function providerDraftFingerprint(draft: ProviderBundleEditorDraft) {

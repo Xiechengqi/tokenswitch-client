@@ -688,6 +688,77 @@ mod route_failures {
     }
 
     #[tokio::test]
+    async fn usage_pages_show_current_bundle_names_without_rewriting_history() {
+        let (state, _socket) = fixture().await;
+        let (_, _, _, log) =
+            invoke(&state, inference(AppKind::Claude, false), "claude", OWNER).await;
+        state
+            .mutate_providers_immediate(|providers| {
+                for stored in &mut providers.providers {
+                    stored.provider.name = "Office".into();
+                }
+            })
+            .await
+            .unwrap();
+        for (path, pointer) in [
+            ("overview", "/data/serviceFailures/0"),
+            ("facets", "/data/bundles/0"),
+            ("provider-bundles", "/data/0"),
+            ("requests", "/data/0"),
+            (&format!("requests/{}", log.request_id), "/data"),
+        ] {
+            let response = usage_page(&state, &format!("/web-api/usage/{path}")).await;
+            assert_eq!(
+                response.pointer(pointer).unwrap()["providerName"],
+                "Office",
+                "{path}"
+            );
+        }
+        // Keep all three names distinct so each fallback is observable.
+        state
+            .mutate_shares_debounced(|shares| {
+                let share = shares.shares.iter_mut().find(|s| s.id == "claude").unwrap();
+                share.display_name = Some("Standalone".into());
+            })
+            .await;
+        let providers = state.providers_snapshot().await;
+        assert_usage_share_names(&state, &log.request_id, "Office").await;
+        state
+            .replace_provider_store_for_test(Default::default())
+            .await;
+        let response = usage_page(&state, "/web-api/usage/requests").await;
+        assert_eq!(response["data"][0]["providerName"], "G");
+        assert_usage_share_names(&state, &log.request_id, "Standalone").await;
+
+        // A deleted Share must use history even when the service still exists.
+        state.replace_provider_store_for_test(providers).await;
+        state
+            .mutate_shares_debounced(|shares| {
+                let removed = shares.get("claude").unwrap();
+                assert_eq!(removed.display_name.as_deref(), Some("Standalone"));
+                shares.delete("claude").unwrap();
+            })
+            .await;
+        assert_usage_share_names(&state, &log.request_id, "claude").await;
+    }
+
+    async fn assert_usage_share_names(state: &ServerState, request_id: &str, expected: &str) {
+        for (path, pointer) in [
+            ("shares", "/data/0"),
+            ("facets", "/data/shares/0"),
+            ("requests", "/data/0"),
+            (&format!("requests/{request_id}"), "/data"),
+        ] {
+            let response = usage_page(state, &format!("/web-api/usage/{path}")).await;
+            assert_eq!(
+                response.pointer(pointer).unwrap()["shareName"],
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn refused_http_requests_reach_bundle_and_history_once() {
         let (state, _socket) = fixture().await;
         for (app, family) in [
@@ -1117,6 +1188,7 @@ mod route_failures {
             assert_eq!(page["data"]["metrics"]["blockedCount"], 1);
             let row = &page["data"]["blockedCallers"][0];
             assert_eq!(row["reason"], reason);
+            assert_eq!(row["shareName"], "G");
             assert_eq!(row["active"], true);
             assert_eq!(row["count"], 1);
             let records = usage_page(&state, &query.replace("overview", "requests")).await;

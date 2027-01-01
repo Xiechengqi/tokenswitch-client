@@ -327,7 +327,7 @@ fn provider_snapshot_result(
             .source
             .unwrap_or_else(|| "tokenswitch-health-check".to_string()),
         provider_id: Some(provider.provider.id.clone()),
-        provider_name: Some(provider.provider.name.clone()),
+        provider_name: Some(provider.public_name()),
     })
 }
 
@@ -412,7 +412,7 @@ fn quota_blocked_result(
             .and_then(|log| log.data_source.clone())
             .unwrap_or_else(|| "tokenswitch-quota".to_string()),
         provider_id: Some(provider.provider.id.clone()),
-        provider_name: Some(provider.provider.name.clone()),
+        provider_name: Some(provider.public_name()),
     }
 }
 
@@ -1017,7 +1017,11 @@ mod tests {
             ProviderType::Codex,
             None,
         );
-        let provider = test_provider(AppKind::Codex, "p-codex", ProviderType::Codex);
+        let mut provider = test_provider(AppKind::Codex, "p-codex", ProviderType::Codex);
+        provider
+            .provider
+            .extra
+            .insert("familyId".into(), json!("family.openai_api_key"));
         let mut usage = UsageStore::default();
         record_snapshot(
             &mut usage,
@@ -1037,6 +1041,7 @@ mod tests {
         let summary = summary_for_share(&share, &providers, None, Some(&usage));
         let result = summary.codex.first().unwrap();
 
+        assert_eq!(result.provider_name.as_deref(), Some("OpenAI API Key"));
         assert_eq!(result.status, "degraded");
         assert_eq!(result.recent_results, vec!["degraded"]);
         assert!(result.error_message.is_none());
@@ -1052,7 +1057,11 @@ mod tests {
             ProviderType::CodexOAuth,
             None,
         );
-        let provider = test_provider(AppKind::Codex, "p-codex", ProviderType::CodexOAuth);
+        let mut provider = test_provider(AppKind::Codex, "p-codex", ProviderType::CodexOAuth);
+        provider
+            .provider
+            .extra
+            .insert("familyId".into(), json!("family.openai_oauth"));
         let providers = ProviderStore {
             providers: vec![provider],
             ..Default::default()
@@ -1062,6 +1071,7 @@ mod tests {
         let summary = summary_for_share(&share, &providers, Some(&accounts), None);
         let result = summary.codex.first().unwrap();
 
+        assert_eq!(result.provider_name.as_deref(), Some("OpenAI OAuth"));
         assert_eq!(result.status, "quota_blocked");
         assert_eq!(result.source, "tokenswitch-quota");
         assert_eq!(result.recent_results, vec!["quota_blocked"]);

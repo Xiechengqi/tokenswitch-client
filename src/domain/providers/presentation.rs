@@ -43,6 +43,31 @@ fn catalog() -> &'static Catalog {
     })
 }
 
+/// Logs carry the family/profile at request time, even after a service is deleted.
+pub(crate) fn public_provider_name(
+    family_id: Option<&str>,
+    profile_id: Option<&str>,
+    name: &str,
+) -> String {
+    match profile_id
+        .and_then(registry::family_for_profile)
+        .or_else(|| family_id.and_then(registry::family_by_id))
+    {
+        Some(family) if family.family_id != "family.custom_http" => family.label.clone(),
+        _ => name.to_owned(),
+    }
+}
+
+impl StoredProvider {
+    pub(crate) fn public_name(&self) -> String {
+        public_provider_name(
+            bundle_family_id(&self.provider),
+            self.resource.profile_id.as_ref().map(|id| id.as_str()),
+            &self.provider.name,
+        )
+    }
+}
+
 pub fn provider_identity(provider: &StoredProvider) -> Option<ProviderIdentity> {
     let declared = bundle_family_id(&provider.provider).and_then(registry::family_by_id);
     let registered = provider
@@ -72,7 +97,7 @@ pub fn provider_identity(provider: &StoredProvider) -> Option<ProviderIdentity> 
         schema_version: 1,
         family_id: family.family_id.clone(),
         category: presentation.category.clone(),
-        display_name: provider.provider.name.clone(),
+        display_name: provider.public_name(),
         icon: Some(
             extra_string("icon")
                 .filter(|icon| {
@@ -115,7 +140,7 @@ mod tests {
             for surface in &family.surfaces {
                 let expected =
                     &fixture["appProviders"][surface.app.as_str()][0]["providerIdentity"];
-                let stored = StoredProvider {
+                let mut stored = StoredProvider {
                     app: surface.app,
                     provider: serde_json::from_value(serde_json::json!({
                         "id": "fixture-provider", "name": family.label, "iconColor": "#00A67E"
@@ -136,6 +161,13 @@ mod tests {
                     family.family_id,
                     surface.app.as_str()
                 );
+                stored.provider.name = "local service".into();
+                let expected = if family.family_id == "family.custom_http" {
+                    "local service"
+                } else {
+                    family.label.as_str()
+                };
+                assert_eq!(provider_identity(&stored).unwrap().display_name, expected);
             }
         }
     }

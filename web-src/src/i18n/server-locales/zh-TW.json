@@ -1488,6 +1488,9 @@
     "reasoningAuto": "auto 使用最終選中模型的目錄預設推理等級。"
   },
   "providerBundle": {
+    "privateName": "只有你自己看得到，別人看到的是 {{brand}}。",
+    "publicName": "分享後，別人也能看到這個名字。",
+    "sameName": "已有同名服務",
     "authAdvanced": "進階相容設定（通常無需修改）",
     "authRecommended": "使用協定建議設定",
     "authAutomatic": "已依上游協定自動設定驗證，無需手動選擇。",

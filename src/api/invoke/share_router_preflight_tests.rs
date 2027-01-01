@@ -90,6 +90,52 @@ async fn create_bundle_share(state: &ServerState) -> Share {
     share
 }
 
+#[tokio::test]
+async fn local_bundle_name_stays_out_of_share_creation_models_and_usage_refresh() {
+    let state = fixture_state("share-local-name").await;
+    let share = create_bundle_share(&state).await;
+    assert_eq!(share.display_name.as_deref(), Some("NVIDIA"));
+    let providers = state.providers_snapshot().await;
+    for provider in &providers.providers {
+        assert_eq!(provider.provider.name, "Preflight bundle");
+        assert_eq!(crate::api::models::model_owner(provider), "NVIDIA");
+    }
+    let items =
+        crate::api::control::refresh_share_usage_items(&state, &share, None, &providers).await;
+    assert!(!items.is_empty());
+    assert!(items
+        .iter()
+        .all(|item| item.provider_name.as_deref() == Some("NVIDIA")));
+    let bundle = state.provider_bundle_view(BUNDLE).await.unwrap().unwrap();
+    let renamed = state
+        .rename_provider_bundle_command(BUNDLE.into(), bundle.revision, "Office".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name, "Office");
+    assert_eq!(renamed.revision, bundle.revision + 1);
+    assert!(state
+        .rename_provider_bundle_command(BUNDLE.into(), bundle.revision, "Stale".into())
+        .await
+        .unwrap()
+        .is_err());
+    let after = state.providers_snapshot().await;
+    for provider in &after.providers {
+        assert_eq!(provider.provider.name, "Office");
+        let plan = after.runtime_plan(provider.app, BUNDLE).unwrap();
+        let before = providers.runtime_plan(provider.app, BUNDLE).unwrap();
+        assert_eq!(before.runtime_fingerprint, plan.runtime_fingerprint);
+        assert_eq!(before.health_fingerprint(), plan.health_fingerprint());
+    }
+    let saved = stored_share(&state, &share.id).await;
+    assert_eq!(share.config_revision, saved.config_revision);
+    assert_eq!(share.tunnel_subdomain, saved.tunnel_subdomain);
+    assert_eq!(
+        web_share_health_status(&state).await["shares"][0]["name"],
+        "Office"
+    );
+}
+
 async fn stored_share(state: &ServerState, share_id: &str) -> Share {
     state.shares.read().await.get(share_id).cloned().unwrap()
 }

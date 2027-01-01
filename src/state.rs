@@ -12889,6 +12889,12 @@ impl ServerStateInner {
             }
         }
         let published_providers = self.providers.read().await.clone();
+        if let Err(error) = self
+            .reconcile_provider_health_snapshots(Some(&current))
+            .await
+        {
+            tracing::warn!(%error, "Provider commit succeeded but health snapshots could not be reconciled");
+        }
         let usage = self.usage.read().await.clone();
         let (changed_capacity_share_ids, changed_runtime_share_ids) = self
             .apply_share_provider_updates_under_provider_commit(
@@ -12899,12 +12905,6 @@ impl ServerStateInner {
                 &usage,
             )
             .await?;
-        if let Err(error) = self.prune_provider_health_snapshots().await {
-            tracing::warn!(
-                %error,
-                "Provider commit succeeded but stale health snapshots could not be pruned"
-            );
-        }
         if !changed_runtime_share_ids.is_empty() || !changed_capacity_share_ids.is_empty() {
             self.emit_event(
                 ServerEvent::new("share.changed", "share")
@@ -15341,9 +15341,21 @@ impl ServerStateInner {
     }
 
     pub async fn prune_provider_health_snapshots(&self) -> anyhow::Result<bool> {
+        self.reconcile_provider_health_snapshots(None).await
+    }
+
+    async fn reconcile_provider_health_snapshots(
+        &self,
+        previous: Option<&ProviderStore>,
+    ) -> anyhow::Result<bool> {
         let _commit = self.usage_persistence.gate.lock().await;
+        let providers = self.providers.read().await;
         let mut candidate = self.usage.read().await.provider_health.clone();
-        let changed = candidate.retain_providers(&self.providers.read().await.providers);
+        let mut changed = candidate.retain_providers(&providers.providers);
+        if let Some(previous) = previous {
+            changed |= candidate.carry_renamed_bundles(previous, &providers);
+        }
+        drop(providers);
         if changed {
             let config_dir = self.config_dir.clone();
             let candidate = tokio::task::spawn_blocking(move || {
@@ -27669,7 +27681,11 @@ pub(crate) async fn share_request_log_entry(
         share_id,
         share_name,
         provider_id: log.provider_id.clone(),
-        provider_name: log.provider_name.clone(),
+        provider_name: crate::domain::providers::presentation::public_provider_name(
+            log.family_id.as_deref(),
+            log.profile_id.as_deref(),
+            &log.provider_name,
+        ),
         app_type: app_key(log.app).to_string(),
         model: model.clone(),
         request_model: log.requested_model.clone().unwrap_or_else(|| model.clone()),
@@ -30919,7 +30935,27 @@ mod tests {
             ..UsageLogContext::default()
         });
 
+        log.family_id = Some("family.openai_api_key".into());
         let entry = share_request_log_entry(&state, &log).await.unwrap();
+        assert_eq!(entry.provider_name, "OpenAI API Key");
+        let mut custom = log.clone();
+        custom.family_id = Some("family.custom_http".into());
+        assert_eq!(
+            share_request_log_entry(&state, &custom)
+                .await
+                .unwrap()
+                .provider_name,
+            "Provider 1"
+        );
+        custom.family_id = None;
+        custom.profile_id = Some("codex.openai_api_key".into());
+        assert_eq!(
+            share_request_log_entry(&state, &custom)
+                .await
+                .unwrap()
+                .provider_name,
+            "OpenAI API Key"
+        );
 
         let mut rejected = log.clone();
         rejected.duration_ms = 0;
@@ -35320,6 +35356,51 @@ mod tests {
         assert!(
             matches!(admit.await, Err(error) if error.to_string().contains("VALUE_QUOTA_SHARE_REVOKED"))
         );
+    }
+
+    #[tokio::test]
+    async fn bundle_rename_keeps_health_without_accepting_stale_observations() {
+        let state = test_state();
+        let mut providers = colliding_bundle_store("rename-test");
+        providers.providers.retain(|s| s.app != AppKind::Gemini);
+        providers
+            .rebuild_runtime_index(&AccountStore::default())
+            .unwrap();
+        let provider = &providers.providers[0];
+        let plan = providers.runtime_plan(provider.app, "rename-test").unwrap();
+        let original = healthy_provider_observation(
+            provider,
+            &plan.health_fingerprint(),
+            crate::infra::time::now_ms(),
+        );
+        state.replace_provider_store_for_test(providers).await;
+        let snapshot = state
+            .record_provider_health_observation(original.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let renamed = state
+            .rename_provider_bundle_command(
+                "rename-test".into(),
+                original.provider_revision,
+                "Work".into(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let usage = state.usage_snapshot().await;
+        let after = usage
+            .provider_health
+            .get(original.app, "rename-test")
+            .unwrap();
+        assert_eq!(after.provider_revision, renamed.revision);
+        assert_eq!(after.checked_at_ms, snapshot.checked_at_ms);
+        assert_eq!(after.runtime_fingerprint, snapshot.runtime_fingerprint);
+        assert!(state
+            .record_provider_health_observation(original)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

@@ -664,7 +664,8 @@ pub(in crate::api) fn openai_model_list(
 }
 
 pub(in crate::api) fn model_owner(provider: &StoredProvider) -> String {
-    let name = provider.provider.name.trim();
+    let public_name = provider.public_name();
+    let name = public_name.trim();
     if name.is_empty() {
         provider.provider.id.clone()
     } else {

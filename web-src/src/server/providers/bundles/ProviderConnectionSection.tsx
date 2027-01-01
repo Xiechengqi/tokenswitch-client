@@ -1,3 +1,4 @@
+import { useIsTenant } from "@/lib/workspaceScope";
 import { fieldErrorClass } from "./bundleFields";
 import { useTranslation } from "react-i18next";
 import { KeyRound } from "lucide-react";
@@ -17,7 +18,6 @@ import { BundleCredentialField } from "./BundleCredentialField";
 import { cn } from "@/lib/utils";
 import {
   familyCredentialSlots,
-  providerBundleIdentityEditable,
   usageCredentialSlots,
   type BundleSurfaceEditorDraft,
 } from "./bundleDraft";
@@ -65,6 +65,8 @@ function CardGapStatus({ gap }: { gap: BundleGap | null }) {
 
 export function ProviderConnectionSection({
   state,
+  duplicateName,
+  onNameChange,
   family,
   persisted,
   accounts,
@@ -79,6 +81,8 @@ export function ProviderConnectionSection({
   gap,
 }: {
   state: ReturnType<typeof useProviderDraft>;
+  duplicateName: boolean;
+  onNameChange: (name: string) => void;
   family: ProviderFamilySpec;
   persisted: boolean;
   accounts: ReturnType<typeof useBundleModelCatalogs>["accounts"];
@@ -93,6 +97,7 @@ export function ProviderConnectionSection({
   gap: BundleGap | null;
 }) {
   const { t } = useTranslation();
+  const tenant = useIsTenant();
   const { draft, setDraft } = state;
   const { validation, validationMessage } = validationState;
   const credentialProfile = profileById(family.credentialProfileId);
@@ -188,23 +193,27 @@ export function ProviderConnectionSection({
       onOpenChange={() => {}}
     >
       <div className="space-y-5">
+        <div className="space-y-1.5">
+          <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
+          <Input
+            id="bundle-field-name"
+            value={draft.name}
+            maxLength={60}
+            aria-describedby="bundle-name-hint"
+            aria-invalid={matchesBundleValidationIssue(validation, "name")}
+            className={fieldErrorClass(matchesBundleValidationIssue(validation, "name"))}
+            onChange={(event) => onNameChange(event.target.value)}
+          />
+          <div id="bundle-name-hint" className="text-xs text-muted-foreground">
+            {!tenant && <p>{custom ? t("providerBundle.publicName") : t("providerBundle.privateName", { brand: family.label })}</p>}
+            {duplicateName && <p>{t("providerBundle.sameName")}</p>}
+          </div>
+          {matchesBundleValidationIssue(validation, "name") && validation && (
+            <p className="text-xs text-destructive">{validationMessage(validation)}</p>
+          )}
+        </div>
         {!persisted && familyIsExperimental(family) && (
           <p className="text-xs text-muted-foreground">{t("providerGuide.experimentalForm")}</p>
-        )}
-        {providerBundleIdentityEditable(family) && (
-          <div className="space-y-1.5">
-            <Label htmlFor="bundle-field-name">{t("serverProviderForm.basic.name")}</Label>
-            <Input
-              id="bundle-field-name"
-              value={draft.name}
-              aria-invalid={matchesBundleValidationIssue(validation, "name")}
-              className={fieldErrorClass(matchesBundleValidationIssue(validation, "name"))}
-              onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
-            />
-            {matchesBundleValidationIssue(validation, "name") && validation && (
-              <p className="text-xs text-destructive">{validationMessage(validation)}</p>
-            )}
-          </div>
         )}
         {credentialProfile?.credentialPolicy.mode === "managed_account" ? (
           <div

@@ -1488,6 +1488,9 @@
     "reasoningAuto": "auto は最終的に選択されたモデルのカタログの既定推論レベルを使用します。"
   },
   "providerBundle": {
+    "privateName": "この名前は自分にだけ表示されます。ほかの人には{{brand}}と表示されます。",
+    "publicName": "共有すると、ほかの人にもこの名前が表示されます。",
+    "sameName": "同じ名前のサービスがあります",
     "authAdvanced": "高度な互換設定（通常は変更不要）",
     "authRecommended": "プロトコルの推奨設定を使用",
     "authAutomatic": "上流プロトコルに合わせて認証を自動設定しています。",

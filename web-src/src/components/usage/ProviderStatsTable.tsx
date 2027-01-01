@@ -62,7 +62,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
               return (
                 <TableRow key={row.bundleId}>
                   <TableCell>
-                    <div className="font-medium">{service.name}</div>
+                    <div className="max-w-48 truncate font-medium" title={service.name}>{service.name}</div>
                     {service.shortId && <div className="font-mono text-xs text-muted-foreground">{service.shortId}</div>}
                   </TableCell>
                   <TableCell>

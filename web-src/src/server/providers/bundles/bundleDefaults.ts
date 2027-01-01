@@ -6,7 +6,8 @@ import {
 
 export function createDraftForSelectedFamily(
   family: ProviderFamilySpec,
+  existingNames: readonly string[] = [],
 ): ProviderBundleEditorDraft {
   // Keep enabled Surfaces and authentication defaults owned by the Registry.
-  return createProviderBundleDraft(family);
+  return createProviderBundleDraft(family, existingNames);
 }

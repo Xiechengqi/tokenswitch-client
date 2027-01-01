@@ -820,7 +820,7 @@ function buildWriterInventory() {
       writer(
         "bundle-upsert",
         "src/api/providers.rs::create_provider_bundle|update_provider_bundle|src/api/invoke/dispatch.rs::upsert_provider_bundle",
-        "REST and Web runtime saves validate complete typed Bundle drafts and commit all Surfaces through one coordinator; ordinary updates reject binding changes, and creation retries preserve request identity and content checks",
+        "REST and Web runtime saves validate complete typed Bundle drafts. Web name-only edits require the current revision and update only display names and revisions. Both commit all Surfaces through one coordinator. Ordinary updates reject binding changes and creation retries preserve request identity and content checks",
         "retain provider_commands::upsert_provider_bundle over the shared commit coordinator",
         "phase-3",
         "closed",
@@ -830,6 +830,7 @@ function buildWriterInventory() {
           "src/api/providers.rs::update_provider_bundle",
           "src/api/invoke/dispatch.rs::upsert_provider_bundle",
           "src/state/provider_bundle.rs::upsert_provider_bundle_command",
+          "src/state/provider_bundle.rs::rename_provider_bundle_command",
           "src/state/provider_bundle.rs::apply_bundle_candidate",
         ],
       ),
