@@ -2,6 +2,14 @@
 
 本文定义 tokenswitch-client 的 Provider-owned Coding Plan API Key 和 Ollama Cloud 边界。静态 Key 属于一个 Provider Bundle 的 credential generation，不创建可被推理选择的 Account；Server 不实现账号池、轮询、权重、quota/cooldown/concurrency 选号或跨 Provider、Account、region、Surface、credential rail fallback。
 
+## Claude Messages 功能声明
+
+Claude API Key、自定义 Claude 格式及兼容服务使用 `http.anthropic_messages` 驱动时，来自 Claude Messages 和 `count_tokens` 的请求沿用调用方有效的 `anthropic-version`，缺失或无效时用 `2023-06-01`。站长配置的同名请求头优先。服务不复制调用方的工作区、客户端身份或 SDK 头。
+
+- 按顺序合并多行 `anthropic-beta`，保留新声明，去掉空项、完全重复项和调用方登录标记 `oauth-*`。无效字符或超过 8 KiB 时舍弃整头。思考优化器产生的 `anthropic_beta` 从请求体移到头中。`count_tokens` 追加一次 `token-counting-2024-11-01`。
+- 上游在回答前返回 HTTP 400，且错误消息仅为 `invalid beta flag`（忽略大小写）时，在现有重试预算内去掉自动生成的头重试一次。进程内按服务及配置版本记忆 30 分钟，最多 512 项。站长配置的头不参与降级。点名的拒绝交给客户端处理，保留错误正文与重试响应头。
+- 功能声明不授予网页搜索等工具权限。工具仍按请求体和分享授权检查。OAuth、Bedrock、跨协议转换、健康检查和模型测试沿用各自的处理方式。
+
 ## 机器可读真值与漂移门禁
 
 - 运行时真值仍是 `assets/contract/provider-registry.json` 中的 typed `codingPlan` Profile。

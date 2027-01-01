@@ -331,7 +331,6 @@ export function ProviderBundleCard({
   } : {
     text: t("usage.blockAlert.toolMultiple", {
       people: new Set(tools.map(row => row.userEmail)).size,
-      count: tools.reduce((sum, row) => sum + row.count, 0),
     }),
     open: onOpenUsage && (() => onOpenUsage({ shareId: tool.shareId, failure: "capability_disabled" })),
   });

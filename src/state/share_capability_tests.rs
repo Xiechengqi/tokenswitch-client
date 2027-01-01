@@ -632,6 +632,308 @@ async fn capability_token_usage_shows_native_counts_without_inventing_usd_or_reu
 }
 
 #[tokio::test]
+async fn advertised_operations_follow_the_request_bridge_without_changing_admission() {
+    use crate::domain::providers::{
+        registry::{DriverId, UpstreamProtocol::*},
+        share_operations::*,
+    };
+    use crate::domain::sharing::capabilities::ShareOperation::{self, *};
+    use AppKind::*;
+    let state = capability_test_state().await;
+    let mut plan = state
+        .providers
+        .read()
+        .await
+        .runtime_plan(Codex, "cap-provider")
+        .unwrap()
+        .as_ref()
+        .clone();
+    let messages = &[WebSearch, WebFetch][..];
+    let responses = &[
+        ImageGenerate,
+        ImageEdit,
+        WebSearch,
+        FileSearch,
+        CodeExecution,
+    ][..];
+    let chat = &[AudioGenerate][..];
+    let native = &[
+        ImageGenerate,
+        ImageEdit,
+        AudioGenerate,
+        WebSearch,
+        WebFetch,
+        FileSearch,
+        CodeExecution,
+    ][..];
+    let media = &[ImageGenerate, ImageEdit, AudioGenerate][..];
+    let search = &[WebSearch][..];
+    let grok = &[ImageGenerate, ImageEdit, VideoGenerate, WebSearch][..];
+    let muse_web = &[ImageGenerate, ImageEdit, VideoGenerate][..];
+    for option in [
+        "grokImageGenerationEnabled",
+        "grokImageEditEnabled",
+        "grokVideoGenerationEnabled",
+    ] {
+        plan.driver_options.insert(option.into(), json!(true));
+    }
+    let none = &[][..];
+    // Each row gives the upstream admission set, then the three advertised sets.
+    for (wire, driver, upstream, advertised) in [
+        (
+            AnthropicMessages,
+            "http.anthropic_messages",
+            messages,
+            [messages, none, none],
+        ),
+        (
+            OpenAiResponses,
+            "http.openai_responses",
+            responses,
+            [search, responses, none],
+        ),
+        (OpenAiChat, "http.openai_chat", chat, [none, chat, none]),
+        (
+            GeminiNative,
+            "http.gemini_native",
+            native,
+            [
+                &[ImageGenerate, ImageEdit, AudioGenerate, WebSearch][..],
+                media,
+                native,
+            ],
+        ),
+        (
+            AnthropicMessages,
+            "oauth.claude_messages",
+            messages,
+            [messages, search, none],
+        ),
+        (
+            OpenAiResponses,
+            "oauth.openai_codex",
+            responses,
+            [search, responses, none],
+        ),
+        (
+            OpenAiResponses,
+            "oauth.muse_responses",
+            messages,
+            [search, messages, none],
+        ),
+        (
+            OpenAiResponses,
+            "oauth.grok_responses",
+            grok,
+            [search, grok, none],
+        ),
+        (
+            Special,
+            "special.muse_web",
+            muse_web,
+            [none, muse_web, none],
+        ),
+        (Special, "special.kiro", search, [search, search, none]),
+        (
+            Special,
+            "special.perplexity_web_session",
+            search,
+            [none, none, none],
+        ),
+    ] {
+        plan.driver_id = DriverId::parse(driver).unwrap();
+        plan.upstream_protocol = wire;
+        for (app, expected) in [Claude, Codex, Gemini].into_iter().zip(advertised) {
+            plan.provider_key.app = app;
+            for op in ShareOperation::ALL {
+                assert_eq!(
+                    driver_implements(&plan, op),
+                    expected.contains(&op),
+                    "{app:?} {driver} {op:?}"
+                );
+                assert_eq!(
+                    implemented(&plan, op),
+                    expected.contains(&op),
+                    "{app:?} {driver} {op:?}"
+                );
+                assert_eq!(
+                    upstream_enabled(&plan, op),
+                    upstream.contains(&op),
+                    "{app:?} {driver} {op:?}"
+                );
+            }
+            assert_eq!(
+                market_search_supported(&plan, None),
+                expected.contains(&WebSearch),
+                "{app:?} {driver}"
+            );
+            assert_eq!(
+                market_search_admissible(&plan, None),
+                upstream.contains(&WebSearch),
+                "{app:?} {driver}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn hidden_search_keeps_existing_approval_but_cannot_be_newly_selected() {
+    use crate::domain::providers::registry::{DriverId, UpstreamProtocol};
+    use crate::domain::sharing::{
+        capabilities::*, capability_intent::binding_fingerprint, router_contract::*,
+    };
+    use crate::domain::usage::{store::InferenceOperation, value_pricing::resource_request_plan};
+    let state = capability_test_state().await;
+    let mut providers = state.providers.read().await.clone();
+    let mut plan = providers
+        .runtime_plan(AppKind::Codex, "cap-provider")
+        .unwrap()
+        .as_ref()
+        .clone();
+    plan.upstream_protocol = UpstreamProtocol::AnthropicMessages;
+    plan.driver_id = DriverId::parse("http.anthropic_messages").unwrap();
+    let fingerprint = binding_fingerprint(&plan);
+    std::sync::Arc::make_mut(&mut providers.runtime_index).insert_plan_for_test(plan);
+    state
+        .replace_provider_store_for_test(providers.clone())
+        .await;
+    let op = ShareOperation::WebSearch;
+    let email = "owner@example.com";
+    let policy = ShareCapabilityPolicy {
+        allowed_operations: vec![op],
+        operation_bindings: BTreeMap::from([(
+            op,
+            vec![OperationBinding {
+                app: "codex".into(),
+                fingerprint: fingerprint.clone(),
+            }],
+        )]),
+        ..Default::default()
+    };
+    let revision = state
+        .mutate_shares_immediate(|store| {
+            let share = &mut store.shares[0];
+            share.token_limit = None;
+            share.capability_policy = Some(policy.clone());
+            share.config_revision
+        })
+        .await
+        .unwrap();
+    let legacy = state
+        .preview_share_permissions("cap-share", json!({"expectedConfigRevision":revision}))
+        .await
+        .unwrap();
+    assert_eq!(legacy["policy"], json!(policy));
+    assert!(!legacy["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["controllable"] == true));
+    state
+        .mutate_shares_immediate(|store| {
+            share_capability::migrate_grant_capabilities(store, &providers);
+        })
+        .await
+        .unwrap();
+    let share = state.shares.read().await.get("cap-share").unwrap().clone();
+    for subject in [email, "new@example.com"] {
+        let preview = state
+            .preview_share_permissions(
+                "cap-share",
+                json!({"subject":subject,"expectedConfigRevision":share.config_revision}),
+            )
+            .await
+            .unwrap();
+        let rows = preview["rows"].as_array().unwrap();
+        if subject == email {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["selected"], true);
+            assert_eq!(rows[0]["available"], false);
+            assert_eq!(rows[0]["availableApps"], json!([]));
+            assert_eq!(rows[0]["needsReconfirm"], false);
+        } else {
+            assert!(rows.is_empty());
+        }
+    }
+    let edits = BTreeMap::from([(
+        email.to_owned(),
+        GrantCapabilityEdit {
+            expected_revision: share.user_grants[email].revision,
+            operations: vec![op],
+            reconfirm: vec![],
+        },
+    )]);
+    let preview = state
+        .preview_share_permissions(
+            "cap-share",
+            json!({"expectedConfigRevision":share.config_revision,"grantCapabilityEdits":edits}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["requiredAcknowledgements"], json!([]));
+    let patch = ShareSettingsPatch {
+        grant_capability_edits: Some(edits),
+        capability_consent: Some(CapabilityConsent {
+            credential: preview["previewCredential"].as_str().unwrap().into(),
+            accept_uncovered: vec![],
+        }),
+        edit_context: Some(ShareSettingsEditContext {
+            operation_id: "preserve-hidden-search".into(),
+            expected_config_revision: share.config_revision,
+            actor: None,
+            requires_configured_support: None,
+            token_market_email: None,
+            market_web_search: None,
+            market_targets: vec![],
+        }),
+        ..Default::default()
+    };
+    let saved = state
+        .apply_share_settings_patch_immediate("cap-share", patch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.grant_capabilities, share.grant_capabilities);
+    let config = state.config_snapshot().await;
+    let accounts = state.accounts.read().await;
+    let sources = share_capability::ShareCapabilityRuntime {
+        providers: &providers,
+        accounts: &accounts,
+    };
+    for (tools, authorized, other) in [
+        (json!([]), true, true),
+        (json!([{"type":"web_search_20250305"}]), true, false),
+        (json!([{"type":"web_fetch_20250910"}]), false, false),
+    ] {
+        let mut resource =
+            resource_request_plan(&json!({"tools":tools}), InferenceOperation::Messages);
+        resource.binding_fingerprint = Some(fingerprint.clone());
+        for (subject, allowed) in [(email, authorized), ("new@example.com", other)] {
+            let context = UsageLogContext {
+                quota_app: Some(AppKind::Codex),
+                operation: InferenceOperation::Messages,
+                user_email: Some(subject.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                state
+                    .check_share_capabilities(
+                        &saved,
+                        &context,
+                        "model",
+                        Some(&resource),
+                        sources,
+                        &config
+                    )
+                    .is_ok(),
+                allowed,
+                "{subject} {tools}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn capability_display_separates_driver_configuration_account_and_price_evidence() {
     use crate::domain::providers::{registry::DriverId, share_operations::*};
     use crate::domain::sharing::capabilities::ShareOperation::*;

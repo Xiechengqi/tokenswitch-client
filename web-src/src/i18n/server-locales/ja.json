@@ -3595,7 +3595,7 @@
       "modelSeparator": "、",
       "modelList": "{{models}} など計 {{count}} モデル",
       "capability_disabled": "{{email}} の{{tool}}を {{count}} 回ブロック",
-      "toolMultiple": "ツールがオフのため {{people}} 人をブロック · 計 {{count}} 回"
+      "toolMultiple": "ツールがオフのため {{people}} 人をブロック"
     },
     "blockTimes_one": "{{count}} 回",
     "omittedBlocks_one": "ほかにブロックされたリクエストが {{count}} 件あります",

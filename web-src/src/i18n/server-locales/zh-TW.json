@@ -3595,7 +3595,7 @@
       "modelSeparator": "、",
       "modelList": "{{models}} 等 {{count}} 個",
       "capability_disabled": "{{email}} 用{{tool}}被擋 {{count}} 次",
-      "toolMultiple": "{{people}} 人因工具沒開被擋 · 共 {{count}} 次"
+      "toolMultiple": "{{people}} 人因工具沒開被擋"
     },
     "blockTimes_one": "{{count}} 次",
     "omittedBlocks_one": "另有 {{count}} 次被擋未列出",

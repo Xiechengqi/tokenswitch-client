@@ -942,6 +942,8 @@ pub(super) fn validate_grant_transition(
                     grant.manager != ShareGrantManager::RouterShareMarket,
                     "MARKET_CAPABILITY_CONFLICT"
                 );
+                // Commit also validates restored and migrated approvals. New
+                // grants already pass the bridge check in available_bindings.
                 anyhow::ensure!(
                     !bindings_unavailable(share, &grant.policy, providers)
                         && eligible_bindings(share, &grant.policy, providers).any(|b| app_name(
@@ -950,7 +952,7 @@ pub(super) fn validate_grant_transition(
                             .app
                             && providers
                                 .runtime_plan(b.app, &b.provider_id)
-                                .is_some_and(|p| implemented(&p, *operation)
+                                .is_some_and(|p| upstream_enabled(&p, *operation)
                                     && grant_binding_fingerprint(share, b.app, &p)
                                         == binding.fingerprint)),
                     "CAPABILITY_STATE_CHANGED"

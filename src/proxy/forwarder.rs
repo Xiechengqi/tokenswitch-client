@@ -1,4 +1,5 @@
 mod claude_compression;
+mod claude_key;
 mod claude_request_gzip;
 mod codex_chat_bridge;
 mod codex_continuation;
@@ -980,6 +981,7 @@ struct ForwardAttemptContext {
     binding_snapshot: Option<BindingSnapshot>,
     body_retry_stage: Option<ClaudeBodyRetryStage>,
     claude_request_gzip_rejected: bool,
+    claude_key_beta_rejected: bool,
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
@@ -1020,6 +1022,7 @@ impl Default for ForwardAttemptContext {
             binding_snapshot: None,
             body_retry_stage: None,
             claude_request_gzip_rejected: false,
+            claude_key_beta_rejected: false,
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
@@ -3818,6 +3821,11 @@ async fn forward_with_attempt_inner(
         let api_key_session = (route == ProxyRoute::CodexChatCompletions && public_responses)
             .then(|| openai_key::session(&headers, &body))
             .flatten();
+        let caller_request = !attempt_context.provider_test && !request_context.is_health_check;
+        let key_messages = caller_request && claude_key::enabled(&execution, route);
+        // Only legacy providers can synthesize anthropic_beta in the thinking pipeline.
+        let mut may_have_body_betas = stored.resource.profile_id.is_none();
+        let mut sent_key_beta = false;
         let mut copilot_inference_plan = None;
         let adapter_request = if execution.driver_is("special.copilot") {
             use crate::domain::accounts::copilot::CopilotEndpoint;
@@ -3888,6 +3896,9 @@ async fn forward_with_attempt_inner(
                 gemini_path_for_request.as_deref(),
                 Some(&copilot_metadata),
                 |input| {
+                    if key_messages {
+                        may_have_body_betas |= input.get("anthropic_beta").is_some();
+                    }
                     if route == ProxyRoute::CodexChatCompletions
                         && (public_responses || execution.driver_is("oauth.openai_codex"))
                     {
@@ -4571,15 +4582,19 @@ async fn forward_with_attempt_inner(
                     replace_or_push_header(&mut target_headers, name, value);
                 }
             }
+            let mut body_betas = None;
+            if key_messages {
+                if let Some(version) = claude_key::version(&headers) {
+                    replace_or_push_header(&mut target_headers, "anthropic-version", version);
+                }
+                if may_have_body_betas {
+                    body_betas = claude_key::take_body_betas(&mut adapter_request.body)?;
+                }
+            }
             if route == ProxyRoute::ClaudeCountTokens {
                 super::claude_oauth::normalize_count_tokens_body(&mut adapter_request.body)?;
                 adapter_request.stream_requested = false;
                 adapter_request.upstream_stream_requested = false;
-                replace_or_push_header(
-                    &mut target_headers,
-                    "anthropic-beta",
-                    "token-counting-2024-11-01".to_string(),
-                );
             }
             if let Some(plan) = &copilot_inference_plan {
                 let origin = copilot_inference_origin(&execution, &plan.auth.api_endpoint)?;
@@ -4604,7 +4619,22 @@ async fn forward_with_attempt_inner(
             let materialized_auth = execution.materialize_auth(&accounts)?;
             execution.apply_auth(&mut target_headers, &mut url, &materialized_auth)?;
             apply_account_header_overrides(&mut target_headers, &stored, &accounts)?;
-            if route == ProxyRoute::ClaudeCountTokens {
+            if key_messages {
+                sent_key_beta = !attempt_context.claude_key_beta_rejected
+                    && claude_key::append_beta(
+                        &execution,
+                        &mut target_headers,
+                        &headers,
+                        body_betas.as_ref(),
+                        route == ProxyRoute::ClaudeCountTokens,
+                    );
+            } else if route == ProxyRoute::ClaudeCountTokens
+                && !(caller_request
+                    && matches!(
+                        execution.plan.driver_id.as_str(),
+                        "http.openai_chat" | "http.openai_responses"
+                    ))
+            {
                 replace_or_push_owned_header(
                     &mut target_headers,
                     "anthropic-beta".to_string(),
@@ -8765,6 +8795,26 @@ async fn forward_with_attempt_inner(
             decoded.body,
             claude_cli.as_ref(),
         );
+        if sent_key_beta
+            && status == StatusCode::BAD_REQUEST
+            && policy_signal.is_none()
+            && claude_key::bare_rejection(&bytes)
+        {
+            if let Some(mut next) = attempt_context.next(
+                &execution,
+                claude_body_retry_stage,
+                "body",
+                "invalid_beta_flag",
+            ) {
+                next.claude_key_beta_rejected = true;
+                claude_key::remember_rejection(&execution);
+                settle_value_attempt_before_retry(&mut value_attempt_guard).await;
+                attempt_context = next;
+                drop(account_in_flight_guard);
+                drop(share_invocation_guard);
+                continue 'attempt;
+            }
+        }
         if sent_gzip
             && policy_signal.is_none()
             && !version_gate_rewritten
@@ -40056,6 +40106,7 @@ pub(crate) mod tests {
     include!("forwarder/deepseek_settlement_tests.rs");
     include!("forwarder/deepseek_codex_tests.rs");
     include!("forwarder/claude_r5_tests.rs");
+    include!("forwarder/claude_key_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
     include!("forwarder/grok_r4_tests.rs");

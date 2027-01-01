@@ -1,5 +1,13 @@
 # Protocol evidence policy
 
+## 2027-01-01 · Claude Code 经密钥服务转发功能声明
+
+本日核对 Anthropic 官方 [Claude Code gateway compatibility guide](https://code.claude.com/docs/en/llm-gateway-protocol) 与 [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing) 的离线副本。Messages 网关应把 `anthropic-version` 和开放的 `anthropic-beta` 列表与请求字段一起转发。漏掉声明会使上游拒绝 `context_management` 或 `safeguards`。Claude Code 根据点名的错误正文自行重试，并读取 `retry-after` 与 `x-should-retry`。单独的 `invalid beta flag` 无法定位被拒的值。
+
+自动模式的服务端检查需要同时传递 `dangerous-tool-use-2026-09-03` 与 `safeguards`，并保留工具调用 ID 和响应的 `safeguard_results`，包括流式末尾的 `message_delta`。官方列出的客户端后备检查截止时间为 2027-02-16 18:00 UTC。Bedrock InvokeModel 要把支持的声明放入请求体数组，当前 AwsBedrock 使用的 Converse 不支持此检查。
+
+[密钥转发规则](api-key-coding-plans.md#claude-messages-功能声明)只适用于原生 Messages 转发。文档依据不能证明具体模型或中转服务提供这些功能。
+
 ## 2026-12-29 · OpenRouter 模型名
 
 本轮提供的公开目录和 `/api/v1/models/{id}/endpoints` 实测显示，`gpt-5.4` 和 `claude-sonnet-5-5` 返回 404，`openai/gpt-5.4`、`openai/gpt-6.2-sol`、`anthropic/claude-sonnet-5.5` 和 `anthropic/claude-sonnet-5-5` 返回 200。`anthropic/claude-haiku-4-5-20251001` 返回 404，`anthropic/claude-haiku-4.5` 返回 200。

@@ -1,6 +1,6 @@
 //! Independent execution authority and signed, side-effect-free configuration previews.
 use super::*;
-use crate::domain::providers::share_operations::implemented;
+use crate::domain::providers::share_operations::{implemented, upstream_enabled};
 use crate::domain::sharing::capabilities::*;
 use crate::domain::sharing::capability_intent::{binding_fingerprint, grant_binding_fingerprint};
 use crate::domain::sharing::router_contract::{
@@ -449,22 +449,30 @@ impl ServerStateInner {
                 } else {
                     None
                 };
-                let binding_selected = unavailable_reason.is_none()
+                // A v13 preview rebuilds the whole policy. Preserve an existing
+                // approval for this exact runtime even if the bridge hides it.
+                let current = OperationBinding {
+                    app: app.clone(),
+                    fingerprint: fingerprint.clone(),
+                };
+                let keep_existing = !driver_implemented
+                    && upstream_enabled(&plan, op)
+                    && plan.configuration_state != crate::domain::providers::runtime::RuntimeConfigurationState::NeedsAttention
+                    && account_support != "unsupported"
+                    && share.capability_policy.as_ref()
+                        .and_then(|p| p.operation_bindings.get(&op))
+                        .is_some_and(|bindings| bindings.contains(&current));
+                let binding_selected = (unavailable_reason.is_none() || keep_existing)
                     && policy.allowed_operations.contains(&op)
-                    && requested_bindings.get(&op).is_none_or(|bindings| {
-                        bindings
-                            .iter()
-                            .any(|b| b.app == app && b.fingerprint == fingerprint)
-                    });
+                    && requested_bindings
+                        .get(&op)
+                        .is_none_or(|bindings| bindings.contains(&current));
                 if binding_selected {
                     policy
                         .operation_bindings
                         .entry(op)
                         .or_default()
-                        .push(OperationBinding {
-                            app: app.clone(),
-                            fingerprint: fingerprint.clone(),
-                        });
+                        .push(current);
                 }
                 let model = match &plan.model_policy {
                     crate::domain::providers::runtime::RuntimeModelPolicy::Single {
@@ -1049,7 +1057,7 @@ impl ServerStateInner {
                 )
             );
             anyhow::ensure!(
-                crate::domain::providers::share_operations::market_search_supported(
+                crate::domain::providers::share_operations::market_search_admissible(
                     &runtime,
                     Some(sources.accounts)
                 ),
@@ -1121,7 +1129,7 @@ impl ServerStateInner {
                             .collect()
                     )
                 );
-                anyhow::ensure!(implemented(&runtime, op)
+                anyhow::ensure!(upstream_enabled(&runtime, op)
                     && runtime.configuration_state != crate::domain::providers::runtime::RuntimeConfigurationState::NeedsAttention
                     && crate::domain::providers::share_operations::observed_account_state(
                         &runtime, sources.accounts, op, now_ms() as i64
@@ -1203,7 +1211,7 @@ impl ServerStateInner {
                         .collect()
                 )
             );
-            anyhow::ensure!(implemented(&runtime, *op), "CAPABILITY_NOT_SUPPORTED");
+            anyhow::ensure!(upstream_enabled(&runtime, *op), "CAPABILITY_NOT_SUPPORTED");
             anyhow::ensure!(
                 policy
                     .operation_bindings
