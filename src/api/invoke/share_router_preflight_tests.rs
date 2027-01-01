@@ -688,6 +688,39 @@ async fn every_share_upsert_entry_point_checks_the_market_before_persisting() {
 }
 
 #[tokio::test]
+async fn only_web_list_omits_the_runtime_snapshot() {
+    let state = fixture_state("web-share-list").await;
+    let share = create_bundle_share(&state).await;
+    let snapshot = json!({"test": "retained"});
+    state
+        .mutate_shares_immediate(|store| {
+            store.shares[0].runtime_snapshot = Some(snapshot.clone());
+        })
+        .await
+        .unwrap();
+    for (command, listed) in [
+        ("list_shares", true),
+        ("export_all_shares", false),
+        ("get_share_detail", false),
+    ] {
+        let (code, payload) = post_share_save(
+            &state,
+            &format!("/web-api/invoke/{command}"),
+            json!({"shareId":share.id}),
+        )
+        .await;
+        assert!(code.is_success());
+        let row = if command == "get_share_detail" {
+            &payload
+        } else {
+            &payload[0]
+        };
+        assert_eq!(row["id"], share.id);
+        assert_eq!(row.get("runtimeSnapshot"), (!listed).then_some(&snapshot));
+    }
+}
+
+#[tokio::test]
 async fn share_read_reports_snapshot_sync_without_changing_export() {
     let state = fixture_state("share-read-sync").await;
     let mut share = create_bundle_share(&state).await;

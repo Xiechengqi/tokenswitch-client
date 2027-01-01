@@ -67,9 +67,13 @@ export function useToolConnection(shareId: string, app: UsageApp, email: string 
     const scope = { shareId, app, userEmail: email };
     let timer: number;
     let current: AbortController | undefined;
+    let focusTimer: number;
+    let blurred = false;
+    let lastPoll = 0;
 
-    async function poll(controller: AbortController) {
+    async function poll(controller: AbortController, returning = false) {
       const start = Date.now();
+      lastPoll = start;
       const elapsed = start - started;
       if (elapsed >= 15 * MINUTE) {
         setPaused(true);
@@ -101,6 +105,12 @@ export function useToolConnection(shareId: string, app: UsageApp, email: string 
             if (last && !controller.signal.aborted) setPrevious(last);
           });
         }
+        // A hidden tab may have missed or cancelled the baseline read.
+        // Its success-only lookback cannot establish the latest outcome.
+        if (returning) {
+          void poll(controller);
+          return;
+        }
       } else if (result?.request) {
         setLatest(result);
         if (result.request.outcome === "success") return;
@@ -111,18 +121,37 @@ export function useToolConnection(shareId: string, app: UsageApp, email: string 
     }
 
     function stop() {
+      clearTimeout(focusTimer);
       clearTimeout(timer);
       current?.abort();
     }
-    function visibility() {
+    // Switching to a terminal can leave the tab visible. Don't wait for
+    // the slower 15 s timer or repeat a check already started on visibility.
+    function blur() { blurred = true; }
+    function focus() {
+      if (!blurred || document.visibilityState !== "visible") return;
+      blurred = false;
+      if (Date.now() - lastPoll >= 1000) resumeWatch();
+      else {
+        clearTimeout(focusTimer);
+        focusTimer = window.setTimeout(resumeWatch, 1000);
+      }
+    }
+    function resumeWatch(returning = true) {
+      blurred = false;
       stop();
       if (document.visibilityState !== "visible") return;
       current = new AbortController();
-      void poll(current);
+      void poll(current, returning);
     }
+    const visibility = () => resumeWatch();
+    window.addEventListener("blur", blur);
+    window.addEventListener("focus", focus);
     document.addEventListener("visibilitychange", visibility);
-    visibility();
+    resumeWatch(false);
     return () => {
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("focus", focus);
       document.removeEventListener("visibilitychange", visibility);
       stop();
     };

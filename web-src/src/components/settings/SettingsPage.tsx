@@ -20,6 +20,7 @@ import {
   Store,
 } from "lucide-react";
 import { toast } from "sonner";
+import { changeLanguage } from "@/i18n";
 import { withErrorDetail } from "@/lib/providerErrors";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import {
@@ -236,6 +237,7 @@ export const SettingsPage = forwardRef<
   const handleAutoSave = useCallback(
     async (updates: Partial<SettingsFormState>): Promise<boolean> => {
       if (!settings || conflict || loadFailed || isSaving) return false;
+      if (updates.language && !await changeLanguage(updates.language)) return false;
       const previousValues = Object.fromEntries(
         Object.keys(updates).map((key) => [
           key,

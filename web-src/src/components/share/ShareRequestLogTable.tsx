@@ -1,3 +1,4 @@
+import type { RecentShareRequest } from "@/types/usage";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp } from "lucide-react";
@@ -19,8 +20,10 @@ import {
 
 const pageSize = 10;
 
-// Each card is keyed by share ID. Keep the first page when browsing older requests.
-export function useShareRequestLogs(shareId: string) {
+// Mount only while expanded. Reopening always starts with a fresh first page.
+function ExpandedLogs({ shareId, shareScoped }: { shareId: string; shareScoped?: boolean }) {
+  const { t } = useTranslation();
+  const { select, detail } = useRequestDetail();
   const [page, setPage] = useState(0);
   const [cursors, setCursors] = useState<Array<string | undefined>>([undefined]);
   const query = useUsageRequests({
@@ -28,32 +31,19 @@ export function useShareRequestLogs(shareId: string) {
     range: { preset: "7d" },
     cursor: cursors[page],
     limit: pageSize,
+    refetchOnMount: "always",
     options: {
       refetchInterval: 10000,
-      refetchIntervalInBackground: true,
     },
   });
 
-  const [recent, setRecent] = useState<typeof query.data>();
-  const first = page ? recent : query.isSuccess ? query.data : undefined;
   const next = () => {
     const cursor = query.data?.meta?.nextCursor;
     if (!cursor) return;
-    if (!page) setRecent(first);
     setCursors(current => [...current.slice(0, page + 1), cursor]);
     setPage(page + 1);
   };
-  return { query, page, first, next, prev: () => setPage(Math.max(0, page - 1)) };
-}
-
-export function ShareRequestLogTable({ history, shareScoped }: {
-  history: ReturnType<typeof useShareRequestLogs>;
-  shareScoped?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { select, detail } = useRequestDetail();
-  const [expanded, setExpanded] = useState(false);
-  const { page, first, query: { data, isLoading, isError } } = history;
+  const { data, isLoading, isError } = query;
   const logs = data?.data ?? [];
   const label = usageLabels(t, logs);
   const total = data?.meta?.total ?? 0;
@@ -73,8 +63,76 @@ export function ShareRequestLogTable({ history, shareScoped }: {
     });
   }, [logs.length, page, pageSize, t, total]);
 
+  return (
+    <>
+      <Card className="border-border-default/70 bg-muted/10">
+        <CardContent className="px-0 py-0">
+          <Table className="block min-w-0 lg:table lg:table-fixed">
+            <TableHeader className="sr-only lg:not-sr-only [&_th]:px-3 [&_th]:normal-case">
+              <TableRow>
+                <TableHead className="w-[18%]">{t("usage.time")}</TableHead>
+                <TableHead className="w-[18%]">{t("usage.user")}</TableHead>
+                <TableHead className="w-[20%]">{t("share.requestModel")}</TableHead>
+                <TableHead className="w-[12%] text-right">{t("usage.tokens")}</TableHead>
+                <TableHead className="w-[12%] text-right">{t("usage.endToEnd")}</TableHead>
+                <TableHead>{t("usage.outcome")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody className="block lg:table-row-group">
+              {!isLoading && logs.length ? logs.map(log => (
+                <RequestLogRow key={log.requestId} row={log} service={label(log)} compact onSelect={shareScoped ? undefined : select} />
+              )) : (
+                <TableRow className="block lg:table-row">
+                  <TableCell colSpan={6} className="block h-24 text-center text-muted-foreground lg:table-cell">
+                    {t(isError ? "share.logsFailed" : isLoading ? "common.loading" : "share.requestLogsEmpty")}
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+      <div className="flex flex-col gap-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+        <div>{data && rangeLabel}</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isLoading || !canGoPrev}
+            onClick={() => setPage(page - 1)}
+          >
+            {t("share.requestLogsPrev")}
+          </Button>
+          <div>
+            {t("share.requestLogsPage", {
+              page: page + 1,
+              totalPages,
+            })}
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={isLoading || !canGoNext}
+            onClick={next}
+          >
+            {t("share.requestLogsNext")}
+          </Button>
+        </div>
+      </div>
+      {detail}
+    </>
+  );
+}
+
+export function ShareRequestLogTable({ shareId, shareScoped, recent }: {
+  shareId: string;
+  shareScoped?: boolean;
+  recent?: RecentShareRequest[];
+}) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
   const summary = useMemo(() => {
-    const logs = first?.data;
+    const logs = recent;
     if (!logs?.length) {
       return null;
     }
@@ -94,7 +152,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
       },
       avg: formatDurationMs(times.length ? times.reduce((a, b) => a + b) / times.length : null),
     };
-  }, [first]);
+  }, [recent]);
 
   return (
     <section className="min-w-0 space-y-3 border-t pt-3">
@@ -114,7 +172,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
               )}
             </div>
           ) : null}
-          {!expanded && !summary && first ? (
+          {!expanded && !summary && recent ? (
             <div className="text-xs text-muted-foreground">
               {t("share.requestLogsEmpty")}
             </div>
@@ -139,65 +197,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
           )}
         </Button>
       </div>
-      {expanded ? (
-        <>
-          <Card className="border-border-default/70 bg-muted/10">
-            <CardContent className="px-0 py-0">
-              <Table className="block min-w-0 lg:table lg:table-fixed">
-                <TableHeader className="sr-only lg:not-sr-only [&_th]:px-3 [&_th]:normal-case">
-                  <TableRow>
-                    <TableHead className="w-[18%]">{t("usage.time")}</TableHead>
-                    <TableHead className="w-[18%]">{t("usage.user")}</TableHead>
-                    <TableHead className="w-[20%]">{t("share.requestModel")}</TableHead>
-                    <TableHead className="w-[12%] text-right">{t("usage.tokens")}</TableHead>
-                    <TableHead className="w-[12%] text-right">{t("usage.endToEnd")}</TableHead>
-                    <TableHead>{t("usage.outcome")}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody className="block lg:table-row-group">
-                  {!isLoading && logs.length ? logs.map(log => (
-                    <RequestLogRow key={log.requestId} row={log} service={label(log)} compact onSelect={shareScoped ? undefined : select} />
-                  )) : (
-                    <TableRow className="block lg:table-row">
-                      <TableCell colSpan={6} className="block h-24 text-center text-muted-foreground lg:table-cell">
-                        {t(isError ? "share.logsFailed" : isLoading ? "common.loading" : "share.requestLogsEmpty")}
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
-          <div className="flex flex-col gap-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
-            <div>{data && rangeLabel}</div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={isLoading || !canGoPrev}
-                onClick={history.prev}
-              >
-                {t("share.requestLogsPrev")}
-              </Button>
-              <div>
-                {t("share.requestLogsPage", {
-                  page: page + 1,
-                  totalPages,
-                })}
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={isLoading || !canGoNext}
-                onClick={history.next}
-              >
-                {t("share.requestLogsNext")}
-              </Button>
-            </div>
-          </div>
-        </>
-      ) : null}
-      {detail}
+      {expanded && <ExpandedLogs shareId={shareId} shareScoped={shareScoped} />}
     </section>
   );
 }

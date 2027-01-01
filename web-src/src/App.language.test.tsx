@@ -3,6 +3,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import * as embedded from "@/lib/embeddedAuth";
+import { toast } from "sonner";
 import { getWebRuntimeContext } from "@/lib/runtime";
 import { CLIENT_MOVED_EVENT } from "@/lib/backupFiles";
 import App from "./App";
@@ -97,4 +99,112 @@ it("points to the original URL while the Client becomes another installation", a
   loadContext.mockClear();
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(loadContext).not.toHaveBeenCalled();
+});
+
+describe("startup language loading", () => {
+  const japanese = i18n.getResourceBundle("ja", "translation");
+  const chinese = i18n.getResourceBundle("zh", "translation");
+  let finishContext: (language: string) => void;
+
+  beforeEach(() => {
+    history.replaceState(null, "", "/");
+    i18n.removeResourceBundle("ja", "translation");
+    i18n.removeResourceBundle("zh", "translation");
+    loadContext.mockImplementation(() => new Promise(resolve => {
+      finishContext = language => resolve({ mode: "local-admin", runtime: { language } });
+    }));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.doUnmock("./i18n/server-locales/ja.json");
+    vi.doUnmock("./i18n/server-locales/zh.json");
+    i18n.addResourceBundle("ja", "translation", japanese);
+    i18n.addResourceBundle("zh", "translation", chinese);
+    localStorage.removeItem("language");
+  });
+
+  function expectSpinner() {
+    expect(container.textContent).toBe("");
+    expect(container.querySelector('[aria-busy="true"] .animate-spin')).toBeTruthy();
+    expect(rendered).not.toHaveBeenCalled();
+  }
+
+  it("shows only a spinner until both context and translations arrive", async () => {
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    vi.doMock("./i18n/server-locales/zh.json", async () => {
+      await ready;
+      return { default: chinese };
+    });
+    await openConsole();
+    expectSpinner();
+    await act(async () => finishContext("zh"));
+    expectSpinner();
+    await act(async () => { finish(); await vi.dynamicImportSettled(); });
+    expect(rendered).toHaveBeenNthCalledWith(1, "zh");
+  });
+
+  it("prefetches the saved preference ahead of context and switches directly to the workspace language", async () => {
+    localStorage.setItem("language", "ja");
+    vi.spyOn(navigator, "language", "get").mockReturnValue("zh-CN");
+    const load = vi.fn(() => ({ default: japanese }));
+    vi.doMock("./i18n/server-locales/ja.json", load);
+    await openConsole();
+    await vi.dynamicImportSettled();
+    expect(loadContext).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledOnce();
+    expect(i18n.hasResourceBundle("zh", "translation")).toBe(false);
+    expect(i18n.language).toBe("en");
+    await act(async () => { finishContext("zh"); await vi.dynamicImportSettled(); });
+    expect(rendered).toHaveBeenNthCalledWith(1, "zh");
+  });
+
+  it("keeps the prefetched language when an older Client omits the workspace preference", async () => {
+    localStorage.setItem("language", "ja");
+    await openConsole();
+    await vi.dynamicImportSettled();
+    await act(async () => finishContext(""));
+    expect(rendered).toHaveBeenNthCalledWith(1, "ja");
+  });
+
+  it("silently retries a failed browser-language prefetch when that language is needed", async () => {
+    vi.spyOn(navigator, "language", "get").mockReturnValue("ja-JP");
+    const notify = vi.spyOn(toast, "error");
+    const load = vi.fn().mockImplementationOnce(() => { throw new Error("offline"); })
+      .mockReturnValue({ default: japanese });
+    vi.doMock("./i18n/server-locales/ja.json", load);
+    await openConsole();
+    await vi.dynamicImportSettled();
+    expect(load).toHaveBeenCalledOnce();
+    expect(notify).not.toHaveBeenCalled();
+    await act(async () => { finishContext("ja"); await vi.dynamicImportSettled(); });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(rendered).toHaveBeenNthCalledWith(1, "ja");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("only prefetches the embedded policy locale supplied by the Router", async () => {
+    localStorage.setItem("language", "ja");
+    history.replaceState(null, "", "/?embed=1&policyBundle=b&policyShare=s&policyLocale=zh");
+    vi.spyOn(embedded, "embeddedParentOrigin").mockReturnValue("https://router.example");
+    await openConsole();
+    await vi.dynamicImportSettled();
+    expect(i18n.hasResourceBundle("zh", "translation")).toBe(true);
+    expect(i18n.hasResourceBundle("ja", "translation")).toBe(false);
+    expectSpinner();
+  });
+
+  it("uses the local language for a readable error and retries without exposing internal details", async () => {
+    localStorage.setItem("language", "zh");
+    loadContext.mockRejectedValueOnce(new Error("runtime"));
+    await openConsole();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.textContent).not.toMatch(/runtime/i);
+    expect(container.textContent).toContain(chinese.server.common.loadFailed);
+    await act(async () => container.querySelector("button")!.click());
+    expectSpinner();
+    await act(async () => finishContext("zh"));
+    expect(rendered).toHaveBeenCalledWith("zh");
+  });
 });

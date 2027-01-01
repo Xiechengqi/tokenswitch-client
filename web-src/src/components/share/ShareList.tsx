@@ -1,3 +1,4 @@
+import { useRecentShareRequests } from "@/lib/query/usage";
 import { useState } from "react";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import { peopleByEmail, personServiceNames } from "./sharePeopleModel";
@@ -56,6 +57,7 @@ export function ShareList({
 
   const panel = peopleNavigation?.page.panel;
   const byPerson = panel?.kind === "shares" && !!panel.people;
+  const recent = useRecentShareRequests(!byPerson && shares.length > 0);
   if (error && !(byPerson && shares.length)) {
     return (
       <Card className="border-red-500/30 bg-red-500/5">
@@ -143,6 +145,7 @@ export function ShareList({
         <ShareCard
           key={share.id}
           share={share}
+          recent={recent.isSuccess ? recent.data.data[share.id] ?? [] : undefined}
           service={resolveService?.(share)}
           onShowPeople={peopleNavigation ? () => select(true, nameOf(share)) : undefined}
           onCloseOverview={onCloseOverview}

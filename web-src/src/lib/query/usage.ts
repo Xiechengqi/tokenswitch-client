@@ -1,3 +1,4 @@
+import { useForegroundPolling } from "./foreground";
 import { useQuery } from "@tanstack/react-query";
 
 import { usageApi, type UsageApiQuery } from "@/lib/api/usage";
@@ -23,6 +24,7 @@ export type UsageQueryInput = {
 export type UsageRequestsInput = UsageQueryInput & {
   cursor?: string;
   limit?: number;
+  refetchOnMount?: "always";
 };
 
 function apiQuery(range: UsageRangeSelection, filters: UsageFilters = {}): UsageApiQuery {
@@ -144,17 +146,27 @@ export function useClientUsage({ range, filters, options }: UsageQueryInput) {
   });
 }
 
+export function useRecentShareRequests(enabled: boolean) {
+  return useQuery({
+    queryKey: [...usageKeys.all, "recent-shares"],
+    queryFn: () => usageApi.recentShares(apiQuery({ preset: "7d" })),
+    ...useForegroundPolling(10000, enabled),
+  });
+}
+
 export function useUsageRequests({
   range,
   filters,
   cursor,
   limit = 50,
+  refetchOnMount,
   options,
 }: UsageRequestsInput) {
   return useQuery({
     queryKey: usageKeys.resource("requests", range, filters, [cursor ?? null, limit]),
     queryFn: () => usageApi.requests(apiQuery(range, filters), cursor, limit),
-    ...queryOptions(options),
+    ...useForegroundPolling(options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS),
+    refetchOnMount,
   });
 }
 

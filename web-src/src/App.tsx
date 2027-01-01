@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Network } from "lucide-react";
+import { Loader2, Network } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { EmbeddedModelPolicy, policyEmbedTarget } from "@/server/providers/bundles/EmbeddedModelPolicy";
 import ServerApp from "@/ServerApp";
-import i18n, { normalizeLanguage } from "@/i18n";
+import { changeLanguage, getInitialLanguage, normalizeLanguage, prefetchLanguage } from "@/i18n";
 import { routerHome } from "@/lib/serverView";
 import { ClientWebLoginPage, ROUTER_SIGN_IN_PATH } from "@/components/ClientWebLoginPage";
 import { LoginPanel } from "@/components/LoginPanel";
@@ -90,6 +90,7 @@ function ClientConsole() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [policyTarget] = useState(policyEmbedTarget);
+  const [preferredLanguage] = useState(() => policyTarget?.language ?? getInitialLanguage());
   const [context, setContext] = useState<WebRuntimeContext | null>(null);
   const [transferredTo, setTransferredTo] = useState("");
   const [signedOut, setSignedOut] = useState(false);
@@ -107,9 +108,10 @@ function ClientConsole() {
       if (current === generation.current) {
         // Apply the active workspace's saved language before mounting the
         // console. A policy editor has its own locale supplied by its parent.
-        if (!background && !policyTarget && next.mode === "local-admin" && next.runtime?.language) {
-          const language = normalizeLanguage(next.runtime.language);
-          if (i18n.language !== language) void i18n.changeLanguage(language);
+        if (!background) {
+          const saved = next.mode === "local-admin" && next.runtime?.language;
+          await changeLanguage(policyTarget?.language ?? (saved ? normalizeLanguage(saved) : undefined));
+          if (current !== generation.current) return next;
         }
         const identity = next.mode === "local-admin" && next.status !== "workspace_leased"
           ? JSON.stringify([next.workspaceRole, next.leaseId, next.tenantEmail, next.auth?.ownerEmail])
@@ -124,15 +126,21 @@ function ClientConsole() {
       }
       return next;
     } catch (cause) {
-      if (!background && current === generation.current)
-        setError(cause instanceof Error ? cause.message : String(cause));
+      if (!background && current === generation.current) {
+        await changeLanguage(preferredLanguage);
+        if (current === generation.current) {
+          setError((cause as { status?: number })?.status === 403
+            ? "operationError.forbidden" : "server.common.loadFailed");
+        }
+      }
       throw cause;
     }
-  }, [policyTarget, queryClient]);
+  }, [policyTarget, preferredLanguage, queryClient]);
 
   const refreshContext = useCallback((background = false) => {
     if (!background) {
       backgroundRefresh.current = null;
+      setError("");
       return loadContext();
     }
     if (backgroundRefresh.current) return backgroundRefresh.current;
@@ -144,6 +152,7 @@ function ClientConsole() {
   }, [loadContext]);
 
   useEffect(() => {
+    prefetchLanguage(preferredLanguage);
     void refreshContext().catch(() => {});
     const expire = (e: Event) => {
       generation.current++;
@@ -164,7 +173,7 @@ function ClientConsole() {
       generation.current++;
       window.removeEventListener(SERVER_AUTH_EXPIRED_EVENT, expire);
     };
-  }, [queryClient, refreshContext]);
+  }, [preferredLanguage, queryClient, refreshContext]);
   useEffect(() => {
     const localLogin = context?.mode === "client-login" && context.status === "auth-required"
       && !isRemoteWebMode() && !isTenantWindow() && context.workspaceRole !== "tenant";
@@ -238,8 +247,7 @@ function ClientConsole() {
         context.workspaceRole === "tenant" && context.leaseId && context.status !== "workspace_leased")
       reportTenantReady(context.leaseId);
   }, [context, error, policyTarget]);
-  if (policyTarget) {
-    if (!context && !error) return null;
+  if (policyTarget && (context || error)) {
     return <WorkspaceScope.Provider value={scope}>
       <EmbeddedModelPolicy key={workspaceEpoch} target={policyTarget}
         authorized={!error && context?.mode === "local-admin" && context.status !== "workspace_leased"} />
@@ -264,11 +272,15 @@ function ClientConsole() {
   }
   if (error)
     return (
-      <EmptyState title={t("common.error")} value={error}>
+      <EmptyState title={t("common.error")} value={t(error)}>
         <Button onClick={() => void refreshContext().catch(() => {})}>{t("lease.retry")}</Button>
       </EmptyState>
     );
-  if (!context) return <EmptyState title={t("common.loading")} value={t("server.common.runtime")} />;
+  if (!context) return (
+    <main className="grid min-h-dvh place-items-center text-muted-foreground" aria-busy="true">
+      <Loader2 className="size-6 animate-spin" aria-hidden="true" />
+    </main>
+  );
   if (context.status === "client-web-forbidden" && !tenant) {
     return (
       <EmptyState

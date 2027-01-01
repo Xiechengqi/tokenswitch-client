@@ -38,6 +38,8 @@ pub(in crate::api) struct UsageQueryParams {
     pub(in crate::api) cursor: Option<String>,
     #[serde(default)]
     pub(in crate::api) limit: Option<usize>,
+    #[serde(default)]
+    pub(in crate::api) recent: bool,
 }
 
 #[derive(Debug, Serialize)]

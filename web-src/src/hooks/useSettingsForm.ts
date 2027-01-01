@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import i18n, { normalizeLanguage, type Language } from "@/i18n";
+import i18n, { changeLanguage, normalizeLanguage, type Language } from "@/i18n";
 import { useSettingsQuery } from "@/lib/query";
 import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import { stableStringify } from "@/lib/stableStringify";
@@ -58,21 +58,9 @@ export function useSettingsForm(): UseSettingsFormResult {
   // i18n has already resolved the stored preference and the console context.
   const readPersistedLanguage = useCallback(() => normalizeLanguage(i18n.language), []);
 
-  const syncLanguage = useCallback(
-    (lang: Language) => {
-      if (typeof window !== "undefined") {
-        try {
-          window.localStorage.setItem("language", lang);
-        } catch (error) {
-          console.warn("[i18n] Failed to persist language preference", error);
-        }
-      }
-      if (normalizeLanguage(i18n.language) !== lang) {
-        void i18n.changeLanguage(lang);
-      }
-    },
-    [],
-  );
+  const syncLanguage = useCallback((lang: Language) => {
+    void changeLanguage(lang, true);
+  }, []);
 
   // Keep the last confirmed snapshot separate from the user's draft. An
   // identical refetch after a failure must not silently discard local edits.

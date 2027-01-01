@@ -1,3 +1,4 @@
+import type { RecentShareRequest } from "@/types/usage";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -31,7 +32,7 @@ import { toast } from "sonner";
 import { formatShareRouterDisplay } from "@/utils/shareRouter";
 import { ShareDisplayStatusBadge } from "./ShareDisplayStatusBadge";
 import { getLocaleFromLanguage } from "@/components/usage/format";
-import { ShareRequestLogTable, useShareRequestLogs } from "./ShareRequestLogTable";
+import { ShareRequestLogTable } from "./ShareRequestLogTable";
 import {
   formatShareTokenUsage,
   shareLimitStatus,
@@ -48,6 +49,7 @@ import {
 
 interface ShareCardProps {
   share: ShareRecord;
+  recent?: RecentShareRequest[];
   service?: ShareService;
   onShowPeople?: () => void;
   onCloseOverview?: () => void;
@@ -68,6 +70,7 @@ interface ShareCardProps {
 
 export function ShareCard({
   share,
+  recent,
   service,
   onShowPeople,
   onCloseOverview,
@@ -88,8 +91,7 @@ export function ShareCard({
   const { t, i18n } = useTranslation();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
-  const history = useShareRequestLogs(share.id);
-  const latest = history.first?.data?.[0]?.startedAtMs;
+  const latest = recent?.[0]?.startedAtMs;
   const ratio = getShareUsageRatio(share);
   const usage = formatShareTokenUsage(share, i18n.language);
   const name = service?.bundle.name || share.name;
@@ -143,7 +145,7 @@ export function ShareCard({
                 <span title={new Date(latest).toLocaleString(getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language))}>
                   {t("share.recentUse", { time: formatRelativeTime(latest, Date.now(), t) })}
                 </span>
-              ) : history.first?.data?.length === 0 && (
+              ) : recent?.length === 0 && (
                 <span>{t(share.requestsCount > 0 ? "share.noRecentRequests" : "share.noRequests")}</span>
               )}
               <span>{t("share.requestsCount", { count: share.requestsCount })}</span>
@@ -232,7 +234,7 @@ export function ShareCard({
           </div>
         </div>
 
-        <ShareRequestLogTable history={history} shareScoped={shareScoped} />
+        <ShareRequestLogTable shareId={share.id} recent={recent} shareScoped={shareScoped} />
         <section className="space-y-3 border-t pt-3">
           <CollapsibleSectionHeader
             title={t("share.technicalInfo")}

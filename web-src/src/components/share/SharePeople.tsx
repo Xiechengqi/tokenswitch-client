@@ -185,6 +185,7 @@ function Invitation({ shares, email, nameOf, copy }: {
     if (!waiting) return;
     const timeout = window.setTimeout(() => setTimedOut(true), 60_000);
     const poll = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
       void client.refetchQueries({ queryKey: shareKeys.list(), exact: true }, { cancelRefetch: false });
     }, 2_000);
     return () => {

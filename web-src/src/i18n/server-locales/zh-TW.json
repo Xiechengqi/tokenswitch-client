@@ -1678,8 +1678,8 @@
     "edit": "編輯服務",
     "editShare": "接入與授權",
     "modelDetails": "模型詳情",
-    "savedRuntime": "已儲存的執行設定",
-    "effectiveConfig": "有效執行設定",
+    "savedRuntime": "已儲存的設定",
+    "effectiveConfig": "目前生效的設定",
     "endpointPerSurfaceHint": "此服務的 API 網址與憑證需在每個應用介面內個別設定。",
     "family": "服務類型",
     "familyCustom": "自訂",
@@ -1934,7 +1934,7 @@
     "common": {
       "login": "登入",
       "password": "密碼",
-      "runtime": "執行環境",
+      "loadFailed": "無法開啟 Client，請檢查網路連線後再試一次。",
       "server": "Client",
       "setup": "初始化"
     },
@@ -2209,6 +2209,7 @@
     "checking": "檢查中...",
     "github": "GitHub",
     "language": "介面語言",
+    "languageLoadFailed": "語言包載入失敗，請檢查網路後重新整理頁面。",
     "languageHint": "點一下就切換，並記住這個選擇。",
     "languageOptionChinese": "简体中文",
     "languageOptionEnglish": "English",
@@ -2719,7 +2720,7 @@
             "metering_storage": "計量儲存異常",
             "tariff_published": "Router 價目尚未產生",
             "acknowledged_tariff": "等待 Client 確認價目",
-            "text_surface": "執行階段綁定需要設定",
+            "text_surface": "需要設定服務綁定",
             "model_price_coverage": "執行模型價格尚未就緒",
             "resource_metering": "資源價目未啟用或需要升級"
           },

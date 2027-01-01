@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import type { BlockedCaller, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
+import type { BlockedCaller, RecentShareRequest, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
 export function requestDurationMs(row: UsageRequest) {
   return row.completedAtMs > 0 && row.outcome !== "pending" && row.endToEndDurationMs > 0
@@ -87,13 +87,13 @@ export function modelBlockAlert(t: TFunction, callers: BlockedCaller[]) {
   return t("usage.blockAlert.modelMultiple", { people: rows.length, models, count });
 }
 
-export function isFailedRequest(row: UsageRequest) {
+export function isFailedRequest(row: RecentShareRequest) {
   return row.outcome !== "success" && row.outcome !== "pending";
 }
 
 // The request API groups incomplete responses under upstream and can report
 // unavailable models as rejections. Only refine these with explicit codes.
-export function requestServiceReason(row: UsageRequest) {
+export function requestServiceReason(row: RecentShareRequest) {
   if (row.failureClass === "stopped" || row.failureClass === "blocked") return;
   if (row.serviceFailureReason && row.serviceFailureReason !== "upstream") return row.serviceFailureReason;
   switch (row.failureKind) {
@@ -114,7 +114,7 @@ export function requestServiceReason(row: UsageRequest) {
   }
 }
 
-export function outcomeLabelKey(row: UsageRequest) {
+export function outcomeLabelKey(row: RecentShareRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
   if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";

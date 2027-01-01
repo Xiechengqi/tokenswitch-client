@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 
-import { normalizeLanguage, type Language } from "@/i18n";
+import { changeLanguage, normalizeLanguage, type Language } from "@/i18n";
 
 const AUTH_LANGUAGE_OPTIONS: Array<{ value: Language; label: string }> = [
   { value: "zh", label: "中文" },
@@ -10,15 +10,6 @@ const AUTH_LANGUAGE_OPTIONS: Array<{ value: Language; label: string }> = [
 export function AuthLanguageSwitcher() {
   const { i18n, t } = useTranslation();
   const language = normalizeLanguage(i18n.resolvedLanguage ?? i18n.language);
-
-  const setLanguage = (next: Language) => {
-    try {
-      window.localStorage.setItem("language", next);
-    } catch (error) {
-      console.warn("[i18n] Failed to persist language preference", error);
-    }
-    void i18n.changeLanguage(next);
-  };
 
   return (
     <div
@@ -32,7 +23,7 @@ export function AuthLanguageSwitcher() {
           type="button"
           className={language === option.value ? "active" : ""}
           aria-pressed={language === option.value}
-          onClick={() => setLanguage(option.value)}
+          onClick={() => void changeLanguage(option.value, true)}
         >
           {option.label}
         </button>

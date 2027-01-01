@@ -98,7 +98,7 @@ export function useShareValueStatus(shareId?: string, enabled = true, revision?:
   useEffect(() => {
     if (!shareId || !enabled) return;
     let live = true;
-    const refresh = () => void shareApi.valueQuotaStatus(shareId).then((data) => {
+    const refresh = () => !document.hidden && void shareApi.valueQuotaStatus(shareId).then((data) => {
       if (live) setSnapshot({ scope, items: splitValueRows(data.items).rows, diagnostics: data.diagnostics, stale: false });
     }).catch(() => {
       if (live) setSnapshot((previous) => previous?.scope === scope ? { ...previous, stale: true } : previous);

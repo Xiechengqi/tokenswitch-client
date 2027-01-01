@@ -92,7 +92,7 @@ export function useSubscriptionQuota(
     queryFn: () => subscriptionApi.getQuota(appId),
     enabled: enabled && ["claude", "codex", "gemini"].includes(appId),
     refetchInterval,
-    refetchIntervalInBackground: Boolean(refetchInterval),
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: Boolean(refetchInterval),
     staleTime:
       autoQueryIntervalMinutes > 0

@@ -284,7 +284,7 @@
       "feature": "usage",
       "authentication": "session",
       "responseEnvelope": "data_meta",
-      "notes": "Aggregates Share usage and its normalized user-email breakdown."
+      "notes": "Aggregates Share usage and its normalized user-email breakdown. With recent=true, data maps Share IDs to the ten newest inference summaries in the same range (time, duration, outcome and failure classification only)."
     },
     {
       "method": "GET",
@@ -2172,7 +2172,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "GET /api/router/tunnels",
-      "notes": "Server-native Web compatibility command."
+      "notes": "shareId reads one status. shareIds reads an array of the same statuses for visible workspace Shares, omitting missing or unavailable IDs."
     },
     {
       "name": "get_universal_provider",
@@ -2303,7 +2303,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "GET /api/shares",
-      "notes": "routerSync reports rejected with code router_has_newer_share for newer Router settings or router_share_overwrite_failed after an unsuccessful overwrite. No Router message for these codes."
+      "notes": "Web list rows omit runtimeSnapshot. Detail, export and /api/shares retain it. routerSync reports rejected with code router_has_newer_share for newer Router settings or router_share_overwrite_failed after an unsuccessful overwrite. No Router message for these codes."
     },
     {
       "name": "list_share_reuse_candidates",

@@ -2,12 +2,9 @@ import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
 import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
-  shareApi,
   type ShareRecord,
-  type ShareTunnelStatus,
 } from "@/lib/api";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useSettingsQuery } from "@/lib/query";
@@ -19,7 +16,7 @@ import {
   useResetShareUsageMutation,
   useSharesQuery,
 } from "@/lib/query";
-import { shareKeys } from "@/lib/query/share";
+import { useShareTunnelStatuses } from "@/lib/query/share";
 import { extractErrorMessage } from "@/utils/errorUtils";
 import {
   getTunnelConfigFromSettings,
@@ -86,28 +83,7 @@ export function SharePage({
   const resetUsageMutation = useResetShareUsageMutation();
   const clientTunnelQuery = useClientTunnelQuery(!shareScoped);
   const clientTunnel = clientTunnelQuery.data;
-  const tunnelQueries = useQueries({
-    queries: shares.map((share) => ({
-      queryKey: shareKeys.tunnelStatus(share.id),
-      queryFn: () => shareApi.getTunnelStatus(share.id),
-      enabled: share.status === "active",
-      refetchInterval: share.status === "active" ? 8000 : false,
-      refetchIntervalInBackground: true,
-    })),
-  });
-
-  const tunnelRuntimeStatusMap = useMemo<
-    Record<string, ShareTunnelStatus | null>
-  >(
-    () =>
-      Object.fromEntries(
-        shares.map((share, index) => [
-          share.id,
-          tunnelQueries[index]?.data ?? null,
-        ]),
-      ),
-    [shares, tunnelQueries],
-  );
+  const { data: tunnelRuntimeStatusMap = {} } = useShareTunnelStatuses(shares);
 
   const primaryShare = shares[0] ?? null;
   const routerSessionEmail = routerSession?.user?.email?.trim().toLowerCase();
@@ -259,7 +235,7 @@ function useRouterSession(enabled: boolean): {
     void refresh();
     const handleAuthChanged = () => void refresh();
     window.addEventListener("router-auth-changed", handleAuthChanged);
-    const interval = window.setInterval(() => void refresh(), 60_000);
+    const interval = window.setInterval(() => { if (!document.hidden) void refresh(); }, 60_000);
     return () => {
       window.removeEventListener("router-auth-changed", handleAuthChanged);
       window.clearInterval(interval);

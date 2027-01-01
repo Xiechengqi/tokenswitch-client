@@ -835,6 +835,9 @@ async fn web_invoke_dispatch(
             for share in &shares {
                 listed.push(if command == "list_shares" {
                     let mut value = web_share_status_json(&config, share)?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("runtimeSnapshot");
+                    }
                     if let Some(rental) = state.whole_rental(&share.id).await {
                         value["wholeRental"] = rental;
                     }
@@ -1216,6 +1219,34 @@ async fn web_invoke_dispatch(
             Ok(json!(response.share))
         }
         "get_tunnel_status" => {
+            if let Some(ids) = args.get("shareIds") {
+                let ids = ids
+                    .as_array()
+                    .ok_or_else(|| ApiError::bad_request("shareIds must be an array"))?;
+                // Iterate only this workspace's shares, once each. An unknown,
+                // removed or inaccessible ID produces no entry and no error.
+                let requested: std::collections::HashSet<_> = ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .collect();
+                let visible: Vec<_> = state
+                    .shares
+                    .read()
+                    .await
+                    .shares
+                    .iter()
+                    .filter(|share| requested.contains(share.id.as_str()))
+                    .map(|share| share.id.clone())
+                    .collect();
+                let mut statuses = Vec::with_capacity(visible.len());
+                for id in visible {
+                    if let Ok(status) = web_share_tunnel_status(state, &id).await {
+                        statuses.push(status);
+                    }
+                }
+                return Ok(Value::Array(statuses));
+            }
             if let Ok(id) = web_arg_share_id(&args) {
                 return Ok(json!(web_share_tunnel_status(state, &id).await?));
             }

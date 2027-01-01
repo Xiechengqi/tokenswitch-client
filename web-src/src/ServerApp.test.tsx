@@ -58,6 +58,7 @@ async function mount(role: WorkspaceRole | "local", bundles: typeof bundle[] = [
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = String(input);
     requests.push(path);
+    if (path.startsWith("/web-api/usage/shares?")) return Response.json({ data: path.includes("recent=true") ? {} : [] });
     if (path.startsWith("/web-api/usage/overview?")) return Response.json({ data: { metrics: {} } });
     switch (path) {
       case "/web-api/context":
@@ -1937,6 +1938,60 @@ describe("Share overview", () => {
     await settle();
   }
 
+  it("batches active tunnels, polls only expanded logs and catches up once after being hidden", async () => {
+    const rows = ["one", "two", "three"].map(id => normalizeShareRecord({ ...record, id })!);
+    const list = vi.spyOn(shareApi, "list").mockResolvedValue(rows);
+    const clientTunnel = vi.spyOn(shareApi, "getClientTunnel").mockResolvedValue({} as never);
+    const logs = vi.spyOn(usageApi, "requests").mockResolvedValue(page(Date.now()));
+    const batches: string[][] = [];
+    let summaries = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input, init) => {
+      if (String(input).endsWith("/get_tunnel_status")) {
+        batches.push(JSON.parse(init.body).shareIds);
+        return Response.json([]);
+      }
+      if (String(input).includes("/usage/shares?")) summaries++;
+      return Response.json({ data: {} });
+    }));
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const show = async (value: DocumentVisibilityState) => {
+      visibility.mockReturnValue(value);
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    };
+    vi.useFakeTimers();
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><SharePage /></QueryClientProvider>));
+      await advance(5);
+      expect.soft(logs).not.toHaveBeenCalled();
+      expect.soft(batches).toEqual([["one", "two", "three"]]);
+      expect.soft(summaries).toBe(1);
+      await act(async () => button("share.requestLogsExpand").click());
+      await advance(5);
+      expect.soft(logs).toHaveBeenCalledOnce();
+      await show("hidden");
+      await advance(60000);
+      for (const mock of [list, clientTunnel, logs]) expect.soft(mock).toHaveBeenCalledOnce();
+      expect.soft(batches).toHaveLength(1);
+      expect.soft(summaries).toBe(1);
+      await show("visible");
+      await advance(10);
+      await show("hidden");
+      await show("visible");
+      await advance(10);
+      for (const mock of [list, clientTunnel, logs]) expect.soft(mock).toHaveBeenCalledTimes(2);
+      expect.soft(batches).toHaveLength(2);
+      expect.soft(summaries).toBe(2);
+      await act(async () => button("share.requestLogsCollapse").click());
+      await advance(10001);
+      expect.soft(logs).toHaveBeenCalledTimes(2);
+      await act(async () => button("share.requestLogsExpand").click());
+      expect(logs).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const peopleButton = (count: number) => Array.from(document.querySelectorAll("button"))
     .find(b => b.textContent === i18n.t("share.people.byPerson", { count }))!;
   const person = "person@example.test";
@@ -2174,12 +2229,16 @@ describe("Share overview", () => {
     expect(peopleButton(1)).toBeUndefined();
   });
 
+  function mockRecent(first: UsageRequestPage) {
+    vi.spyOn(usageApi, "recentShares").mockResolvedValue({ meta: first.meta, data: { [record.id]: first.data } });
+  }
+
   it.each([true, false])("averages only timed share requests (has sample=%s)", async timed => {
     const base = page(Date.now()).data[0];
     const restart = { ...base, completedAtMs: base.startedAtMs + 77484756, endToEndDurationMs: 0,
       outcome: "interrupted", failureKind: "server_restarted" } as UsageRequest;
     const done = { ...base, requestId: "timed", completedAtMs: base.startedAtMs + 45, outcome: "success" } as UsageRequest;
-    vi.spyOn(usageApi, "requests").mockResolvedValue({ ...page(1), data: timed ? [restart, done] : [restart] });
+    mockRecent({ ...page(1), data: timed ? [restart, done] : [restart] });
     await open();
     expect(dialog().textContent).toContain(timed ? "avg 45 ms" : "avg —");
     expect(dialog().textContent).not.toContain("— ms");
@@ -2192,18 +2251,21 @@ describe("Share overview", () => {
       failureClass: "unknown", requestId: "restart",
     } as UsageRequest;
     const success = { ...page(now - 60_000).data[0], outcome: "success", requestId: "done" } as UsageRequest;
-    vi.spyOn(usageApi, "requests").mockResolvedValue({
+    const first = {
       ...page(now), data: [
         { ...success, requestId: "running", outcome: "pending", startedAtMs: now },
         ...(recovered ? [success] : []), failure,
       ],
-    });
+    } as UsageRequestPage;
+    mockRecent(first);
+    vi.spyOn(usageApi, "requests").mockResolvedValue(first);
     await open();
     const summary = dialog().querySelector("section span")!;
     expect.soft(summary.textContent).toContain("Last failure · 2 days ago · " + i18n.t("usage.serverRestarted"));
     expect.soft(summary.classList.contains("text-red-700")).toBe(!recovered);
     expect.soft(summary.classList.contains("dark:text-red-400")).toBe(!recovered);
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     expect.soft(dialog().querySelector("tbody tr:last-child")?.textContent).toContain(i18n.t("usage.serverRestarted"));
   });
 
@@ -2215,14 +2277,16 @@ describe("Share overview", () => {
       actualModel: "actual", requestedModel: "requested", inputTokens: 1700, outputTokens: 230,
       requestedReasoningEffort: "high", serviceTierDecision: "client_standard",
     } as UsageRequest;
-    vi.spyOn(usageApi, "requests").mockResolvedValue({
+    const first = {
       ...page(1), data: [
         { ...request, requestId: "running", outcome: "pending", shareBlock: undefined },
         request,
         { ...request, requestId: "older", shareBlock: undefined, serviceFailureReason: "network", startedAtMs: 100 },
         { ...request, requestId: "done", outcome: "success", shareBlock: undefined },
       ],
-    });
+    } as UsageRequestPage;
+    mockRecent(first);
+    vi.spyOn(usageApi, "requests").mockResolvedValue(first);
     const get = vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
     await open();
     const card = dialog();
@@ -2231,6 +2295,7 @@ describe("Share overview", () => {
     expect(card.textContent).toContain(reason);
     expect(card.textContent).not.toContain(i18n.t("usage.serviceFailure.network"));
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     expect(card.querySelectorAll("thead th")).toHaveLength(6);
     const row = card.querySelectorAll<HTMLTableRowElement>("tbody tr")[1];
     expect.soft(row.textContent).toContain(reason + ": 8 (200)");
@@ -2263,6 +2328,7 @@ describe("Share overview", () => {
     await navigate(i18n.t("share.title"));
     await settle();
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
     await act(async () => row.click());
     await settle();
@@ -2277,6 +2343,7 @@ describe("Share overview", () => {
 
   it("shows only Codex and keeps the latest request across pages", async () => {
     const latest = Date.now() - 120_000;
+    mockRecent(page(latest));
     const logs = vi.spyOn(usageApi, "requests").mockResolvedValueOnce(page(latest, "more"))
       .mockResolvedValue(page(latest - 86400_000));
     await open();
@@ -2292,8 +2359,9 @@ describe("Share overview", () => {
     expect(card.textContent).not.toContain("∞");
     expect(card.querySelector('[role="progressbar"]')).toBeNull();
     expect(card.textContent).not.toContain(i18n.t("share.expiresAt"));
-    expect(logs).toHaveBeenCalledOnce();
+    expect(logs).not.toHaveBeenCalled();
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     await act(async () => button("share.requestLogsNext").click());
     await settle();
     expect(logs).toHaveBeenCalledTimes(2);
@@ -2326,7 +2394,8 @@ describe("Share overview", () => {
 
   it("omits recent use while loading and after failure", async () => {
     let fail!: () => void;
-    vi.spyOn(usageApi, "requests").mockImplementation(() => new Promise((_, reject) => {
+    vi.spyOn(usageApi, "requests").mockRejectedValue(new Error("Busy"));
+    vi.spyOn(usageApi, "recentShares").mockImplementation(() => new Promise((_, reject) => {
       fail = () => reject(new Error("Busy"));
     }));
     await open();
@@ -2340,14 +2409,15 @@ describe("Share overview", () => {
     await settle();
     check();
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     expect(dialog().textContent).toContain(i18n.t("share.logsFailed"));
   });
 
   it("sorts failures first without counting paused services or editing missing services", async () => {
     vi.spyOn(usageApi, "requests").mockResolvedValue(page());
-    vi.spyOn(shareApi, "getTunnelStatus").mockImplementation(async id => ({
-      requiresOwnerLogin: false, tunnelStatus: id === "blocked" ? "blocked" : null,
-    }));
+    vi.spyOn(shareApi, "getTunnelStatuses").mockResolvedValue({
+      blocked: { requiresOwnerLogin: false, tunnelStatus: "blocked" },
+    });
     const rows = ["paused", "blocked", "active", "rejected"].map(id => ({
       ...share, id, name: id, status: id === "paused" ? "paused" : "active",
       routerSync: { status: id === "rejected" ? id : "synced" },
@@ -2393,7 +2463,8 @@ describe("Share overview", () => {
     const email = role + "@example.test";
     vi.spyOn(routerAuth, "getRouterSessionStatus").mockResolvedValue({ authenticated: true, user: { id: role, email } });
     vi.spyOn(usageApi, "requests").mockResolvedValue(page(Date.now()));
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
+    mockRecent(page(Date.now()));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json([])));
     client.setQueryData(shareKeys.list(), [normalizeShareRecord(record)]);
     const resolveService = vi.fn();
     await act(async () => root.render(
@@ -2407,6 +2478,7 @@ describe("Share overview", () => {
     expect(resolveService).not.toHaveBeenCalled();
     expect(peopleButton(0)).toBeUndefined();
     await act(async () => button("share.requestLogsExpand").click());
+    await settle();
     expect(container.querySelector("tbody tr")?.tabIndex).toBe(-1);
     expect(button("common.logout")).toBeTruthy();
     for (const key of ["editSharing", "enable", "disable", "resetUsage", "delete"]) {

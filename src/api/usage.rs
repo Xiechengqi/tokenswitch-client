@@ -4,8 +4,8 @@ use crate::domain::accounts::store::{
 };
 use crate::domain::providers::runtime::authoritative_managed_account;
 use crate::domain::usage::query::{
-    FacetsReport, OverviewReport, RequestsReport, TrendsReport, UsageOverview, UsageQuery,
-    UsageReport, UsageReportLimit,
+    FacetsReport, OverviewReport, RecentSharesReport, RequestsReport, TrendsReport, UsageOverview,
+    UsageQuery, UsageReport, UsageReportLimit,
 };
 use crate::domain::usage::store::{UsageLog, UsageStore};
 use crate::infra::{resident_memory, resources};
@@ -604,9 +604,15 @@ pub(in crate::api) async fn usage_shares(
     State(state): State<ServerState>,
     headers: HeaderMap,
     Query(params): Query<UsageQueryParams>,
-) -> Result<DashboardReply<UsageSharesResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     require_session(&state, &headers).await?;
+    let recent = params.recent;
     let (query, meta) = usage_query(params)?;
+    if recent {
+        let DashboardReply(data, slot) =
+            dashboard_report(&state, query, RecentSharesReport::default()).await?;
+        return Ok(DashboardReply(UsageDataResponse { data, meta }, slot).into_response());
+    }
     let DashboardReply(mut data, slot) =
         other_dashboard_report(&state, move |usage| usage.query_shares(&query)).await?;
     resolve_usage_names(&state, |names| {
@@ -615,7 +621,7 @@ pub(in crate::api) async fn usage_shares(
         }
     })
     .await;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    Ok(DashboardReply(UsageSharesResponse { data, meta }, slot).into_response())
 }
 
 pub(in crate::api) async fn usage_requests(

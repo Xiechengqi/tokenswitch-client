@@ -23,7 +23,8 @@ export function policyEmbedTarget() {
   const bundleId = query.get("policyBundle");
   const shareId = query.get("policyShare");
   if (!origin || query.get("embed") !== "1" || !bundleId || !shareId) return null;
-  return { origin, bundleId, shareId, interfaces: query.get("policyLayout") === "interfaces", language: normalizeLanguage(query.get("policyLocale") ?? undefined) };
+  const locale = query.get("policyLocale");
+  return { origin, bundleId, shareId, interfaces: query.get("policyLayout") === "interfaces", language: locale ? normalizeLanguage(locale) : undefined };
 }
 type Target = NonNullable<ReturnType<typeof policyEmbedTarget>>;
 
@@ -56,7 +57,6 @@ export function EmbeddedModelPolicy({ target, authorized }: { target: Target; au
     root.classList.add("embedded-model-policy");
     return () => root.classList.remove("embedded-model-policy");
   }, []);
-  const { i18n } = useTranslation();
   const canWrite = useWorkspaceCommand("upsert_provider_bundle");
   const enabled = authorized && canWrite && !!embeddedSessionToken();
   const query = useQuery({
@@ -69,7 +69,6 @@ export function EmbeddedModelPolicy({ target, authorized }: { target: Target; au
     },
     enabled, retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
-  useEffect(() => { void i18n.changeLanguage(target.language); }, [i18n, target.language]);
   useEffect(() => {
     if (!enabled || query.isError || query.data === null) notify(target, { type: "unavailable" });
   }, [enabled, query.isError, query.data, target]);

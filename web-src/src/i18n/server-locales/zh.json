@@ -1679,8 +1679,8 @@
     "edit": "编辑服务",
     "editShare": "接入与授权",
     "modelDetails": "模型详情",
-    "savedRuntime": "已保存的运行配置",
-    "effectiveConfig": "有效运行配置",
+    "savedRuntime": "已保存的配置",
+    "effectiveConfig": "当前生效的配置",
     "endpointPerSurfaceHint": "该服务的 API 地址与凭据在每个应用接口里单独配置。",
     "family": "服务类型",
     "familyCustom": "自定义",
@@ -1935,7 +1935,7 @@
     "common": {
       "login": "登录",
       "password": "密码",
-      "runtime": "运行时",
+      "loadFailed": "无法打开 Client，请检查网络连接后重试。",
       "server": "Client",
       "setup": "初始化"
     },
@@ -2211,6 +2211,7 @@
     "checking": "检查中...",
     "github": "GitHub",
     "language": "界面语言",
+    "languageLoadFailed": "语言包加载失败，请检查网络后刷新页面。",
     "languageHint": "点一下就切换，并记住这个选择。",
     "languageOptionChinese": "简体中文",
     "languageOptionEnglish": "English",
@@ -2721,7 +2722,7 @@
             "metering_storage": "计量存储异常",
             "tariff_published": "Router 价目尚未生成",
             "acknowledged_tariff": "等待 Client 确认价目",
-            "text_surface": "运行时绑定需要配置",
+            "text_surface": "需要配置服务绑定",
             "model_price_coverage": "执行模型价格尚未就绪",
             "resource_metering": "资源价目未激活或需要升级"
           },

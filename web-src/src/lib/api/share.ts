@@ -741,6 +741,13 @@ async function getTunnelStatus(shareId: string): Promise<ShareTunnelStatus> {
   return normalizeShareTunnelStatus(raw);
 }
 
+async function getTunnelStatuses(shareIds: string[]): Promise<Record<string, ShareTunnelStatus>> {
+  const rows = await invokeCommand<Array<ShareTunnelStatus & { shareId: string }>>(
+    "get_tunnel_status", { shareIds },
+  );
+  return Object.fromEntries(rows.map(row => [row.shareId, normalizeShareTunnelStatus(row)]));
+}
+
 function normalizeShareTunnelStatus(
   raw: ShareTunnelStatus & {
     runtimeStatus?: {
@@ -961,6 +968,7 @@ export const shareApi = {
   startTunnel,
   stopTunnel,
   getTunnelStatus,
+  getTunnelStatuses,
   getConnectInfo,
   getClientTunnel,
   claimClientTunnel,
