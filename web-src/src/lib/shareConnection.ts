@@ -2,7 +2,7 @@ import { isShareRunning } from "@/utils/shareUtils";
 import { readRouterAccessToken, routerAuthFetch } from "./routerAuth";
 import { familyById } from "@/server/providerRegistry";
 import { passthroughProbes } from "@/server/providers/bundles/bundleDraft";
-import type { ProviderBundleView } from "./api/providers";
+import type { ProviderBundleView, RequestModelFilter } from "./api/providers";
 import type { ConnectInfo, ShareRecord } from "./api/share";
 
 export type App = "codex" | "claude" | "gemini";
@@ -43,11 +43,16 @@ const officialProfiles: Record<App, string[]> = {
   gemini: ["gemini.google_api_key"],
 };
 
-function setupModel(app: App, bundle?: ProviderBundleView) {
+export function allowsModel(filter: RequestModelFilter | undefined, id: string) {
+  return !filter || filter.models.includes(id.trim()) === (filter.mode === "allowlist");
+}
+
+function setupModel(app: App, bundle?: ProviderBundleView, selected?: string) {
   const runtime = bundle?.surfaces[app]?.runtime;
   const policy = runtime?.modelPolicy;
   if (policy?.mode === "single") return {};
   const filter = policy?.requestFilter;
+  if (selected) return { model: selected };
   // A cheap model picked for health checks is no advice on what to use.
   const autoProbe = bundle && passthroughProbes[bundle.familyId]?.[app];
   if (filter?.mode === "allowlist") {
@@ -56,6 +61,7 @@ function setupModel(app: App, bundle?: ProviderBundleView) {
   }
   const profile = bundle && familyById(bundle.familyId)?.credentialProfileId;
   if (profile && officialProfiles[app].includes(profile)) return {};
+  if (selected === "") return { modelHint: true };
   // Runtime probes may use a default that the user never saved.
   const model = bundle?.surfaceTestModels?.[app] ||
     (bundle?.testApp === app ? bundle.testModel : undefined);
@@ -79,14 +85,19 @@ function dotenv(name: string, value: string) {
 export function configuration(
   info: ConnectInfo,
   { app, env }: Snippet,
-  { bundle, windows = false, once = false, key = "••••••••" }: {
+  { bundle, model: selected, windows = false, once = false, key = "••••••••" }: {
+    /** Undefined keeps the saved default. An empty string explicitly leaves it to the tool. */
+    model?: string;
     bundle?: ProviderBundleView;
     windows?: boolean;
     once?: boolean;
     key?: string;
   } = {},
 ) {
-  const { model, modelHint } = setupModel(app, bundle);
+  const policy = bundle?.surfaces[app]?.runtime?.modelPolicy;
+  const invalidModel = selected !== undefined && policy?.mode === "passthrough"
+    && !allowsModel(policy.requestFilter, selected);
+  const { model, modelHint } = setupModel(app, bundle, invalidModel ? undefined : selected?.trim());
   const base = env.GOOGLE_GEMINI_BASE_URL ??
     Object.entries(env).find(([name]) => name.endsWith("_BASE_URL"))?.[1] ?? info.tunnelUrl;
   const quote = (value: string) => "'" + value.replace(/'/g, windows ? "''" : "'\\''") + "'";
@@ -116,7 +127,9 @@ export function configuration(
       if (model) {
         // Codex parses -c values as TOML first. Preserve numeric and boolean IDs as strings.
         const literal = /^(true|false|[+-]?(inf|nan|\d[\d_.eE+-]*))$/.test(model);
-        overrides.push("model=" + (literal ? `'${model}'` : model));
+        // A typed ID can itself be valid TOML (e.g. an array or a quoted string).
+        const quoted = selected !== undefined && !/^[a-zA-Z0-9_.:/-]+$/.test(model);
+        overrides.push("model=" + (literal ? `'${model}'` : quoted ? JSON.stringify(model) : model));
       }
       commands.push(set(variable, key), "codex -c " + overrides.map(quote).join(" -c "));
     } else {
@@ -158,7 +171,7 @@ export function configuration(
   }
   steps.push({ target: "shell", content: once ? commands.join("\n") : app, needsKey: once });
   const curl = `${windows ? "curl.exe" : "curl"} -fsS ${quote(info.tunnelUrl + "/v1/models")} -H ${quote("Authorization: Bearer " + key)}`;
-  return { base, steps, curl, modelHint };
+  return { base, steps, curl, model, modelHint, invalidModel };
 }
 
 export class ConnectionActionError extends Error {

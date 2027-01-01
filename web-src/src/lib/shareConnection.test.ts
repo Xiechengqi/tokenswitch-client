@@ -181,3 +181,46 @@ it("uses only saved passthrough models for this app and hints when absent", () =
   view.testApp = "gemini";
   expect(configuration(info, snippet("gemini"), { bundle: view, once: true }).steps[0].content).toContain("gemini -m 'saved'");
 });
+
+for (const windows of [false, true]) {
+  it.each(["claude", "codex", "gemini"] as const)("writes an explicit %s model to files and one-time commands (windows=" + windows + ")", (app) => {
+    const model = `["org/a'b:v2"]`;
+    const options = { windows, bundle: bundle(app), model };
+    const saved = configuration(info, snippet(app), options).steps;
+    const script = configuration(info, snippet(app), { ...options, once: true }).steps[0].content;
+    const escaped = windows ? `["org/a''b:v2"]` : `["org/a'\\''b:v2"]`;
+    if (app === "claude") {
+      expect(JSON.parse(saved[0].content).env).toMatchObject({
+        ANTHROPIC_MODEL: model, ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
+      });
+      for (const name of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"])
+        expect(script).toContain((windows ? "$env:" : "export ") + name + "='" + escaped + "'");
+    } else if (app === "codex") {
+      expect(saved[0].content).toBe(toml.replace('"demo"', JSON.stringify(model)));
+      expect(script).toContain("-c 'model=" + JSON.stringify(model).replace("'", windows ? "''" : "'\\''") + "'");
+    } else {
+      expect(parseEnv(saved[1].content).GEMINI_MODEL).toBe(model);
+      expect(script).toContain("gemini -m '" + escaped + "'");
+    }
+    for (const once of [true, false]) {
+      const reset = configuration(info, snippet(app), { ...options, once, model: "" });
+      expect(reset.steps).toEqual(configuration(info, snippet(app), { windows, once }).steps);
+    }
+  });
+}
+
+it("limits overrides to allowed request IDs, including when clearing the input", () => {
+  const setup = (policy: ProviderRuntimePlan["modelPolicy"], model: string) =>
+    configuration(info, snippet("codex"), { bundle: bundle("codex", policy), model });
+  const allow: ProviderRuntimePlan["modelPolicy"] = { mode: "passthrough", requestFilter: { mode: "allowlist", models: ["first", "second"] } } as const;
+  const deny: ProviderRuntimePlan["modelPolicy"] = { mode: "passthrough", requestFilter: { mode: "denylist", models: ["demo"] } } as const;
+  expect(setup(allow, " second ").steps[0].content).toContain('model = "second"');
+  for (const id of ["", "Second"]) {
+    expect(setup(allow, id).invalidModel).toBe(true);
+    expect(setup(allow, id).steps[0].content).toContain('model = "first"');
+  }
+  expect(setup(deny, "demo").invalidModel).toBe(true);
+  expect(setup(deny, "demo").steps[0].content).not.toContain("model = ");
+  expect(setup(deny, "Demo").steps[0].content).toContain('model = "Demo"');
+  expect(setup({ mode: "single", upstreamModel: "fixed" }, "other").steps[0].content).not.toContain("model = ");
+});

@@ -1,3 +1,5 @@
+import { EditableModelInput } from "@/server/providers/bundles/EditableModelInput";
+import { useConnectionModels } from "./useConnectionModels";
 import { runtimeModelSummary } from "@/server/providers/bundles/modelPolicySummary";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import { connectionBaseline, findConnectionFailure } from "./connectionHistory";
@@ -49,6 +51,7 @@ import { isRemoteWebMode } from "@/lib/api/auth";
 import { useIsTenant } from "@/lib/workspaceScope";
 import type { ConnectInfo, ShareRecord } from "@/lib/api/share";
 import {
+  allowsModel,
   canConnect,
   configuration,
   connectionAction,
@@ -220,8 +223,8 @@ export function ShareConnectionDialog({
             {t("common.loading")}
           </div>
         ) : (
-          <ConnectionPanel
-            key={JSON.stringify([share.id, share.configRevision, info.subdomain, snippet.app, bundle?.revision, tenant, remote])}
+          <ConnectionSession
+            key={JSON.stringify([share.id, share.configRevision, info.subdomain, bundle?.revision, tenant, remote])}
             windows={windows}
             setWindows={setWindows}
             once={once}
@@ -281,6 +284,31 @@ function FieldLabel({ children }: { children: ReactNode }) {
   return <div className="mb-1.5 text-xs font-medium text-muted-foreground">{children}</div>;
 }
 
+type PanelProps = {
+  windows: boolean;
+  setWindows: (value: boolean) => void;
+  once: boolean;
+  setOnce: (value: boolean) => void;
+  privateShare: boolean;
+  tenant: boolean;
+  remote: boolean;
+  info: ConnectInfo;
+  bundle?: ProviderBundleView;
+  diagnostics?: ConnectionDiagnostics;
+  diagnose?: boolean;
+  navigation?: ServerNavigation;
+  onOpenShareSettings?: () => void;
+  snippet: Snippet;
+  close: () => void;
+};
+
+// Keep only model choices and discovery across tools. Switching tools still clears keys and diagnostics.
+function ConnectionSession(props: PanelProps) {
+  const { info, snippet, remote, bundle } = props;
+  const selection = useConnectionModels(info, snippet.app, remote, bundle);
+  return <ConnectionPanel key={snippet.app} {...props} selection={selection} />;
+}
+
 function ConnectionPanel({
   windows,
   setWindows,
@@ -297,23 +325,8 @@ function ConnectionPanel({
   info,
   snippet,
   close,
-}: {
-  windows: boolean;
-  setWindows: (value: boolean) => void;
-  once: boolean;
-  setOnce: (value: boolean) => void;
-  privateShare: boolean;
-  tenant: boolean;
-  remote: boolean;
-  info: ConnectInfo;
-  bundle?: ProviderBundleView;
-  diagnostics?: ConnectionDiagnostics;
-  diagnose?: boolean;
-  navigation?: ServerNavigation;
-  onOpenShareSettings?: () => void;
-  snippet: Snippet;
-  close: () => void;
-}) {
+  selection,
+}: PanelProps & { selection: ReturnType<typeof useConnectionModels> }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [key, setKey] = useState("");
@@ -322,13 +335,22 @@ function ConnectionPanel({
   const [copied, setCopied] = useState<string>();
   const [test, setTest] = useState<TestResult>();
   const zen = bundle?.familyId === "family.opencode_zen";
-  const [catalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
+  const [zenCatalog, setCatalog] = useState<NonNullable<ConnectionResult["apps"]>[number]>();
   const [tab, setTab] = useState<"setup" | "test" | "models">(remote && diagnose ? "test" : "setup");
+  const setupTab = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState("");
   const filter = search.trim().toLowerCase();
-  const models = catalog?.models.filter((m) => m.id.toLowerCase().includes(filter));
   const resource = bundle?.surfaces[snippet.app];
   const policy = resource?.runtime?.modelPolicy;
+  const showModel = !zen && !tenant;
+  const selectable = showModel && policy?.mode !== "single";
+  const rule = selectable && policy?.mode === "passthrough" ? policy.requestFilter : undefined;
+  const allowed = rule?.mode === "allowlist" ? rule.models : undefined;
+  const catalog = zen ? zenCatalog : selection.catalog;
+  const loadingModels = zen ? busy : selection.loading;
+  const available = catalog?.models.filter(m => allowsModel(rule, m.id)) ?? [];
+  const models = available.filter(m => m.id.toLowerCase().includes(filter));
   const manualZen = bundle?.familyId === "family.opencode_zen" && policy?.mode === "passthrough"
     && !resource?.runtime?.testModel && (snippet.app === "claude" || snippet.app === "codex");
   const [choices, setChoices] = useState<ConnectionResult["choices"]>();
@@ -342,12 +364,16 @@ function ConnectionPanel({
   const [filled, setFilled] = useState(false);
   const placeholder = t("connection.placeholder");
   const withKey = remote || filled;
-  const build = (key?: string) => configuration(info, snippet, { bundle, windows, once, key });
+  const build = (key?: string) => configuration(info, snippet, {
+    bundle, windows, once, key, model: selectable ? selection.value : undefined,
+  });
   const config = build(withKey ? undefined : placeholder);
+  const { cancel } = selection;
   const upstream = renderDiagnostics(diagnostics, snippet.app);
   useEffect(() => {
     const expire = () => {
       request.current?.abort();
+      cancel();
       if (input.current) input.current.value = "";
       setFilled(false);
       setKey("");
@@ -362,7 +388,7 @@ function ConnectionPanel({
       window.removeEventListener("storage", changed);
       window.removeEventListener("tokenswitch-client-auth-expired", expire);
     };
-  }, [close]);
+  }, [close, cancel]);
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
     if (!remote || !manualZen || tab !== "test") return;
@@ -417,7 +443,15 @@ function ConnectionPanel({
     setTab(next);
     setKey("");
     setError("");
-    if (next === "models" && !catalog) void run("models");
+    if (next === "models" && !catalog) {
+      if (zen) void run("models");
+      else void selection.load();
+    }
+  }
+
+  function selectModel(id: string) {
+    selection.select(id);
+    setCopied(undefined);
   }
 
   function copyCommand(target: CommandTarget, key: string) {
@@ -533,7 +567,7 @@ function ConnectionPanel({
           variant="ghost"
           size="sm"
           className="ml-auto h-8 px-2 text-xs"
-          disabled={busy}
+          disabled={busy || (target !== "curl" && config.invalidModel)}
           onClick={() => void (needsKey ? run({ target }) : copy(content, target))}
         >
           {copied === target ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
@@ -544,6 +578,17 @@ function ConnectionPanel({
       <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all bg-muted/20 p-3 font-mono text-xs leading-relaxed">
         {content}
       </pre>
+    </div>
+  );
+
+  const catalogStatus = !allowed && selection.loaded && (selection.loading || selection.failure || !available.length) && (
+    <div role="status" className="text-xs text-muted-foreground">
+      {t(selection.loading ? "connection.loadingModels" : selection.failure ? "providerEdit.modelLoadFailed" : "connection.emptyModels")}
+      {!selection.loading && (
+        <button type="button" className="ml-1 underline" onClick={() => void selection.load(true)}>
+          {t("common.retry")}
+        </button>
+      )}
     </div>
   );
 
@@ -560,6 +605,7 @@ function ConnectionPanel({
           return (
             <button
               key={item.id}
+              ref={item.id === "setup" ? setupTab : undefined}
               type="button"
               role="tab"
               aria-selected={active}
@@ -578,7 +624,7 @@ function ConnectionPanel({
           );
         })}
       </div>}
-      <div className="min-w-0 flex-1 space-y-5 overflow-y-auto px-5 py-5 text-sm sm:px-6">
+      <div ref={panel} className="min-w-0 flex-1 space-y-5 overflow-y-auto px-5 py-5 text-sm sm:px-6">
         {!remote && diagnose && upstream}
         {!remote && <h3 className="border-b border-border pb-2 font-medium">{t("connection.setup")}</h3>}
         {error && (
@@ -650,8 +696,8 @@ function ConnectionPanel({
               )}
             </div>
             <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="flex flex-wrap items-center gap-2 text-xs font-medium">
+              <div className={showModel ? "flex flex-wrap items-start gap-3" : "flex flex-wrap items-center justify-between gap-2"}>
+                <label className={cn("flex flex-wrap gap-2 text-xs font-medium", showModel ? "flex-col" : "items-center")}>
                   {t("connection.system")}
                   <select
                     className="h-8 max-w-full rounded-md border border-input bg-background px-2"
@@ -663,6 +709,41 @@ function ConnectionPanel({
                     <option value="windows">Windows PowerShell</option>
                   </select>
                 </label>
+                {showModel && (policy?.mode === "single" ? (
+                  <p className="min-w-0 flex-1 basis-60 self-center text-xs [overflow-wrap:anywhere]">
+                    {t("connection.fixedModel", { model: policy.upstreamModel })}
+                  </p>
+                ) : (
+                  <div className="min-w-0 flex-1 basis-64 space-y-2 text-xs">
+                    <div className="font-medium">{t("connection.model")}</div>
+                    <EditableModelInput
+                      matchFieldWidth
+                      aria-label={t("connection.model")}
+                      aria-invalid={config.invalidModel || undefined}
+                      className="h-8 min-w-0 flex-1 text-xs"
+                      disabled={busy}
+                      ready
+                      isFetching={!allowed && selection.loading}
+                      onOpen={() => { if (!allowed) void selection.load(); }}
+                      value={selection.value ?? config.model ?? ""}
+                      placeholder={allowed ? t("connection.chooseModel") : t("connection.toolDefault")}
+                      onValueChange={selectModel}
+                      options={allowed
+                        ? allowed.map(id => ({ id }))
+                        : [{ id: "", name: t("connection.toolDefault") }, ...available]}
+                      labels={{ choose: t("connection.chooseModel"), search: t("bundleActions.search"), noMatch: t("bundleActions.noMatch") }}
+                      status={catalogStatus}
+                    >
+                      {config.invalidModel ? (
+                        <p role="alert" className="text-danger">{t("connection.modelDenied")}</p>
+                      ) : config.modelHint ? (
+                        <p className="text-muted-foreground">{t("connection.pickHint")}</p>
+                      ) : snippet.app === "claude" && config.model && (
+                        <p className="text-muted-foreground">{t("connection.haikuHint")}</p>
+                      )}
+                    </EditableModelInput>
+                  </div>
+                ))}
                 <div
                   role="group"
                   aria-label={t("connection.duration")}
@@ -708,7 +789,7 @@ function ConnectionPanel({
                   {t({ claude: "connection.undoClaude", codex: "connection.undoCodex", gemini: "connection.undoGemini" }[snippet.app])}
                 </p>
               )}
-              {config.modelHint && <p className="text-xs text-muted-foreground">{t("connection.modelHint")}</p>}
+              {!showModel && config.modelHint && <p className="text-xs text-muted-foreground">{t("connection.modelHint")}</p>}
             </div>
             <details className="group rounded-lg border border-border">
               <summary className="flex cursor-pointer list-none items-center gap-2 p-3 font-medium [&::-webkit-details-marker]:hidden">
@@ -853,6 +934,12 @@ function ConnectionPanel({
                 </span>
               </Callout>
             )}
+            {selection.failure && (
+              <Callout tone="danger" icon={AlertTriangle} role="alert">
+                <RouterAdvice status={selection.failure.status} onOpenShareSettings={onOpenShareSettings} />
+                {!!selection.failure.status && <p className="mt-1 font-mono text-xs text-muted-foreground">HTTP {selection.failure.status}</p>}
+              </Callout>
+            )}
             <div className="flex gap-2">
               <div className="relative min-w-0 flex-1">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -867,10 +954,11 @@ function ConnectionPanel({
               <Button
                 variant="outline"
                 className="h-9 shrink-0"
-                disabled={busy}
-                onClick={() => void run("refresh")}
+                disabled={loadingModels}
+                aria-label={t("connection.refresh")}
+                onClick={() => void (zen ? run("refresh") : selection.load(true))}
               >
-                <RefreshCw className={cn("size-4", busy && "animate-spin")} />
+                <RefreshCw className={cn("size-4", loadingModels && "animate-spin")} />
                 <span className="hidden sm:inline">{t("connection.refresh")}</span>
               </Button>
             </div>
@@ -879,22 +967,36 @@ function ConnectionPanel({
                 {t("connection.stale")}
               </Callout>
             )}
-            {!!catalog?.models.length && (
+            {!!available.length && (
               <div className="text-xs text-muted-foreground">
-                {t("connection.modelCount", { count: models?.length ?? 0 })}
+                {t("connection.modelCount", { count: models.length })}
               </div>
             )}
-            {!!catalog?.models.length && !models?.length && (
+            {!!available.length && !models.length && (
               <p className="py-6 text-center text-muted-foreground">{t("bundleActions.noMatch")}</p>
             )}
-            {!!models?.length && (
+            {!!models.length && (
               <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
                 {models.map(({ id }) => (
                   <li
                     key={id}
                     className="flex items-center justify-between gap-2 py-1 pl-3 pr-1 hover:bg-muted/40"
                   >
-                    <code className="min-w-0 break-all font-mono text-[13px]">{id}</code>
+                    <code className="min-w-0 flex-1 break-all font-mono text-[13px]">{id}</code>
+                    {selectable && (
+                      <Button type="button" variant="ghost" size="sm" className="shrink-0 gap-1 px-2"
+                        aria-label={t("connection.useModel") + " " + id} title={t("connection.useModel")}
+                        onClick={() => {
+                          selectModel(id);
+                          selectTab("setup");
+                          if (panel.current) panel.current.scrollTop = 0;
+                          setupTab.current?.focus();
+                        }}
+                      >
+                        <ArrowRight className="size-4" />
+                        <span className="hidden sm:inline">{t("connection.useModel")}</span>
+                      </Button>
+                    )}
                     {copyButton(
                       "model:" + id,
                       t("common.copy") + " " + id,
@@ -904,10 +1006,10 @@ function ConnectionPanel({
                 ))}
               </ul>
             )}
-            {!catalog?.models.length && (
+            {!available.length && (
               <p className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
-                {busy && <Loader2 className="size-4 animate-spin" />}
-                {t(busy ? "common.loading" : "connection.empty")}
+                {loadingModels && <Loader2 className="size-4 animate-spin" />}
+                {t(loadingModels ? "common.loading" : "connection.empty")}
               </p>
             )}
           </div>

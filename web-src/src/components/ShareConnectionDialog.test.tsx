@@ -11,8 +11,9 @@ import i18n from "@/i18n";
 import { WorkspaceScope } from "@/lib/workspaceScope";
 import { shareApi, type ShareRecord, type ConnectInfo } from "@/lib/api/share";
 import { canConnect, configuration, shareLink } from "@/lib/shareConnection";
-import type { ProviderBundleView } from "@/lib/api/providers";
+import type { ProviderBundleView, ProviderRuntimePlan } from "@/lib/api/providers";
 import { ShareConnectionDialog } from "./ShareConnectionDialog";
+import { useConnectionModels } from "./useConnectionModels";
 vi.mock("@/lib/api/auth", () => ({ isRemoteWebMode: () => auth.remote }));
 const auth = vi.hoisted(() => ({
   actor: "session",
@@ -203,12 +204,8 @@ function password() {
 function commandButton(index = 1) {
   return document.querySelectorAll("pre")[index].parentElement!.querySelector("button")!;
 }
-async function fill(value: string) {
-  await act(async () => {
-    const input = password();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+function fill(value: string) {
+  return typeInto(password(), value);
 }
 
 it("shows local setup and only inserts a pasted key on copy", async () => {
@@ -669,4 +666,301 @@ it.each(["before", "after"])("bounds a stalled history query %s the test", async
   expect(requests.mock.calls.at(-1)![3]?.aborted).toBe(true);
   expect(button(i18n.t("connection.start")).disabled).toBe(false);
   expect(document.body.textContent).toContain(i18n.t(when === "before" ? "connection.failed" : "connection.noRecord"));
+});
+
+function modelBundle(policy: ProviderRuntimePlan["modelPolicy"], testModel?: string) {
+  return {
+    familyId: "family.custom_http", surfaceTestModels: { codex: testModel },
+    surfaces: { codex: { provider: { id: "custom" }, revision: 1,
+      runtime: { runtimeFingerprint: "fp", modelPolicy: policy, testModel } } },
+  } as unknown as ProviderBundleView;
+}
+
+function modelField() {
+  return document.querySelector<HTMLInputElement>('input[aria-label="' + i18n.t("connection.model") + '"]')!;
+}
+async function typeInto(input: HTMLInputElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
+const clickLabel = (name: string) => act(async () => button(name).click());
+const openModels = () => clickLabel(i18n.t("connection.chooseModel"));
+const catalog = (...ids: string[]) => Response.json({ apps: [
+  { app: "codex", state: "ready", models: ids.map(id => ({ id })) },
+  { app: "claude", state: "ready", models: [{ id: "claude-only" }] },
+] });
+
+it("shares a lazy searchable catalog with the models tab and keeps only per-tool choices until close", async () => {
+  await render(false, modelBundle({ mode: "passthrough" }, "probe"));
+  expect(modelField()?.value).toBe("probe");
+  expect(auth.send).not.toHaveBeenCalled();
+  auth.send.mockResolvedValueOnce(catalog(...Array.from({ length: 400 }, (_, i) => "model-" + i)));
+  await openModels();
+  expect(options()).toHaveLength(401);
+  await typeInto(document.querySelector<HTMLInputElement>('[aria-label="' + i18n.t("bundleActions.search") + '"]')!, "MODEL-399");
+  expect(options()).toHaveLength(1);
+  await act(async () => options()[0].click());
+  expect(modelField().value).toBe("model-399");
+  expect(document.querySelector("pre")!.textContent).toContain('model = "model-399"');
+  await clickLabel(i18n.t("connection.models"));
+  const panel = document.querySelector("ul")!.closest<HTMLElement>(".overflow-y-auto")!;
+  panel.scrollTop = 4500;
+  await clickLabel(i18n.t("connection.useModel") + " model-2");
+  expect(panel.scrollTop).toBe(0);
+  expect(document.activeElement).toBe(button(i18n.t("connection.setup")));
+  expect(modelField().value).toBe("model-2");
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining('model = "model-2"'));
+  await clickLabel("Claude Code");
+  expect(modelField().placeholder).toBe(i18n.t("connection.toolDefault"));
+  await openModels();
+  expect(options().map(node => node.textContent)).toEqual([i18n.t("connection.toolDefault"), "claude-only"]);
+  await act(async () => options()[1].click());
+  expect(document.body.textContent).toContain(i18n.t("connection.haikuHint"));
+  await clickLabel(i18n.t("connection.once"));
+  await act(async () => {
+    const select = document.querySelector("select")!;
+    select.value = "windows";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  expect(document.querySelector("pre")!.textContent).toContain("$env:ANTHROPIC_DEFAULT_HAIKU_MODEL='claude-only'");
+  await clickLabel("Codex");
+  expect(document.querySelector("pre")!.textContent).toContain("-c 'model=model-2'");
+  await openModels();
+  await act(async () => options()[0].click());
+  expect(document.querySelector("pre")!.textContent).not.toContain("model=");
+  await clickLabel("Claude Code");
+  expect(modelField().value).toBe("claude-only");
+  expect(auth.send).toHaveBeenCalledOnce();
+  expect(JSON.stringify([localStorage, sessionStorage, client.getQueriesData({})])).not.toContain("claude-only");
+  await act(async () => root.render(null));
+  await render(false, modelBundle({ mode: "passthrough" }, "probe"));
+  expect(modelField().value).toBe("probe");
+});
+
+it.each(["allowlist", "denylist"] as const)("enforces %s on the menu, typed models and the shared list", async mode => {
+  const models = mode === "allowlist" ? ["first", "second"] : ["blocked"];
+  await render(false, modelBundle({ mode: "passthrough", requestFilter: { mode, models } }, "second"));
+  expect(modelField()?.value).toBe("second");
+  auth.send.mockResolvedValueOnce(catalog("first", "second", "blocked"));
+  await clickLabel(i18n.t("connection.models"));
+  expect(document.querySelector("ul")!.textContent).not.toContain("blocked");
+  await clickLabel(i18n.t("connection.setup"));
+  await openModels();
+  expect(options().map(node => node.textContent)).toEqual([
+    ...(mode === "allowlist" ? [] : [i18n.t("connection.toolDefault")]), "first", "second",
+  ]);
+  await act(async () => options().at(-2)!.click());
+  await typeInto(modelField(), "blocked");
+  expect(document.body.textContent).toContain(i18n.t("connection.modelDenied"));
+  expect(commandButton(0).disabled).toBe(true);
+  expect(document.querySelector("pre")!.textContent).not.toContain("blocked");
+  await typeInto(modelField(), "");
+  expect(commandButton(0).disabled).toBe(mode === "allowlist");
+  await typeInto(modelField(), "first");
+  expect(commandButton(0).disabled).toBe(false);
+  expect(document.querySelector("pre")!.textContent).toContain('model = "first"');
+  expect(auth.send).toHaveBeenCalledOnce();
+});
+
+it("explains a fixed model without a picker or model override", async () => {
+  await render(false, modelBundle({ mode: "single", upstreamModel: "fixed/v1" }, "ignored"));
+  expect(document.body.textContent).toContain(i18n.t("connection.fixedModel", { model: "fixed/v1" }));
+  expect(modelField()).toBeNull();
+  expect(document.querySelector("pre")!.textContent).not.toContain("model = ");
+  expect(auth.send).not.toHaveBeenCalled();
+});
+
+it.each(["family.github_copilot", "family.kimi_code", "family.openrouter", "family.custom_http", "family.claude_oauth", "family.anthropic_api_key"])(
+  "shows the tool default and the appropriate help for %s", async familyId => {
+    await render(false, { ...modelBundle({ mode: "passthrough" }), familyId });
+    await clickLabel("Claude Code");
+    expect(modelField()?.placeholder).toBe(i18n.t("connection.toolDefault"));
+    expect(document.body.textContent!.includes(i18n.t("connection.pickHint"))).toBe(
+      !["family.claude_oauth", "family.anthropic_api_key"].includes(familyId));
+    await typeInto(modelField(), "new-choice");
+    expect(document.querySelector("pre")!.textContent).toContain('"ANTHROPIC_MODEL": "new-choice"');
+    expect(auth.send).not.toHaveBeenCalled();
+  },
+);
+
+it("does not block editing, copying or testing while a catalog stalls, fails or returns empty", async () => {
+  await render();
+  let finish!: (response: Response) => void;
+  auth.send.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+  await openModels();
+  expect(document.body.textContent).toContain(i18n.t("connection.loadingModels"));
+  expect(document.body.textContent).not.toContain(i18n.t("common.retry"));
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(close).not.toHaveBeenCalled();
+  expect(options()).toHaveLength(0);
+  expect(document.body.textContent).not.toContain(i18n.t("common.retry"));
+  await clickLabel(i18n.t("connection.models"));
+  await clickLabel(i18n.t("connection.setup"));
+  await typeInto(modelField(), "hand/typed:v1");
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining('model = "hand/typed:v1"'));
+  expect(auth.send).toHaveBeenCalledOnce();
+  await act(async () => finish(Response.json({}, { status: 503 })));
+  expect(document.body.textContent).toContain(i18n.t("providerEdit.modelLoadFailed"));
+  await clickLabel(i18n.t("connection.once"));
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "fixture" }));
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining("-c 'model=hand/typed:v1'"));
+  auth.send.mockResolvedValueOnce(catalog());
+  await clickLabel(i18n.t("common.retry"));
+  expect(document.body.textContent).toContain(i18n.t("connection.emptyModels"));
+  auth.send.mockResolvedValueOnce(catalog("recovered"));
+  await clickLabel(i18n.t("common.retry"));
+  expect(modelField().value).toBe("hand/typed:v1");
+  await openModels();
+  expect(options().at(-1)?.textContent).toBe("recovered");
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  auth.send.mockResolvedValueOnce(Response.json({ success: true, status: 200 }));
+  await clickLabel(i18n.t("connection.test"));
+  expect(JSON.parse(auth.send.mock.lastCall![1].body)).toEqual({
+    action: "test", app: "codex", shareId: info.shareId, subdomain: host,
+  });
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("loads saved request IDs on demand for local owners without a Router session", async () => {
+  auth.remote = false;
+  const { providersApi } = await import("@/lib/api/providers");
+  const fetch = vi.spyOn(providersApi, "fetchSavedModels").mockImplementation(async scope => ({
+    scope, source: "upstream", stale: false, fetchedAtMs: 0, models: [{ id: "request-id", upstreamModel: "wire" }],
+  }));
+  await render(false, modelBundle({ mode: "passthrough" }));
+  expect(fetch).not.toHaveBeenCalled();
+  await openModels();
+  await act(async () => options()[1].click());
+  await act(async () => commandButton(0).click());
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining('model = "request-id"'));
+  expect(auth.send).not.toHaveBeenCalled();
+});
+
+it("navigates model options from search and cancels a refresh on close", async () => {
+  await render();
+  auth.send.mockResolvedValueOnce(catalog("first", "last"));
+  await openModels();
+  const search = document.querySelector<HTMLInputElement>('[aria-label="' + i18n.t("bundleActions.search") + '"]')!;
+  await act(async () => {
+    search.focus();
+    search.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+  });
+  expect(document.activeElement).toBe(options().at(-1));
+  await act(async () => (document.activeElement as HTMLButtonElement).click());
+  expect(modelField().value).toBe("last");
+  await clickLabel(i18n.t("connection.models"));
+  auth.send.mockImplementationOnce(() => new Promise(() => {}));
+  await clickLabel(i18n.t("connection.refresh"));
+  expect(JSON.parse(auth.send.mock.lastCall![1].body).action).toBe("refresh");
+  const signal = auth.send.mock.lastCall![1].signal;
+  await act(async () => root.render(null));
+  expect(signal.aborted).toBe(true);
+});
+
+it("copies the official Gemini override with a key and restores the tool default", async () => {
+  vi.mocked(shareApi.getConnectInfo).mockResolvedValue({
+    ...info, snippets: [{ app: "gemini", title: "Gemini", env: { GOOGLE_GEMINI_BASE_URL: base } }],
+  });
+  await render(false, { ...modelBundle({ mode: "passthrough" }), familyId: "family.gemini_api_key" });
+  expect(modelField()?.placeholder).toBe(i18n.t("connection.toolDefault"));
+  expect(document.body.textContent).not.toContain(i18n.t("connection.pickHint"));
+  await typeInto(modelField(), "gemini/fast:v1");
+  auth.send.mockResolvedValueOnce(Response.json({ apiToken: "example" }));
+  await act(async () => commandButton(1).click());
+  expect(parseEnv(copy.mock.lastCall![0]).GEMINI_MODEL).toBe("gemini/fast:v1");
+  await clickLabel(i18n.t("connection.once"));
+  expect(document.querySelector("pre")!.textContent).toContain("gemini -m 'gemini/fast:v1'");
+  await typeInto(modelField(), "");
+  expect(document.querySelector("pre")!.textContent).not.toContain(" -m ");
+});
+
+it("uses the allowlist even without discovery and never offers the tool default", async () => {
+  const requestFilter = { mode: "allowlist" as const, models: ["first", "second"] };
+  await render(false, modelBundle({ mode: "passthrough", requestFilter }, "missing"));
+  expect(modelField()?.value).toBe("first");
+  await openModels();
+  expect(options().map(node => node.textContent)).toEqual(requestFilter.models);
+  expect(auth.send).not.toHaveBeenCalled();
+});
+
+it("aligns the setup menu to the end of the full field and caps it at the viewport", async () => {
+  await render();
+  // jsdom's zero-width viewport would force Radix to flip the alignment.
+  vi.spyOn(document.documentElement, "clientWidth", "get").mockReturnValue(390);
+  vi.spyOn(document.documentElement, "clientHeight", "get").mockReturnValue(844);
+  const row = modelField().parentElement!;
+  vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(30, 80, 330, 32));
+  auth.send.mockResolvedValueOnce(catalog("example"));
+  await openModels();
+  const menu = document.querySelector<HTMLElement>('[role="listbox"]')!.closest<HTMLElement>('[data-align]')!;
+  expect(menu.getAttribute("data-align")).toBe("end");
+  expect(menu.parentElement!.style.getPropertyValue("--radix-popper-anchor-width")).toBe("330px");
+  expect(menu.classList.contains("w-[var(--radix-popover-trigger-width)]")).toBe(true);
+  expect(menu.classList.contains("max-w-[90vw]")).toBe(true);
+});
+
+it.each([["zh", "pending"], ["zh-TW", "ready"], ["en", "pending"], ["ja", "ready"]])(
+  "distinguishes an empty catalog from an unsuccessful search in %s (%s)", async (language, state) => {
+    await i18n.changeLanguage(language);
+    await render();
+    auth.send.mockResolvedValueOnce(Response.json({ apps: [{ app: "codex", state, models: [] }] }));
+    await openModels();
+    const empty = i18n.getResource(language, "translation", "connection.emptyModels");
+    expect(empty).toBeTruthy();
+    expect(document.body.textContent).toContain(empty);
+    expect(document.body.textContent).not.toContain(i18n.t("providerEdit.emptyModels"));
+    expect(button(i18n.t("common.retry")).disabled).toBe(false);
+    const search = document.querySelector<HTMLInputElement>('[aria-label="' + i18n.t("bundleActions.search") + '"]')!;
+    await typeInto(search, "no-such-model");
+    expect(document.body.textContent).toContain(i18n.t("bundleActions.noMatch"));
+    expect(document.body.textContent).not.toContain(empty);
+    await typeInto(search, "");
+    expect(document.body.textContent).toContain(empty);
+    expect(auth.send).toHaveBeenCalledOnce();
+  },
+);
+
+it("shows a stale warning only on the models tab and keeps the cached option usable", async () => {
+  await render();
+  auth.send.mockResolvedValueOnce(Response.json({
+    apps: [{ app: "codex", state: "stale", models: [{ id: "cached" }] }],
+  }));
+  await openModels();
+  expect(document.body.textContent).not.toContain(i18n.t("connection.stale"));
+  await act(async () => options()[1].click());
+  expect(modelField().value).toBe("cached");
+  expect(document.body.textContent).not.toContain(i18n.t("connection.stale"));
+  await clickLabel(i18n.t("connection.models"));
+  expect(document.body.textContent).toContain(i18n.t("connection.stale"));
+  expect(auth.send).toHaveBeenCalledOnce();
+});
+
+it("keeps a replacement catalog request pending when its cancelled predecessor settles", async () => {
+  let selection!: ReturnType<typeof useConnectionModels>;
+  function Harness() {
+    selection = useConnectionModels(info, "codex", true);
+    return null;
+  }
+  await act(async () => root.render(<Harness />));
+  let finishOld!: (response: Response) => void;
+  let finishNew!: (response: Response) => void;
+  auth.send.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+  await act(async () => {
+    void selection.load();
+    selection.cancel();
+    void selection.load(true);
+  });
+  await act(async () => finishOld(catalog("old")));
+  await act(async () => { void selection.load(true); });
+  expect(auth.send).toHaveBeenCalledTimes(2);
+  await act(async () => finishNew(catalog("new")));
+  expect(selection.catalog?.models).toEqual([{ id: "new" }]);
 });
