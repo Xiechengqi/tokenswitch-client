@@ -1,3 +1,4 @@
+import { useForeground, useForegroundPolling } from "./foreground";
 import { connectionError } from "@/utils/publicConnection";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -60,8 +61,7 @@ export function useSharesQuery() {
   const query = useQuery<ShareRecord[]>({
     queryKey: shareKeys.list(),
     queryFn: shareApi.list,
-    refetchInterval: SHARE_POLL_INTERVAL_MS,
-    refetchIntervalInBackground: true,
+    ...useForegroundPolling(SHARE_POLL_INTERVAL_MS),
   });
   // Re-evaluate expiry on each poll even if structural sharing keeps the same data.
   void query.dataUpdatedAt;
@@ -83,7 +83,6 @@ export function useShareTunnelStatusQuery(
   enabled = false,
   options?: {
     refetchInterval?: number | false;
-    refetchIntervalInBackground?: boolean;
   },
 ) {
   return useQuery({
@@ -91,11 +90,16 @@ export function useShareTunnelStatusQuery(
       ? shareKeys.tunnelStatus(shareId)
       : [...shareKeys.all, "tunnel-status"],
     queryFn: () => shareApi.getTunnelStatus(shareId!),
-    enabled: Boolean(shareId) && enabled,
-    refetchInterval: enabled
-      ? (options?.refetchInterval ?? TUNNEL_POLL_INTERVAL_MS)
-      : false,
-    refetchIntervalInBackground: options?.refetchIntervalInBackground ?? true,
+    ...useForegroundPolling(options?.refetchInterval ?? TUNNEL_POLL_INTERVAL_MS, Boolean(shareId) && enabled),
+  });
+}
+
+export function useShareTunnelStatuses(shares: ShareRecord[]) {
+  const ids = shares.filter(share => share.status === "active").map(share => share.id);
+  return useQuery({
+    queryKey: [...shareKeys.all, "tunnel-status", ids],
+    queryFn: () => shareApi.getTunnelStatuses(ids),
+    ...useForegroundPolling(8000, ids.length > 0),
   });
 }
 
@@ -113,16 +117,21 @@ export function useShareConnectInfoQuery(
   });
 }
 
+function clientTunnelInterval(query: { state: { data?: ClientTunnelState } }) {
+  return ["starting", "leasing", "connecting", "reconnecting", "retrying"].includes(query.state.data?.status?.tunnelStatus ?? "")
+    ? 2000 : TUNNEL_POLL_INTERVAL_MS;
+}
+
 export function useClientTunnelQuery(enabled = true) {
+  const foreground = useForeground();
   return useQuery<ClientTunnelState>({
     queryKey: shareKeys.clientTunnel(),
     queryFn: shareApi.getClientTunnel,
-    enabled,
-    refetchInterval: enabled
-      ? query => ["starting", "leasing", "connecting", "reconnecting", "retrying"].includes(query.state.data?.status?.tunnelStatus ?? "")
-        ? 2000 : TUNNEL_POLL_INTERVAL_MS
-      : false,
-    refetchIntervalInBackground: true,
+    enabled: enabled && foreground,
+    refetchInterval: clientTunnelInterval,
+    staleTime: clientTunnelInterval,
+    refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
   });
 }
 
@@ -130,9 +139,7 @@ export function useShareHealthQuery(enabled = true) {
   return useQuery<ShareHealthStatus>({
     queryKey: shareKeys.health(),
     queryFn: shareApi.getShareHealthStatus,
-    enabled,
-    refetchInterval: enabled ? SHARE_POLL_INTERVAL_MS : false,
-    refetchIntervalInBackground: true,
+    ...useForegroundPolling(SHARE_POLL_INTERVAL_MS, enabled),
   });
 }
 

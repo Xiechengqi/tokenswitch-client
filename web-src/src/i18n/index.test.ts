@@ -73,17 +73,17 @@ describe("initial Client language", () => {
     history.replaceState(null, "", "/");
   });
 
-  it("opens a fresh Router console in Chinese on an English browser", () => {
+  it("uses the browser preference when the Router did not supply a language", () => {
     vi.stubGlobal("navigator", { language: "en-US" });
     history.replaceState(null, "", "/?embed=1&view=providers");
-    expect(getInitialLanguage()).toBe("zh");
+    expect(getInitialLanguage()).toBe("en");
     expect(localStorage.getItem("language")).toBeNull();
   });
 
-  it("starts in Chinese while exchanging a standalone Router login ticket", () => {
+  it("uses the browser preference while exchanging a standalone Router login ticket", () => {
     vi.stubGlobal("navigator", { language: "en-US" });
     history.replaceState(null, "", "/web-api/auth/router-launch");
-    expect(getInitialLanguage()).toBe("zh");
+    expect(getInitialLanguage()).toBe("en");
     expect(localStorage.getItem("language")).toBeNull();
     localStorage.setItem("language", "ja");
     expect(getInitialLanguage()).toBe("ja");
@@ -99,6 +99,11 @@ describe("initial Client language", () => {
     vi.stubGlobal("navigator", { language: "ja-JP" });
     expect(getInitialLanguage()).toBe("ja");
   });
+});
+
+it.each(languages)("has a startup error and no technical loading label in %s", language => {
+  expect(serverLocales[language].server.common).not.toHaveProperty("runtime");
+  expect(i18n.getResource(language, "translation", "server.common.loadFailed")).toBeTruthy();
 });
 
 describe("language normalization", () => {
@@ -307,4 +312,40 @@ it("keeps health explanations and service failure keys aligned in all four langu
       for (const text of Object.values(actual)) if (typeof text === "string") expect(text.trim()).not.toBe("");
     }
   }
+});
+
+describe("on-demand language switches", () => {
+  afterEach(() => {
+    vi.doUnmock("./server-locales/ja.json");
+    i18n.addResourceBundle("ja", "translation", serverJa);
+  });
+
+  it("keeps the previous translations until the requested bundle arrives", async () => {
+    const { changeLanguage } = await import("./index");
+    await i18n.changeLanguage("en");
+    i18n.removeResourceBundle("ja", "translation");
+    let finish!: () => void;
+    const ready = new Promise<void>(resolve => { finish = resolve; });
+    vi.doMock("./server-locales/ja.json", async () => {
+      await ready;
+      return { default: serverJa };
+    });
+    const loading = changeLanguage("ja");
+    expect(i18n.t("share.title")).toBe(serverEn.share.title);
+    finish();
+    expect(await loading).toBe(true);
+    expect(i18n.t("share.title")).toBe(serverJa.share.title);
+  });
+
+  it("leaves a usable language and the saved preference unchanged on a missing chunk", async () => {
+    const { changeLanguage } = await import("./index");
+    await i18n.changeLanguage("zh");
+    i18n.removeResourceBundle("ja", "translation");
+    vi.doMock("./server-locales/ja.json", () => { throw new Error("offline"); });
+    localStorage.setItem("language", "zh");
+    expect(await changeLanguage("ja", true)).toBe(false);
+    expect(i18n.t("share.title")).toBe(serverZh.share.title);
+    expect(localStorage.getItem("language")).toBe("zh");
+    localStorage.clear();
+  });
 });

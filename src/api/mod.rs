@@ -307,7 +307,28 @@ async fn private_auth_response(mut response: Response) -> Response {
 
 pub fn app_router(state: ServerState) -> Router {
     state.supplier_cache();
+    let web_json = Router::new()
+        .route("/web-api/market/workspace", get(market_workspace::view))
+        .route(
+            "/web-api/context",
+            get(web_runtime_context).layer(axum::middleware::map_response(private_auth_response)),
+        )
+        .route("/web-api/usage/overview", get(usage_overview))
+        .route("/web-api/usage/trends", get(usage_trends))
+        .route("/web-api/usage/facets", get(usage_facets))
+        .route(
+            "/web-api/usage/provider-bundles",
+            get(usage_provider_bundles),
+        )
+        .route("/web-api/usage/models", get(usage_models))
+        .route("/web-api/usage/shares", get(usage_shares))
+        .route("/web-api/usage/clients", get(usage_clients))
+        .route("/web-api/usage/requests/:id", get(usage_request_detail))
+        .route("/web-api/usage/requests", get(usage_requests))
+        .route("/web-api/invoke/*command", post(web_invoke_http))
+        .route_layer(middleware::from_fn(web::compression::compress));
     let mut app = Router::new()
+        .merge(web_json)
         .route("/_ctl/market/status", post(market_workspace::control))
         .route("/_ctl/market/check", post(market_workspace::control))
         .route("/_ctl/market/command", post(market_workspace::control))
@@ -317,7 +338,6 @@ pub fn app_router(state: ServerState) -> Router {
         .route("/_ctl/market/restart-status", post(market_workspace::control))
         .route("/_ctl/process/uninstall", post(self_update::control_process_uninstall))
         .route(PROCESS_SHUTDOWN_PATH, post(self_update::control_process_shutdown))
-        .route("/web-api/market/workspace", get(market_workspace::view))
         .route("/web-api/market/upgrade-policy", post(market_workspace::upgrade_policy))
         .route("/web-api/market/move/hold", post(market_workspace::moves::command))
         .route("/web-api/market/move/import", post(market_workspace::moves::command).layer(DefaultBodyLimit::max(crate::market_lease::moves::MAX_BYTES)))
@@ -766,7 +786,6 @@ pub fn app_router(state: ServerState) -> Router {
             "/web-api/oauth/openai-cli/callback",
             get(openai_cli_oauth_callback),
         )
-        .route("/web-api/context", get(web_runtime_context).layer(axum::middleware::map_response(private_auth_response)))
         .route("/web-api/owner/backup",post(market_workspace::owner_export))
         .route(
             "/web-api/backups/:id/download",
@@ -786,19 +805,6 @@ pub fn app_router(state: ServerState) -> Router {
                 )),
         )
         .route("/web-api/debug/*path", axum::routing::any(debug_api))
-        .route("/web-api/usage/overview", get(usage_overview))
-        .route("/web-api/usage/trends", get(usage_trends))
-        .route("/web-api/usage/facets", get(usage_facets))
-        .route(
-            "/web-api/usage/provider-bundles",
-            get(usage_provider_bundles),
-        )
-        .route("/web-api/usage/models", get(usage_models))
-        .route("/web-api/usage/shares", get(usage_shares))
-        .route("/web-api/usage/clients", get(usage_clients))
-        .route("/web-api/usage/requests/:id", get(usage_request_detail))
-        .route("/web-api/usage/requests", get(usage_requests))
-        .route("/web-api/invoke/*command", post(web_invoke_http))
         .route(
             "/web-api/terminal/stream",
             get(crate::api::terminal::terminal_stream),
@@ -4296,6 +4302,37 @@ mod grok_catalog_provider_tests {
     }
 
     #[tokio::test]
+    async fn web_json_layer_is_not_on_inference_or_control_routes() {
+        let app = app_router(catalog_test_state("web-json-routes"));
+        for path in [
+            "/web-api/context",
+            "/v1/messages",
+            "/v1beta/models",
+            "/_ctl/market/status",
+            "/_share-router/health",
+            "/share/test/v1/messages",
+        ] {
+            let mut request = Request::builder()
+                .uri(path)
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap();
+            if path != "/web-api/context" {
+                *request.method_mut() = http::Method::POST;
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<web::compression::Visited>()
+                    .is_some(),
+                path == "/web-api/context",
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn market_workspace_roles_and_export_use_the_live_lease() {
         use crate::market_lease::{Command, Grant, Operation, Workspace};
         let physical = catalog_test_state("market-roles");
@@ -4309,6 +4346,7 @@ mod grok_catalog_provider_tests {
         config.owner.email = Some(owner.into());
         config.client.tunnel_subdomain = Some("seller-client".into());
         physical.replace_config(config).await.unwrap();
+        configure_test_share(&physical, "host-only", AppKind::Codex).await;
         let now = chrono::Utc::now().timestamp();
         physical
             .market_workspace
@@ -4396,6 +4434,7 @@ mod grok_catalog_provider_tests {
                 .source,
             WebPrincipalSource::LeaseTenant
         );
+        configure_test_share(&state, "tenant-visible", AppKind::Codex).await;
         let app = app_router(state.clone());
         for (method, path, who, label, expected) in [
             (
@@ -4568,6 +4607,12 @@ mod grok_catalog_provider_tests {
         // A new lease has no settings file. Only workspace preferences may
         // be persisted, even when a valid language accompanies a host field.
         for (command, args, expected, language) in [
+            (
+                "get_tunnel_status",
+                json!({"shareIds":["host-only","absent","tenant-visible"]}),
+                StatusCode::OK,
+                None,
+            ),
             ("get_settings", json!({}), StatusCode::OK, Some("zh")),
             (
                 "save_settings",
@@ -4607,6 +4652,15 @@ mod grok_catalog_provider_tests {
             .await;
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected, "{command}");
+            if command == "get_tunnel_status" {
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let statuses: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(statuses.as_array().unwrap().len(), 1);
+                assert_eq!(statuses[0]["shareId"], "tenant-visible");
+                continue;
+            }
             if let Some(lang) = language {
                 let body = axum::body::to_bytes(response.into_body(), 4096)
                     .await

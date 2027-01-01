@@ -1,3 +1,4 @@
+import { useForegroundPolling } from "./foreground";
 import { useQuery } from "@tanstack/react-query";
 import { providerHealthApi } from "@/lib/api/providerHealth";
 import type { ProviderHealth } from "@/types/proxy";
@@ -17,10 +18,7 @@ export function useProviderHealthMap(appType: string, enabled = true) {
         return healthById;
       }, {});
     },
-    enabled: enabled && Boolean(appType),
-    staleTime: 30_000,
-    refetchInterval: 60_000,
-    refetchIntervalInBackground: false,
+    ...useForegroundPolling(60_000, enabled && Boolean(appType)),
     retry: false,
   });
 }

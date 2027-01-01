@@ -949,6 +949,96 @@ impl UsageReport for FacetsReport {
     }
 }
 
+// Same first page and sort keys as RequestsReport. Retain only fields
+// needed by the collapsed card, never the request details or caller identity.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentShareRequest {
+    started_at_ms: u128,
+    end_to_end_duration_ms: u128,
+    outcome: UsageOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_class: Option<FailureClass>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_failure_reason: Option<FailureReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_block: Option<super::traffic::ShareBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_status: Option<String>,
+}
+
+impl RecentShareRequest {
+    fn retained(&self) -> usize {
+        optional_len(&self.failure_kind) + optional_len(&self.stream_status)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecentSharesReport {
+    groups: BTreeMap<String, BTreeMap<(u128, String), RecentShareRequest>>,
+    budget: ReportBudget,
+}
+
+impl UsageReport for RecentSharesReport {
+    type Output = BTreeMap<String, Vec<RecentShareRequest>>;
+    const INFERENCE_ONLY: bool = true;
+
+    fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        let Some(id) = &log.share_id else {
+            return Ok(());
+        };
+        let group = self
+            .budget
+            .entry(&mut self.groups, id.clone(), id.len())?
+            .or_default();
+        if group.len() == 10 {
+            if group
+                .first_key_value()
+                .is_some_and(|((at, key), _)| (*at, key) >= (log.started_at_ms, &log.request_id))
+            {
+                return Ok(());
+            }
+            if let Some(((_, key), row)) = group.pop_first() {
+                self.budget.replace(key.len() + row.retained(), 0)?;
+            }
+        } else {
+            self.budget
+                .charge(128 + std::mem::size_of::<RecentShareRequest>())?;
+        }
+        let failure_class = failure_class(log);
+        let row = RecentShareRequest {
+            started_at_ms: log.started_at_ms,
+            end_to_end_duration_ms: log.end_to_end_duration_ms,
+            outcome: log.outcome,
+            failure_class,
+            service_failure_reason: match classify(log) {
+                Traffic::Failure(reason) => Some(reason),
+                _ => None,
+            },
+            share_block: if failure_class == Some(FailureClass::Blocked) {
+                share_block(log)
+            } else {
+                None
+            },
+            failure_kind: log.failure_kind.clone(),
+            stream_status: log.stream_status.clone(),
+        };
+        self.budget.charge(log.request_id.len() + row.retained())?;
+        group.insert((log.started_at_ms, log.request_id.clone()), row);
+        Ok(())
+    }
+
+    fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<Self::Output> {
+        Ok(self
+            .groups
+            .into_iter()
+            .map(|(id, rows)| (id, rows.into_values().rev().collect()))
+            .collect())
+    }
+}
+
 type RequestPage = (Vec<UsageLog>, Option<String>, usize);
 
 pub(crate) struct RequestsReport {
@@ -1540,6 +1630,25 @@ mod tests {
             ..UsageLogContext::default()
         });
         log
+    }
+
+    #[test]
+    fn recent_share_requests_keep_each_first_page_in_request_order() {
+        let mut report = RecentSharesReport::default();
+        let query = UsageQuery::default();
+        for at in [5, 7, 9, 11, 10, 8, 6, 4, 3, 2, 1] {
+            let mut log = usage_log(AppKind::Codex, "test", at);
+            log.share_id = Some("first".into());
+            report.observe(&query, &log).unwrap();
+        }
+        let mut other = usage_log(AppKind::Codex, "other", 1);
+        other.share_id = Some("second".into());
+        report.observe(&query, &other).unwrap();
+        let rows = report.finish(&query, &UsageStore::default()).unwrap();
+        assert_eq!(rows["first"].len(), 10);
+        assert_eq!(rows["first"][0].started_at_ms, 11);
+        assert_eq!(rows["first"][9].started_at_ms, 2);
+        assert_eq!(rows["second"].len(), 1);
     }
 
     #[test]

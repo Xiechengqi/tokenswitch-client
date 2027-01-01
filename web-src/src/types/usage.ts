@@ -335,3 +335,8 @@ export function requestProcessedTokens(log: UsageRequest): number {
     usageToken(log.cacheCreationTokens)
   );
 }
+
+export type RecentShareRequest = Pick<UsageRequest,
+  "startedAtMs" | "endToEndDurationMs" | "outcome" | "failureClass" |
+  "failureKind" | "streamStatus" | "shareBlock" | "serviceFailureReason"
+>;

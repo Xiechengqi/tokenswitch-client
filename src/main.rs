@@ -24,16 +24,16 @@ fn main() -> anyhow::Result<()> {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
     runtime.worker_threads(tokenswitch_client::infra::resources::worker_threads()?);
-    // The unoptimized shared forwarder alone uses over 2 MiB per poll. Give
-    // debug workers enough headroom without changing release stack sizes or
-    // overriding an explicitly larger RUST_MIN_STACK used by local fixtures.
+    // update_share_users measured 8.1–8.3 MiB of stack without optimizations,
+    // overflowing the old 8 MiB debug floor. Allow 32 MiB or a larger RUST_MIN_STACK.
+    // Release uses about 0.7 MiB and keeps the default 2 MiB worker stack.
     #[cfg(debug_assertions)]
     runtime.thread_stack_size(
         std::env::var("RUST_MIN_STACK")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or_default()
-            .max(8 * 1024 * 1024),
+            .max(32 * 1024 * 1024),
     );
     let result = runtime
         .build()

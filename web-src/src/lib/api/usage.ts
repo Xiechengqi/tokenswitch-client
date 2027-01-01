@@ -4,6 +4,7 @@ import type {
   ModelUsage,
   ProviderBundleUsage,
   ShareUsage,
+  RecentShareRequest,
   UsageFacets,
   UsageFilters,
   UsageOverview,
@@ -48,6 +49,8 @@ export const usageApi = {
     usageGet<ModelUsage[]>("/web-api/usage/models", query),
   shares: (query: UsageApiQuery) =>
     usageGet<ShareUsage[]>("/web-api/usage/shares", query),
+  recentShares: (query: UsageApiQuery) =>
+    usageGet<Record<string, RecentShareRequest[]>>("/web-api/usage/shares", query, { recent: true }),
   clients: (query: UsageApiQuery) =>
     usageGet<ClientUsage[]>("/web-api/usage/clients", query),
   requests: (query: Partial<UsageApiQuery>, cursor?: string, limit = 50, signal?: AbortSignal) =>

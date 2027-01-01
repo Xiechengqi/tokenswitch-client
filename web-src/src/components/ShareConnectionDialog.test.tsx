@@ -1126,6 +1126,33 @@ it.each(["tool", "tab", "close"])("cancels an in-flight setup lookup on %s and i
   if (action === "tool") expect(watchText()).toContain("No requests from Claude Code yet");
 });
 
+it("catches up immediately if the tab was hidden before the watch established its baseline", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  const requests = vi.mocked(usageApi.requests).mockImplementation(async query =>
+    query.outcome === "success" ? historyPage() : historyPage(toolRequest));
+  await setupWatch();
+  await tick(10000);
+  expect(requests).not.toHaveBeenCalled();
+  visibility.mockReturnValue("visible");
+  await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  await tick(1000);
+  expect(watchText()).toContain("Connected");
+});
+
+it("checks the terminal result on window return even if the tab stayed visible", async () => {
+  const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
+  await setupWatch();
+  await tick(300000);
+  requests.mockClear();
+  window.dispatchEvent(new Event("blur"));
+  await tick(3000);
+  requests.mockResolvedValue(historyPage(toolRequest));
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  await tick(1000);
+  expect(requests).toHaveBeenCalledOnce();
+  expect(watchText()).toContain("Connected");
+});
+
 it("pauses while hidden, slows down after five minutes and lets the owner resume after fifteen", async () => {
   const requests = vi.mocked(usageApi.requests).mockResolvedValue(historyPage());
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");

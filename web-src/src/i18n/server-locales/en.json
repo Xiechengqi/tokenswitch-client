@@ -1683,8 +1683,8 @@
     "edit": "Edit service",
     "editShare": "Access and permissions",
     "modelDetails": "Model details",
-    "savedRuntime": "Saved runtime configuration",
-    "effectiveConfig": "Effective runtime configuration",
+    "savedRuntime": "Saved configuration",
+    "effectiveConfig": "Effective configuration",
     "endpointPerSurfaceHint": "This service takes its API URL and credential separately on each interface.",
     "family": "Service type",
     "familyCustom": "Custom",
@@ -1939,7 +1939,7 @@
     "common": {
       "login": "Sign in",
       "password": "Password",
-      "runtime": "runtime",
+      "loadFailed": "Could not open Client. Check your connection and try again.",
       "server": "Client",
       "setup": "Setup"
     },
@@ -2215,6 +2215,7 @@
     "checking": "Checking...",
     "github": "GitHub",
     "language": "Language",
+    "languageLoadFailed": "Could not load this language. Check your connection and refresh the page.",
     "languageHint": "Choose a language to switch now. Your choice is remembered.",
     "languageOptionChinese": "简体中文",
     "languageOptionEnglish": "English",
@@ -2735,7 +2736,7 @@
             "metering_storage": "Metering storage needs attention",
             "tariff_published": "Router tariff not generated yet",
             "acknowledged_tariff": "Waiting for the Client to confirm the tariff",
-            "text_surface": "Runtime binding needs configuration",
+            "text_surface": "Service binding needs configuration",
             "model_price_coverage": "Execution model pricing is not ready",
             "resource_metering": "Resource tariff or upgrade required"
           },

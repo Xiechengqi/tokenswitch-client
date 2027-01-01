@@ -20,9 +20,6 @@ export default defineConfig({
           if (id.includes("node_modules/framer-motion")) {
             return "framer-motion";
           }
-          if (id.includes("/i18n/server-locales/")) {
-            return "locales";
-          }
         },
       },
     },
