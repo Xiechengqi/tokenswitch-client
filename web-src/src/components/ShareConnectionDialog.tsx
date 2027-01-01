@@ -1,4 +1,6 @@
 import { EditableModelInput } from "@/server/providers/bundles/EditableModelInput";
+import { Switch } from "./ui/switch";
+import { useConnectionSearch } from "./useConnectionSearch";
 import { useConnectionModels } from "./useConnectionModels";
 import { runtimeModelSummary } from "@/server/providers/bundles/modelPolicySummary";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
@@ -112,13 +114,16 @@ export function ShareConnectionDialog({
   const remote = isRemoteWebMode() && !tenant;
   const email = ((remote && routerLoginEmail()) || scope.ownerEmail)?.trim().toLowerCase() || undefined;
   const enabled = canConnect(share);
-  const query = useShareConnectInfoQuery(share.id, enabled, share.configRevision);
+  const subject = tenant ? scope.tenantEmail?.trim().toLowerCase() : email ?? share.ownerEmail?.trim().toLowerCase();
+  const { sessionRevision, forApp } = useConnectionSearch(share, subject, bundle?.id, bundle?.revision);
+  const query = useShareConnectInfoQuery(share.id, enabled, sessionRevision);
   const info = query.data;
   const [selected, setSelected] = useState(() => ({ app: diagnose ? bundle?.testApp : undefined, opened: Date.now() }));
   const [windows, setWindows] = useState(() => /Windows|^Win/i.test(navigator.platform || navigator.userAgent));
   const [once, setOnce] = useState(false);
   const content = useRef<HTMLDivElement>(null);
   const snippet = info?.snippets.find((s) => s.app === selected.app) ?? info?.snippets[0];
+  const searchGrant = forApp(snippet?.app);
   const pending = !!info && !!snippet && isConnectionPending(share);
   const unavailable =
     (!enabled && !pending) ||
@@ -226,7 +231,8 @@ export function ShareConnectionDialog({
           </div>
         ) : (
           <ConnectionSession
-            key={JSON.stringify([share.id, share.configRevision, info.subdomain, bundle?.revision, tenant, remote, email])}
+            key={JSON.stringify([share.id, sessionRevision, info.subdomain, bundle?.id, bundle?.revision, tenant, remote, subject])}
+            searchGrant={searchGrant}
             pending={pending}
             opened={selected.opened}
             email={email}
@@ -302,6 +308,7 @@ function Unavailable({ diagnostics }: { diagnostics?: ConnectionDiagnostics }) {
 }
 
 type PanelProps = {
+  searchGrant: ReturnType<ReturnType<typeof useConnectionSearch>["forApp"]>;
   pending: boolean;
   opened: number;
   email?: string;
@@ -345,6 +352,7 @@ function ConnectionTool(props: ToolProps) {
 }
 
 function ConnectionPanel({
+  searchGrant,
   watch,
   tab,
   setTab,
@@ -415,7 +423,7 @@ function ConnectionPanel({
   const placeholder = t("connection.placeholder");
   const withKey = remote || filled;
   const build = (key?: string) => configuration(info, snippet, {
-    bundle, windows, once, key, model: selectable ? selection.value : undefined,
+    bundle, windows, once, key, webSearch: searchGrant.enabled, model: selectable ? selection.value : undefined,
   });
   const config = build(withKey ? undefined : placeholder);
   const { cancel } = selection;
@@ -824,6 +832,22 @@ function ConnectionPanel({
                   ))}
                 </div>
               </div>
+              {searchGrant.visible && (
+                <div className="min-w-0 space-y-1 text-xs [overflow-wrap:anywhere]">
+                  <div className="flex items-center gap-2">
+                    <Switch id="connection-search" checked={searchGrant.enabled} disabled={busy || searchGrant.saving || !!searchGrant.error}
+                      onCheckedChange={() => { setCopied(undefined); void searchGrant.change(); }} />
+                    <label htmlFor="connection-search">{t("share.grantMedia.operations.tool_web_search")}</label>
+                  </div>
+                  <p role="status">{searchGrant.error ? null : searchGrant.saving ? t("connection.searchSaving") : t(searchGrant.enabled ? "connection.searchOn" : "connection.searchOff", { tool: TOOL_NAMES[snippet.app] })}
+                    {searchGrant.tokens && <span className="block text-muted-foreground">{t("connection.searchTokens")}</span>}
+                    {searchGrant.hint && <span className="block">{t(searchGrant.hint)}</span>}
+                  </p>
+                </div>
+              )}
+              {searchGrant.error && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">
+                {t(searchGrant.error)} <button className="underline" type="button" onClick={searchGrant.retry}>{t("common.retry")}</button>
+              </p>}
               <p className="text-xs text-muted-foreground">{t(once ? "connection.onceHint" : "connection.savedHint")}</p>
               {config.steps.map(({ target, path, content, needsKey }, i) =>
                 codeBlock(
@@ -847,7 +871,7 @@ function ConnectionPanel({
               )}
               {!showModel && config.modelHint && <p className="text-xs text-muted-foreground">{t("connection.modelHint")}</p>}
               {!tenant && !zen && (
-                <ToolConnectionStep step={step} watch={watch} steps={config.steps} tool={TOOL_NAMES[snippet.app]}
+                <ToolConnectionStep searchVisible={searchGrant.visible} step={step} watch={watch} steps={config.steps} tool={TOOL_NAMES[snippet.app]}
                   personal={!!email} navigation={navigation} />
               )}
             </div>

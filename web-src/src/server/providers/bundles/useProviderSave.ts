@@ -228,6 +228,9 @@ export function useProviderSave({
         prepared,
       });
       if (effectiveShare.enabled && !savedShare) throw new Error(t("connection.unavailable"));
+      if (prepared.changesPermissions) {
+        void queryClient.invalidateQueries({ queryKey: [...usageKeys.home, "owner", "overview"] });
+      }
       const savedShareDraft = savedShare ? createBundleShareDraft(savedShare) : shareDraft;
       resetShare(savedShareDraft);
       setReceipt(

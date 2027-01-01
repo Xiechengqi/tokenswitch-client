@@ -251,6 +251,30 @@ it("routes active share blocks to the right control or filtered history and hide
   };
   const button = (label: string) => [...node.querySelectorAll("button")].find(b => b.textContent === label);
   try {
+    const tool = { ...base, reason: "capability_disabled" as const, operation: "tool.web_search" as const, count: 3 };
+    await render([{ ...tool, count: 2 }, { ...tool, count: 1, userEmail: "bob@example.com" }]);
+    expect.soft(node.textContent).not.toContain("用网页搜索被挡");
+    await render([tool, { ...tool, userEmail: "buyer@example.com" }, { ...tool, active: false, userEmail: "resolved@example.com" }]);
+    const alert = button("alice@example.com 用网页搜索被挡 3 次");
+    expect.soft(alert).toBeTruthy();
+    expect.soft(node.textContent).not.toMatch(/buyer@|resolved@/);
+    alert?.click();
+    expect.soft(edit).toHaveBeenLastCalledWith({ email, operation: tool.operation });
+    edit.mockClear();
+    const image = { ...tool, operation: "image.generate" as const };
+    for (const [rows, label] of [
+      [[tool, image], "1 人因工具没开被挡 · 共 6 次"],
+      [[tool, image, { ...tool, userEmail: "bob@example.com", count: 6 }], "2 人因工具没开被挡 · 共 12 次"],
+    ] as const) {
+      await render([...rows, { ...tool, userEmail: "buyer@example.com" }, { ...tool, count: 2 }]);
+      expect.soft(node.textContent).not.toContain(email);
+      const combined = button(label);
+      expect.soft(combined).toBeTruthy();
+      combined?.click();
+      expect.soft(usage).toHaveBeenCalledWith({ shareId: "test", failure: "capability_disabled" });
+      usage.mockClear();
+      expect.soft(edit).not.toHaveBeenCalled();
+    }
     const model = { ...base, reason: "model_not_allowed" as const, count: 3,
       models: [{ model: "gpt-5.4", count: 2 }, { model: "mini", count: 1 }] };
     const occasional = { ...model, count: 2, models: [{ model: "rare", count: 2 }] };

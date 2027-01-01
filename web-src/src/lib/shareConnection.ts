@@ -91,9 +91,10 @@ function dotenv(name: string, value: string) {
 export function configuration(
   info: ConnectInfo,
   { app, env }: Snippet,
-  { bundle, model: selected, windows = false, once = false, key = "••••••••" }: {
+  { bundle, model: selected, webSearch = false, windows = false, once = false, key = "••••••••" }: {
     /** Undefined keeps the saved default. An empty string explicitly leaves it to the tool. */
     model?: string;
+    webSearch?: boolean;
     bundle?: ProviderBundleView;
     windows?: boolean;
     once?: boolean;
@@ -128,6 +129,7 @@ export function configuration(
     if (once) {
       const overrides = [
         "model_provider=tokenswitch",
+        ...(webSearch ? [] : ["web_search=disabled"]),
         ...provider.map(([name, value]) => `model_providers.tokenswitch.${name}=${value}`),
       ];
       if (model) {
@@ -142,6 +144,7 @@ export function configuration(
       file("toml", [
         ...(model ? [`model = ${JSON.stringify(model)}`] : []),
         'model_provider = "tokenswitch"',
+        ...(webSearch ? [] : ['web_search = "disabled"']),
         "",
         "[model_providers.tokenswitch]",
         ...provider.map(([name, value]) => `${name} = ${JSON.stringify(value)}`),

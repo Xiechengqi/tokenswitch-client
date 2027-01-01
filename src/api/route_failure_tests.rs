@@ -993,6 +993,208 @@ mod route_failures {
     }
 
     #[tokio::test]
+    async fn disabled_search_is_local_block_evidence_not_service_failure() {
+        use crate::domain::sharing::capabilities::ShareOperation;
+        let (state, _socket) = fixture().await;
+        state
+            .mutate_shares_immediate(|store| {
+                for share in &mut store.shares {
+                    share.grant_capabilities = Some(Default::default());
+                    share.capability_policy = None;
+                }
+            })
+            .await
+            .unwrap();
+        for (app, client, payload) in [
+            (
+                AppKind::Codex,
+                "codex",
+                json!({"model":"text-a","input":"hi","tools":[{"type":"web_search"}]}),
+            ),
+            (
+                AppKind::Claude,
+                "claude-code",
+                json!({"model":"text-a","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}),
+            ),
+        ] {
+            let mut req = inference(app, false);
+            *req.body_mut() = Body::from(payload.to_string());
+            let (status, _, _, log) = invoke(&state, req, app.as_str(), OWNER).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                log.failure_kind.as_deref(),
+                Some("SHARE_CAPABILITY_DISABLED")
+            );
+            assert_eq!(log.bundle_id, BUNDLE);
+            assert_eq!(log.requested_model.as_deref(), Some("text-a"));
+            assert_eq!(log.client_family.as_deref(), Some(client));
+            assert_eq!(
+                log.share_block.as_ref().unwrap().operations,
+                [ShareOperation::WebSearch]
+            );
+            assert_eq!(classify(&log), Traffic::Ignore);
+            assert_eq!(log.quota_tokens(), 0);
+            assert!(!serde_json::to_string(&log)
+                .unwrap()
+                .contains("tool.web_search"));
+        }
+        let page = usage_page(
+            &state,
+            "/web-api/usage/overview?failure=capability_disabled",
+        )
+        .await;
+        assert_eq!(page["data"]["metrics"]["blockedCount"], 2);
+        assert_eq!(page["data"]["metrics"]["serviceFailureCount"], 0);
+        for row in page["data"]["blockedCallers"].as_array().unwrap() {
+            assert_eq!(row["operation"], "tool.web_search");
+            assert_eq!(row["active"], true);
+        }
+        let statuses = crate::api::service_alerts::service_statuses(&state)
+            .await
+            .unwrap();
+        assert!(statuses
+            .iter()
+            .find(|s| s.id == BUNDLE)
+            .unwrap()
+            .failing
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_alerts_require_current_share_access_and_clear_after_codex_success() {
+        use crate::domain::sharing::capabilities::ShareOperation;
+        use crate::domain::sharing::router_contract::{ShareGrantManager, ShareUserGrant};
+        use crate::domain::usage::{
+            query::UsageQuery,
+            store::UsageStore,
+            traffic::{BlockReason, FailureFilter, ShareBlock},
+        };
+        let (state, _socket) = fixture().await;
+        let email = "friend@example.com";
+        let mut base = state.shares.read().await.get("codex").unwrap().clone();
+        base.grant_capabilities = Some(Default::default());
+        base.capability_policy = None;
+        base.bindings.extend(
+            state
+                .shares
+                .read()
+                .await
+                .get("claude")
+                .unwrap()
+                .bindings
+                .clone(),
+        );
+        base.enabled_apps = None;
+        let mut usage = UsageStore::default();
+        let log = |app, at: u128, success| {
+            let mut log = UsageLog::new(
+                app,
+                "service".into(),
+                "Service".into(),
+                ProviderType::Codex,
+                if success { 200 } else { 403 },
+                1,
+                Default::default(),
+                Default::default(),
+            );
+            log.request_id = format!("{app:?}-{at}");
+            log.share_id = Some("codex".into());
+            log.user_email = Some(if success {
+                email.to_uppercase()
+            } else {
+                email.into()
+            });
+            log.started_at_ms = at;
+            log.completed_at_ms = at + 1;
+            if !success {
+                log.failure_kind = Some("SHARE_CAPABILITY_DISABLED".into());
+                log.share_block = Some(ShareBlock {
+                    reason: BlockReason::CapabilityDisabled,
+                    operations: vec![ShareOperation::WebSearch],
+                    limit: None,
+                });
+            }
+            log
+        };
+        usage.logs.push(log(AppKind::Codex, 100, false));
+        let now = now_ms() as i64;
+        let query = UsageQuery {
+            failure: Some(FailureFilter::Block(BlockReason::CapabilityDisabled)),
+            ..Default::default()
+        };
+        for (case, expected) in [
+            ("removed", false),
+            ("revoked", false),
+            ("expired", false),
+            ("paused", false),
+            ("other app", false),
+            ("market", false),
+            ("public", true),
+            ("member", true),
+        ] {
+            let mut share = base.clone();
+            let mut grant = ShareUserGrant {
+                email: email.into(),
+                active: true,
+                ..Default::default()
+            };
+            match case {
+                "revoked" => grant.active = false,
+                "expired" => grant.policy.expires_at = Some(now - 1),
+                "paused" => share.status = "paused".into(),
+                "other app" => grant.policy.allowed_apps = vec![AppKind::Claude],
+                "market" => grant.manager = ShareGrantManager::RouterShareMarket,
+                "public" => share.free_access = true,
+                _ => {}
+            }
+            if !matches!(case, "removed" | "public") {
+                share.user_grants.insert(email.into(), grant);
+            }
+            state
+                .mutate_shares_debounced(|store| {
+                    *store.shares.iter_mut().find(|s| s.id == "codex").unwrap() = share
+                })
+                .await;
+            let mut data = usage.query_overview(&query).unwrap();
+            crate::api::usage::resolve_blocked_callers(&mut data, &state, now).await;
+            assert_eq!(
+                data.blocked_callers[0].active == Some(true),
+                expected,
+                "{case}"
+            );
+        }
+        let mut other = log(AppKind::Codex, 400, true);
+        other.user_email = Some(OWNER.into());
+        let mut elsewhere = log(AppKind::Codex, 401, true);
+        elsewhere.share_id = Some("other".into());
+        usage
+            .logs
+            .extend([other, elsewhere, log(AppKind::Claude, 300, true)]);
+        for (request, active, count) in [
+            (log(AppKind::Codex, 90, true), true, 1),
+            (log(AppKind::Codex, 110, true), false, 1),
+            (log(AppKind::Codex, 120, false), true, 2),
+            (log(AppKind::Codex, 130, true), false, 2),
+            (log(AppKind::Claude, 125, false), true, 3),
+        ] {
+            usage.logs.push(request);
+            for _ in 0..2 {
+                usage.logs.reverse();
+                for filter in [&UsageQuery::default(), &query] {
+                    let mut data = usage.query_overview(filter).unwrap();
+                    crate::api::usage::resolve_blocked_callers(&mut data, &state, now).await;
+                    let row = &data.blocked_callers[0];
+                    assert_eq!(row.count, count);
+                    assert_eq!(row.active, Some(active));
+                    if filter.failure.is_some() {
+                        assert_eq!(data.metrics.success_count, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn rejected_requests_do_not_count_against_a_service() {
         let (state, _socket) = fixture().await;
         let app = AppKind::Codex;
@@ -1107,7 +1309,9 @@ mod route_failures {
                     });
                 }
                 OwnerOnly => share.owner_only = true,
-                ModelNotAllowed => unreachable!("checked after Share admission"),
+                ModelNotAllowed | CapabilityDisabled => {
+                    unreachable!("checked after Share admission")
+                }
                 Unauthorized => {}
             }
             if reason != Unauthorized {
@@ -1167,6 +1371,7 @@ mod route_failures {
             assert_eq!(
                 log.share_block,
                 Some(ShareBlock {
+                    operations: vec![],
                     reason,
                     limit: parallel.then_some(1)
                 })
@@ -1462,6 +1667,7 @@ mod route_failures {
             });
             log.user_email = Some(OWNER.into());
             log.share_block = Some(ShareBlock {
+                operations: vec![],
                 reason: BlockReason::ShareParallelLimit,
                 limit: Some(i + 1),
             });

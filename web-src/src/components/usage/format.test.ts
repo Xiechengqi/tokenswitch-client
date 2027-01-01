@@ -5,7 +5,7 @@ import tw from "@/i18n/server-locales/zh-TW.json";
 import en from "@/i18n/server-locales/en.json";
 import ja from "@/i18n/server-locales/ja.json";
 import { SERVICE_FAILURE_REASONS, BLOCK_REASONS, type UsageMetrics, type UsageRequest } from "@/types/usage";
-import { blockedModels, outcomeLabelKey, successRate, usageModel, usageService } from "./format";
+import { blockedModels, outcomeLabelKey, requestDurationMs, successRate, usageModel, usageService } from "./format";
 
 it.each([
   ["zh", zh, "未选定服务", "未知"],
@@ -39,6 +39,15 @@ it("uses the classified result even for 502 and falls back safely on old rows", 
   for (const failureClass of ["stopped", "rejected", "unknown"] as const) {
     expect(outcomeLabelKey({ ...row, failureClass })).toBe(`usage.failureClass.${failureClass}`);
   }
+});
+
+it("shows a duration only when one was measured, with or without an end time", () => {
+  const row = { outcome: "success", endToEndDurationMs: 1200 } as const;
+  expect(requestDurationMs(row)).toBe(1200);
+  expect(requestDurationMs({ ...row, completedAtMs: 5 })).toBe(1200);
+  expect(requestDurationMs({ ...row, completedAtMs: 0 })).toBe(0);
+  expect(requestDurationMs({ ...row, outcome: "pending" })).toBe(0);
+  expect(requestDurationMs({ ...row, endToEndDurationMs: 0 })).toBe(0);
 });
 
 it("provides failure diagnostics and usage record labels in all four languages", () => {

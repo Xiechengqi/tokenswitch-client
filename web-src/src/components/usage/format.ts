@@ -1,6 +1,18 @@
 import type { TFunction } from "i18next";
 import type { BlockedCaller, RecentShareRequest, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
+/** The recent Share rows carry no end time; the server already reports 0 when it is unknown. */
+export function requestDurationMs(
+  row: Pick<UsageRequest, "outcome" | "endToEndDurationMs"> & Partial<Pick<UsageRequest, "completedAtMs">>,
+) {
+  return row.completedAtMs !== 0 && row.outcome !== "pending" && row.endToEndDurationMs > 0
+    ? row.endToEndDurationMs : 0;
+}
+
+export function formatDurationMs(ms?: number | null) {
+  return ms && ms > 0 ? `${Math.round(ms)} ms` : "—";
+}
+
 export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName" | "shareName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
     return { name: row.shareName || t("usage.noService", "未选定服务"), id: undefined };
@@ -105,9 +117,16 @@ export function requestServiceReason(row: RecentShareRequest) {
   }
 }
 
+export function disabledTools(t: TFunction, operations?: import("@/lib/share-capabilities").ShareOperation[]) {
+  return operations?.length
+    ? operations.map(op => t("share.grantMedia.operations." + op.replace(".", "_"))).join(t("connection.fileSeparator"))
+    : t("usage.builtInTools");
+}
+
 export function outcomeLabelKey(row: RecentShareRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
+  if (row.failureKind === "SHARE_CAPABILITY_DISABLED" && !row.shareBlock) return "usage.builtInDisabled";
   if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";
   if (row.shareBlock) return `usage.blockReason.${row.shareBlock.reason}`;
   const reason = requestServiceReason(row);

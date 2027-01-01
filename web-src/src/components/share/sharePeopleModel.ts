@@ -1,7 +1,9 @@
 import type { ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 import { currentGrantTokens } from "@/components/providers/ShareUserGrantsEditor";
 import { shareApi, type ShareRecord, type ShareUserGrant, type ShareUserPolicy } from "@/lib/api/share";
+import { GrantReviewCancelled } from "@/lib/grant-capability-preview";
 import { isUnlimitedTokenLimit, shareLimitStatus } from "@/utils/shareUtils";
+import { saveSearch } from "@/lib/webSearchGrant";
 import { isValidShareEmail } from "@/utils/shareFormUtils";
 
 type Access = {
@@ -93,7 +95,18 @@ function failure(error: unknown) {
   return "failed";
 }
 
-export async function updatePerson(share: ShareRecord, email: string, policy: ShareUserPolicy | null): Promise<ChangeResult> {
+export async function updatePerson(share: ShareRecord, email: string, policy: ShareUserPolicy | null, searchBundle?: string): Promise<ChangeResult> {
+  if (searchBundle && policy) {
+    try {
+      if (share.userGrants[email]?.active || !share.grantCapabilityPolicy) return { share, problem: "conflict" };
+      const saved = await saveSearch(searchBundle, share, { email, active: true, role: "shareto", manager: "manual", policy }, true);
+      return { share: saved };
+    } catch (error) {
+      if (error instanceof GrantReviewCancelled) return { share, problem: "cancelled" };
+      // A new revision needs a new review. Never fall back to an unreviewed edit.
+      return { share, problem: failure(error) };
+    }
+  }
   const save = (current: ShareRecord) => shareApi.updateUsers({
     shareId: current.id,
     edits: { [email]: { expectedRevision: current.userGrants[email]?.revision ?? 0, policy } },

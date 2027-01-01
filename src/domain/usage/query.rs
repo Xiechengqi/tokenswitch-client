@@ -1,5 +1,6 @@
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
+use crate::domain::sharing::capabilities::ShareOperation;
 use serde::Serialize;
 
 use crate::domain::providers::model::{AppKind, ProviderType};
@@ -77,6 +78,10 @@ pub enum UsageCursorError {
 
 impl UsageQuery {
     fn matches(&self, log: &UsageLog) -> bool {
+        self.matches_scope(log) && self.matches_request(log)
+    }
+
+    fn matches_scope(&self, log: &UsageLog) -> bool {
         log.record_kind != UsageRecordKind::HealthProbe
             && self.from_ms.is_none_or(|from| log.started_at_ms >= from)
             && self.to_ms.is_none_or(|to| log.started_at_ms < to)
@@ -94,10 +99,12 @@ impl UsageQuery {
                     .as_deref()
                     .is_some_and(|email| email.eq_ignore_ascii_case(user_email))
             })
-            && self
-                .actual_model
-                .as_deref()
-                .is_none_or(|model| effective_model(log) == model)
+    }
+
+    fn matches_request(&self, log: &UsageLog) -> bool {
+        self.actual_model
+            .as_deref()
+            .is_none_or(|model| effective_model(log) == model)
             && self.outcome.is_none_or(|filter| match filter {
                 OutcomeFilter::Failed => {
                     !matches!(log.outcome, UsageOutcome::Success | UsageOutcome::Pending)
@@ -155,6 +162,7 @@ pub struct UsageMetrics {
 struct MetricsAccumulator {
     metrics: UsageMetrics,
     end_to_end_sum_ms: u128,
+    end_to_end_count: u64,
     upstream_sum_ms: u128,
     completed_request_count: u64,
     usage_terminal_count: u64,
@@ -247,9 +255,11 @@ impl MetricsAccumulator {
             UsageState::Pending => {}
         }
         if log.completed_at_ms > 0 && log.outcome != UsageOutcome::Pending {
-            self.end_to_end_sum_ms = self
-                .end_to_end_sum_ms
-                .saturating_add(log.end_to_end_duration_ms);
+            let elapsed = log.measured_end_to_end_ms();
+            if elapsed > 0 {
+                self.end_to_end_sum_ms = self.end_to_end_sum_ms.saturating_add(elapsed);
+                self.end_to_end_count += 1;
+            }
             self.upstream_sum_ms = self
                 .upstream_sum_ms
                 .saturating_add(log.upstream_duration_ms);
@@ -279,9 +289,11 @@ impl MetricsAccumulator {
             self.metrics.usage_coverage =
                 self.metrics.observed_usage_count as f64 / self.usage_terminal_count as f64 * 100.0;
         }
-        if self.completed_request_count > 0 {
+        if self.end_to_end_count > 0 {
             self.metrics.average_end_to_end_ms =
-                Some(self.end_to_end_sum_ms as f64 / self.completed_request_count as f64);
+                Some(self.end_to_end_sum_ms as f64 / self.end_to_end_count as f64);
+        }
+        if self.completed_request_count > 0 {
             self.metrics.average_upstream_ms =
                 Some(self.upstream_sum_ms as f64 / self.completed_request_count as f64);
         }
@@ -325,6 +337,10 @@ pub struct BlockedCaller {
     pub share_id: String,
     pub share_name: Option<String>,
     pub reason: BlockReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<ShareOperation>,
+    #[serde(skip)]
+    pub(crate) last_block_by_app: BTreeMap<AppKind, u128>,
     pub user_email: String,
     pub limit: Option<u32>,
     pub count: u64,
@@ -593,7 +609,8 @@ pub(crate) trait UsageReport: Send + 'static {
 
 #[derive(Default)]
 pub(crate) struct OverviewReport {
-    blocked: BTreeMap<(String, BlockReason, String), BlockedCaller>,
+    codex_success: BTreeMap<(String, String), u128>,
+    blocked: BTreeMap<(String, BlockReason, String, Option<ShareOperation>), BlockedCaller>,
     failures: BTreeMap<(String, FailureReason), (String, u64, u128)>,
     budget: ReportBudget,
     total: MetricsAccumulator,
@@ -603,56 +620,103 @@ pub(crate) struct OverviewReport {
 impl UsageReport for OverviewReport {
     type Output = UsageOverview;
     const INFERENCE_ONLY: bool = false;
+
+    fn observe(&mut self, query: &UsageQuery, log: &UsageLog) -> anyhow::Result<()> {
+        if !query.matches_scope(log) {
+            return Ok(());
+        }
+        // A failure-only view still needs recovery evidence from the same scan.
+        if log.app == AppKind::Codex
+            && log.is_user_inference()
+            && !log.is_health_check
+            && log.outcome == UsageOutcome::Success
+        {
+            if let (Some(id), Some(email)) = (&log.share_id, &log.user_email) {
+                let email = email.trim().to_ascii_lowercase();
+                let retained = id.len() + email.len();
+                let last = self
+                    .budget
+                    .entry(&mut self.codex_success, (id.clone(), email), retained)?
+                    .or_default();
+                *last = (*last).max(log.completed_at_ms);
+            }
+        }
+        if query.matches_request(log) {
+            self.push(log)?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
         if let Some(block) =
             share_block(log).filter(|_| failure_class(log) == Some(FailureClass::Blocked))
         {
             if let (Some(id), Some(email)) = (&log.share_id, &log.user_email) {
                 let email = email.trim().to_ascii_lowercase();
-                let retained = 2 * (id.len() + email.len());
-                let row = self
-                    .budget
-                    .entry(
-                        &mut self.blocked,
-                        (id.clone(), block.reason, email.clone()),
-                        retained,
-                    )?
-                    .or_insert_with(|| BlockedCaller {
-                        share_id: id.clone(),
-                        share_name: None,
-                        user_email: email,
-                        reason: block.reason,
-                        count: 0,
-                        limit: None,
-                        last_at_ms: 0,
-                        active: None,
-                        models: Vec::new(),
-                        omitted_model_count: None,
-                        alert_model_count: None,
-                        model_counts: BTreeMap::new(),
-                        app: log.app,
-                    });
-                row.count += 1;
-                if block.reason == BlockReason::ModelNotAllowed {
-                    let model = log
-                        .requested_model
-                        .clone()
-                        .filter(|id| !id.trim().is_empty());
-                    let retained = optional_len(&model);
-                    let (count, apps) = self
+                // A request counts once in metrics, once per denied operation in the breakdown.
+                let operations = block
+                    .operations
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .chain(block.operations.is_empty().then_some(None));
+                for operation in operations {
+                    let retained = 2 * (id.len() + email.len());
+                    let row = self
                         .budget
-                        .entry(&mut row.model_counts, model, retained + 128)?
-                        .or_default();
-                    *count += 1;
-                    apps.insert(log.app);
-                }
-                if log.completed_at_ms >= row.last_at_ms {
-                    self.budget
-                        .replace(optional_len(&row.share_name), optional_len(&log.share_name))?;
-                    row.share_name.clone_from(&log.share_name);
-                    row.limit = block.limit;
-                    row.last_at_ms = log.completed_at_ms;
-                    row.app = log.app;
+                        .entry(
+                            &mut self.blocked,
+                            (id.clone(), block.reason, email.clone(), operation),
+                            retained,
+                        )?
+                        .or_insert_with(|| BlockedCaller {
+                            share_id: id.clone(),
+                            share_name: None,
+                            user_email: email.clone(),
+                            operation,
+                            last_block_by_app: BTreeMap::new(),
+                            reason: block.reason,
+                            count: 0,
+                            limit: None,
+                            last_at_ms: 0,
+                            active: None,
+                            models: Vec::new(),
+                            omitted_model_count: None,
+                            alert_model_count: None,
+                            model_counts: BTreeMap::new(),
+                            app: log.app,
+                        });
+                    row.count += 1;
+                    if operation.is_some() {
+                        let last = self
+                            .budget
+                            .entry(&mut row.last_block_by_app, log.app, 0)?
+                            .or_default();
+                        *last = (*last).max(log.completed_at_ms);
+                    }
+                    if block.reason == BlockReason::ModelNotAllowed {
+                        let model = log
+                            .requested_model
+                            .clone()
+                            .filter(|id| !id.trim().is_empty());
+                        let retained = optional_len(&model);
+                        let (count, apps) = self
+                            .budget
+                            .entry(&mut row.model_counts, model, retained + 128)?
+                            .or_default();
+                        *count += 1;
+                        apps.insert(log.app);
+                    }
+                    if log.completed_at_ms >= row.last_at_ms {
+                        self.budget.replace(
+                            optional_len(&row.share_name),
+                            optional_len(&log.share_name),
+                        )?;
+                        row.share_name.clone_from(&log.share_name);
+                        row.limit = block.limit;
+                        row.last_at_ms = log.completed_at_ms;
+                        row.app = log.app;
+                    }
                 }
             }
         } else if is_failure(log) {
@@ -705,8 +769,22 @@ impl UsageReport for OverviewReport {
         service_failures.truncate(SERVICE_FAILURE_LIMIT);
         let blocked_callers = self
             .blocked
-            .into_values()
-            .map(|mut row| {
+            .into_iter()
+            .map(|((id, _, email, _), mut row)| {
+                // Codex advertises search on every turn by default. A later success
+                // clears only that surface, never an explicit Claude tool request.
+                if row.operation == Some(ShareOperation::WebSearch)
+                    && row
+                        .last_block_by_app
+                        .get(&AppKind::Codex)
+                        .is_some_and(|blocked| {
+                            self.codex_success
+                                .get(&(id, email))
+                                .is_some_and(|success| success > blocked)
+                        })
+                {
+                    row.last_block_by_app.remove(&AppKind::Codex);
+                }
                 if !row.model_counts.is_empty() {
                     let mut ranked: Vec<_> = row
                         .model_counts
@@ -1010,7 +1088,7 @@ impl UsageReport for RecentSharesReport {
         let failure_class = failure_class(log);
         let row = RecentShareRequest {
             started_at_ms: log.started_at_ms,
-            end_to_end_duration_ms: log.end_to_end_duration_ms,
+            end_to_end_duration_ms: log.measured_end_to_end_ms(),
             outcome: log.outcome,
             failure_class,
             service_failure_reason: match classify(log) {
@@ -1229,7 +1307,14 @@ impl UsageStore {
         self.visit_logs(&self.report_selection([query])?, |log| {
             // Admission blocks belong in request history and the blocked
             // overview, never in the service's attempt totals or streaks.
-            if log.failure_kind.as_deref() == Some("provider_requested_model_filtered") {
+            if matches!(
+                log.failure_kind.as_deref(),
+                Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
+            ) || log
+                .share_block
+                .as_ref()
+                .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
+            {
                 return Ok(());
             }
             let matched = query.matches(log);
@@ -1644,11 +1729,20 @@ mod tests {
         let mut other = usage_log(AppKind::Codex, "other", 1);
         other.share_id = Some("second".into());
         report.observe(&query, &other).unwrap();
+        let mut restarted = usage_log(AppKind::Codex, "restarted", 2);
+        restarted.share_id = Some("second".into());
+        restarted.failure_kind = Some("server_restarted".into());
+        restarted.completed_at_ms = 77_484_856;
+        restarted.end_to_end_duration_ms = 77_484_854;
+        report.observe(&query, &restarted).unwrap();
         let rows = report.finish(&query, &UsageStore::default()).unwrap();
         assert_eq!(rows["first"].len(), 10);
         assert_eq!(rows["first"][0].started_at_ms, 11);
         assert_eq!(rows["first"][9].started_at_ms, 2);
-        assert_eq!(rows["second"].len(), 1);
+        assert_eq!(rows["second"].len(), 2);
+        // Nobody measured the request a restart closed; the card must not show hours.
+        assert_eq!(rows["second"][0].end_to_end_duration_ms, 0);
+        assert!(rows["second"][1].end_to_end_duration_ms > 0);
     }
 
     #[test]
@@ -2141,6 +2235,44 @@ mod tests {
             store.query_requests(&query, Some("timeout"), 1),
             Err(UsageCursorError::NotFound)
         ));
+    }
+
+    #[test]
+    fn restart_gaps_and_unknown_times_do_not_enter_the_latency_denominator() {
+        let mut old = usage_log(AppKind::Codex, "old", 100);
+        old.completed_at_ms = 100 + 77_484_756;
+        old.end_to_end_duration_ms = 77_484_756;
+        old.usage_state = UsageState::Interrupted;
+        old.outcome = UsageOutcome::Interrupted;
+        old.failure_kind = Some("server_restarted".into());
+        old.first_token_ms = Some(7);
+        let old = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        let mut totals = MetricsAccumulator::default();
+        totals.push(&old);
+        let mut unknown = usage_log(AppKind::Codex, "unknown", 200);
+        unknown.end_to_end_duration_ms = 0;
+        totals.push(&unknown);
+        assert_eq!(totals.clone().finish().average_end_to_end_ms, None);
+        for (kind, outcome, ms) in [
+            (None, UsageOutcome::Success, 20),
+            (Some("client_cancelled"), UsageOutcome::Interrupted, 40),
+            (Some("timeout"), UsageOutcome::Timeout, 90),
+            (Some("transport_error"), UsageOutcome::UpstreamError, 10),
+        ] {
+            let mut log = usage_log(AppKind::Codex, "real", 300);
+            log.outcome = outcome;
+            log.failure_kind = kind.map(str::to_owned);
+            log.completed_at_ms = log.started_at_ms + ms;
+            log.end_to_end_duration_ms = ms;
+            totals.push(&log);
+        }
+        let metrics = totals.finish();
+        assert_eq!(metrics.request_count, 6);
+        assert_eq!(metrics.failure_count, 4);
+        assert_eq!(metrics.average_end_to_end_ms, Some(40.0));
+        assert_eq!(metrics.average_upstream_ms, Some(20.0));
+        assert_eq!(metrics.average_first_token_ms, Some(7.0));
+        assert_eq!(old.end_to_end_duration_ms, 77_484_756);
     }
 
     #[test]

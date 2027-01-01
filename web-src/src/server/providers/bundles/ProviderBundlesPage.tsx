@@ -207,7 +207,7 @@ export function ProviderBundlesPage({
   // from diagnostics or a deep link while the share is still pending.
   const mountedConnection = useRef<string>();
   const connectionKey = active && connection && JSON.stringify([
-    active.id, active.revision, connection.id, connection.configRevision, connection.subdomain,
+    active.id, active.revision, connection.id, connection.subdomain,
   ]);
   const showConnection = connection && (canConnect(connection) ||
     (mountedConnection.current === connectionKey && isConnectionPending(connection)));
@@ -512,7 +512,8 @@ export function ProviderBundlesPage({
     else edit();
   };
   const editAccountService: EditAccountService = (bundle, repair) =>
-    repair === "model" ? editService(bundle, "model") : editService(bundle, repair ? "repair" : undefined, repair?.id);
+    repair === "model" || repair && "operation" in repair
+      ? editService(bundle, repair) : editService(bundle, repair ? "repair" : undefined, repair?.id);
   const canCreate = !tenant && (!commands || (
     commands.has("upsert_provider_bundle") && commands.has("save_provider_bundle_share")
   ));

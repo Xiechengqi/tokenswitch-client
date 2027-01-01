@@ -363,6 +363,10 @@ pub(crate) async fn resolve_blocked_callers(
     use crate::domain::usage::traffic::{BlockReason, ShareBlock};
     let rows = &mut data.blocked_callers;
     for row in rows.iter_mut() {
+        if row.reason == BlockReason::CapabilityDisabled {
+            row.active = state.capability_block_active(row, now).await;
+            continue;
+        }
         if row.reason == BlockReason::ModelNotAllowed {
             // Check every affected surface, including models omitted from the
             // display. An unrestricted surface also allows unnamed legacy requests.
@@ -453,7 +457,12 @@ pub(crate) async fn resolve_blocked_callers(
         (b.active == Some(true), b.last_at_ms)
             .cmp(&(a.active == Some(true), a.last_at_ms))
             .then_with(|| {
-                (&a.share_id, a.reason, &a.user_email).cmp(&(&b.share_id, b.reason, &b.user_email))
+                (&a.share_id, a.reason, &a.user_email, a.operation).cmp(&(
+                    &b.share_id,
+                    b.reason,
+                    &b.user_email,
+                    b.operation,
+                ))
             })
     });
     data.omitted_blocked_caller_count = rows.iter().skip(50).map(|r| r.count).sum();
@@ -1199,6 +1208,21 @@ mod dashboard_tests {
         log.started_at_ms = started;
         log.created_at_ms = now_ms();
         log
+    }
+
+    #[test]
+    fn request_view_hides_only_the_synthetic_restart_interval() {
+        let mut old = row("restart", "user@example.test", 100);
+        old.failure_kind = Some("server_restarted".into());
+        old.completed_at_ms = 77_484_856;
+        old.end_to_end_duration_ms = 77_484_756;
+        let view = |log| serde_json::to_value(UsageRequestView::from(log)).unwrap();
+        let response = view(old.clone());
+        assert_eq!(response["completedAtMs"], 77_484_856);
+        assert_eq!(response["endToEndDurationMs"], 0);
+        assert_eq!(response["durationMs"], 17);
+        old.end_to_end_duration_ms = 23;
+        assert_eq!(view(old)["endToEndDurationMs"], 23);
     }
 
     fn job<R: UsageReport>(

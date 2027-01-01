@@ -1,5 +1,5 @@
-//! A private, fully synced copy for both backup creation and restore staging.
-//! The caller checks the WAL, validates the path and syncs the parent directory.
+//! Private copies for both backup creation and restore staging. The caller
+//! checks the WAL, validates paths and syncs staged side files and directories.
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -43,7 +43,12 @@ fn create_private(destination: &Path) -> io::Result<File> {
     Ok(output)
 }
 
-pub(super) fn backup(source: &Path, destination: &Path, name: &str) -> anyhow::Result<BackupFile> {
+pub(super) fn backup(
+    source: &Path,
+    destination: &Path,
+    name: &str,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<BackupFile> {
     let input = open_source(source)?;
     let before = input.metadata()?;
     let size = before.len();
@@ -52,28 +57,27 @@ pub(super) fn backup(source: &Path, destination: &Path, name: &str) -> anyhow::R
     let chunk = crate::infra::resources::backup_copy_chunk(size);
     #[cfg(not(target_os = "linux"))]
     let chunk = None;
-    let output = if name == DATABASE_FILE_NAME {
+    if name == DATABASE_FILE_NAME {
         let output = create_private(&destination.with_file_name(COMPRESSED_DATABASE))?;
         // A single streaming frame, with no worker threads or intermediate copy.
         let mut encoder = Encoder::new(output, 1)?;
         encoder.include_checksum(true)?;
         encoder.set_pledged_src_size(Some(size))?;
         encoder.include_contentsize(true)?;
-        copy_exact(&input, &mut encoder, size, chunk)?;
+        copy_exact(&input, &mut encoder, size, chunk, check)?;
+        check()?;
         let output = encoder.finish()?;
         entry.compression = Some("zstd".into());
         entry.compressed_size_bytes = Some(output.metadata()?.len());
-        output
+        flush(&output)?;
     } else {
         let mut output = create_private(destination)?;
-        copy_exact(&input, &mut output, size, chunk)?;
+        copy_exact(&input, &mut output, size, chunk, check)?;
         ensure!(
             output.metadata()?.len() == size,
             "unexpected staged file length"
         );
-        output
-    };
-    flush(&output)?;
+    }
     let after = source.symlink_metadata()?;
     #[cfg(unix)]
     {
@@ -95,13 +99,16 @@ fn copy_exact(
     output: &mut impl Write,
     size: u64,
     chunk: Option<u64>,
+    check: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut offset = 0;
     loop {
+        check()?;
         // Probe one byte beyond the declared end, including when the
         // file ends on a chunk boundary. Never follow a growing input.
         let remaining = size - offset;
-        let limit = remaining.saturating_add(1).min(chunk.unwrap_or(u64::MAX));
+        // Poll shutdown even if the kernel page-cache hints are disabled.
+        let limit = remaining.saturating_add(1).min(chunk.unwrap_or(8 << 20));
         ensure!(limit != 0, "invalid copy chunk");
         let n = io::copy(&mut input.take(limit), output)?;
         ensure!(n <= remaining, "backup file changed during staging");
@@ -266,7 +273,10 @@ mod tests {
                     .flatten()
                 {
                     let mut output = File::create(&target)?;
-                    let copied = copy_exact(&File::open(&source)?, &mut output, expected, chunk);
+                    let copied =
+                        copy_exact(&File::open(&source)?, &mut output, expected, chunk, &|| {
+                            Ok(())
+                        });
                     assert_eq!(copied.is_ok(), n == expected);
                     if copied.is_ok() {
                         assert_eq!(std::fs::read(&target)?, bytes);
@@ -290,7 +300,7 @@ mod tests {
         assert!(!target.exists());
         BackupFile::plain("source", 8).stage(&dir, &target)?;
         std::fs::write(&source, b"modified")?;
-        assert!(backup(&source, &target, "target").is_err());
+        assert!(backup(&source, &target, "target", &|| Ok(())).is_err());
         assert_eq!(std::fs::read(&target)?, b"original");
         std::fs::remove_dir_all(dir)?;
         Ok(())

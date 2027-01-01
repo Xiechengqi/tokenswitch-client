@@ -286,12 +286,12 @@
     "claudeFile": "没有文件就新建。已有内容时，把这几项加进 env，保留其他设置。",
     "geminiFile": "没有文件就新建。已有内容时，把 auth.selectedType 加进 security，保留其他设置。",
     "envFile": "没有文件就新建。已有内容时，追加下面的行，同名的行直接替换。",
-    "top": "没有文件就新建。已有内容请保留，把 model_provider 和 model（如有）放在文件最上面，在所有 [表] 之前。同名项请替换。",
+    "top": "没有文件就新建。保留已有内容，把 model_provider、model 和 web_search（如有）放在文件最上面，所有 [表] 之前。同名项请替换。",
     "reopen": "工具已经开着的话，请先退出再重新打开。",
     "claudePriority": "如果 settings.json 里已经保存了这些设置，以文件里的为准。",
     "geminiProject": "项目文件夹或上级目录有 .env 时，Gemini 只读那一份。把这几行也加进去，或改用「只用这一次」。询问是否信任文件夹时，请确认来源安全后选择信任。",
     "undoClaude": "换回原来的账号时，删除刚加进 env 的几项，恢复原来的值，再重新打开 Claude Code。",
-    "undoCodex": "换回原来的账号时，删除刚加的配置，再重新打开 Codex。至少要删掉 config.toml 里的 model_provider 行，model 行（如有）删掉或改回原来的值。",
+    "undoCodex": "换回原来的账号时，删除刚加的配置，再重新打开 Codex。至少要删掉 config.toml 里的 model_provider 行，model 和 web_search 行（如有）删掉或改回原来的值。",
     "undoGemini": "换回原来的账号时，删除各个 .env 里刚加的几行，重新打开 Gemini CLI，用 /auth 选回原来的登录方式。",
     "terminal": "在终端里运行",
     "geminiAuth": "出现登录选项时，按两次回车，选择「Use Gemini API Key」并确认密钥。以前用 Google 账号登录过？请在 Gemini CLI 中输入 /auth，切换到「Use Gemini API Key」。",
@@ -318,7 +318,21 @@
     "empty": "暂无模型列表，请稍后刷新。",
     "link": "复制分享链接",
     "wait": "尚未确认 Router 同步，请检查分享状态。",
-    "forgot": "忘记密码？可切换到邮箱验证码登录。"
+    "forgot": "忘记密码？可切换到邮箱验证码登录。",
+    "searchOff": "没开。{{tool}} 搜不了网页，其他都能用。",
+    "searchOn": "已开。",
+    "searchSaving": "正在保存…",
+    "searchTokens": "搜索次数不算进 Token 限额。",
+    "searchAdd": "已经配置过的，在 config.toml 顶部加上 web_search = \"disabled\"，再重新打开 Codex。",
+    "searchRemove": "已经配置过的，把 config.toml 里 web_search 那一行删掉，再重新打开 Codex。",
+    "searchConflict": "授权已变更，没能保存。请重新读取。",
+    "searchFailed": "无法确认保存结果。请检查连接后重试。",
+    "toolBlocked": "收到了 {{tool}} 的请求，但{{operation}}没开，被拒绝了。",
+    "searchFix": "打开上面的「网页搜索」，或在 config.toml 顶部加上 web_search = \"disabled\"，再重新打开 Codex。",
+    "searchConfig": "在 config.toml 顶部加上 web_search = \"disabled\"，再重新打开 Codex。",
+    "searchAbove": "打开上面的「网页搜索」。",
+    "searchAsk": "请联系分享给你的人打开网页搜索。",
+    "toolFix": "请在「接入与授权」里打开对应工具。"
   },
   "openaiAccount": {
     "featureTitle": "模型能力与测试",
@@ -2629,7 +2643,7 @@
     "requestLogsPrev": "上一页",
     "requestLogsRange": "显示第 {{start}} - {{end}} 条，共 {{total}} 条",
     "requestLogsRangeEmpty": "暂无记录",
-    "requestLogsSummary": "最近 {{count}} 条 · 成功 {{success}} · 失败 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "最近 {{count}} 条 · 成功 {{success}} · 失败 {{failed}} · 平均 {{avg}}",
     "requestModel": "模型",
     "requestsCount": "累计计入用量 {{count}} 次",
     "resetUsage": "重置 Token 计数",
@@ -3131,7 +3145,10 @@
       "denied": "没有修改权限，请检查登录状态。",
       "check": "无法保存，请到「编辑分享」核对授权和额度。",
       "failed": "未能确认保存结果，请检查连接后重试。",
-      "message": "我把这些服务分享给你了。\n{{services}}\n1. 打开链接，用 {{email}} 登录，首次登录时请查收邮箱验证码。\n2. 在每个服务卡片右上角点链条图标（连接），生成自己的 API Key，按页面提示配置工具。"
+      "message": "我把这些服务分享给你了。\n{{services}}\n1. 打开链接，用 {{email}} 登录，首次登录时请查收邮箱验证码。\n2. 在每个服务卡片右上角点链条图标（连接），生成自己的 API Key，按页面提示配置工具。",
+      "allowSearch": "允许网页搜索",
+      "cancelled": "没保存，你取消了确认。",
+      "noSearch": "不支持网页搜索"
     },
     "invite": {
       "title": "把这段话发给他们",
@@ -3543,7 +3560,8 @@
       "share_expired": "分享已到期",
       "share_paused": "分享已暂停",
       "quota_unavailable": "暂时无法核对额度",
-      "model_not_allowed": "模型不在允许范围"
+      "model_not_allowed": "模型不在允许范围",
+      "capability_disabled": "工具没开"
     },
     "blockAction": {
       "user_exhausted": "在分享的授权名单里调高这个人的额度",
@@ -3557,7 +3575,8 @@
       "share_expired": "延长分享的有效期",
       "share_paused": "恢复分享",
       "quota_unavailable": "检查额度设置和同步状态",
-      "model_not_allowed": "想让对方用，就在「接口与模型」里允许这个模型。不想的话，让对方换一个允许的模型"
+      "model_not_allowed": "想让对方用，就在「接口与模型」里允许这个模型。不想的话，让对方换一个允许的模型",
+      "capability_disabled": "在「接入与授权」里为这个人打开相应工具"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} 的额度已用完，被挡 {{count}} 次",
@@ -3576,7 +3595,9 @@
       "model_not_allowed": "{{email}} 用了不允许的模型：{{models}}，被挡 {{count}} 次",
       "modelMultiple": "{{people}} 人用了不允许的模型 · {{models}} · 共 {{count}} 次",
       "modelSeparator": "、",
-      "modelList": "{{models}} 等 {{count}} 个"
+      "modelList": "{{models}} 等 {{count}} 个",
+      "capability_disabled": "{{email}} 用{{tool}}被挡 {{count}} 次",
+      "toolMultiple": "{{people}} 人因工具没开被挡 · 共 {{count}} 次"
     },
     "blockTimes_one": "{{count}} 次",
     "omittedBlocks_one": "另有 {{count}} 次被挡未列出",
@@ -3614,7 +3635,11 @@
     },
     "deletedService": "已删除的服务",
     "deletedShare": "已删除的分享",
-    "otherReason": "其他原因"
+    "otherReason": "其他原因",
+    "toolDisabled": "{{tool}}没开",
+    "builtInTools": "内置工具",
+    "builtInDisabled": "内置工具没开",
+    "openTool": "打开"
   },
   "buddyOps": {
     "adoptNow": "领养猫猫",

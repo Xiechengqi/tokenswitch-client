@@ -88,7 +88,7 @@ pub fn classify(log: &UsageLog) -> Traffic {
     use Traffic::*;
     let stream = log.stream_status.as_deref();
     if !log.is_user_inference()
-        || log.failure_kind.as_deref() == Some("provider_requested_model_filtered")
+        || matches!(log.failure_kind.as_deref(), Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED"))
         || log.is_health_check
         || log.completed_at_ms == 0
         || log.outcome == UsageOutcome::Pending
@@ -234,16 +234,29 @@ pub enum BlockReason {
     SharePaused,
     QuotaUnavailable,
     ModelNotAllowed,
+    CapabilityDisabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ShareBlock {
     pub reason: BlockReason,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<crate::domain::sharing::capabilities::ShareOperation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
 
 impl ShareBlock {
+    pub(crate) fn from_capability_error(error: &anyhow::Error) -> Option<Self> {
+        let denied =
+            error.downcast_ref::<crate::domain::sharing::capabilities::DisabledOperations>()?;
+        Some(Self {
+            reason: BlockReason::CapabilityDisabled,
+            operations: denied.0.clone(),
+            limit: None,
+        })
+    }
+
     pub(crate) fn from_rejection(
         error: &crate::domain::sharing::shares::ShareInvocationRejection,
     ) -> Option<Self> {
@@ -265,6 +278,7 @@ impl ShareBlock {
         };
         Some(Self {
             reason,
+            operations: Vec::new(),
             limit: error.concurrency.map(|c| c.limit),
         })
     }
@@ -273,16 +287,18 @@ impl ShareBlock {
 // Historical generic 403s have no evidence of which policy was applied.
 pub fn share_block(log: &UsageLog) -> Option<ShareBlock> {
     use BlockReason::*;
-    log.share_block.or_else(|| {
+    log.share_block.clone().or_else(|| {
         let reason = match log.failure_kind.as_deref()? {
             "tokenswitch_user_concurrency_limit_exceeded" => UserParallelLimit,
             "tokenswitch_share_concurrency_limit_exceeded" => ShareParallelLimit,
             "value_quota_exhausted" => UserExhausted,
             "provider_requested_model_filtered" => ModelNotAllowed,
+            "SHARE_CAPABILITY_DISABLED" => CapabilityDisabled,
             _ => return None,
         };
         Some(ShareBlock {
             reason,
+            operations: Vec::new(),
             limit: None,
         })
     })
@@ -384,7 +400,6 @@ pub fn failure_class(log: &UsageLog) -> Option<FailureClass> {
                     | "QUOTA_LEDGER_UNAVAILABLE"
                     | "QUOTA_LEDGER_CAPACITY_LIMIT"
                     | "QUOTA_COVERAGE_REQUIRED"
-                    | "SHARE_CAPABILITY_DISABLED"
                     | "tokenswitch_request_memory_exhausted"
                     | "memory_capacity"
             )
@@ -563,6 +578,7 @@ mod tests {
             (403, "content_policy_violation"),
             (403, "tokenswitch_devin_content_policy_blocked"),
             (403, "provider_requested_model_filtered"),
+            (403, "SHARE_CAPABILITY_DISABLED"),
             (429, "value_quota_busy"),
             (429, "concurrency"),
             (402, "value_quota_exhausted"),
@@ -578,7 +594,9 @@ mod tests {
         ] {
             assert_eq!(classify(&request(code, Some(kind))), Traffic::Ignore);
             let class = match kind {
-                "value_quota_exhausted" | "provider_requested_model_filtered" => Blocked,
+                "value_quota_exhausted"
+                | "provider_requested_model_filtered"
+                | "SHARE_CAPABILITY_DISABLED" => Blocked,
                 "downstream_cancelled" | "request_cancelled" => Stopped,
                 "tokenswitch_no_available_provider" | "upstream_outcome_unknown" | "unknown" => {
                     Unknown
@@ -715,16 +733,17 @@ mod tests {
         assert_eq!(failure_class(&legacy), Some(Rejected));
         let block = ShareBlock {
             reason: BlockReason::UserExpired,
+            operations: Vec::new(),
             limit: None,
         };
-        log.share_block = Some(block);
+        log.share_block = Some(block.clone());
         assert_eq!(serde_json::to_vec(&log).unwrap(), old);
         assert_eq!(failure_class(&log), Some(Blocked));
         let mut event = AuditEvent::new("inference.request.rejected");
         event.failure_kind = log.failure_kind.clone();
         let before = serde_json::to_value(&event).unwrap();
         AuditRequestDetails {
-            share_block: Some(block),
+            share_block: Some(block.clone()),
             ..Default::default()
         }
         .apply_to(&mut event);

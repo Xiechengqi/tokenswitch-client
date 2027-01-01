@@ -1201,6 +1201,10 @@ pub struct ServerStateInner {
     // Serializes every filesystem operation under backups/ before persistent
     // store locks are acquired for a consistent snapshot or restore.
     backup_operations: AsyncMutex<()>,
+    // Only ordinary copies listen. A control stop must never interrupt restore.
+    cancel_backup: watch::Sender<()>,
+    #[cfg(test)]
+    backup_copy_pause: Mutex<Option<tests::BackupCopyPause>>,
     backup_transfers: backup_transfer::BackupTransfers,
     // A backup needs a complete checkpoint and a restore replaces the files.
     // Neither can overlap a verifier, but ordinary archive work can.
@@ -6887,6 +6891,26 @@ impl ServerStateInner {
             .backup_operations
             .try_lock()
             .context("backup or restore running")?;
+        self.validate_lifecycle().await?;
+        Ok(guard)
+    }
+
+    pub(crate) async fn check_shutdown_lifecycle(
+        &self,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'_, ()>> {
+        if self.cancel_backup.receiver_count() == 0 {
+            return self.check_lifecycle().await;
+        }
+        self.validate_lifecycle().await?;
+        let _ = self.cancel_backup.send(());
+        let guard = tokio::time::timeout(Duration::from_secs(1), self.backup_operations.lock())
+            .await
+            .context("backup or restore running")?;
+        self.validate_lifecycle().await?;
+        Ok(guard)
+    }
+
+    async fn validate_lifecycle(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self
                 .shares
@@ -6901,7 +6925,7 @@ impl ServerStateInner {
             !crate::infra::backup::restore_pending(&self.market_workspace.root),
             "backup recovery pending"
         );
-        Ok(guard)
+        Ok(())
     }
     pub(crate) fn workspace_can_view_upgrade(&self, task_id: &str) -> bool {
         let (_, grant, live) = self.market_workspace.access();
@@ -6951,9 +6975,8 @@ impl ServerStateInner {
         })
     }
 
-    /// Freeze durable core-store writers in the declared lock order, refresh
-    /// the SQLite shadow from those exact durable snapshots, then create one
-    /// backup manifest containing both representations.
+    /// Freeze durable writers only until the WAL snapshot and side files agree.
+    /// Legacy and safety copies keep their original writer barrier.
     pub async fn create_consistent_backup(
         &self,
         reason: Option<String>,
@@ -6968,39 +6991,69 @@ impl ServerStateInner {
         reason: Option<String>,
         expected_policy: Option<ui_settings::BackupPolicy>,
     ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
+        use crate::infra::backup::BackupKind;
         let _backup_operation = self.backup_operations.lock().await;
-        let _pause_check = self.store_check_gate.write().await;
-        self.usage_finalizers.drain().await;
-        let _references = self.reference_mutations.lock().await;
-        let _provider_commit = self.provider_commits.lock().await;
-        let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
-        let _quota = self.share_quota_mutations.lock().await;
-        let _config_commit = self.config_persistence.gate.lock().await;
-        let _accounts_commit = self.accounts_persistence.gate.lock().await;
-        let _usage_commit = self.usage_persistence.gate.lock().await;
-        let _shares_commit = self.shares_persistence.gate.lock().await;
-        self.flush_share_counters_locked().await?;
-        let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
-        let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
-        let backup_policy = {
-            let ui_settings = self.ui_settings.read().await;
-            ui_settings::backup_policy(&ui_settings)
-        };
-        if expected_policy.is_some_and(|expected| expected != backup_policy) {
-            return Ok(None);
-        }
+        anyhow::ensure!(!self.lifecycle_stopping(), "Client is stopping");
+        let ordinary = matches!(
+            BackupKind::from_reason(reason.as_deref()),
+            BackupKind::Automatic | BackupKind::Manual
+        );
+        let (stage, snapshot, retain_count) = {
+            let _pause_check = self.store_check_gate.write().await;
+            self.usage_finalizers.drain().await;
+            let _references = self.reference_mutations.lock().await;
+            let _provider_commit = self.provider_commits.lock().await;
+            let _workspace_transaction = self.codex_workspace_rebind_transactions.lock().await;
+            let _quota = self.share_quota_mutations.lock().await;
+            let _config_commit = self.config_persistence.gate.lock().await;
+            let _accounts_commit = self.accounts_persistence.gate.lock().await;
+            let _usage_commit = self.usage_persistence.gate.lock().await;
+            let _shares_commit = self.shares_persistence.gate.lock().await;
+            self.flush_share_counters_locked().await?;
+            let _ui_settings_commit = self.ui_settings_persistence.gate.lock().await;
+            let _service_alerts_commit = self.service_alerts_persistence.gate.lock().await;
+            let backup_policy = {
+                let ui_settings = self.ui_settings.read().await;
+                ui_settings::backup_policy(&ui_settings)
+            };
+            if expected_policy.is_some_and(|expected| expected != backup_policy) {
+                return Ok(None);
+            }
 
-        blocking_store_operation(|| self.copy_consistent_backup(reason, backup_policy.retain_count))
+            let (stage, snapshot) =
+                blocking_store_operation(|| self.prepare_consistent_backup(reason, ordinary))?;
+            if snapshot.is_none() {
+                return blocking_store_operation(|| {
+                    self.finish_consistent_backup(stage, None, backup_policy.retain_count, ordinary)
+                });
+            }
+            (stage, snapshot, backup_policy.retain_count)
+        };
+        blocking_store_operation(move || {
+            self.finish_consistent_backup(stage, snapshot, retain_count, ordinary)
+        })
     }
 
-    fn copy_consistent_backup(
+    fn prepare_consistent_backup(
         &self,
         reason: Option<String>,
-        retain_count: usize,
-    ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
-        if crate::repository::server_sqlite::is_committed(&self.config_dir)? {
-            crate::repository::server_sqlite::checkpoint_authority(&self.config_dir)
-                .context("checkpoint committed SQLite authority for backup")?;
+        ordinary: bool,
+    ) -> anyhow::Result<(
+        crate::infra::backup::BackupStage<'_>,
+        Option<crate::repository::server_sqlite::BackupSnapshot>,
+    )> {
+        use crate::repository::server_sqlite;
+        let mut snapshot = None;
+        let mut online = false;
+        if server_sqlite::is_committed(&self.config_dir)? {
+            if ordinary {
+                let taken = server_sqlite::BackupSnapshot::acquire(&self.config_dir)?;
+                online = !taken.main_file_only;
+                snapshot = Some(taken);
+            } else {
+                server_sqlite::checkpoint_authority(&self.config_dir)
+                    .context("checkpoint committed SQLite authority for backup")?;
+            }
         } else {
             let providers = ProviderStore::load_runtime_or_default(&self.config_dir)
                 .context("load durable Providers for consistent backup")?;
@@ -7020,7 +7073,7 @@ impl ServerStateInner {
                 },
             )?;
         }
-        let (backup, limited_to) = crate::infra::backup::create_backup_with_status(
+        let stage = crate::infra::backup::BackupStage::prepare(
             &self.config_dir,
             &backup_targets(&self.config_dir)
                 .into_iter()
@@ -7033,8 +7086,34 @@ impl ServerStateInner {
                 })
                 .collect::<Vec<_>>(),
             reason,
-            retain_count,
+            online,
         )?;
+        Ok((stage, snapshot))
+    }
+
+    fn finish_consistent_backup(
+        &self,
+        stage: crate::infra::backup::BackupStage<'_>,
+        snapshot: Option<crate::repository::server_sqlite::BackupSnapshot>,
+        retain_count: usize,
+        ordinary: bool,
+    ) -> anyhow::Result<Option<crate::infra::backup::BackupManifest>> {
+        let cancel = ordinary.then(|| self.cancel_backup.subscribe());
+        let stopping = || {
+            self.lifecycle_stopping()
+                || cancel
+                    .as_ref()
+                    .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+        };
+        let reader = snapshot
+            .as_ref()
+            .and_then(|s| (!s.main_file_only).then_some(&s.reader));
+        let (backup, limited_to) = stage.finish(retain_count, reader, &|| {
+            #[cfg(test)]
+            self.pause_backup_copy_for_test(&stopping)?;
+            anyhow::ensure!(!stopping(), "backup cancelled during shutdown");
+            Ok(())
+        })?;
         if backup.kind() == crate::infra::backup::BackupKind::Automatic {
             self.periodic_backup_status
                 .lock()
@@ -8352,6 +8431,9 @@ impl ServerStateInner {
             request_body_limits,
             codex_quota_observer: codex_quota::CodexQuotaObserver::default(),
             backup_operations: AsyncMutex::new(()),
+            cancel_backup: watch::channel(()).0,
+            #[cfg(test)]
+            backup_copy_pause: Mutex::default(),
             backup_transfers: Default::default(),
             store_check_gate: RwLock::new(()),
             config_persistence: StorePersistenceCoordinator::default(),
@@ -15870,7 +15952,10 @@ impl ServerStateInner {
     ) {
         let share_block = share_block.filter(|_| !interrupted && status_code >= 400);
         let filtered = status_code == 403
-            && failure_kind.as_deref() == Some("provider_requested_model_filtered");
+            && matches!(
+                failure_kind.as_deref(),
+                Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
+            );
         let mut route = route.filter(|_| !interrupted && (status_code >= 500 || filtered));
         let outcome = if interrupted {
             UsageOutcome::Interrupted
@@ -15964,7 +16049,7 @@ impl ServerStateInner {
                     log.outcome = outcome;
                     log.failure_kind = update_failure_kind;
                 }
-                log.share_block = share_block;
+                log.share_block = share_block.clone();
                 log.completed_at_ms = completed_at_ms;
                 log.end_to_end_duration_ms = duration_ms;
                 log.attempt_count = log.attempt_count.max(attempt_count.max(1));
@@ -27798,7 +27883,7 @@ pub(crate) async fn share_request_log_entry(
         error_message: log.error_message.clone(),
         status_code: log.status_code,
         latency_ms: clamp_u128_to_u64(if log.duration_ms == 0 {
-            log.end_to_end_duration_ms
+            log.measured_end_to_end_ms()
         } else {
             log.duration_ms
         }),
@@ -31049,6 +31134,17 @@ mod tests {
                 .latency_ms,
             180
         );
+        rejected.failure_kind = Some("server_restarted".into());
+        rejected.usage_state = UsageState::Interrupted;
+        rejected.outcome = UsageOutcome::Interrupted;
+        rejected.completed_at_ms = rejected.started_at_ms + 77_484_756;
+        rejected.end_to_end_duration_ms = 77_484_756;
+        for duration in [0, 123] {
+            rejected.duration_ms = duration;
+            let sent = share_request_log_entry(&state, &rejected).await.unwrap();
+            assert_eq!(sent.latency_ms, duration as u64);
+            assert_eq!(sent.first_token_ms, Some(42));
+        }
         assert_eq!(entry.share_id, "share-1");
         assert_eq!(entry.share_name, "Codex Share");
         assert_eq!(entry.first_token_ms, Some(42));
@@ -40483,6 +40579,7 @@ mod tests {
     include!("state/usage_recovery_tests.rs");
     include!("state/accounting_tests.rs");
     include!("state/backup_transfer_tests.rs");
+    include!("state/backup_snapshot_tests.rs");
 
     #[tokio::test]
     async fn value_quota_readiness_ignores_bound_but_disabled_apps() {

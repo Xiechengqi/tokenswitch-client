@@ -120,3 +120,25 @@ it.each(["zh", "zh-TW", "en", "ja"])("keeps the removal notice short and clear i
     expect(t("share.people.syncing")).toBe("正在同步，好了会在这里显示邀请");
   }
 });
+
+it("saves a new search grant and its quota in one reviewed edit", async () => {
+  const share = service("s", { bindings: { codex: "bundle" }, grantCapabilityPolicy: true, configRevision: 2, userGrants: {} });
+  const policy = { tokenLimit: 100, tokenPeriod: "lifetime" as const };
+  const preview = vi.spyOn(shareApi, "previewGrantCapabilities").mockResolvedValue({
+    displayVersion: 3, configRevision: 2, shareId: "s", rows: [], ready: true, unavailable: false,
+    expiresAt: Date.now() + 50000, previewCredential: "review",
+  });
+  vi.spyOn(shareApi, "preflightProviderBundleShare").mockResolvedValue({ canShare: true } as never);
+  const plain = vi.spyOn(shareApi, "updateUsers").mockResolvedValue(share);
+  const save = vi.spyOn(shareApi, "saveProviderBundleShare").mockResolvedValue(service("s", {
+    grantCapabilityPolicy: true, routerSync: { status: "synced" }, userGrants: { [email]: { ...grant, policy: { ...policy, allowedOperations: ["tool.web_search"] } } },
+  }));
+  const result = await updatePerson(share, email, policy, "bundle");
+  expect(plain).not.toHaveBeenCalled();
+  expect(result.problem).toBeUndefined();
+  expect(preview).toHaveBeenCalledOnce();
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({
+    userGrantEdits: { [email]: { expectedRevision: 0, policy } },
+    grantCapabilityEdits: { [email]: { expectedRevision: 0, operations: ["tool.web_search"] } },
+  }));
+});

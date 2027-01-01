@@ -286,7 +286,22 @@ impl ServerStateInner {
             Ok(Ok(Err(error))) if is_accounting_fault(&error) => {
                 tracing::warn!(%error, share_id, "USD admission has an accounting fault; the request goes on");
             }
-            Ok(Ok(result)) => return result,
+            Ok(Ok(result)) => {
+                if let (Some(id), Err(error)) = (context.request_id.as_deref(), &result) {
+                    if let Some(block) =
+                        crate::domain::usage::traffic::ShareBlock::from_capability_error(error)
+                    {
+                        self.enrich_audit_request(
+                            id,
+                            crate::logging::AuditRequestDetails {
+                                share_block: Some(block),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+                return result;
+            }
             Ok(Err(_)) => tracing::error!(share_id, "USD admission stopped unexpectedly"),
             Err(_) => self.accounting.timed_out("usd_admission", limit),
         }

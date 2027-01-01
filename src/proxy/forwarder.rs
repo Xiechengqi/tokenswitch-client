@@ -4983,6 +4983,7 @@ async fn forward_with_attempt_inner(
             )
             .await
             .map_err(|error| {
+                super::usage::record_capability_route(&state, &stored, &request_context, &adapter_request, &error);
                 if let Some(rejection) = crate::domain::sharing::capabilities::CapabilityRejection::from_message(&error.to_string()) {
         return ProxyError { status: StatusCode::from_u16(rejection.status).unwrap(), message: rejection.code.into() };
     }
@@ -12907,6 +12908,15 @@ async fn forward_codex_images_request(
                 resource_plan,
             )
             .await
+            .inspect_err(|e| {
+                super::usage::record_capability_route(
+                    &state,
+                    &stored,
+                    &request_context,
+                    &adapter_request,
+                    e,
+                )
+            })
             .map_err(value_quota_proxy_error)?;
         super::value_metering::mark_sent(&value_attempt);
         let attempt = match send_codex_images_attempt(
@@ -15531,6 +15541,7 @@ struct ResponsesWebsocketUsageTurn {
     generation_count: u32,
     capability_binding: Option<String>,
     inherited_invalid_control: Option<String>,
+    share_block: Option<crate::domain::usage::traffic::ShareBlock>,
     inherited_operations: Vec<crate::domain::sharing::capabilities::ShareOperation>,
     codex_hosted_image_scope: Option<CodexImageScope>,
     auto_image_patch: Option<super::codex_hosted_images::AutoImagePatch>,
@@ -15834,6 +15845,7 @@ impl ResponsesWebsocketUsageTurn {
             capability_binding,
             inherited_invalid_control: None,
             inherited_operations: Vec::new(),
+            share_block: None,
             codex_hosted_image_scope: None,
             auto_image_patch: None,
             auto_image_eligible: false,
@@ -15982,6 +15994,7 @@ impl ResponsesWebsocketUsageTurn {
                 "interrupted",
                 Some("upstream generation retried"),
                 raw,
+                None,
             )
             .await;
         }
@@ -16058,6 +16071,10 @@ impl ResponsesWebsocketUsageTurn {
                 Some(plan),
             )
             .await
+            .inspect_err(|error| {
+                self.share_block =
+                    crate::domain::usage::traffic::ShareBlock::from_capability_error(error)
+            })
             .map_err(value_quota_proxy_error)?;
         // start() already wrote this pending turn. A second pending revision
         // after admission would be partial evidence, blocking a proven zero.
@@ -16246,6 +16263,7 @@ impl ResponsesWebsocketUsageTurn {
         let terminal = stream_status.to_owned();
         let usage = self.usage;
         let scope = self.codex_hosted_image_scope.take();
+        let share_block = self.share_block.take();
         let task = self.state.track_usage_finalizer(async move {
             let image = terminal == "completed"
                 && raw.as_ref().is_some_and(|r| r.codex_image_output_observed);
@@ -16260,6 +16278,7 @@ impl ResponsesWebsocketUsageTurn {
                 &terminal,
                 error.as_deref(),
                 raw,
+                share_block,
             )
             .await;
             if image {
@@ -16375,6 +16394,7 @@ impl Drop for ResponsesWebsocketUsageTurn {
                 "interrupted",
                 Some("responses websocket turn ended without a terminal event"),
                 raw,
+                None,
             )
             .await;
         }));
@@ -25783,6 +25803,15 @@ async fn forward_codebuddy(options: CodeBuddyForwardOptions) -> Result<Response,
                 }),
             )
             .await
+            .inspect_err(|e| {
+                super::usage::record_capability_route(
+                    &state,
+                    &stored,
+                    &request_context,
+                    &adapter_request,
+                    e,
+                )
+            })
             .map_err(value_quota_proxy_error)?;
         let mut raw_usage = StreamUsageAccumulator::default();
         // Scope the upstream conversation to the caller so Share tenants on

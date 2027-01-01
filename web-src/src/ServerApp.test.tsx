@@ -1623,6 +1623,25 @@ describe("Usage failure diagnostics", () => {
     expect(document.activeElement).toBe(row);
   });
 
+  it("shows an unknown duration and keeps the first token after a restart", async () => {
+    const pages = await open();
+    const request = {
+      requestId: "restart", app: "codex", supportedApps: ["codex"], recordKind: "user_inference",
+      statusCode: 0, outcome: "interrupted", usageState: "interrupted", failureKind: "server_restarted",
+      startedAtMs: 100, completedAtMs: 77484856, endToEndDurationMs: 0, firstTokenMs: 42,
+    } as UsageRequest;
+    pages.mockResolvedValue({ data: [request], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
+    await click(i18n.t("usage.viewRecords"));
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    expect(row.textContent).toContain("—");
+    expect(row.textContent).not.toContain("0 ms");
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.textContent).toContain("— · " + i18n.t("usage.firstToken") + " 42 ms");
+  });
+
   it("shows only recorded essentials before metering and keeps raw values and a copyable ID in technical details", async () => {
     const pages = await open();
     const request = {
@@ -1706,6 +1725,19 @@ describe("Usage failure diagnostics", () => {
     expect.soft(detail.textContent).toContain(i18n.t(advice));
     expect.soft(detail.textContent).not.toContain(i18n.t("usage.requestAdvice.unknown"));
     expect.soft(detail.textContent).not.toContain(i18n.t("usage.openService"));
+  });
+
+  it("lists disabled tools per caller but keeps market permissions read-only", async () => {
+    const caller = { shareId: share.id, shareName: "Team", userEmail: "alice@example.com", active: true,
+      lastAtMs: 1700000000000, count: 2, reason: "capability_disabled" as const, operation: "tool.web_search" as const };
+    const buyer = "buyer@example.com";
+    const current = { ...share, userGrants: { [buyer]: { email: buyer, role: "shareto", active: true, manager: "routerShareMarket" } } };
+    await open({ ...data, serviceFailures: [], blockedCallers: [caller, { ...caller, userEmail: buyer },
+      { ...caller, operation: undefined, active: null, userEmail: buyer }] }, [current]);
+    expect(dialog().textContent).toContain("Team · Web search is off · alice@example.com · Blocked 2 times");
+    expect(dialog().textContent).toContain("Team · Web search is off · buyer@example.com");
+    expect(dialog().textContent).toContain("Team · Built-in tools");
+    expect(buttons(i18n.t("usage.openTool"))).toHaveLength(1);
   });
 
   it("shows model blocks, their counts and missing history and links to model settings", async () => {
@@ -1910,7 +1942,7 @@ describe("Share overview", () => {
   const button = (key: string) => Array.from(document.querySelectorAll("button"))
     .find(item => item.textContent === i18n.t(key))!;
   const page = (startedAtMs?: number, nextCursor?: string): UsageRequestPage => ({
-    data: startedAtMs ? [{ startedAtMs, requestId: "request", statusCode: 502, endToEndDurationMs: 45 } as UsageRequest] : [],
+    data: startedAtMs ? [{ startedAtMs, completedAtMs: startedAtMs + 45, requestId: "request", statusCode: 502, endToEndDurationMs: 45 } as UsageRequest] : [],
     meta: { fromMs: 0, toMs: Date.now(), generatedAtMs: Date.now(), total: startedAtMs ? 2 : 0, nextCursor },
   });
   async function open(count = 13) {
@@ -2090,6 +2122,61 @@ describe("Share overview", () => {
     expect.soft(button("common.done").closest('[role="dialog"]')!.textContent).toContain(firstLabel);
   });
 
+  it.each(["saved", "cancelled", "failed"])("reports web search assignment per service (%s)", async result => {
+    const eligible = { ...record, grantCapabilityPolicy: true, configRevision: 2 };
+    const other = { ...service, name: "Second", id: "other" };
+    const unsupported = { ...eligible, id: "second", name: "Second", bindings: { codex: other.id } };
+    const rows = [eligible, unsupported].map(row => normalizeShareRecord(row)!);
+    vi.spyOn(shareApi, "list").mockResolvedValue(rows);
+    await mount("owner", [service, other], [eligible, unsupported]);
+    await navigate(i18n.t("share.title"));
+    await act(async () => peopleButton(0).click());
+    await act(async () => button("share.people.assign").click());
+    const field = document.querySelector<HTMLInputElement>("#person-email")!;
+    const preview = vi.spyOn(shareApi, "previewGrantCapabilities").mockImplementation(async (shareId, input) => ({
+      displayVersion: 3, shareId, configRevision: 2, ready: true, unavailable: false,
+      rows: shareId === eligible.id ? [{ operation: "tool.web_search", available: true, selected: false, needsReconfirm: false }] : [],
+      ...(!input.subject && { expiresAt: Date.now() + 50000, previewCredential: "review",
+        requiredAcknowledgements: [{ scope: person, condition: "gap", operation: "tool.web_search" as const }] }),
+    }));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, person);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const options = document.querySelectorAll<HTMLButtonElement>('[role="checkbox"]');
+    await act(async () => { options[0].click(); options[1].click(); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 250)); });
+    const allow = document.querySelector<HTMLButtonElement>("#person-search");
+    expect(allow?.getAttribute("aria-checked")).toBe("false");
+    expect(preview).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      allow!.click();
+      document.querySelectorAll<HTMLButtonElement>("#person-limit-presets button")[1].click();
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(result !== "cancelled").mockReturnValue(true);
+    vi.spyOn(shareApi, "preflightProviderBundleShare").mockResolvedValue({ canShare: true } as never);
+    const review = vi.spyOn(shareApi, "saveProviderBundleShare").mockResolvedValue(normalizeShareRecord({
+      ...eligible, routerSync: { status: "synced" },
+      userGrants: { [person]: { ...assigned.userGrants[person], policy: { allowedOperations: ["tool.web_search"] } } },
+    })!);
+    if (result === "failed") review.mockRejectedValueOnce(new Error("offline"));
+    const basic = vi.spyOn(shareApi, "updateUsers").mockResolvedValue(rows[1]);
+    await act(async () => button("common.save").click());
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining(i18n.t("share.grantMedia.confirmTokenGap")));
+    expect(review.mock.calls.map(([p]) => p.shareId)).toEqual(result === "cancelled" ? [] : [eligible.id]);
+    expect(basic.mock.calls.map(([p]) => p.shareId)).toEqual(["second"]);
+    const messages = () => Array.from(document.querySelectorAll("p"), p => p.textContent);
+    const expected = result === "cancelled" ? "You cancelled the confirmation. Nothing was saved." : i18n.t("share.people." + result);
+    expect(messages()).toContain(service.name + " · " + expected);
+    expect(messages()).toContain("Second · Saved · Web search isn’t supported");
+    if (result !== "saved") {
+      await act(async () => button("share.people.retry").click());
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(basic).toHaveBeenCalledOnce();
+      expect(messages()).toContain(service.name + " · Saved");
+    }
+  });
+
   it.each([true,false])("saves sequentially without duplicate clicks and retries only failed services (partial=%s)", async partial => {
     const rows = [record, { ...record, id: "second", name: "Second" }];
     const list = vi.spyOn(shareApi, "list").mockResolvedValue(rows.map(row => normalizeShareRecord(row)!));
@@ -2213,6 +2300,17 @@ describe("Share overview", () => {
   function mockRecent(first: UsageRequestPage) {
     vi.spyOn(usageApi, "recentShares").mockResolvedValue({ meta: first.meta, data: { [record.id]: first.data } });
   }
+
+  it.each([true, false])("averages only timed share requests (has sample=%s)", async timed => {
+    const base = page(Date.now()).data[0];
+    const restart = { ...base, completedAtMs: base.startedAtMs + 77484756, endToEndDurationMs: 0,
+      outcome: "interrupted", failureKind: "server_restarted" } as UsageRequest;
+    const done = { ...base, requestId: "timed", completedAtMs: base.startedAtMs + 45, outcome: "success" } as UsageRequest;
+    mockRecent({ ...page(1), data: timed ? [restart, done] : [restart] });
+    await open();
+    expect(dialog().textContent).toContain(timed ? "avg 45 ms" : "avg —");
+    expect(dialog().textContent).not.toContain("— ms");
+  });
 
   it.each([true, false])("dates the last failure and only highlights it when still the latest settled request (recovered=%s)", async recovered => {
     const now = Date.now();

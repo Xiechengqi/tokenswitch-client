@@ -286,12 +286,12 @@
     "claudeFile": "ファイルがなければ作成します。すでにある場合は他の設定を残し、env に以下の項目を追加します。",
     "geminiFile": "ファイルがなければ作成します。すでにある場合は他の設定を残し、security 内の auth.selectedType を設定します。",
     "envFile": "ファイルがなければ作成します。以下の行を追加し、同名の行は置き換えます。",
-    "top": "ファイルがなければ作成します。他の設定は残し、model_provider と model（表示されている場合）をすべての [テーブル] より前のファイル先頭に置きます。同名の項目は置き換えてください。",
+    "top": "ファイルがなければ作成します。他の設定は残し、model_provider、model、web_search（表示されている場合）をすべての [テーブル] より前のファイル先頭に置きます。同名の項目は置き換えてください。",
     "reopen": "すでに起動している場合は、終了してから開き直してください。",
     "claudePriority": "settings.json に同じ設定がある場合は、ファイルの値が優先されます。",
     "geminiProject": "プロジェクトフォルダーか親フォルダーに .env があると、Gemini はそのファイルだけを読みます。そちらにも同じ行を追加するか、「今回だけ」を選びます。信頼するか聞かれたら、安全を確認してからフォルダーを信頼してください。",
     "undoClaude": "元のアカウントに戻すには、env に追加した項目を削除し、変更した値を元に戻して Claude Code を開き直します。",
-    "undoCodex": "元のアカウントに戻すには、追加した設定を削除し、Codex を開き直します。少なくとも config.toml の model_provider 行は削除してください。model 行がある場合は、削除するか元の値に戻してください。",
+    "undoCodex": "元のアカウントに戻すには、追加した設定を削除し、Codex を開き直します。少なくとも config.toml の model_provider 行は削除してください。model と web_search がある場合は削除するか元の値に戻してください。",
     "undoGemini": "元のアカウントに戻すには、各 .env に追加した行を削除し、Gemini CLI を開き直して /auth で元のログイン方法を選びます。",
     "terminal": "ターミナルで実行",
     "geminiAuth": "ログイン方法を聞かれたら、Enter を2回押して「Use Gemini API Key」を選び、キーを確認します。以前 Google アカウントでログインした場合は、Gemini CLI で /auth を入力し「Use Gemini API Key」に切り替えてください。",
@@ -318,7 +318,21 @@
     "empty": "モデルはまだありません。後で更新してください。",
     "link": "共有リンクをコピー",
     "wait": "Router の同期状態を確認してください。",
-    "forgot": "パスワードを忘れた場合はメール確認コードでログインできます。"
+    "forgot": "パスワードを忘れた場合はメール確認コードでログインできます。",
+    "searchOff": "オフです。{{tool}} ではウェブ検索以外の機能を使えます。",
+    "searchOn": "オンです。",
+    "searchSaving": "保存中…",
+    "searchTokens": "検索回数はトークン上限に含まれません。",
+    "searchAdd": "設定済みの場合、config.toml の先頭に web_search = \"disabled\" を追加して Codex を開き直してください。",
+    "searchRemove": "設定済みの場合、config.toml の web_search の行を削除して Codex を開き直してください。",
+    "searchConflict": "権限が変更されたため保存できませんでした。再読み込みしてください。",
+    "searchFailed": "保存結果を確認できません。接続を確認して再試行してください。",
+    "toolBlocked": "{{tool}} からのリクエストは、{{operation}}がオフのため拒否されました。",
+    "searchFix": "上の「ウェブ検索」をオンにするか、config.toml の先頭に web_search = \"disabled\" を追加して Codex を開き直してください。",
+    "searchConfig": "config.toml の先頭に web_search = \"disabled\" を追加して Codex を開き直してください。",
+    "searchAbove": "上の「ウェブ検索」をオンにしてください。",
+    "searchAsk": "共有した人にウェブ検索の有効化を依頼してください。",
+    "toolFix": "ユーザーのアクセス設定で該当するツールを有効にしてください。"
   },
   "openaiAccount": {
     "featureTitle": "モデル機能とテスト",
@@ -2627,7 +2641,7 @@
     "requestLogsPrev": "前へ",
     "requestLogsRange": "{{total}} 件中 {{start}} - {{end}} 件を表示",
     "requestLogsRangeEmpty": "記録はありません",
-    "requestLogsSummary": "直近 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "直近 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}}",
     "requestModel": "モデル",
     "requestsCount": "利用量に計上したリクエスト 累計 {{count}} 件",
     "resetUsage": "Token カウントをリセット",
@@ -3129,7 +3143,10 @@
       "denied": "変更権限がありません。ログイン状態を確認してください。",
       "check": "保存できませんでした。共有設定で権限と上限を確認してください。",
       "failed": "保存を確認できませんでした。接続を確認して再試行してください。",
-      "message": "以下のサービスを共有しました。\n{{services}}\n1. リンクを開き、{{email}} でログインします。初回はメールに届く確認コードを入力してください。\n2. 各サービスのカード右上にある鎖のアイコン（接続）を押して自分の API キーを発行し、画面の案内に沿ってツールを設定します。"
+      "message": "以下のサービスを共有しました。\n{{services}}\n1. リンクを開き、{{email}} でログインします。初回はメールに届く確認コードを入力してください。\n2. 各サービスのカード右上にある鎖のアイコン（接続）を押して自分の API キーを発行し、画面の案内に沿ってツールを設定します。",
+      "allowSearch": "ウェブ検索を許可",
+      "cancelled": "確認をキャンセルしたため、保存されませんでした。",
+      "noSearch": "ウェブ検索には対応していません"
     },
     "invite": {
       "title": "招待文を送りましょう",
@@ -3541,7 +3558,8 @@
       "share_expired": "共有の期限切れ",
       "share_paused": "共有を一時停止中",
       "quota_unavailable": "利用枠を確認できません",
-      "model_not_allowed": "許可範囲外のモデル"
+      "model_not_allowed": "許可範囲外のモデル",
+      "capability_disabled": "ツールがオフ"
     },
     "blockAction": {
       "user_exhausted": "共有の許可リストでこの人の利用枠を増やしてください",
@@ -3555,7 +3573,8 @@
       "share_expired": "共有の期限を延長してください",
       "share_paused": "共有を再開してください",
       "quota_unavailable": "利用枠の設定と同期状況を確認してください",
-      "model_not_allowed": "利用を認める場合は「API とモデル」でこのモデルを許可してください。それ以外の場合は、許可されたモデルに変更するよう相手に伝えてください"
+      "model_not_allowed": "利用を認める場合は「API とモデル」でこのモデルを許可してください。それ以外の場合は、許可されたモデルに変更するよう相手に伝えてください",
+      "capability_disabled": "このユーザーのアクセス設定で該当するツールを有効にしてください"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} が利用枠を使い切り、{{count}} 回ブロック",
@@ -3574,7 +3593,9 @@
       "model_not_allowed": "{{email}} が許可されていないモデル（{{models}}）を使い、{{count}} 回ブロックされました",
       "modelMultiple": "{{people}} 人が許可されていないモデルを使用 · {{models}} · 計 {{count}} 回ブロック",
       "modelSeparator": "、",
-      "modelList": "{{models}} など計 {{count}} モデル"
+      "modelList": "{{models}} など計 {{count}} モデル",
+      "capability_disabled": "{{email}} の{{tool}}を {{count}} 回ブロック",
+      "toolMultiple": "ツールがオフのため {{people}} 人をブロック · 計 {{count}} 回"
     },
     "blockTimes_one": "{{count}} 回",
     "omittedBlocks_one": "ほかにブロックされたリクエストが {{count}} 件あります",
@@ -3612,7 +3633,11 @@
     },
     "deletedService": "削除済みのサービス",
     "deletedShare": "削除済みの共有",
-    "otherReason": "その他の理由"
+    "otherReason": "その他の理由",
+    "toolDisabled": "{{tool}}がオフ",
+    "builtInTools": "組み込みツール",
+    "builtInDisabled": "組み込みツールがオフ",
+    "openTool": "開く"
   },
   "buddyOps": {
     "adoptNow": "猫を迎える",

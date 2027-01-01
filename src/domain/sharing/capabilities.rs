@@ -239,6 +239,11 @@ pub struct CapabilityConsent {
     pub accept_uncovered: Vec<String>,
 }
 
+/// Local admission evidence. Keep the same machine code on the wire.
+#[derive(Debug, thiserror::Error)]
+#[error("SHARE_CAPABILITY_DISABLED")]
+pub(crate) struct DisabledOperations(pub Vec<ShareOperation>);
+
 #[derive(Debug, Clone, Copy)]
 pub struct CapabilityRejection {
     pub status: u16,

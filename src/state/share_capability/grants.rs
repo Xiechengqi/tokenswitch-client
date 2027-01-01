@@ -27,6 +27,7 @@ pub(super) struct GrantPreviewInput {
 struct PermissionRow {
     operation: ShareOperation,
     available: bool,
+    available_apps: Vec<String>,
     selected: bool,
     needs_reconfirm: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -570,6 +571,45 @@ fn grant_proposal(
 }
 
 impl ServerStateInner {
+    pub(crate) async fn capability_block_active(
+        &self,
+        row: &crate::domain::usage::query::BlockedCaller,
+        now: i64,
+    ) -> Option<bool> {
+        let op = row.operation?;
+        if row.last_block_by_app.is_empty() {
+            return Some(false);
+        }
+        let providers = self.providers.read().await;
+        let accounts = self.accounts.read().await;
+        let shares = self.shares.read().await;
+        let share = shares.get(&row.share_id)?;
+        let grant = share.user_grants.get(&row.user_email).filter(|g| g.active);
+        if grant.is_some_and(|g| {
+            g.manager == ShareGrantManager::RouterShareMarket || g.role.starts_with("token_market")
+        }) {
+            return None;
+        }
+        let default_policy = ShareUserPolicy::default();
+        let policy = grant.map_or(&default_policy, |g| &g.policy);
+        let approved = share
+            .grant_capabilities
+            .as_ref()?
+            .get(&row.user_email)
+            .filter(|p| grant.is_some() && p.allowed_operations.contains(&op))
+            .and_then(|p| p.operation_bindings.get(&op));
+        let bindings = available_bindings(share, policy, &providers, &accounts, op);
+        Some(row.last_block_by_app.keys().any(|&app| {
+            shares
+                .check_for_invocation(&row.share_id, app, Some(&row.user_email), now)
+                .is_ok()
+                && bindings.iter().any(|binding| {
+                    app_name(app) == binding.app
+                        && approved.is_none_or(|list| !list.contains(binding))
+                })
+        }))
+    }
+
     pub(super) async fn preview_grant_capabilities(
         &self,
         share_id: &str,
@@ -687,6 +727,7 @@ impl ServerStateInner {
                     rows.push(PermissionRow {
                         operation,
                         available: !bindings.is_empty(),
+                        available_apps: bindings.iter().map(|b| b.app.clone()).collect(),
                         usd_available: (!codex_billing.is_empty()).then_some(available),
                         codex_billing,
                         selected,

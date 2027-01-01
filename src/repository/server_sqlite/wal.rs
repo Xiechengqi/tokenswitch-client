@@ -1,8 +1,10 @@
 use std::fs;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{ensure, Context};
+use rusqlite::{Connection, ErrorCode, TransactionState, MAIN_DB};
 
 /// Avoid SQLite's last-close checkpoint after each short-lived operation.
 /// This handle never starts a transaction, serves queries or caches rows.
@@ -64,6 +66,98 @@ impl RuntimeWal {
     }
 }
 
+/// Never pool either handle. The reader must stay in its transaction through
+/// publication and pruning, and must be gone before restore can replace files.
+pub(crate) struct BackupSnapshot {
+    pub(crate) reader: Connection,
+    writer: Connection,
+    /// The main file alone holds this snapshot and cannot change under it.
+    /// Otherwise part of it is still in the WAL: copy it through `reader`.
+    pub(crate) main_file_only: bool,
+}
+
+impl BackupSnapshot {
+    pub(crate) fn acquire(dir: &Path) -> anyhow::Result<Self> {
+        super::assert_committed(dir)?;
+        let path = super::database_path(dir);
+        let writer = super::open_unpooled(&path, false)?;
+        writer.busy_timeout(Duration::ZERO)?;
+        for attempt in 0..3 {
+            if attempt != 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !truncate(&writer)? {
+                continue;
+            }
+            let reader = begin_read(&path)?;
+            let mode: String = reader.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            // SQLite 3.46 walTryBeginRead takes READ_LOCK(0) on an empty WAL.
+            // Prove it: TRUNCATE needs slots 1..N exclusively, even when empty.
+            // Backfill, in turn, needs slot 0 exclusively (walCheckpoint).
+            if mode == "wal"
+                && reader.is_readonly(MAIN_DB)?
+                && reader.transaction_state(Some(MAIN_DB))? == TransactionState::Read
+                && truncate(&writer)?
+                && fs::symlink_metadata(path.with_extension("sqlite3-wal"))?.len() == 0
+            {
+                return Ok(Self {
+                    reader,
+                    writer,
+                    main_file_only: true,
+                });
+            }
+        }
+        // A long query keeps the WAL from emptying. Its commits are still
+        // part of this read transaction, so writers need not wait either.
+        Ok(Self {
+            reader: begin_read(&path)?,
+            writer,
+            main_file_only: false,
+        })
+    }
+}
+
+fn begin_read(path: &Path) -> anyhow::Result<Connection> {
+    let reader = super::open_unpooled(path, true)?;
+    reader.busy_timeout(Duration::ZERO)?;
+    reader.execute_batch("BEGIN")?;
+    reader.query_row("SELECT 1 FROM meta LIMIT 1", [], |_| Ok(()))?;
+    Ok(reader)
+}
+
+impl Drop for BackupSnapshot {
+    fn drop(&mut self) {
+        // Another reader may still be active. Never wait for it or turn an
+        // already published backup into a failure.
+        if let Err(error) = self.reader.execute_batch("ROLLBACK") {
+            tracing::debug!(%error, "closing backup reader");
+        } else if let Err(error) = try_checkpoint(&self.writer) {
+            tracing::debug!(%error, "post-backup checkpoint deferred");
+        }
+    }
+}
+
+fn truncate(connection: &Connection) -> rusqlite::Result<bool> {
+    match connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok(status) => Ok(status == (0, 0, 0)),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// End a growing generation before SQLite normally reuses its pages in
 /// place. A reader can pin pages, and a transaction can cross either
 /// threshold. Keep SQLite's automatic checkpoint as a backstop.
@@ -95,9 +189,8 @@ pub(super) fn checkpoint_after_share(
 /// Only for finished writers. TRUNCATE with a busy timeout can hold the
 /// writer lock while waiting for a long reader. Backup barriers are separate.
 pub(super) fn try_checkpoint(connection: &rusqlite::Connection) -> anyhow::Result<()> {
-    connection.busy_timeout(std::time::Duration::ZERO)?;
-    let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    if busy != 0 {
+    connection.busy_timeout(Duration::ZERO)?;
+    if !truncate(connection)? {
         tracing::debug!("deferring WAL checkpoint while database is busy");
     }
     Ok(())

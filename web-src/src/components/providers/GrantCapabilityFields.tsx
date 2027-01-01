@@ -1,4 +1,4 @@
-import { useEffect, useState, useId } from "react";
+import { useEffect, useState, useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { shareApi } from "@/lib/api/share";
 import type { ShareOperation } from "@/lib/share-capabilities";
@@ -10,6 +10,7 @@ import { useCurrentLogin } from "./shareValueHooks";
 
 interface Props {
   shareId?: string;
+  focusOperation?: ShareOperation;
   revision?: number;
   activePricingRevision?: string | null;
   email: string;
@@ -21,7 +22,7 @@ interface Props {
   onReconfirm: (operation: ShareOperation) => void;
 }
 
-export function GrantCapabilityFields({ shareId, revision, activePricingRevision, email, operations, reconfirm, quota, disabled, onChange, onReconfirm }: Props) {
+export function GrantCapabilityFields({ focusOperation, shareId, revision, activePricingRevision, email, operations, reconfirm, quota, disabled, onChange, onReconfirm }: Props) {
   const { t } = useTranslation();
   const login = useCurrentLogin();
   const id = useId();
@@ -47,6 +48,16 @@ export function GrantCapabilityFields({ shareId, revision, activePricingRevision
     }, 180);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [email, key, retry, revision, shareId]);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!focusOperation || focused.current || !response?.preview || response.key !== key) return;
+    const control = document.getElementById(id + "-" + focusOperation);
+    if (control) {
+      focused.current = true;
+      control.scrollIntoView?.({ block: "center" });
+      control.focus({ preventScroll: true });
+    }
+  }, [focusOperation, id, key, response]);
   if (!key) return null;
   const result = response?.key === key ? response : undefined;
   const preview = result?.preview;

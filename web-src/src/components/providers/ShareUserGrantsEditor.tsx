@@ -123,6 +123,7 @@ function fixedPeriodDurationMs(period: ShareTokenPeriod): number | undefined {
  */
 type ShareUserGrantsEditorProps = {
   initialEmail?: string;
+  initialOperation?: ShareOperation;
   reference?: TokenReference;
   grantCapabilities?: boolean;
   shareTokenLimit?: number;
@@ -425,6 +426,7 @@ function ShareParallelCeiling({ draft, shareLimit }: { draft: UserParallelDraft;
 
 export function ShareUserGrantsEditor({
   initialEmail = "",
+  initialOperation,
   reference,
   grantCapabilities,
   shareTokenLimit = -1,
@@ -818,6 +820,20 @@ export function ShareUserGrantsEditor({
       valueReason: valueUsageInitializations[grant.email]?.reason ?? "",
     });
   };
+
+  const openedOperation = useRef(false);
+  useEffect(() => {
+    if (!initialOperation || !initialEmail || !shareId || disabled || openedOperation.current) return;
+    openedOperation.current = true;
+    const grant = value[initialEmail];
+    if (grant?.manager === "routerShareMarket" || grant?.role.startsWith("token_market")) return;
+    if (grant?.active) openEdit(grant);
+    else {
+      openAdd();
+      setDraft(current => current && { ...current, email: initialEmail });
+    }
+    setLimitsOpen(true);
+  }, [initialEmail, initialOperation, shareId, disabled, value]);
 
   const exitSelecting = () => {
     setSelecting(false);
@@ -1710,7 +1726,7 @@ export function ShareUserGrantsEditor({
                 </div>
                 <ShareParallelCeiling draft={draft.parallel} shareLimit={shareParallelLimit} />
               </div>
-              {grantCapabilities && !marketGrant && <GrantCapabilityFields shareId={shareId} revision={configRevision}
+              {grantCapabilities && !marketGrant && <GrantCapabilityFields focusOperation={draft.email === initialEmail ? initialOperation : undefined} shareId={shareId} revision={configRevision}
                 activePricingRevision={readiness.preview?.activePricingRevision}
                 email={draft.email.trim().toLowerCase()} operations={draft.allowedOperations ?? []} reconfirm={draft.reconfirmOperations ?? []}
                 quota={settledSingle?.quotaUnit === "usdEquivalent" ? "usd" : settledSingle?.tokenLimit.trim() || shareTokenLimit >= 0 ? "tokens" : "unlimited"}

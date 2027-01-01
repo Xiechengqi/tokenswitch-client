@@ -286,12 +286,12 @@
     "claudeFile": "Create the file if needed. Otherwise, merge these entries into env and keep your other settings.",
     "geminiFile": "Create the file if needed. Otherwise, set auth.selectedType under security and keep your other settings.",
     "envFile": "Create the file if needed. Append these lines, replacing any with the same names.",
-    "top": "Create the file if needed. Keep other settings. Put model_provider and model (if shown) at the very top, before any [table]. Replace existing entries with the same names.",
+    "top": "Create the file if needed. Keep other settings. Put model_provider, model and web_search (if shown) at the very top, before any [table]. Replace existing entries with the same names.",
     "reopen": "If the tool is already running, quit and reopen it.",
     "claudePriority": "If you saved these settings in settings.json, Claude Code uses the values from that file.",
     "geminiProject": "If the project folder or a parent has a .env file, Gemini reads only that file. Add these lines there too, or choose “This time only”. When prompted, trust the folder only if you know it is safe.",
     "undoClaude": "To switch back, remove the entries you added to env, restore any previous values and reopen Claude Code.",
-    "undoCodex": "To switch back, remove the settings you added and reopen Codex. At a minimum, delete the model_provider line from config.toml. If there is a model line, delete it or restore its previous value.",
+    "undoCodex": "To switch back, remove the settings you added and reopen Codex. At a minimum, delete the model_provider line from config.toml. For each model or web_search line, delete it or restore its previous value.",
     "undoGemini": "To switch back, remove the lines you added to each .env file. Reopen Gemini CLI and use /auth to select your previous sign-in method.",
     "terminal": "Run in your terminal",
     "geminiAuth": "When prompted, press Enter twice to select “Use Gemini API Key” and confirm the key. If you signed in with Google before, enter /auth in Gemini CLI and switch to “Use Gemini API Key”.",
@@ -318,7 +318,21 @@
     "empty": "No models available yet. Refresh later.",
     "link": "Copy share link",
     "wait": "Router sync unconfirmed. Check share status.",
-    "forgot": "Forgot your password? Sign in with an email code."
+    "forgot": "Forgot your password? Sign in with an email code.",
+    "searchOff": "Off. {{tool}} can’t search the web. Everything else works.",
+    "searchOn": "On.",
+    "searchSaving": "Saving…",
+    "searchTokens": "Searches don’t count toward the token limit.",
+    "searchAdd": "If you already set up Codex, add web_search = \"disabled\" at the top of config.toml and reopen Codex.",
+    "searchRemove": "If you already set up Codex, delete the web_search line from config.toml and reopen Codex.",
+    "searchConflict": "Permissions changed. Reload them and try again.",
+    "searchFailed": "Couldn’t verify the change. Check your connection and try again.",
+    "toolBlocked": "Request from {{tool}} rejected. Disabled tools include {{operation}}.",
+    "searchFix": "Turn on Web search above or add web_search = \"disabled\" at the top of config.toml, then reopen Codex.",
+    "searchConfig": "Add web_search = \"disabled\" at the top of config.toml, then reopen Codex.",
+    "searchAbove": "Turn on Web search above.",
+    "searchAsk": "Ask the person who shared this service to enable web search.",
+    "toolFix": "Enable the tool in the user’s access settings."
   },
   "openaiAccount": {
     "featureTitle": "Model capabilities and tests",
@@ -2643,7 +2657,7 @@
     "requestLogsPrev": "Previous",
     "requestLogsRange": "Showing {{start}} - {{end}} of {{total}}",
     "requestLogsRangeEmpty": "No records",
-    "requestLogsSummary": "Latest {{count}} · {{success}} succeeded · {{failed}} failed · avg {{avg}} ms",
+    "requestLogsSummary": "Latest {{count}} · {{success}} succeeded · {{failed}} failed · avg {{avg}}",
     "requestModel": "Model",
     "requestsCount": "Requests counted toward usage · {{count}}",
     "resetUsage": "Reset Token Count",
@@ -3145,7 +3159,10 @@
       "denied": "You don’t have permission. Check your sign-in.",
       "check": "Couldn’t save. Check access and limits in sharing settings.",
       "failed": "Couldn’t confirm the save. Check your connection and retry.",
-      "message": "I’ve shared these services with you.\n{{services}}\n1. Open the links and sign in with {{email}}. Check your inbox for a verification code the first time.\n2. On each service card, click the chain icon (Connect) at the top right. Generate your own API key and follow the setup steps for your tool."
+      "message": "I’ve shared these services with you.\n{{services}}\n1. Open the links and sign in with {{email}}. Check your inbox for a verification code the first time.\n2. On each service card, click the chain icon (Connect) at the top right. Generate your own API key and follow the setup steps for your tool.",
+      "allowSearch": "Allow web search",
+      "cancelled": "You cancelled the confirmation. Nothing was saved.",
+      "noSearch": "Web search isn’t supported"
     },
     "invite": {
       "title": "Send each person their invitation",
@@ -3558,7 +3575,8 @@
       "share_expired": "Share expired",
       "share_paused": "Share paused",
       "quota_unavailable": "Quota unavailable",
-      "model_not_allowed": "Model outside the allowed list"
+      "model_not_allowed": "Model outside the allowed list",
+      "capability_disabled": "Tool disabled"
     },
     "blockAction": {
       "user_exhausted": "Raise this person’s quota in the share’s access list",
@@ -3572,7 +3590,8 @@
       "share_expired": "Extend the share’s expiration date",
       "share_paused": "Resume sharing",
       "quota_unavailable": "Check quota settings and sync status",
-      "model_not_allowed": "To grant access, allow this model in APIs and models. Otherwise, ask the caller to choose an allowed model"
+      "model_not_allowed": "To grant access, allow this model in APIs and models. Otherwise, ask the caller to choose an allowed model",
+      "capability_disabled": "Enable the tool in this user’s access settings"
     },
     "blockAlert": {
       "user_exhausted": "{{email}} used up their quota · Blocked {{count}} times",
@@ -3591,7 +3610,9 @@
       "model_not_allowed": "{{email}} was blocked {{count}} times for requesting disallowed models · {{models}}",
       "modelMultiple": "{{people}} people requested disallowed models · {{models}} · {{count}} requests blocked",
       "modelSeparator": ", ",
-      "modelList": "{{models}} ({{count}} models in total)"
+      "modelList": "{{models}} ({{count}} models in total)",
+      "capability_disabled": "{{email}} was blocked using {{tool}} · {{count}}",
+      "toolMultiple": "Disabled tools · {{people}} affected · Blocked {{count}} times"
     },
     "blockTimes_one": "Blocked once",
     "omittedBlocks_one": "One more blocked request not shown",
@@ -3629,7 +3650,11 @@
     },
     "deletedService": "Deleted service",
     "deletedShare": "Deleted share",
-    "otherReason": "Other reasons"
+    "otherReason": "Other reasons",
+    "toolDisabled": "{{tool}} is off",
+    "builtInTools": "Built-in tools",
+    "builtInDisabled": "Built-in tools are off",
+    "openTool": "Open"
   },
   "buddyOps": {
     "adoptNow": "Adopt Buddy",

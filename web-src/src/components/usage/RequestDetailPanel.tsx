@@ -10,7 +10,7 @@ import { agentClientLabel, UNRECORDED_CLIENT } from "@/lib/agentClients";
 import { copyText } from "@/lib/clipboard";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, type UsageRequest } from "@/types/usage";
-import { getLocaleFromLanguage, isFailedRequest, requestServiceReason, usageModel, usageService } from "./format";
+import { formatDurationMs, getLocaleFromLanguage, isFailedRequest, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
 import { RequestOutcome } from "./RequestLogRow";
 import { RequestMeteringEvidencePanel } from "./RequestMeteringEvidencePanel";
 import { useFailureServices } from "./useFailureServices";
@@ -40,8 +40,11 @@ function Detail({ label, value }: { label: string; value: ReactNode }) {
 
 export function FailureAction({ request, onClose }: { request: UsageRequest; onClose?: () => void }) {
   const { t } = useTranslation();
-  const { edit, serviceFor } = useFailureServices();
+  const { edit, serviceFor, canEditTools } = useFailureServices();
   const block = request.shareBlock;
+  const toolBlock = block?.reason === "capability_disabled";
+  const operation = block?.operations?.[0];
+  const target = toolBlock && operation && request.userEmail ? { email: request.userEmail, operation } : undefined;
   const modelBlock = block?.reason === "model_not_allowed";
   const bundle = (block || request.failureClass === "blocked") && request.shareId
     ? serviceFor({ shareId: request.shareId ?? undefined, app: request.app })
@@ -66,8 +69,8 @@ export function FailureAction({ request, onClose }: { request: UsageRequest; onC
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <p className="min-w-0 flex-[1_1_16rem]"><span className="sr-only">{t("usage.blockAdvice")} </span>{advice}</p>
-      {bundle && !restarted && !stopped && (
-        <Button size="sm" onClick={() => { onClose?.(); edit(bundle, modelBlock ? "model" : undefined); }}>{t("usage.openService")}</Button>
+      {bundle && !restarted && !stopped && (!toolBlock || canEditTools(request.shareId, request.userEmail)) && (
+        <Button size="sm" onClick={() => { onClose?.(); edit(bundle, modelBlock ? "model" : target); }}>{t("usage.openService")}</Button>
       )}
     </div>
   );
@@ -88,7 +91,7 @@ function Essentials({ request, locale }: { request: UsageRequest; locale: string
     })} />
     : request.requestAgent;
   const duration = [
-    request.completedAtMs > 0 && request.endToEndDurationMs != null && `${request.endToEndDurationMs} ms`,
+    formatDurationMs(requestDurationMs(request)),
     request.firstTokenMs != null && `${t("usage.firstToken")} ${request.firstTokenMs} ms`,
   ].filter(Boolean).join(" · ");
   const tokens = [

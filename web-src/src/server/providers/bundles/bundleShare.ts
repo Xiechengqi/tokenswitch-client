@@ -1,5 +1,5 @@
 import { confirmGrantPreview, grantCapabilityEdits, grantQuotaTerms } from "@/lib/grant-capability-preview";
-import {capabilityIntent, capabilityQuotaContext, type ShareCapabilityPolicy, type CapabilityConsent} from "@/lib/share-capabilities";
+import {type ShareOperation, capabilityIntent, capabilityQuotaContext, type ShareCapabilityPolicy, type CapabilityConsent} from "@/lib/share-capabilities";
 import {
   shareApi,
   type GrokMediaPolicy,
@@ -28,7 +28,7 @@ import {
 import i18n from "@/i18n";
 import { HttpResponseError, readWebSessionToken } from "@/lib/runtime";
 
-export type ShareFocus = "quota" | "expiry" | "parallel" | "ownerOnly" | "addUser" | { email: string };
+export type ShareFocus = "quota" | "expiry" | "parallel" | "ownerOnly" | "addUser" | { email: string; operation?: ShareOperation };
 
 export interface ProviderBundleShareDraft {
   capabilityPolicy?:ShareCapabilityPolicy;
