@@ -3,7 +3,7 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { hasObservedUsage, requestProcessedTokens, type UsageApp, type UsageRequest } from "@/types/usage";
-import { fmtInt, getLocaleFromLanguage, outcomeLabelKey, usageModel, type UsageLabel } from "./format";
+import { fmtInt, formatDurationMs, getLocaleFromLanguage, outcomeLabelKey, requestDurationMs, usageModel, type UsageLabel } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
 
@@ -38,7 +38,7 @@ export function RequestLogRow({ row, service, compact = false, onSelect }: {
   const tokens = hasObservedUsage(row) ? fmtInt(requestProcessedTokens(row), locale)
     : row.outcome === "success" && row.usageState ? t(`usage.usageState.${row.usageState}`, "-") : "-";
   const separator = <span aria-hidden className="shrink-0 px-1">·</span>;
-  const duration = row.completedAtMs > 0 ? `${row.endToEndDurationMs} ms` : "-";
+  const duration = formatDurationMs(requestDurationMs(row));
 
   return (
     <TableRow

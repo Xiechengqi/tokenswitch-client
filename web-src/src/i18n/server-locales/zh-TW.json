@@ -2626,7 +2626,7 @@
     "requestLogsPrev": "上一頁",
     "requestLogsRange": "顯示第 {{start}} - {{end}} 筆，共 {{total}} 筆",
     "requestLogsRangeEmpty": "暫無記錄",
-    "requestLogsSummary": "最近 {{count}} 筆 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "最近 {{count}} 筆 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}}",
     "requestModel": "模型",
     "requestsCount": "累計計入用量 {{count}} 次",
     "resetUsage": "重置 Token 計數",

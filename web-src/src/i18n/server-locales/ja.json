@@ -2626,7 +2626,7 @@
     "requestLogsPrev": "前へ",
     "requestLogsRange": "{{total}} 件中 {{start}} - {{end}} 件を表示",
     "requestLogsRangeEmpty": "記録はありません",
-    "requestLogsSummary": "直近 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "直近 {{count}} 件 · 成功 {{success}} · 失敗 {{failed}} · 平均 {{avg}}",
     "requestModel": "モデル",
     "requestsCount": "利用量に計上したリクエスト 累計 {{count}} 件",
     "resetUsage": "Token カウントをリセット",

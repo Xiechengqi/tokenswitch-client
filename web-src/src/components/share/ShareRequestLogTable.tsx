@@ -5,7 +5,7 @@ import { formatRelativeTime } from "@/utils/providerQuotaUi";
 import { useUsageRequests } from "@/lib/query/usage";
 import { RequestLogRow } from "@/components/usage/RequestLogRow";
 import { useRequestDetail } from "@/components/usage/RequestDetailPanel";
-import { isFailedRequest, outcomeLabelKey, usageLabels } from "@/components/usage/format";
+import { formatDurationMs, isFailedRequest, outcomeLabelKey, requestDurationMs, usageLabels } from "@/components/usage/format";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -82,8 +82,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
     const failures = logs.filter(isFailedRequest);
     const latest = failures[0];
     const lastSettled = logs.find(log => log.outcome !== "pending");
-    const avgLatency =
-      logs.reduce((sum, log) => sum + log.endToEndDurationMs, 0) / logs.length;
+    const times = logs.map(requestDurationMs).filter(ms => ms > 0);
     return {
       count: logs.length,
       success,
@@ -93,7 +92,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
         at: latest.startedAtMs,
         highlight: latest === lastSettled,
       },
-      avg: Math.round(avgLatency),
+      avg: formatDurationMs(times.length ? times.reduce((a, b) => a + b) / times.length : null),
     };
   }, [first]);
 

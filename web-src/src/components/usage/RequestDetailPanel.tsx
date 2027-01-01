@@ -10,7 +10,7 @@ import { agentClientLabel, UNRECORDED_CLIENT } from "@/lib/agentClients";
 import { copyText } from "@/lib/clipboard";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, type UsageRequest } from "@/types/usage";
-import { getLocaleFromLanguage, isFailedRequest, requestServiceReason, usageModel, usageService } from "./format";
+import { formatDurationMs, getLocaleFromLanguage, isFailedRequest, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
 import { RequestOutcome } from "./RequestLogRow";
 import { RequestMeteringEvidencePanel } from "./RequestMeteringEvidencePanel";
 import { useFailureServices } from "./useFailureServices";
@@ -88,7 +88,7 @@ function Essentials({ request, locale }: { request: UsageRequest; locale: string
     })} />
     : request.requestAgent;
   const duration = [
-    request.completedAtMs > 0 && request.endToEndDurationMs != null && `${request.endToEndDurationMs} ms`,
+    formatDurationMs(requestDurationMs(request)),
     request.firstTokenMs != null && `${t("usage.firstToken")} ${request.firstTokenMs} ms`,
   ].filter(Boolean).join(" · ");
   const tokens = [

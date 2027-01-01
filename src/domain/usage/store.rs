@@ -935,6 +935,18 @@ impl UsageLog {
                     && self.open_text_stream()))
     }
 
+    /// Older recovery wrote the time until startup, not a measured duration.
+    pub(crate) fn measured_end_to_end_ms(&self) -> u128 {
+        if self.failure_kind.as_deref() == Some("server_restarted")
+            && self.end_to_end_duration_ms
+                == self.completed_at_ms.saturating_sub(self.started_at_ms)
+        {
+            0
+        } else {
+            self.end_to_end_duration_ms
+        }
+    }
+
     /// The caller owns revision and export sequence allocation. Repairing an
     /// old restart preserves the original end time and all provider evidence.
     pub(crate) fn interrupt_for_restart(&mut self, now: u128) {
@@ -944,7 +956,7 @@ impl UsageLog {
             self.outcome = UsageOutcome::Interrupted;
             self.failure_kind = Some("server_restarted".into());
             self.completed_at_ms = now;
-            self.end_to_end_duration_ms = now.saturating_sub(self.started_at_ms);
+            self.end_to_end_duration_ms = 0;
         }
         if self.open_text_stream() {
             self.stream_status = Some("interrupted".into());
@@ -3200,6 +3212,40 @@ mod tests {
         let append = store.prepare_append(log).unwrap();
         append.persist(dir).unwrap();
         store.apply_append(append);
+    }
+
+    #[test]
+    fn restart_closes_pending_once_without_inventing_elapsed_time() {
+        let mut log = persisted_test_log("req_restart", 100);
+        log.started_at_ms = 100;
+        log.completed_at_ms = 0;
+        log.usage_state = UsageState::Pending;
+        log.outcome = UsageOutcome::Pending;
+        log.is_streaming = true;
+        log.stream_status = Some("streaming".into());
+        log.first_token_ms = Some(4);
+        log.router_synced_usage_revision = Some(log.usage_revision);
+        let mut store = UsageStore {
+            logs: vec![log.clone()],
+            ..Default::default()
+        };
+        let before = now_ms();
+        assert!(store.recover_pending_after_restart());
+        let closed = &store.logs[0];
+        assert!(closed.completed_at_ms >= before);
+        assert_eq!(closed.end_to_end_duration_ms, 0);
+        assert_eq!(closed.duration_ms, log.duration_ms);
+        assert_eq!(closed.upstream_duration_ms, log.upstream_duration_ms);
+        assert_eq!(closed.first_token_ms, Some(4));
+        assert_eq!(closed.total_tokens, log.total_tokens);
+        assert_eq!(closed.usage_state, UsageState::Interrupted);
+        assert_eq!(closed.outcome, UsageOutcome::Interrupted);
+        assert_eq!(closed.stream_status.as_deref(), Some("interrupted"));
+        assert_eq!(closed.failure_kind.as_deref(), Some("server_restarted"));
+        assert_eq!(closed.usage_revision, log.usage_revision + 1);
+        assert_eq!(closed.router_export_sequence, 1);
+        assert!(closed.router_synced_usage_revision.is_none());
+        assert!(!store.recover_pending_after_restart());
     }
 
     #[test]
