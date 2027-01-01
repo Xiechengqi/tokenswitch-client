@@ -792,10 +792,6 @@ async function getConnectInfo(shareId: string): Promise<ConnectInfo> {
   return invokeCommand<ConnectInfo>("get_share_connect_info", { shareId });
 }
 
-async function configureTunnel(config: TunnelConfig): Promise<void> {
-  return invokeCommand("configure_tunnel", { config });
-}
-
 async function getClientTunnel(): Promise<ClientTunnelState> {
   return invokeCommand<ClientTunnelState>("get_client_tunnel");
 }
@@ -958,7 +954,6 @@ export const shareApi = {
   stopTunnel,
   getTunnelStatus,
   getConnectInfo,
-  configureTunnel,
   getClientTunnel,
   claimClientTunnel,
   checkClientTunnelSubdomain,

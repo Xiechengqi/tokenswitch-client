@@ -2090,7 +2090,6 @@
     "share": {
       "clientTunnel": {
         "connecting": "正在连接 Router",
-        "description": "网页地址和所有分享都需要对外连接。",
         "errorDetails": "错误详情",
         "failed": "连接失败：{{error}}",
         "ownerEmail": "归属邮箱",
@@ -2100,14 +2099,12 @@
         "recheckRecovery": "重新检查",
         "stopped": "已停止",
         "subdomain": "子域名",
-        "title": "对外连接",
         "url": "网页地址",
         "reconnect": "重新连接",
         "waiting": "等待对外连接恢复",
-        "waitingStart": "等对外连接启动"
-      },
-      "defaultRouter": {
-        "description": "新建 share 时默认使用此路由节点。已创建的 share 仍绑定创建时的节点。"
+        "waitingStart": "等对外连接启动",
+        "router": "Router",
+        "routerHint": "Router 在安装时选定，无法在这里更换。要用其他 Router，请另装一个 Client 并选择新的 Router。恢复备份会沿用原来的 Router。"
       },
       "health": {
         "chainTitle": "连接详情",
@@ -2176,10 +2173,6 @@
         "health": {
           "descriptionLoading": "正在检查连接…",
           "title": "连接状态"
-        },
-        "router": {
-          "description": "配置新建 share 时使用的默认路由节点。当前：{{value}}",
-          "title": "Router"
         }
       }
     },
@@ -2421,19 +2414,22 @@
     "listCount": "{{count}} 个服务在分享",
     "openShareSettings": "前往分享设置",
     "ownerChange": {
+      "signInHelp": "当前登录的邮箱不能再管理这台 Client。请用新邮箱登录。如果 Router 仍登录着旧邮箱，请先在 Router 退出旧邮箱。",
+      "signIn": "用新邮箱登录",
+      "denied": "{{email}} 不能管理这台 Client。请用归属邮箱登录。",
+      "deniedUnknown": "当前账号不能管理这台 Client。请用归属邮箱登录。",
+      "switchAccount": "换个邮箱登录",
       "action": "换绑归属邮箱",
-      "confirmMessage": "确认将 server owner 换绑为以下邮箱？本地 share 将同步绑定到新 owner。",
-      "currentOwner": "当前 owner",
-      "description": "请选择路由节点，并通过新邮箱的验证码确认换绑。",
-      "emailStep": "新 owner",
-      "failed": "换绑 share owner 失败：{{error}}",
-      "newEmailLabel": "新 owner 邮箱",
-      "routerStep": "路由",
-      "sameEmailHint": "新 owner 邮箱必须不同于当前 owner。",
-      "selectedRouter": "已选择路由：{{router}}",
+      "codeRejected": "验证码不正确或已过期。请核对，或重新发送。",
+      "codeExhausted": "试错次数太多。请重新发送验证码。",
+      "currentOwner": "当前归属邮箱：{{email}}",
+      "description": "请输入新邮箱收到的验证码，确认换绑。",
+      "failed": "换绑失败：{{error}}",
+      "newEmailLabel": "新归属邮箱",
+      "sameEmailHint": "新邮箱必须与当前邮箱不同。",
       "submit": "确认换绑",
-      "success": "Share owner 已换绑为 {{email}}",
-      "title": "换绑 Owner 邮箱"
+      "success": "归属邮箱已改为 {{email}}",
+      "title": "换绑归属邮箱"
     },
     "ownerEmail": "所有者邮箱",
     "parallelLimit": "并发上限",
@@ -2462,12 +2458,11 @@
       "signedInReadOnly": "当前登录 {{email}}，只有 Owner {{owner}} 可以编辑配置",
       "verify": "验证"
     },
-    "settingsSetupHint": "请先在分享设置中配置连接。",
+    "settingsSetupHint": "请在分享设置中检查对外连接。",
     "shareSlug": "地址前缀",
     "subdomain": "接口地址",
     "title": "分享",
     "toast": {
-      "configureTunnelError": "保存隧道配置失败: {{error}}",
       "copyUrl": "已复制 URL",
       "createError": "创建分享失败: {{error}}",
       "createSuccess": "分享已创建",
@@ -2502,12 +2497,11 @@
     "tokensUsed": "已用 Token",
     "transportState": "传输阶段",
     "tunnel": {
-      "configSaved": "隧道配置已保存",
       "customRouter": "自定义 Router",
       "customRouterDomain": "Router 域名",
       "customRouterHint": "使用自定义 tokenswitch-router 域名。不要包含路径或查询参数。",
       "region": "区域",
-      "selectRegion": "选择路由节点"
+      "selectRegion": "选择 Router"
     },
     "tunnelGeneration": "隧道代际",
     "tunnelHealth": "隧道状态",

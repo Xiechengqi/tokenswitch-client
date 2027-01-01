@@ -21,6 +21,8 @@ export interface WorkspaceScopeValue {
   configDir?: string;
   routerHome?: string;
   canManageProcess?: boolean;
+  /** Present when a transfer ends the current login's management access. */
+  onOwnerTransferred?: (email: string) => void;
 }
 
 export const OWNER_SCOPE: WorkspaceScopeValue = { role: "owner", commands: null };

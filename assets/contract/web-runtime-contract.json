@@ -231,6 +231,14 @@
   },
   "restEndpoints": [
     {
+      "method": "POST",
+      "path": "/api/router/config",
+      "feature": "shares",
+      "authentication": "session",
+      "responseEnvelope": "object",
+      "notes": "Registered Clients reject a different url, apiBase or domain with HTTP 409 client_router_immutable. Equivalent values preserve the original registration. Other fields, including region and sshHost, remain editable."
+    },
+    {
       "method": "GET",
       "path": "/web-api/usage/overview",
       "feature": "usage",
@@ -1018,7 +1026,7 @@
       "support": "shim",
       "implemented": true,
       "feature": "shares",
-      "notes": "Server web runtime shim."
+      "notes": "Compatibility for cached pages. After registration, equivalent domains succeed and changes return HTTP 409 client_router_immutable before writing configuration or UI settings. Settings shows the installation Router under Client."
     },
     {
       "name": "copilot_get_auth_status",
@@ -1279,7 +1287,7 @@
       "implemented": true,
       "feature": "shares",
       "endpoint": "POST /web-api/invoke/email_auth_change_owner_email",
-      "notes": "Verifies the new Client Owner email, updates the Router Installation Owner, then rebinds every local Share while preserving each previous owner as shared access."
+      "notes": "Verifies the new Client Owner email, updates the Router Installation Owner, then rebinds every local Share while preserving each previous owner as shared access. Invalid or expired codes return 400 owner_change_code_rejected. Exhausted attempts return 429 owner_change_code_exhausted. Other Router 401/403 responses return 502 without expiring the console session."
     },
     {
       "name": "email_auth_get_status",

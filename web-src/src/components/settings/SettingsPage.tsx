@@ -65,10 +65,7 @@ import {
   SERVER_STORAGE_SETTINGS_SECTION,
   SERVICE_ALERTS_SETTINGS_SECTION,
 } from "@/lib/serverView";
-import {
-  ShareSettingsTab,
-  type ShareSettingsSaveState,
-} from "@/components/settings/ShareSettingsTab";
+import { ShareSettingsTab } from "@/components/settings/ShareSettingsTab";
 import { useSettings } from "@/hooks/useSettings";
 import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "@/hooks/useSettings";
@@ -125,15 +122,11 @@ export const SettingsPage = forwardRef<
     resetSettings,
   } = useSettings();
 
-  const [shareSaveState, setShareSaveState] =
-    useState<ShareSettingsSaveState | null>(null);
-
   const [activeTab, setActiveTab] = useState<string>("general");
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation | null>(null);
   const tabScrollContainerRef = useRef<HTMLDivElement>(null);
   const advancedDirty = activeTab === "advanced" && isDirty;
-  const dirty = advancedDirty || (activeTab === "share" && shareSaveState?.dirty);
 
   useEffect(() => {
     if (open) {
@@ -150,14 +143,14 @@ export const SettingsPage = forwardRef<
   }, [open, defaultTab, focusSection]);
 
   useEffect(() => {
-    if (!open || !dirty) return;
+    if (!open || !advancedDirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [dirty, open]);
+  }, [advancedDirty, open]);
 
   useLayoutEffect(() => {
     if (tabScrollContainerRef.current) {
@@ -202,13 +195,13 @@ export const SettingsPage = forwardRef<
 
   const requestNavigation = useCallback(
     (navigation: PendingNavigation) => {
-      if (dirty) {
+      if (advancedDirty) {
         setPendingNavigation(navigation);
         return;
       }
       navigateWithoutGuard(navigation);
     },
-    [dirty, navigateWithoutGuard],
+    [advancedDirty, navigateWithoutGuard],
   );
 
   const requestClose = useCallback(
@@ -389,7 +382,6 @@ export const SettingsPage = forwardRef<
               <TabsContent value="share" className="space-y-6 mt-0 pb-4">
                 <motion.div {...tabMotion}>
                   <ShareSettingsTab
-                    onSaveStateChange={setShareSaveState}
                     troubleCount={troubleCount}
                     onViewTrouble={() => requestClose(onViewTrouble)}
                   />
@@ -600,33 +592,6 @@ export const SettingsPage = forwardRef<
                   >
                     <LogOut className="h-4 w-4" aria-hidden />
                     {tenant ? t("lease.leaveWorkspace") : t("settings.serverSecurity.signOut")}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-            {activeTab === "share" && shareSaveState ? (
-              <div
-                className="flex-shrink-0 pt-4 border-t border-border-default"
-                style={{ backgroundColor: "hsl(var(--background))" }}
-              >
-                <div className="flex items-center justify-end gap-3">
-                  <Button
-                    onClick={() => void shareSaveState.save()}
-                    disabled={
-                      !shareSaveState.canSave || shareSaveState.isSaving
-                    }
-                  >
-                    {shareSaveState.isSaving ? (
-                      <span className="inline-flex items-center gap-2">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        {t("settings.saving")}
-                      </span>
-                    ) : (
-                      <>
-                        <Save className="mr-2 h-4 w-4" />
-                        {t("common.save")}
-                      </>
-                    )}
                   </Button>
                 </div>
               </div>

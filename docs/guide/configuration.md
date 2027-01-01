@@ -38,6 +38,10 @@
 
 ## 3. Router 与请求体上限
 
+每台 Client 只登记到一个 Router。首次安装可选预设 Router 或填写自定义域名。「设置 → 分享 → Client」显示当前 Router，换绑归属邮箱只需验证新邮箱。
+
+登记后，旧页面的 `configure_tunnel` 和已登录管理员的 `POST /api/router/config` 无法更换 Router。变更 `domain`、`url` 或 `apiBase` 会收到 HTTP 409 和 `client_router_immutable`，整次修改不生效。域名大小写、已知旧别名和末尾斜线等价，未单独设置的 `apiBase` 沿用 `url`。`region`、`sshHost` 等字段保留原有规则。界面读取时优先使用服务端域名。
+
 | 领域 | 配置 |
 | --- | --- |
 | Router 心跳 | `TOKENSWITCH_CLIENT_ROUTER_HEARTBEAT_INTERVAL_SECS`，默认 `60` 秒，实际发送间隔带 ±10% jitter（允许范围 `15`-`60` 秒） |

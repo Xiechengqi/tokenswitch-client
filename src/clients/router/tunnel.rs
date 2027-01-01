@@ -109,6 +109,7 @@ impl TunnelRenewalError {
                 Self::ReplaceRequired(message)
             }
             RenewLeaseError::Terminal(message) => Self::FatalConfiguration(message),
+            RenewLeaseError::RouterMismatch(error) => Self::FatalConfiguration(error.to_string()),
         }
     }
 }

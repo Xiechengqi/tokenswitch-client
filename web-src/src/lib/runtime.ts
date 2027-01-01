@@ -7,6 +7,7 @@ import {
   clearRouterSessionTokens,
   readRouterAccessToken,
   routerAuthFetch,
+  routerLoginEmail,
 } from "@/lib/routerAuth";
 
 function resolveRequestPath(input: RequestInfo | URL): string {
@@ -58,6 +59,8 @@ export interface WebRuntimeCommand {
 
 export interface WebRuntimeContext {
   localOwner?: boolean;
+  ownerChangeRequiresLogin?: boolean;
+  loginEmail?: string;
   canManageProcess?: boolean;
   leaseId?: string;
   openUrl?: string;
@@ -253,6 +256,11 @@ async function getRemoteWebRuntimeContext(allowAutoLogin: boolean): Promise<WebR
     cache: "no-store",
   });
   if (response.status === 403 && !isTenantWindow()) {
+    // Router rejects a non-owner bearer before forwarding to the Client.
+    const reason = response.headers.get("x-share-router-error-reason") ?? await response.clone().text();
+    if (reason === "client-web-forbidden") {
+      return { mode: "client-login", status: reason, loginEmail: routerLoginEmail() };
+    }
     const error = await response.clone().json().catch(() => null);
     if (error?.code === "workspace_leased") {
       clearRouterSessionTokens();

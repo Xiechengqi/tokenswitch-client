@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -7,57 +7,28 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   useClientTunnelQuery,
-  useConfigureTunnelMutation,
   useSettingsQuery,
   useReconnectClientTunnelMutation,
   useRecheckClientTunnelMutation,
 } from "@/lib/query";
 import { copyText } from "@/lib/clipboard";
 import { ShareOwnerChangeEmailDialog } from "@/components/share/ShareOwnerChangeEmailDialog";
-import { getTunnelConfigFromSettings } from "@/utils/shareUtils";
 
-export interface ClientTunnelFormState {
-  dirty: boolean;
-  canSave: boolean;
-  isSaving: boolean;
-  save: () => Promise<void>;
-}
-
-interface ClientTunnelSettingsPanelProps {
-  embedded?: boolean;
-  hideSaveButton?: boolean;
-  onFormStateChange?: (state: ClientTunnelFormState | null) => void;
-}
-
-export function ClientTunnelSettingsPanel({
-  embedded = false,
-  onFormStateChange,
-}: ClientTunnelSettingsPanelProps) {
+export function ClientTunnelSettingsPanel() {
   const { t } = useTranslation();
   const { data: settings } = useSettingsQuery();
-  const { data: clientTunnel, refetch: refetchClientTunnel } =
-    useClientTunnelQuery();
-  const configureTunnelMutation = useConfigureTunnelMutation();
+  const { data: clientTunnel } = useClientTunnelQuery();
   const recheck = useRecheckClientTunnelMutation();
   const reconnect = useReconnectClientTunnelMutation();
   const [ownerChangeOpen, setOwnerChangeOpen] = useState(false);
-  const tunnelConfig = useMemo(
-    () => getTunnelConfigFromSettings(settings),
-    [settings],
-  );
   const currentOwnerEmail = clientTunnel?.config?.ownerEmail?.trim() ?? "";
   const recoveryRequired = Boolean(clientTunnel?.status?.recoveryRequired);
   const stopped = publicConnectionStopped(clientTunnel?.status?.tunnelStatus);
   const statusLabel = publicConnectionLabel(clientTunnel?.status, t);
   const url = clientTunnel?.config?.tunnelUrl || clientTunnel?.config?.expectedUrl;
 
-  useEffect(() => {
-    onFormStateChange?.(null);
-    return () => onFormStateChange?.(null);
-  }, [onFormStateChange]);
-
-  const body = (
-    <>
+  return (
+    <div className="space-y-4">
       <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-3">
         <div className="min-w-0 space-y-2">
           <div className="text-xs font-medium text-muted-foreground">
@@ -122,6 +93,16 @@ export function ClientTunnelSettingsPanel({
         </div>
       </div>
 
+      <div className="min-w-0 space-y-1 text-sm [overflow-wrap:anywhere]">
+        <div className="text-xs font-medium text-muted-foreground">
+          {t("settings.share.clientTunnel.router")}
+        </div>
+        <div dir="ltr">{settings?.shareRouterDomain?.trim() || "-"}</div>
+        <p className="text-xs text-muted-foreground">
+          {t("settings.share.clientTunnel.routerHint")}
+        </p>
+      </div>
+
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 text-xs text-muted-foreground [overflow-wrap:anywhere]" role="status">
           {statusLabel}
@@ -148,58 +129,11 @@ export function ClientTunnelSettingsPanel({
           )}
         </div>
       )}
-    </>
-  );
-
-  if (embedded) {
-    return (
-      <div className="space-y-4">
-        {body}
-        <ShareOwnerChangeEmailDialog
-          open={ownerChangeOpen}
-          tunnelConfig={tunnelConfig}
-          tunnelConfigSaving={configureTunnelMutation.isPending}
-          currentEmail={currentOwnerEmail || null}
-          onOpenChange={setOwnerChangeOpen}
-          onSaveTunnelConfig={async (config) => {
-            await configureTunnelMutation.mutateAsync(config);
-          }}
-          onChanged={async () => {
-            await refetchClientTunnel();
-          }}
-        />
-      </div>
-    );
-  }
-
-  return (
-    <section className="rounded-xl border border-border/60 bg-card/60 p-6 space-y-4">
-      <div>
-        <h4 className="font-medium">
-          {t("settings.share.clientTunnel.title", {
-            defaultValue: "对外连接",
-          })}
-        </h4>
-        <p className="text-sm text-muted-foreground">
-          {t("settings.share.clientTunnel.description", {
-            defaultValue: "网页地址和所有分享都需要对外连接。",
-          })}
-        </p>
-      </div>
-      {body}
       <ShareOwnerChangeEmailDialog
         open={ownerChangeOpen}
-        tunnelConfig={tunnelConfig}
-        tunnelConfigSaving={configureTunnelMutation.isPending}
         currentEmail={currentOwnerEmail || null}
         onOpenChange={setOwnerChangeOpen}
-        onSaveTunnelConfig={async (config) => {
-          await configureTunnelMutation.mutateAsync(config);
-        }}
-        onChanged={async () => {
-          await refetchClientTunnel();
-        }}
       />
-    </section>
+    </div>
   );
 }

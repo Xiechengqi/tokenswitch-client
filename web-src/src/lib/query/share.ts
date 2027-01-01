@@ -13,9 +13,7 @@ import {
   type ShareRecord,
   type ShareHealthStatus,
   type ShareTunnelStatus,
-  type TunnelConfig,
 } from "@/lib/api";
-import type { Settings } from "@/types";
 import { extractErrorMessage } from "@/utils/errorUtils";
 
 export const SHARE_REFRESH_INTERVAL_MS = 10000;
@@ -611,49 +609,4 @@ export function useStopShareTunnelMutation() {
     },
     (shareId) => shareId,
   );
-}
-
-export function useConfigureTunnelMutation() {
-  const queryClient = useQueryClient();
-  const buildMessages = useShareMutationMessages();
-
-  return useMutation({
-    mutationFn: (config: TunnelConfig) => shareApi.configureTunnel(config),
-    onSuccess: async (_data, config) => {
-      queryClient.setQueryData<Settings | undefined>(
-        ["settings"],
-        (current) => {
-          if (!current) {
-            return current;
-          }
-          return {
-            ...current,
-            shareRouterDomain: config.domain,
-          };
-        },
-      );
-      await queryClient.invalidateQueries({ queryKey: ["settings"] });
-      toast.success(
-        buildMessages({
-          successKey: "share.tunnel.configSaved",
-          successDefault: "隧道配置已保存",
-          errorKey: "",
-          errorDefault: "",
-        }).success,
-      );
-    },
-    onError: (error: Error) => {
-      toast.error(
-        buildMessages(
-          {
-            successKey: "",
-            successDefault: "",
-            errorKey: "share.toast.configureTunnelError",
-            errorDefault: "保存隧道配置失败: {{error}}",
-          },
-          extractErrorMessage(error),
-        ).error,
-      );
-    },
-  });
 }

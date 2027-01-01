@@ -12,9 +12,6 @@ import { SettingsPage, type SettingsTab } from "./SettingsPage";
 
 // Host-only panels record every mount: in tenant scope none may mount, which
 // is what keeps their host endpoints from being fetched at all.
-// Hook results stay referentially stable across renders, as the real hooks do.
-// A fresh object per render would re-create ShareSettingsTab's save callbacks,
-// re-run its onSaveStateChange effect and re-render the page without end.
 const mocks = vi.hoisted(() => ({
   hostMounted: [] as string[],
   clientTunnelQuery: vi.fn(),
@@ -28,7 +25,6 @@ const mocks = vi.hoisted(() => ({
     autoSaveSettings: vi.fn(async () => null),
     resetSettings: vi.fn(),
   },
-  configureTunnel: { mutateAsync: vi.fn(), isPending: false },
   emptyQuery: { data: undefined },
 }));
 const { hostPanel, sharedPanel } = vi.hoisted(() => ({
@@ -63,13 +59,12 @@ vi.mock("@/hooks/useSettings", async () => {
 });
 vi.mock("@/lib/query", async (original) => {
   const { SERVER_DEFAULT_SETTINGS: settings } = await import("@/lib/serverDefaultSettings");
-  const settingsQuery = { data: settings };
+  const settingsQuery = { data: { ...settings, shareRouterDomain: "current.router.test" } };
   return {
     ...(await original<object>()),
     useSettingsQuery: () => settingsQuery,
     useClientTunnelQuery: (enabled?: boolean) => mocks.clientTunnelQuery(enabled),
     useShareHealthQuery: () => mocks.emptyQuery,
-    useConfigureTunnelMutation: () => mocks.configureTunnel,
   };
 });
 
@@ -93,9 +88,6 @@ vi.mock("@/components/settings/LogConfigPanel", () => ({
 }));
 vi.mock("@/components/settings/ApiManagementPanel", () => ({
   ApiManagementPanel: hostPanel("apiManagement"),
-}));
-vi.mock("@/components/settings/ClientTunnelSettingsPanel", () => ({
-  ClientTunnelSettingsPanel: hostPanel("clientTunnel"),
 }));
 vi.mock("@/components/share/ShareRouterSelector", () => ({
   ShareRouterSelector: hostPanel("router"),
@@ -275,7 +267,7 @@ describe("SettingsPage in tenant scope", () => {
     expect(container.querySelector('[data-shared-panel="modelTest"]')).not.toBeNull();
   });
 
-  it("locks the Client tunnel and Router sections of the share tab but keeps health", async () => {
+  it("locks the Client section of the share tab but keeps health", async () => {
     await mount(TENANT_SCOPE, "share");
     await openAllAccordionItems();
 
@@ -295,6 +287,33 @@ describe("SettingsPage in tenant scope", () => {
 });
 
 describe("SettingsPage in owner scope", () => {
+  it.each(["zh", "zh-TW", "en", "ja"])("shows a read-only Router in Client without a share save button (%s)", async (language) => {
+    await i18n.changeLanguage(language);
+    await mount(OWNER_SCOPE, "share");
+    await openAllAccordionItems();
+    expect(accordionTitles()).toEqual([
+      i18n.t("settings.share.sections.client.title"),
+      i18n.t("settings.share.sections.health.title"),
+    ]);
+    expect(container.textContent).toContain("current.router.test");
+    expect(container.textContent).toContain(i18n.t("settings.share.clientTunnel.routerHint"));
+    expect(mocks.hostMounted).not.toContain("router");
+    expect(Array.from(container.querySelectorAll("button")).map((b) => b.textContent)).not.toContain(i18n.t("common.save"));
+  });
+
+  it("opens owner verification directly without selecting or saving a Router", async () => {
+    mocks.clientTunnelQuery.mockReturnValue({ data: { config: { ownerEmail: "owner@test.local" } } });
+    await mount(OWNER_SCOPE, "share");
+    await openAllAccordionItems();
+    const change = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === i18n.t("share.ownerChange.action"),
+    );
+    await act(async () => change!.click());
+    expect(document.querySelector("#share-owner-new-email")).not.toBeNull();
+    expect(mocks.hostMounted).not.toContain("router");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("mounts the host panels", async () => {
     await mount(OWNER_SCOPE, "advanced");
     await openAllAccordionItems();

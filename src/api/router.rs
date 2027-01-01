@@ -21,14 +21,25 @@ pub(in crate::api) async fn update_router_config(
 ) -> Result<Json<RouterConfigResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let _claim = state.lock_client_tunnel_claim().await;
-    let mut config = state.config.read().await.clone();
-    config.update_router(input).map_err(ApiError::bad_request)?;
-    let router = RouterConfigView::from_config(&config.router);
-    state
-        .replace_config(config)
+    let router = state
+        .update_router_config(input)
         .await
-        .map_err(ApiError::internal)?;
-    Ok(Json(RouterConfigResponse { ok: true, router }))
+        .map_err(router_update_error)?;
+    Ok(Json(RouterConfigResponse {
+        ok: true,
+        router: RouterConfigView::from_config(&router),
+    }))
+}
+
+pub(in crate::api) fn router_update_error(error: anyhow::Error) -> ApiError {
+    use crate::domain::settings::config::RouterUpdateError;
+    match error.downcast_ref::<RouterUpdateError>() {
+        Some(RouterUpdateError::Immutable) => {
+            ApiError::conflict_code("client_router_immutable", error.to_string())
+        }
+        Some(RouterUpdateError::Invalid(_)) => ApiError::bad_request(error),
+        None => ApiError::internal(error),
+    }
 }
 
 pub(in crate::api) async fn client_tunnel_status(

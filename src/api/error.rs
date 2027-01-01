@@ -806,6 +806,29 @@ pub(crate) fn map_email_auth_error(error: EmailAuthError) -> ApiError {
     )
 }
 
+// Router verifies the new owner's code and the installation signature here.
+// Neither rejection invalidates the administrator's console session.
+pub(crate) fn map_owner_change_error(error: EmailAuthError) -> ApiError {
+    let mut error = map_email_auth_error(error);
+    match (error.status, error.message.as_str()) {
+        (
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+            "invalid verification code" | "verification code expired or not found",
+        ) => {
+            error.status = StatusCode::BAD_REQUEST;
+            error.code = Some("owner_change_code_rejected");
+        }
+        (StatusCode::TOO_MANY_REQUESTS, "too many invalid verification attempts") => {
+            error.code = Some("owner_change_code_exhausted");
+        }
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+            error.status = StatusCode::BAD_GATEWAY;
+        }
+        _ => {}
+    }
+    error
+}
+
 pub(crate) fn map_share_patch_error(
     error: crate::domain::sharing::shares::SharePatchError,
 ) -> ApiError {

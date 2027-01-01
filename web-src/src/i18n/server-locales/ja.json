@@ -2087,13 +2087,11 @@
     },
     "share": {
       "clientTunnel": {
-        "description": "公開URLとすべての共有に使う接続です。",
         "failed": "失敗: {{error}}",
         "ownerEmail": "所有者のメールアドレス",
         "running": "稼働中",
         "stopped": "停止中",
         "subdomain": "Client サブドメイン",
-        "title": "外部接続",
         "url": "公開URL",
         "reconnect": "再接続",
         "waiting": "外部接続の復旧待ち",
@@ -2102,10 +2100,9 @@
         "errorDetails": "エラーの詳細",
         "recheckRecovery": "再確認",
         "recoveryRequired": "Client の識別情報またはドメインの復旧が必要です",
-        "recoveryHint": "Router 管理者に元の Client とドメインの確認を依頼し、修復後に「再確認」を押してください。初期化やデータの削除は不要です。"
-      },
-      "defaultRouter": {
-        "description": "新規 share はこのルーターをデフォルトで使用します。既存の share は作成時のルーターに紐づいたままです。"
+        "recoveryHint": "Router 管理者に元の Client とドメインの確認を依頼し、修復後に「再確認」を押してください。初期化やデータの削除は不要です。",
+        "router": "Router",
+        "routerHint": "Router はインストール時に選択するため、ここでは変更できません。別の Router を使うには、Client を新たにインストールして選択してください。バックアップを復元すると元の Router に戻ります。"
       },
       "health": {
         "chainTitle": "接続の詳細",
@@ -2174,10 +2171,6 @@
         "health": {
           "descriptionLoading": "接続を確認中…",
           "title": "接続状況"
-        },
-        "router": {
-          "description": "Default router node for new shares. Current: {{value}}",
-          "title": "Router"
         }
       }
     },
@@ -2419,19 +2412,22 @@
     "listCount": "共有中のサービス {{count}} 件",
     "openShareSettings": "共有設定を開く",
     "ownerChange": {
+      "signInHelp": "現在ログイン中のメールアドレスでは、この Client を管理できなくなりました。新しいメールアドレスでログインしてください。Router に以前のメールアドレスでログインしている場合は、先に Router からログアウトしてください。",
+      "signIn": "新しいメールアドレスでログイン",
+      "denied": "{{email}} では、この Client を管理できません。所有者のメールアドレスでログインしてください。",
+      "deniedUnknown": "現在のアカウントでは、この Client を管理できません。所有者のメールアドレスでログインしてください。",
+      "switchAccount": "別のメールアドレスでログイン",
       "action": "所有者のメールアドレスを変更",
-      "confirmMessage": "以下のメールに server owner を変更しますか？ローカル share は新しい owner に再バインドされます。",
-      "currentOwner": "現在の owner",
-      "description": "ルーターを選択して新しい所有者のメールを確認してください。",
-      "emailStep": "新しい owner",
-      "failed": "share owner の変更に失敗しました：{{error}}",
-      "newEmailLabel": "新しい owner メール",
-      "routerStep": "ルーター",
-      "sameEmailHint": "新しい owner メールは現在の owner と異なる必要があります。",
-      "selectedRouter": "選択中のルーター：{{router}}",
-      "submit": "Owner を変更",
-      "success": "Share owner を {{email}} に変更しました",
-      "title": "Owner メールを変更"
+      "codeRejected": "認証コードが正しくないか、有効期限が切れています。コードを確認するか、再送信してください。",
+      "codeExhausted": "試行回数の上限に達しました。認証コードを再送信してください。",
+      "currentOwner": "現在の所有者のメールアドレス：{{email}}",
+      "description": "新しいメールアドレスに届いた認証コードを入力して変更を確定してください。",
+      "failed": "所有者のメールアドレスの変更に失敗しました：{{error}}",
+      "newEmailLabel": "新しい所有者のメールアドレス",
+      "sameEmailHint": "現在の所有者のメールアドレスとは異なるアドレスを入力してください。",
+      "submit": "変更を確定",
+      "success": "所有者のメールアドレスを {{email}} に変更しました",
+      "title": "所有者のメールアドレスを変更"
     },
     "ownerEmail": "所有者のメールアドレス",
     "parallelLimit": "同時実行上限",
@@ -2460,12 +2456,11 @@
       "signedInReadOnly": "{{email}} としてログイン中。Owner {{owner}} のみ設定を編集できます",
       "verify": "確認"
     },
-    "settingsSetupHint": "先に共有設定で接続を設定してください。",
+    "settingsSetupHint": "共有設定で外部接続を確認してください。",
     "shareSlug": "アドレスの先頭部分",
     "subdomain": "API アドレス",
     "title": "共有",
     "toast": {
-      "configureTunnelError": "Tunnel 設定の保存に失敗しました: {{error}}",
       "copyUrl": "URL をコピーしました",
       "createError": "Share の作成に失敗しました: {{error}}",
       "createSuccess": "Share を作成しました",
@@ -2500,7 +2495,6 @@
     "tokensUsed": "使用トークン数",
     "transportState": "転送状態",
     "tunnel": {
-      "configSaved": "Tunnel 設定を保存しました",
       "customRouter": "カスタム Router",
       "customRouterDomain": "Router ドメイン",
       "customRouterHint": "カスタム tokenswitch-router ドメインを使用します。パスやクエリは含めないでください。",

@@ -1298,6 +1298,7 @@ pub struct ServerStateInner {
     router_ingress_replays: Mutex<crate::clients::router::ingress::IngressReplayCache>,
     router_registration_flight: AsyncMutex<Option<Arc<RouterRegistrationFlight>>>,
     client_tunnel_claim: AsyncMutex<()>,
+    router_domain_repaired: std::sync::atomic::AtomicBool,
     tunnel_stopped: Notify,
     // Fence concurrent actor creation while draining all public connections.
     tunnel_lifecycle: RwLock<()>,
@@ -8436,6 +8437,7 @@ impl ServerStateInner {
             ),
             router_registration_flight: AsyncMutex::new(None),
             client_tunnel_claim: AsyncMutex::new(()),
+            router_domain_repaired: std::sync::atomic::AtomicBool::new(false),
             tunnel_stopped: Notify::new(),
             tunnel_lifecycle: RwLock::new(()),
             client_subdomain_adoption_schedulers: Mutex::new(BTreeSet::new()),
@@ -8781,6 +8783,63 @@ impl ServerStateInner {
         *self.config.write().await = candidate;
         self.config_persistence.mark_published();
         Ok(result)
+    }
+
+    pub(crate) async fn update_router_config(
+        &self,
+        input: crate::domain::settings::config::UpdateRouterConfigInput,
+    ) -> anyhow::Result<crate::domain::settings::config::RouterConfig> {
+        self.mutate_config_immediate(|config| {
+            config.update_router(input)?;
+            Ok(config.router.clone())
+        })
+        .await
+    }
+
+    async fn repair_router_domain(&self, rejected: &ServerConfig, expected: &str) -> bool {
+        use crate::domain::sharing::share_router_domain::share_router_region_for_domain;
+        let Some(domain) = confirmed_router_domain(rejected, expected) else {
+            return false;
+        };
+        let _claim = self.lock_client_tunnel_claim().await;
+        if self
+            .router_domain_repaired
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Several actors can receive the same rejection concurrently.
+            let current = self.config.read().await;
+            return current.registered_router_identity() == rejected.registered_router_identity()
+                && current.router.domain.as_ref() == Some(&domain);
+        }
+        let result = self
+            .mutate_config_immediate(|current| {
+                anyhow::ensure!(
+                    current.registered_router_identity() == rejected.registered_router_identity()
+                        && current.router.domain == rejected.router.domain
+                        && current.router.url == rejected.router.url
+                        && current.router.api_base == rejected.router.api_base,
+                    "Router configuration changed during lease request"
+                );
+                current.router.region = share_router_region_for_domain(&domain).map(str::to_owned);
+                current.router.domain = Some(domain.clone());
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not restore the registered Router domain");
+            return false;
+        }
+        self.router_domain_repaired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(%domain, "restored the registered Router domain after lease rejection");
+        // server.json is authoritative even if writing the legacy UI mirror fails.
+        if let Err(error) = self
+            .apply_ui_settings_patch_immediate(serde_json::json!({"shareRouterDomain":domain}))
+            .await
+        {
+            tracing::warn!(%error, "could not save restored Router domain in UI settings");
+        }
+        true
     }
 
     pub(crate) async fn set_tenant_upgrade_policy(
@@ -24754,6 +24813,37 @@ fn renew_tunnel_callback(state: &ServerState) -> RenewLeaseFn {
     })
 }
 
+fn confirmed_router_domain(config: &ServerConfig, expected: &str) -> Option<String> {
+    use crate::domain::sharing::share_router_domain::normalize_share_router_domain;
+    config.registered_router_identity()?;
+    let current = normalize_share_router_domain(config.router.domain.as_deref()?).ok()?;
+    if current.split(':').next()? == expected {
+        return None;
+    }
+    // Keep the installation authority (including any non-default port).
+    // The namespace identity itself contains only the hostname.
+    [
+        config.router.url.as_deref(),
+        config.router.api_base.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|value| {
+        let url = reqwest::Url::parse(value.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = normalize_share_router_domain(url.host_str()?).ok()?;
+        if host != expected {
+            return None;
+        }
+        Some(match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        })
+    })
+}
+
 async fn renew_router_tunnel_lease(
     state: ServerState,
     lease: NamespaceLeaseResponse,
@@ -24774,10 +24864,18 @@ async fn renew_router_tunnel_lease(
         generation: lease.generation,
         expected_generation: lease.expected_generation,
     };
-    client::renew_namespace_lease(&http_client, &config, payload)
-        .await
-        .map(|renewed| renewed.expires_at)
-        .map_err(|error| TunnelRenewalError::from_router(error, configuration_available))
+    match client::renew_namespace_lease(&http_client, &config, payload).await {
+        Ok(renewed) => Ok(renewed.expires_at),
+        Err(client::RenewLeaseError::RouterMismatch(error))
+            if state.repair_router_domain(&config, &error.0).await =>
+        {
+            Err(TunnelRenewalError::ReplaceRequired(error.to_string()))
+        }
+        Err(error) => Err(TunnelRenewalError::from_router(
+            error,
+            configuration_available,
+        )),
+    }
 }
 
 pub async fn stop_share_tunnel(state: &ServerState, share_id: &str) {
@@ -27831,7 +27929,13 @@ async fn issue_client_tunnel_lease(
     let lease = match client::issue_namespace_lease(&http_client, &config, payload).await {
         Ok(lease) => lease,
         Err(error) => {
-            record_router_error(&state, &config, error.to_string()).await;
+            if let Some(mismatch) = error.downcast_ref::<client::RouterIdMismatch>() {
+                // The actor retries issue with a fresh snapshot. Enabled Shares
+                // already wait for this Client tunnel before obtaining leases.
+                state.repair_router_domain(&config, &mismatch.0).await;
+            } else {
+                record_router_error(&state, &config, error.to_string()).await;
+            }
             return Err(error);
         }
     };
@@ -27904,7 +28008,7 @@ async fn issue_share_tunnel_lease(
     let requested_subdomain = descriptor.subdomain.clone();
     let http_client = state.http_client().await;
     client::claim_share_subdomain(&http_client, &config, descriptor.clone()).await?;
-    client::issue_namespace_lease(
+    let result = client::issue_namespace_lease(
         &http_client,
         &config,
         NamespaceLeasePayload {
@@ -27919,7 +28023,13 @@ async fn issue_share_tunnel_lease(
             share: Some(descriptor),
         },
     )
-    .await
+    .await;
+    if let Err(error) = &result {
+        if let Some(mismatch) = error.downcast_ref::<client::RouterIdMismatch>() {
+            state.repair_router_domain(&config, &mismatch.0).await;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -28694,6 +28804,58 @@ mod tests {
         state.replace_config(config).await.unwrap();
         let spec = client_tunnel_spec_id(state, &tunnel::local_forward_addr(state.bind_addr)).await;
         state.tunnels.mock_active_client_tunnel(spec).await;
+    }
+
+    #[tokio::test]
+    async fn confirmed_router_mismatch_repairs_only_the_current_registration_once() {
+        let state = test_state();
+        configure_registered_test_router(&state, "https://JP.tokenswitch.cc", "original").await;
+        let mut config = state.config_snapshot().await;
+        config.owner.email = Some("owner@test.local".into());
+        config.router.domain = Some("sgptokenswitch.cc".into());
+        config.router.region = Some("singapore".into());
+        state.replace_config(config.clone()).await.unwrap();
+        state
+            .apply_ui_settings_patch_immediate(json!({"shareRouterDomain":"sgptokenswitch.cc"}))
+            .await
+            .unwrap();
+
+        let mut stale = config.clone();
+        stale.router.identity.as_mut().unwrap().installation_id = "old".into();
+        assert!(!state.repair_router_domain(&stale, "jptokenswitch.cc").await);
+        assert!(!state.repair_router_domain(&config, "unrelated.test").await);
+        assert_eq!(
+            state.config_snapshot().await.router.domain,
+            config.router.domain
+        );
+        assert!(
+            state
+                .repair_router_domain(&config, "jptokenswitch.cc")
+                .await
+        );
+        let saved = ServerConfig::load_or_default(&state.config_dir).unwrap();
+        assert_eq!(saved.router.domain.as_deref(), Some("jptokenswitch.cc"));
+        assert_eq!(saved.router.region.as_deref(), Some("japan"));
+        assert_eq!(saved.router.url, config.router.url);
+        assert!(saved.router.identity == config.router.identity);
+        assert_eq!(
+            UiSettingsStore::load_or_default(&state.config_dir)
+                .unwrap()
+                .for_frontend()["shareRouterDomain"],
+            "jptokenswitch.cc"
+        );
+        assert!(!state.repair_router_domain(&saved, "jptokenswitch.cc").await);
+
+        state.replace_config(config.clone()).await.unwrap();
+        assert!(
+            !state
+                .repair_router_domain(&config, "jptokenswitch.cc")
+                .await
+        );
+        assert_eq!(
+            state.config_snapshot().await.router.domain,
+            config.router.domain
+        );
     }
 
     #[tokio::test]
