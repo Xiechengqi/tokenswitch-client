@@ -37,7 +37,8 @@ import {
   useSettingsQuery,
 } from "@/lib/query";
 import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
-import { managedAuthAccountLabel } from "@/lib/authBinding";
+import { accountFamily, familyLabel } from "@/server/providers/bundles/familyCatalog";
+import { managedAuthAccountLabel, managedAuthProvidersMatch } from "@/lib/authBinding";
 import { useProviderBundlesQuery } from "@/lib/query/providerBundles";
 import { savedManagedAccount, servicesUsingAccounts } from "@/server/providers/bundles/bundleCard";
 import { cn } from "@/lib/utils";
@@ -73,7 +74,7 @@ function AuthProviderAccordionItem({
     >
       <AccordionTrigger className="min-w-0 px-3 py-2 sm:px-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
         <div className="flex min-w-0 flex-1 items-center gap-3">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
+          <div aria-hidden="true" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-background ring-1 ring-border">
             {icon}
           </div>
           <span className="min-w-0 text-left text-sm font-medium">{title}</span>
@@ -90,7 +91,9 @@ function AuthProviderAccordionItem({
 
 export function AuthCenterPanel({
   serverMode = false,
+  onCreate,
 }: {
+  onCreate?: (familyId: string, accountId: string) => void;
   serverMode?: boolean;
 }) {
   const { t } = useTranslation();
@@ -283,20 +286,21 @@ export function AuthCenterPanel({
     onSiteChange: (product, site) =>
       setBuddyLoginSites((current) => ({ ...current, [product]: site })),
   }).filter(entry => canShowAccountProvider(entry.providerType)).map(entry => {
-    const rows = accounts.data?.filter(account => account.provider === entry.providerType) ?? [];
+    const rows = accounts.data?.filter(account => managedAuthProvidersMatch(account.provider, entry.providerType)) ?? [];
     const rank = rows.some(account => account.requiresReauthorization) ? 0 : rows.length ? 1 : 2;
-    return { ...entry, rows, rank };
+    return { ...entry, rows, rank, family: accountFamily(entry.providerType) };
   }).sort((a, b) => a.rank - b.rank);
 
-  function summary(account: ManagedAuthAccount, value: string) {
+  function summary(account: ManagedAuthAccount, value: string, familyId?: string) {
+    const open = expanded.includes(value);
     const usedBy = services.isSuccess ? servicesUsingAccounts(services.data, [account]) : [];
     const repair = usedBy.find(bundle => savedManagedAccount(bundle, [account]));
     return (
       <li key={account.id} className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t px-3 py-2 text-sm sm:px-4">
         <span className="min-w-0 font-medium">{managedAuthAccountLabel(account)}</span>
-        {account.subscriptionLevel && <span className="text-xs text-muted-foreground">{account.subscriptionLevel}</span>}
-        {account.is_default && <span className="rounded bg-muted px-1.5 text-xs">{t("accountAuth.defaultAccount")}</span>}
-        {account.requiresReauthorization && (
+        {!open && account.subscriptionLevel && <span className="text-xs text-muted-foreground">{account.subscriptionLevel}</span>}
+        {!open && account.is_default && <span className="rounded bg-muted px-1.5 text-xs">{t("accountAuth.defaultAccount")}</span>}
+        {!open && account.requiresReauthorization && (
           <>
             <span className="text-xs text-destructive">{t("accountRepair.invalid")}</span>
             <button type="button" className="text-xs font-medium underline" onClick={event => {
@@ -308,12 +312,18 @@ export function AuthCenterPanel({
             }}>{t("accountRepair.login")}</button>
           </>
         )}
-        <div className="flex min-w-0 flex-wrap gap-2 text-xs text-muted-foreground sm:ml-auto">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground sm:ml-auto">
           {services.isError ? t("accounts.unknown") : !services.isSuccess ? t("accounts.loading") :
             usedBy.length ? usedBy.map(bundle => (
               <button key={bundle.id} type="button" className="min-w-0 max-w-full truncate text-left text-primary underline" title={bundle.name}
                 onClick={() => openService(bundle)}>{bundle.name}</button>
-            )) : t("accounts.unused")}
+            )) : <>
+              <span>{t("accounts.unused")}</span>
+              {familyId && onCreate && !account.requiresReauthorization && !accounts.isError && (
+                <Button type="button" size="sm" variant="outline" className="h-auto min-h-8 max-w-full whitespace-normal text-foreground"
+                  onClick={() => onCreate(familyId, account.id)}>{t("accounts.create")}</Button>
+              )}
+            </>}
         </div>
       </li>
     );
@@ -341,10 +351,10 @@ export function AuthCenterPanel({
               <AuthProviderAccordionItem
                 value={entry.value}
                 icon={entry.icon}
-                title={entry.title}
+                title={entry.family ? familyLabel(entry.family, t) : entry.title}
                 description={entry.description}
-                summary={signedIn && !expanded.includes(entry.value) && (
-                  <ul>{entry.rows.map(account => summary(account, entry.value))}</ul>
+                summary={signedIn && (
+                  <ul>{entry.rows.map(account => summary(account, entry.value, entry.family?.familyId))}</ul>
                 )}
               >
                 {entry.content}

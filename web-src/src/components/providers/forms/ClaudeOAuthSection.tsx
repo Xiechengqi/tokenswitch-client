@@ -1,16 +1,11 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import {
   Loader2,
   LogOut,
@@ -60,6 +55,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
   onAccountSelect,
   showLoggedInAccounts = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
 
@@ -87,7 +83,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
     removeAccountAsync,
     setDefaultAccount,
     refetchStatus,
-  } = useClaudeOauth();
+  } = useClaudeOauth(onAccountSelect);
   const [pasteCode, setPasteCode] = React.useState("");
   React.useEffect(() => {
     // Reset paste input when a new flow starts or when we leave the paste state.
@@ -106,7 +102,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
   };
 
   const handleAccountSelect = (value: string) => {
-    onAccountSelect?.(value === "none" ? null : value);
+    onAccountSelect?.(value === "none" ? defaultAccountId : value);
   };
 
   const removal = useAccountRemoval({
@@ -302,36 +298,27 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
           <Label className="text-sm text-muted-foreground">
             {t("claudeOauth.selectAccount", "选择账号")}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("claudeOauth.selectAccountPlaceholder", "选择一个 Claude 账号")}
             value={selectedAccountId || "none"}
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t(
-                  "claudeOauth.selectAccountPlaceholder",
-                  "选择一个 Claude 账号",
-                )}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">
-                <span className="text-muted-foreground">
-                  {t("claudeOauth.useDefaultAccount", "使用默认账号")}
-                </span>
+            <SelectItem value="none">
+              <span className="text-muted-foreground">
+                {t("claudeOauth.useDefaultAccount", "使用默认账号")}
+              </span>
+            </SelectItem>
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                <div className="flex min-w-0 max-w-full items-center gap-2">
+                  <User className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0">
+                    {claudeAccountDisplayLabel(account)}{usageLabel(account.id)}
+                  </span>
+                </div>
               </SelectItem>
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  <div className="flex min-w-0 max-w-full items-center gap-2">
-                    <User className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 truncate">
-                      {claudeAccountDisplayLabel(account)}
-                    </span>
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            ))}
+          </AccountSelect>
         </div>
       )}
 
@@ -554,7 +541,7 @@ export const ClaudeOAuthSection: React.FC<ClaudeOAuthSectionProps> = ({
       )}
 
       {/* 注销所有账号 */}
-      {hasAnyAccount && accounts.length > 1 && (
+      {showLoggedInAccounts && hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"

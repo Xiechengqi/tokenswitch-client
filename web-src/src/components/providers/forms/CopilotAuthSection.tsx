@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
@@ -50,6 +51,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
   onAccountSelect,
   showLoggedInAccounts = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
   const [linkCopied, setLinkCopied] = React.useState(false);
@@ -108,7 +110,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
 
   // 处理账号选择
   const handleAccountSelect = (value: string) => {
-    onAccountSelect?.(value === "none" ? null : value);
+    onAccountSelect?.(value === "none" ? defaultAccountId : value);
   };
 
   const removal = useAccountRemoval({
@@ -265,34 +267,25 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
           <Label className="text-sm text-muted-foreground">
             {t("copilot.selectAccount", "选择账号")}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("copilot.selectAccountPlaceholder", "选择一个 GitHub 账号")}
             value={selectedAccountId || "none"}
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t(
-                  "copilot.selectAccountPlaceholder",
-                  "选择一个 GitHub 账号",
-                )}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">
-                <span className="text-muted-foreground">
-                  {t("copilot.useDefaultAccount", "使用默认账号")}
-                </span>
+            <SelectItem value="none">
+              <span className="text-muted-foreground">
+                {t("copilot.useDefaultAccount", "使用默认账号")}
+              </span>
+            </SelectItem>
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                <div className="flex items-center gap-2">
+                  {renderAvatar(account)}
+                  <span>{account.login}{usageLabel(account.id)}</span>
+                </div>
               </SelectItem>
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  <div className="flex items-center gap-2">
-                    {renderAvatar(account)}
-                    <span>{account.login}</span>
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            ))}
+          </AccountSelect>
         </div>
       )}
 
@@ -447,7 +440,7 @@ export const CopilotAuthSection: React.FC<CopilotAuthSectionProps> = ({
       )}
 
       {/* 注销所有账号按钮 */}
-      {hasAnyAccount && accounts.length > 1 && (
+      {showLoggedInAccounts && hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"

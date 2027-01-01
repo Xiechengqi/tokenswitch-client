@@ -14,7 +14,7 @@ export type Panel =
   | { kind: "settings"; tab?: SettingsTab; section?: ServerSettingsSection | null };
 
 export type EditorTarget =
-  | { mode: "create"; familyId?: string }
+  | { mode: "create"; familyId?: string; accountId?: string; fromAccounts?: boolean }
   | { mode: "edit"; id: string; repairAccountId?: string; initialSection?: "share" | ShareFocus | "model" | "clients" | "repair" | "usageKey" }
   | { mode: "duplicate"; id: string };
 
@@ -132,9 +132,11 @@ export function useServerNavigation() {
   const close = useCallback(() => {
     // A completed async operation must not close a subsequently opened page.
     if (page !== stack.pages[stack.index]) return;
-    if (stack.index > 0) move(-1);
+    if (framed && page.editor?.mode === "create" && page.editor.fromAccounts) {
+      open({ panel: { kind: "auth" } });
+    } else if (stack.index > 0) move(-1);
     else open(page.panel && page.editor ? { editor: page.editor } : {}, true);
-  }, [page, open, move, stack]);
+  }, [page, open, move, stack, framed]);
 
   useLayoutEffect(() => {
     if (framed) return;

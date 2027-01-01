@@ -1,3 +1,4 @@
+import { managedAuthProvidersMatch } from "@/lib/authBinding";
 import {
   familyById,
   isArchivedFamily,
@@ -145,6 +146,7 @@ const CATEGORY_SEARCH_ALIASES: Record<FamilyCategoryId, string> = {
 };
 
 const FAMILY_SEARCH_ALIASES: Record<string, string[]> = {
+  "family.claude_oauth": ["claude official"],
   "family.custom_http": ["custom http", "自定义", "自訂", "カスタム"],
   "family.openai_oauth": ["chatgpt", "codex", "gpt"],
   "family.anthropic_api_key": ["claude"],
@@ -271,8 +273,25 @@ export function groupFamilies(
   });
 }
 
+const managedFamilies = filterFamilies(providerRegistry.families, "").flatMap(family => {
+  const profile = profileById(family.credentialProfileId);
+  if (profile?.credentialPolicy.mode !== "managed_account" || profile.visibility !== "visible" ||
+      profile.creationPolicy !== "create_allowed" || isArchivedFamily(family.familyId)) return [];
+  return [{ family, provider: profile.credentialPolicy.accountProviderType }];
+});
+
+export function accountFamily(provider: string) {
+  return managedFamilies.find(entry => managedAuthProvidersMatch(entry.provider, provider))?.family;
+}
+
 export function preferredManagedAccount<
-  T extends { id: string; is_default: boolean; authIdentityGeneration: number },
->(accounts: readonly T[]): T | undefined {
-  return accounts.find((account) => account.is_default) ?? accounts[0];
+  T extends { id: string; is_default: boolean; authIdentityGeneration: number; requiresReauthorization?: boolean },
+>(accounts: readonly T[], inUse?: ReadonlyMap<string, unknown>, requestedId?: string): T | undefined {
+  if (!inUse) return accounts.find(account => account.is_default) ?? accounts[0];
+  const valid = accounts.filter(account => !account.requiresReauthorization);
+  const candidates = valid.length ? valid : accounts;
+  const idle = candidates.filter(account => !inUse.has(account.id));
+  return candidates.find(account => account.id === requestedId)
+    ?? idle.find(account => account.is_default) ?? idle[0]
+    ?? candidates.find(account => account.is_default) ?? candidates[0];
 }

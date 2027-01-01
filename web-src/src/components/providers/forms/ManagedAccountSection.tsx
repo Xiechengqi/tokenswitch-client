@@ -8,6 +8,7 @@ import {
   resolveManagedAccountCapabilityState,
   useAccountCapabilitiesQuery,
 } from "@/lib/query/accounts";
+import { OnAccountLogin } from "./hooks/useManagedAuth";
 import { AmazonQOAuthSection } from "./AmazonQOAuthSection";
 import { ClaudeOAuthSection } from "./ClaudeOAuthSection";
 import { CodexOAuthSection } from "./CodexOAuthSection";
@@ -66,7 +67,15 @@ interface ManagedAccountSectionProps {
   onBuddyLoginSiteChange?: (site: CodeBuddySite) => void;
 }
 
-export function ManagedAccountSection({
+export function ManagedAccountSection(props: ManagedAccountSectionProps) {
+  return (
+    <OnAccountLogin.Provider value={props.onAccountSelect}>
+      <AccountForm {...props} />
+    </OnAccountLogin.Provider>
+  );
+}
+
+function AccountForm({
   providerType,
   selectedAccountId,
   onAccountSelect,

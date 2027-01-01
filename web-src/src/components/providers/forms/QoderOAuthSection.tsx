@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import {
@@ -18,13 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { authApi, type QoderSite } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
@@ -45,6 +40,7 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
   onAccountSelect,
   showLoggedInAccounts = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [loginMode, setLoginMode] = React.useState<"device" | "pat">("device");
   const [site, setSite] = React.useState<QoderSite>("global");
@@ -72,12 +68,6 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
     invalidateAccountViews,
     refetchStatus,
   } = useManagedAuth("qoder_cosy");
-
-  React.useEffect(() => {
-    if (!selectedAccountId && accounts.length === 1) {
-      onAccountSelect?.(accounts[0].id);
-    }
-  }, [accounts, onAccountSelect, selectedAccountId]);
 
   const accountLabel = (account: (typeof accounts)[number]) =>
     account.email || account.login;
@@ -232,24 +222,18 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
           <Label className="text-sm text-muted-foreground">
             {t("accountAuth.selectAccount")}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("accountAuth.selectAccountPlaceholder")}
             value={selectedAccountId ?? undefined}
             onValueChange={onAccountSelect}
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t("accountAuth.selectAccountPlaceholder")}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  {accountLabel(account)} · {siteLabel(account)} ·{" "}
-                  {railLabel(account)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                {accountLabel(account)} · {siteLabel(account)} ·{" "}
+                {railLabel(account)}{usageLabel(account.id)}
+              </SelectItem>
+            ))}
+          </AccountSelect>
         </div>
       ) : null}
 
@@ -391,7 +375,7 @@ export const QoderOAuthSection: React.FC<QoderOAuthSectionProps> = ({
 
       {error ? <p className="text-sm text-destructive">{error}</p> : null}
 
-      {hasAnyAccount ? (
+      {showLoggedInAccounts && hasAnyAccount ? (
         <Button
           type="button"
           variant="outline"

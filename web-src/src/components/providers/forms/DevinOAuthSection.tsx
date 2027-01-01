@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { useAccountRemoval } from "./useAccountRemoval";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
@@ -10,7 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import { authImportDevinSession, type ManagedAuthAccount } from "@/lib/api/auth";
 import { useManagedAuth } from "./hooks/useManagedAuth";
 
@@ -41,6 +42,7 @@ export function DevinOAuthSection({
   onAccountSelect,
   showLoggedInAccounts,
 }: DevinOAuthSectionProps) {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const id = useId();
   const auth = useManagedAuth("devin_oauth", undefined, repair);
@@ -120,18 +122,17 @@ export function DevinOAuthSection({
       {onAccountSelect && available.length > 0 && (
         <div className="space-y-2">
           <Label htmlFor={`${id}-account`}>{t("accountAuth.selectAccount")}</Label>
-          <Select value={available.some((account) => account.id === selectedAccountId) ? selectedAccountId ?? "" : ""}
+          <AccountSelect
+            id={`${id}-account`}
+            placeholder={t("accountAuth.selectAccountPlaceholder")}
+            value={available.some((account) => account.id === selectedAccountId) ? selectedAccountId ?? "" : ""}
             onValueChange={(accountId) => {
               const account = available.find((entry) => entry.id === accountId);
               if (account) select(account);
-            }}>
-            <SelectTrigger id={`${id}-account`}>
-              <SelectValue placeholder={t("accountAuth.selectAccountPlaceholder")} />
-            </SelectTrigger>
-            <SelectContent>
-              {available.map((account) => <SelectItem key={account.id} value={account.id}>{name(account)}</SelectItem>)}
-            </SelectContent>
-          </Select>
+            }}
+          >
+            {available.map((account) => <SelectItem key={account.id} value={account.id}>{name(account)}{usageLabel(account.id)}</SelectItem>)}
+          </AccountSelect>
         </div>
       )}
 

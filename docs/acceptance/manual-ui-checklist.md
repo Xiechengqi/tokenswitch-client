@@ -312,12 +312,19 @@ Run the checks manually at:
 
 ## Accounts, OAuth, Quota
 
+- [ ] 依次在 320、390、768、1360 像素宽度下，用简中、繁中、英文、日文和亮暗主题核对以下流程。使用长账号名和长服务名，确认无横向滚动，提示和链接清晰，Tab 可依次聚焦，Enter 或空格可操作，焦点可见。
+- [ ] 在「账号」展开一种登录方式并完成登录。对照「添加服务」核对类型名，展开和收起时都能看到正在使用账号的服务，闲置账号只显示一次「没有服务在用」和「创建服务」。需重新登录、服务读取中或失败、租客或无新建权限时不显示创建入口。核对重新登录和服务链接仍可用。
+- [ ] 点「创建服务」，直接进入填名称的一屏，类型和所选账号正确，无未保存提示。取消、Esc、浏览器返回能回到账号页，前进能再次打开。嵌入模式下取消回到账号页，宿主历史不变。确认网址不带账号标识。
+- [ ] 首页没有服务时分别准备零个、一个、多个可用闲置账号。零个时保持原样，一个时点「用已登录的账号创建服务」直接填名称，多个时打开账号页。类型卡片仅在有可用闲置账号时显示数量，排序保持不变。
+- [ ] 用两个 Kimi 账号新建服务。默认账号已绑定「Kimi 会员」时应选另一个闲置账号。两个都闲置或都在用时应选默认账号，失效账号排最后。模拟服务列表慢响应、读取失败和手选后刷新，再在表单内登录另一个账号。确认手选不被刷新覆盖，新登录成功后选中新账号，编辑和复制保留原绑定，默认账号不变。
+- [ ] 检查下拉中的服务名、多个服务计数及下方共用额度说明。当前编辑的服务不计入，多接口只计一次。超过三个时仅列前三个可点击的名称并注明剩余数量。改名后点服务链接应先确认是否放弃，继续编辑可保留输入。共用账号可保存。服务表单没有「退出所有账号」，账号页仍需确认才能退出。
+
 - OpenAI OAuth → 功能开关。窄屏下“服务档位”保持横排。图片接口、Responses WebSocket 默认开启，明确关闭后重开仍关闭。“端到端长连接”默认关闭，Responses WebSocket 关闭时它显示为关且不可操作，重新开启后恢复已保存的值。聊天自动生图默认关闭，关闭图片接口时隐藏相关子选项，折叠摘要只计算生效项。直连图片方式不显示文本驱动模型。用模拟请求核对未授权用户无法生成或编辑图片。
 - OpenAI OAuth → 账号运维。Banked Reset 与邀请奖励各有独立卡片。使用本地模拟明细确认新账号和未配置账号默认开启，提前 3 分钟，打开页面不写入。关闭后重新进入仍关闭。重新开启或修改时间时显示跨入口扣券确认。取消不写入，越界值不能提交，其他关联服务重开可见同一策略。检查旧分享提示、关闭所有自动重置、下次检查、预计执行、最近回执和待核对提示。切换工作区后旧页面保存必须冲突。
 - 邀请奖励仅用模拟数据。中文界面月度发送规则显示“本月已使用 0 / 10 个邀请”。分别检查奖励次数为 0、只有奖励规则、只有邀请规则和无次数信息的情况。不可把邀请余额当作奖励余额，查看时不得发送邀请。
 - Manual/import-only account templates, refresh plan, quota refresh, Codex banked reset, Copilot/Kiro device flow, and OAuth preview/finish states are visible where supported.
 - In Client mode, AuthCenter and every managed-account service editor use `/api/accounts/capabilities` as the authority. Loading or request failure must not expose an unverified binding control; metadata-only, deprecated, missing, or `inferenceBindingSupported=false` account types remain hidden or disabled. Static API Key/AWS credentials stay in the service form.
-- CodeBuddy OAuth and WorkBuddy OAuth appear as separate AuthCenter entries with their local product logos, including before any account or service exists. Each uses the existing browser login/poll/cancel, credential preview/import, list/default/remove/logout operations and the correct product type.
+- CodeBuddy and WorkBuddy appear as separate AuthCenter entries with their local product logos, including before any account or service exists. Each uses the existing browser login/poll/cancel, credential preview/import, list/default/remove/logout operations and the correct product type.
 - AuthCenter Buddy login/import site choices are independent per product, survive collapsing/reopening within the page, and reset on leaving/reloading the page. They never save a service preference or rebind a service. Each account row shows its own validated China/International site (unknown remains unknown), alongside the existing safe account label.
 - Buddy login/import pins its starting site and locks competing actions. A completed import refreshes shared account/quota views even after closing its form, while obsolete responses cannot restore old credentials, previews, site choices, or account selection. Referenced-account removal/logout failures remain visible and preserve the account and bindings.
 - Saving AuthCenter quota-refresh settings invalidates both existing Buddy quota roots only when their authoritative capabilities advertise live refresh.

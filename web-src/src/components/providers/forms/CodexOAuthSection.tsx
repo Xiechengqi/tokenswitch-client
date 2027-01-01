@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import { useTranslation } from "react-i18next";
@@ -104,6 +105,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
   onWebsocketChange,
   showBankedResetPanel = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
   const [linkCopied, setLinkCopied] = React.useState(false);
@@ -158,32 +160,19 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
   const defaultProxyAccountId = codexSelection
     ? activeCodexAccountId
     : (defaultAccountId ?? null);
-  const effectiveActiveAccountId = defaultProxyAccountId;
-  const selectionRequired = needsCodexAccountSelection;
-
-  React.useEffect(() => {
-    if (
-      onAccountSelect &&
-      codexSelection &&
-      selectedAccountId !== effectiveActiveAccountId
-    ) {
-      onAccountSelect(effectiveActiveAccountId);
-    }
-  }, [
-    codexSelection,
-    effectiveActiveAccountId,
-    onAccountSelect,
-    selectedAccountId,
-  ]);
+  const bindingService = accountSelectionMode === "provider";
+  const effectiveActiveAccountId = bindingService ? selectedAccountId : defaultProxyAccountId;
+  const selectionRequired = !bindingService && needsCodexAccountSelection;
 
   const finishCliLogin = async () => {
     const value = callbackUrl.trim();
     if (!value) return;
-    await submitOauthCallback(value);
+    const account = await submitOauthCallback(value);
+    onAccountSelect?.(account.id);
   };
   const activeAccount = effectiveActiveAccountId
     ? accounts.find((account) => account.id === effectiveActiveAccountId)
-    : accounts.length === 1
+    : !bindingService && accounts.length === 1
       ? accounts[0]
       : undefined;
   const activeWorkspaceId =
@@ -205,6 +194,10 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
   };
 
   const handleActiveAccountSelect = async (accountId: string) => {
+    if (bindingService) {
+      onAccountSelect?.(accountId);
+      return;
+    }
     await selectCodexActiveAccountAndNotify(
       accountId,
       selectActiveCodexAccount,
@@ -214,7 +207,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
 
   const removal = useAccountRemoval({
     accounts, selectedAccountId, onAccountSelect, removeAccountAsync, logoutAsync,
-    activeAccountId: effectiveActiveAccountId,
+    activeAccountId: defaultProxyAccountId,
   });
 
   if (isLoadingStatus || isStatusError) {
@@ -267,16 +260,15 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
     <div className={`space-y-4 ${className || ""}`}>
       {removal.dialog}
       {/* 认证状态标题 */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2 [overflow-wrap:anywhere]">
         <Label>{t("codexOauth.authStatus", "认证状态")}</Label>
         <ManagedAccountBadge hasAnyAccount={hasAnyAccount} selectionRequired={selectionRequired}>
           {selectionRequired
             ? t("codexOauth.selectionRequiredBadge", "Selection required")
             : activeAccount
-              ? t("codexOauth.activeAccountBadge", {
-                  login: activeAccount.login,
-                  defaultValue: `Active: ${activeAccount.login}`,
-                })
+              ? bindingService && activeAccount.id !== defaultProxyAccountId
+                ? `${t("accountAuth.selected")} · ${activeAccount.login}`
+                : t("codexOauth.activeAccountBadge", { login: activeAccount.login })
               : hasAnyAccount
                 ? t("codexOauth.accountCount", {
                     count: accounts.length,
@@ -301,32 +293,23 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
               {selectionRequired && (
                 <TriangleAlert className="h-4 w-4 text-amber-700 dark:text-amber-400" />
               )}
-              {t("codexOauth.activeProxyAccount", "Default account")}
+              {bindingService ? t("accountAuth.selectAccount") : t("codexOauth.activeProxyAccount", "Default account")}
             </Label>
-            <Select
+            <AccountSelect
+              placeholder={t("codexOauth.selectAccountPlaceholder", "Choose a ChatGPT account")}
               value={effectiveActiveAccountId ?? undefined}
               onValueChange={handleActiveAccountSelect}
               disabled={isSettingDefaultAccount}
             >
-              <SelectTrigger>
-                <SelectValue
-                  placeholder={t(
-                    "codexOauth.selectAccountPlaceholder",
-                    "Choose a ChatGPT account",
-                  )}
-                />
-              </SelectTrigger>
-              <SelectContent>
-                {accounts.map((account) => (
-                  <SelectItem key={account.id} value={account.id}>
-                    <div className="flex items-center gap-2">
-                      <User className="h-4 w-4 text-muted-foreground" />
-                      <span>{account.login}</span>
-                    </div>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              {accounts.map((account) => (
+                <SelectItem key={account.id} value={account.id}>
+                  <div className="flex items-center gap-2">
+                    <User className="h-4 w-4 text-muted-foreground" />
+                    <span>{account.login}{usageLabel(account.id)}</span>
+                  </div>
+                </SelectItem>
+              ))}
+            </AccountSelect>
             {selectionRequired && (
               <p className="text-xs text-amber-800 dark:text-amber-300">
                 {t(
@@ -751,7 +734,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
       )}
 
       {/* 注销所有账号 */}
-      {hasAnyAccount && accounts.length > 1 && (
+      {showLoggedInAccounts && hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"

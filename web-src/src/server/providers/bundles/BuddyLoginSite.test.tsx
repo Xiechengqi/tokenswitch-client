@@ -764,3 +764,116 @@ it("ignores a late import result after leaving a product and returning to the sa
     await act(async () => root.unmount()); client.clear(); container.remove();
   }
 });
+
+describe("service account selection", () => {
+  const product = "codebuddy_oauth";
+  const busy = { ...account(product, "intl"), is_default: true };
+  const spare = { ...account(product, "cn"), id: "spare", displayName: "Spare" };
+  const saved = fixture(product);
+  const extra = Array.from({ length: 4 }, (_, i) => ({ ...saved, id: "other-" + i, name: "Other " + i }));
+  async function editor(mode: "create" | "edit" | "duplicate" | "picker", status: "pending" | "success" | "error" = "success") {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["account-capabilities"], [{ providerType: product, inferenceBindingSupported: true,
+      credentialOwnership: "managed_account", supportsStartLogin: true }]);
+    const render = async (bundles = [saved], bundlesStatus = status, initialAccountId?: string) => {
+      await act(async () => root.render(<QueryClientProvider client={client}>
+        <ProviderBundleEditor bundle={mode === "edit" || mode === "duplicate" ? saved : undefined}
+          duplicate={mode === "duplicate"} initialFamilyId={mode === "create" ? saved.familyId : undefined}
+          bundles={bundles} bundlesStatus={bundlesStatus} initialAccountId={initialAccountId}
+          onSaved={mocks.saved} onCancel={() => {}} />
+      </QueryClientProvider>));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    };
+    const select = () => container.querySelector<HTMLOptionElement>('option[value="buddy-account"]')!.closest("select")!;
+    return { render, container, select, close: async () => {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    } };
+  }
+
+  it.each([
+    ["busy default", [busy, spare], [saved], "success", undefined, spare.id],
+    ["idle default", [spare, busy], [], "success", undefined, busy.id],
+    ["requested", [busy, spare], [], "success", spare.id, spare.id],
+    ["all busy", [busy], [saved], "success", undefined, busy.id],
+    ["expired default", [{ ...busy, requiresReauthorization: true }, spare], [], "success", undefined, spare.id],
+    ["only expired idle", [busy, { ...spare, requiresReauthorization: true }], [saved], "success", undefined, busy.id],
+    ["unavailable", [busy, spare], [], "error", undefined, busy.id],
+  ] as const)("chooses the initial account for %s", async (_, accounts, bundles, status, requested, expected) => {
+    mocks.accounts = [...accounts];
+    const view = await editor("create");
+    try {
+      await view.render([...bundles], status, requested);
+      expect(view.select().value).toBe(expected);
+      expect(view.container.textContent).not.toContain(i18n.t("accountAuth.logoutAll"));
+      expect(view.container.textContent).not.toContain(i18n.t("providerBundle.unsaved"));
+    } finally { await view.close(); }
+  });
+
+  it.each([false, true])("waits for services and respects a manual selection (manual=%s)", async manual => {
+    mocks.accounts = [busy, spare];
+    const view = await editor("create");
+    try {
+      await view.render([], "pending");
+      expect(view.container.querySelector("#bundle-title")?.parentElement?.textContent).not.toContain(busy.displayName);
+      if (manual) await act(async () => {
+        const select = view.select();
+        select.value = busy.id;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await view.render();
+      expect(view.select().value).toBe(manual ? busy.id : spare.id);
+      expect(view.select().options[0].textContent).toContain(i18n.t("accounts.usedBy", { name: saved.name }));
+      const link = Array.from(view.container.querySelectorAll("button")).find(b => b.textContent === saved.name);
+      expect(!!link).toBe(manual);
+      if (manual) expect(link!.parentElement!.textContent).toContain(i18n.t("accounts.shared"));
+    } finally { await view.close(); }
+  });
+
+  it.each(["edit", "duplicate"] as const)("keeps the binding for %s and excludes only the edited service", async mode => {
+    mocks.accounts = [busy, spare];
+    const view = await editor(mode);
+    try {
+      await view.render([saved, ...extra]);
+      expect(view.select().value).toBe(busy.id);
+      const count = mode === "edit" ? 4 : 5;
+      expect(view.select().options[0].textContent).toContain(i18n.t("accounts.usedByMany", { count }));
+      const links = Array.from(view.container.querySelectorAll("button")).filter(b => b.textContent?.startsWith("Other ") || b.textContent === saved.name);
+      expect(links.map(b => b.textContent)).toEqual(mode === "edit" ? ["Other 0", "Other 1", "Other 2"] : ["Buddy", "Other 0", "Other 1"]);
+      expect(view.container.textContent).toContain(i18n.t("accounts.another", { count: count - 3 }));
+      await view.render();
+      expect(view.container.textContent?.includes(i18n.t("accounts.shared"))).toBe(mode === "duplicate");
+    } finally { await view.close(); }
+  });
+
+  it("counts only idle usable accounts in the picker", async () => {
+    mocks.accounts = [busy, spare, { ...spare, id: "expired", requiresReauthorization: true }];
+    const view = await editor("picker");
+    try {
+      await view.render();
+      const hint = i18n.t("accounts.idle", { count: 1 });
+      expect(Array.from(view.container.querySelectorAll("button")).filter(b => b.textContent?.includes(hint))
+        .map(b => b.textContent)).toEqual([expect.stringContaining("CodeBuddy")]);
+      await view.render([], "error");
+      expect(view.container.textContent).not.toContain(hint);
+    } finally { await view.close(); }
+  });
+
+  it("selects the login completed here even when an account was already selected", async () => {
+    mocks.accounts = [busy];
+    mocks.start.mockResolvedValue({ device_code: "flow", flow: "browser", verification_uri: "https://example.invalid", expires_in: 60, interval: 1 });
+    mocks.poll.mockImplementationOnce(async () => { mocks.accounts = [busy, spare]; return spare; });
+    const view = await editor("create");
+    try {
+      await view.render();
+      const login = Array.from(view.container.querySelectorAll("button")).find(b => b.textContent === i18n.t("accountAuth.addAnotherAccount"))!;
+      await act(async () => login.click());
+      await view.render();
+      expect(view.select().value).toBe(spare.id);
+    } finally { await view.close(); }
+  });
+});

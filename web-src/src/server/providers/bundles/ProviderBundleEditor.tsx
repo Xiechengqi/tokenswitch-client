@@ -39,6 +39,7 @@ import {
   useDisclosurePreferences,
   type ProviderDisclosureValues,
 } from "@/components/providers/providerDisclosures";
+import { AccountServices } from "@/components/providers/forms/AccountUsage";
 import { AccountLoginExpired } from "@/components/providers/forms/ManagedAccountBadge";
 import { ClaudeLimitResetPanel } from "@/components/providers/forms/ClaudeLimitResetPanel";
 import { CodexBankedResetPanel } from "@/components/providers/forms/CodexBankedResetPanel";
@@ -104,6 +105,7 @@ import {
   providerBundlePrimaryResource,
   providerBundleTestResource,
   savedManagedAccount,
+  servicesUsingAccounts,
 } from "./bundleCard";
 import { useProviderHealth } from "@/lib/query/providerHealth";
 import { readUpstreamModel, readModelPolicy } from "@/server/providers/editor/providerDraft";
@@ -128,6 +130,8 @@ interface ProviderBundleEditorProps {
   navigation?: ServerNavigation;
   leaveRef?: React.Ref<(leave: () => void) => void>;
   initialFamilyId?: string;
+  initialAccountId?: string;
+  bundlesStatus?: "pending" | "success" | "error";
   onCreateGrok?: () => void;
   bundle?: ProviderBundleView;
   bundles?: ProviderBundleView[];
@@ -327,6 +331,7 @@ export function ProviderBundleEditor(props: ProviderBundleEditorProps) {
     props.bundle?.id,
     props.duplicate,
     props.initialFamilyId,
+    props.initialAccountId,
   ]);
   return <ActiveProviderBundleEditor key={editorKey} {...props} workspaceId={workspaceId} />;
 }
@@ -336,6 +341,8 @@ function ActiveProviderBundleEditor({
   onOpenShareSettings,
   leaveRef,
   initialFamilyId,
+  initialAccountId,
+  bundlesStatus = "success",
   workspaceId,
   bundle,
   bundles = [],
@@ -509,6 +516,16 @@ function ActiveProviderBundleEditor({
     check.state?.results,
   );
   const { accounts } = modelCatalogs;
+  const accountServices = useMemo(() => {
+    const usage = new Map<string, ProviderBundleView[]>();
+    if (bundlesStatus !== "success" || !accounts.length) return usage;
+    const others = bundles.filter(item => item.id !== draft.id);
+    for (const account of accounts) {
+      const usedBy = servicesUsingAccounts(others, [account]);
+      if (usedBy.length) usage.set(account.id, usedBy);
+    }
+    return usage;
+  }, [accounts, bundles, bundlesStatus, draft.id]);
   const driverMenu = driverFieldOpen
     ? modelCatalogs.oauthCatalog(["codex"], "fixed")?.control.data
     : undefined;
@@ -569,8 +586,12 @@ function ActiveProviderBundleEditor({
       });
       return;
     }
-    if (persisted) return;
-    const preferred = preferredManagedAccount(accounts);
+    if (persisted || (!copied && bundlesStatus === "pending")) return;
+    const preferred = preferredManagedAccount(
+      accounts,
+      copied || bundlesStatus === "error" ? undefined : accountServices,
+      draft.familyId === initialFamilyId ? initialAccountId : undefined,
+    );
     if (!preferred) return;
     state.setInitialAccount(preferred.id, preferred.authIdentityGeneration);
     setDraft((current) => {
@@ -581,7 +602,8 @@ function ActiveProviderBundleEditor({
         accountGeneration: preferred.authIdentityGeneration,
       };
     });
-  }, [accounts, credentialProfile?.credentialPolicy.mode, draft.accountGeneration, draft.accountId]);
+  }, [accounts, accountServices, bundlesStatus, copied, persisted, initialAccountId, initialFamilyId,
+    credentialProfile?.credentialPolicy.mode, draft.familyId, draft.accountGeneration, draft.accountId]);
 
   useEffect(() => {
     if (initialSection === "repair") {
@@ -793,28 +815,30 @@ function ActiveProviderBundleEditor({
         <AccountRepair key={JSON.stringify([repairTarget.provider, repairTarget.id, repairTarget.authIdentityGeneration])}
           bound={repairTarget} catalogError={repairTarget === boundBuddy && modelCatalogs.buddyCatalog.error} />
       )}
-      <AccountLoginExpired.Provider value={loginExpired}>
-        <ProviderConnectionSection
-          state={state}
-          duplicateName={bundles.some(item => item.id !== draft.id && item.name.trim() === draft.name.trim())}
-          onNameChange={(name) => {
-            nameEdited.current = true;
-            setDraft(current => ({ ...current, name }));
-          }}
-          family={family}
-          accounts={accounts}
-          validationState={validationState}
-          persisted={persisted}
-          savedBundle={savedBundle}
-          check={{ ...check, fixModel }}
-          onCheck={runCheck}
-          onOpenModels={openModels}
-          accountCheck={accountCheck}
-          onCheckAccount={checkAccount}
-          surfaceTone={(surface) => surfaceTone(surface.app)}
-          gap={reportIssues ? readiness.connection : null}
-        />
-      </AccountLoginExpired.Provider>
+      <AccountServices.Provider value={accountServices}>
+        <AccountLoginExpired.Provider value={loginExpired}>
+          <ProviderConnectionSection
+            state={state}
+            duplicateName={bundles.some(item => item.id !== draft.id && item.name.trim() === draft.name.trim())}
+            onNameChange={(name) => {
+              nameEdited.current = true;
+              setDraft(current => ({ ...current, name }));
+            }}
+            family={family}
+            accounts={accounts}
+            validationState={validationState}
+            persisted={persisted}
+            savedBundle={savedBundle}
+            check={{ ...check, fixModel }}
+            onCheck={runCheck}
+            onOpenModels={openModels}
+            accountCheck={accountCheck}
+            onCheckAccount={checkAccount}
+            surfaceTone={(surface) => surfaceTone(surface.app)}
+            gap={reportIssues ? readiness.connection : null}
+          />
+        </AccountLoginExpired.Provider>
+      </AccountServices.Provider>
     </FlatCardsProvider>
   );
   const modelsCard = (
@@ -1265,7 +1289,10 @@ function ActiveProviderBundleEditor({
         </div>
       ) : showFamilyStep ? (
         <div id="bundle-section-family">
-          <FamilyPicker selectedFamilyId={picked ? draft.familyId : undefined} onSelect={pickFamily} />
+          <FamilyPicker selectedFamilyId={picked ? draft.familyId : undefined} onSelect={pickFamily}
+            idleAccounts={bundlesStatus === "success" && !accountsQuery.isError ? accountsQuery.data?.filter(
+              account => !account.requiresReauthorization && !servicesUsingAccounts(bundles, [account]).length,
+            ) : undefined} />
         </div>
       ) : (
         <div id="bundle-section-connect" className="min-w-0 space-y-4">

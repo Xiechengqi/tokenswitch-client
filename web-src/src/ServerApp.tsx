@@ -104,7 +104,8 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       </Suspense>
     );
 
-  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService, troubleCount: number, showTrouble: () => void) => panel && (
+  const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService, troubleCount: number,
+    showTrouble: () => void, createService?: (familyId: string, accountId: string) => void) => panel && (
     <OpenAccountService.Provider value={editService}>
     <Dialog
       open
@@ -136,7 +137,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         </DialogHeader>
         {panel.kind === "auth" && (
           <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 min-w-0 overflow-y-auto py-4")}>
-            <AuthCenterPanel serverMode />
+            <AuthCenterPanel serverMode onCreate={createService} />
           </div>
         )}
         {panel.kind === "shares" && (
@@ -187,6 +188,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
           <ProviderBundlesPage
             navigation={navigation}
             renderOverview={panel ? renderPanel : undefined}
+            onOpenAccounts={() => openPanel({ kind: "auth" })}
             onOpenUsage={initial => openPanel({ kind: "usage", initial })}
             onOpenShareSettings={() => openPanel({ kind: "settings", tab: "connection" })}
             onOpenAlertSettings={() => openPanel({ kind: "settings", section: SERVICE_ALERTS_SETTINGS_SECTION })}

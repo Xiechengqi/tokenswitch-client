@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import React from "react";
@@ -19,13 +20,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AccountSubscriptionExpiryControl } from "@/components/settings/AccountSubscriptionExpiryControl";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { authApi } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
@@ -48,6 +43,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
   showLoggedInAccounts = false,
   allowDefaultAccountOption = true,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [copied, setCopied] = React.useState(false);
   const importPanel = useProviderPanel("grok.import");
@@ -277,40 +273,32 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
               defaultValue: "选择账号",
             })}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("grokOauth.selectAccountPlaceholder", { defaultValue: "选择一个 Grok 账号" })}
             value={
               selectedAccountId ??
               (allowDefaultAccountOption ? "none" : undefined)
             }
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t("grokOauth.selectAccountPlaceholder", {
-                  defaultValue: "选择一个 Grok 账号",
-                })}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {allowDefaultAccountOption && (
-                <SelectItem value="none">
-                  <span className="text-muted-foreground">
-                    {t("grokOauth.useDefaultAccount", {
-                      defaultValue: "使用默认账号",
-                    })}
-                  </span>
-                </SelectItem>
-              )}
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  <div className="flex items-center gap-2">
-                    <User className="h-4 w-4 text-muted-foreground" />
-                    <span>{account.login}</span>
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            {allowDefaultAccountOption && (
+              <SelectItem value="none">
+                <span className="text-muted-foreground">
+                  {t("grokOauth.useDefaultAccount", {
+                    defaultValue: "使用默认账号",
+                  })}
+                </span>
+              </SelectItem>
+            )}
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                <div className="flex items-center gap-2">
+                  <User className="h-4 w-4 text-muted-foreground" />
+                  <span>{account.login}{usageLabel(account.id)}</span>
+                </div>
+              </SelectItem>
+            ))}
+          </AccountSelect>
         </div>
       )}
 
@@ -451,7 +439,7 @@ export const GrokOAuthSection: React.FC<GrokOAuthSectionProps> = ({
 
       {error && <p className="text-sm text-destructive">{error}</p>}
 
-      {hasAnyAccount && (
+      {showLoggedInAccounts && hasAnyAccount && (
         <Button
           type="button"
           variant="outline"

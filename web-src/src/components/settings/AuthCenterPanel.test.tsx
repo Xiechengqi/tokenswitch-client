@@ -9,14 +9,19 @@ import { SERVER_DEFAULT_SETTINGS } from "@/lib/serverDefaultSettings";
 import { oauthQuotaAccountKey } from "@/lib/query/oauthQuotaKeys";
 import { getIconUrl } from "@/icons/extracted";
 import i18n from "@/i18n";
+import { ManagedAccountSection } from "@/components/providers/forms/ManagedAccountSection";
+import { AccountServices } from "@/components/providers/forms/AccountUsage";
 import { OpenAccountService } from "@/components/providers/forms/useAccountRemoval";
 import { HttpResponseError } from "@/lib/runtime";
+import { familyLabel, filterFamilies } from "@/server/providers/bundles/familyCatalog";
+import { profileById, providerRegistry } from "@/server/providerRegistry";
+import { managedAuthProvidersMatch } from "@/lib/authBinding";
 import { AuthCenterPanel } from "./AuthCenterPanel";
 
 const mocks = vi.hoisted(() => ({
   loadCapabilities: vi.fn(), start: vi.fn(), poll: vi.fn(), cancel: vi.fn(),
   importCredentials: vi.fn(), listAccounts: vi.fn(), setDefault: vi.fn(),
-  success: vi.fn(), edit: vi.fn(), remove: vi.fn(), logout: vi.fn(), saveSettings: vi.fn(), error: vi.fn(),
+  create: vi.fn(), success: vi.fn(), edit: vi.fn(), remove: vi.fn(), logout: vi.fn(), saveSettings: vi.fn(), error: vi.fn(),
   accounts: [] as ManagedAuthAccount[],
 }));
 vi.mock("sonner", () => ({ toast: { error: mocks.error, success: mocks.success } }));
@@ -88,7 +93,6 @@ function account(product: BuddyProviderType, site: CodeBuddySite, suffix: string
 }
 
 const products = ["codebuddy_oauth", "workbuddy_oauth"] as const;
-const label = (product: BuddyProviderType) => product === "workbuddy_oauth" ? "WorkBuddy" : "CodeBuddy";
 const namespace = (product: BuddyProviderType) => product === "workbuddy_oauth" ? "workBuddyOauth" : "codeBuddyOauth";
 let container: HTMLDivElement;
 let root: Root;
@@ -101,24 +105,24 @@ async function click(button: HTMLElement) {
   await act(async () => button.click());
   await settle();
 }
-async function mount(capabilities: AccountManagerCapability[] | null = products.map((product) => capability(product))) {
+async function mount(capabilities: AccountManagerCapability[] | null = products.map((product) => capability(product)), canCreate = true) {
   if (capabilities) client.setQueryData(["account-capabilities"], capabilities);
   await act(async () => root.render(
     <QueryClientProvider client={client}>
-      <OpenAccountService.Provider value={mocks.edit}><AuthCenterPanel serverMode /></OpenAccountService.Provider>
+      <OpenAccountService.Provider value={mocks.edit}><AuthCenterPanel serverMode onCreate={canCreate ? mocks.create : undefined} /></OpenAccountService.Provider>
     </QueryClientProvider>,
   ));
   await settle();
 }
 function trigger(product: BuddyProviderType) {
   return Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
-    .find((button) => button.textContent === `${label(product)} OAuth`)!;
+    .find((button) => button.closest("[data-account-product]")?.getAttribute("data-account-product") === product.split("_")[0])!;
 }
 function panel(product: BuddyProviderType) {
   return trigger(product).closest<HTMLDivElement>("div[data-state]")!;
 }
 function accountRow(section: HTMLElement, name: string) {
-  return Array.from(section.querySelectorAll("span"))
+  return Array.from(section.querySelectorAll('[role="region"] span'))
     .find((span) => span.textContent === name)!.parentElement!.parentElement!;
 }
 function buttonWithin(element: HTMLElement, text: string) {
@@ -227,6 +231,8 @@ describe.each(products)("%s in AuthCenter", (product) => {
     await settle();
     expect(mocks.poll).toHaveBeenCalledWith(product, `${product}-flow`, undefined, undefined);
     expect(panel(product).textContent).toContain(added.displayName);
+    await click(buttonWithin(panel(product), i18n.t("accounts.create")));
+    expect(mocks.create).toHaveBeenCalledWith(`family.${product}`, added.id);
     expect(panel(product).querySelector<HTMLSelectElement>("select")!.disabled).toBe(false);
     expect(panel(product).querySelectorAll("select")).toHaveLength(1);
     expect(client.getQueryState(quotaKey)?.isInvalidated).toBe(true);
@@ -513,7 +519,7 @@ it("shows six collapsed accounts, all service bindings and the remaining login c
     expect(row.textContent).toContain("Plus");
     expect(row.textContent).toContain(i18n.t("accountAuth.defaultAccount"));
     expect(Array.from(row.querySelectorAll("button"), button => button.textContent))
-      .toEqual(item === a ? ["One"] : item === b ? ["One", "Two"] : []);
+      .toEqual(item === a ? ["One"] : item === b ? ["One", "Two"] : [i18n.t("accounts.create")]);
     if (item !== a && item !== b) expect(row.textContent).toContain(i18n.t("accounts.unused"));
   }
   const headings = container.querySelectorAll("[data-orientation] > h3");
@@ -531,10 +537,11 @@ it("prioritizes expired accounts and expands an unused account for login", async
   await mount();
   const first = container.querySelector("li")!;
   expect(first.textContent).toContain(mocks.accounts[1].displayName);
+  expect(first.textContent).not.toContain(i18n.t("accounts.create"));
   expect(first.querySelector(".text-destructive")?.textContent).toBe(i18n.t("accountRepair.invalid"));
   await click(buttonWithin(container, i18n.t("accountRepair.login")));
   expect(trigger("workbuddy_oauth").getAttribute("aria-expanded")).toBe("true");
-  expect(panel("workbuddy_oauth").querySelector("li")).toBeNull();
+  expect(panel("workbuddy_oauth").querySelector("li")?.textContent).not.toContain(i18n.t("accounts.create"));
 });
 
 it.each(allProducts)("asks before removing an account from %s", async provider => {
@@ -610,10 +617,12 @@ it("never describes unavailable service data as unused", async () => {
   vi.mocked(providersApi.getBundles).mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
   await mount();
   expect(container.textContent).toContain(i18n.t("accounts.loading"));
+  expect(container.textContent).not.toContain(i18n.t("accounts.create"));
   await act(async () => reject(new Error("offline")));
   await settle();
   expect(container.textContent).toContain(i18n.t("accounts.unknown"));
   expect(container.textContent).not.toContain(i18n.t("accounts.unused"));
+  expect(container.textContent).not.toContain(i18n.t("accounts.create"));
 });
 
 it("keeps a running login mounted when its product moves to signed in", async () => {
@@ -634,10 +643,74 @@ it("keeps a running login mounted when its product moves to signed in", async ()
 it("provides account overview and removal messages in all four languages", () => {
   for (const locale of ["zh", "zh-TW", "en", "ja"]) {
     for (const key of ["settings.tabAuth", "settings.authCenter.title", ...[
+      "create", "createSignedIn", "idle", "usedBy", "usedByMany", "shared", "sharedMany", "another",
       "signedIn", "add", "unused", "loading", "unknown", "loadFailed", "remove", "removeAll",
       "consequence", "inUse", "open", "removed", "failed",
     ].map(k => "accounts." + k)]) {
       expect(i18n.getResource(locale, "translation", key), locale + " " + key).toBeTruthy();
     }
+  }
+});
+
+it("uses the picker labels and creation targets for all available account families", async () => {
+  mocks.accounts = allProducts.map(product => fixture(product));
+  await mount(allProducts.map(product => capability(product)));
+  for (const family of filterFamilies(providerRegistry.families, "")) {
+    const policy = profileById(family.credentialProfileId)!.credentialPolicy;
+    if (policy.mode !== "managed_account") continue;
+    const item = mocks.accounts.find(a => managedAuthProvidersMatch(a.provider, policy.accountProviderType))!;
+    const row = Array.from(container.querySelectorAll("li")).find(li => li.querySelector("span")?.textContent === item.id)!;
+    expect(row.closest("[data-account-product]")?.querySelector("button > div > span")?.textContent).toBe(familyLabel(family, i18n.t));
+    await click(buttonWithin(row, i18n.t("accounts.create")));
+    expect(mocks.create).toHaveBeenLastCalledWith(family.familyId, item.id);
+  }
+});
+
+it.each([true, false])("keeps service usage visible when expanded (creation allowed=%s)", async allowed => {
+  const used = account("codebuddy_oauth", "cn");
+  const idle = account("codebuddy_oauth", "intl");
+  mocks.accounts = [used, idle];
+  vi.mocked(providersApi.getBundles).mockResolvedValue([service("Existing", used)]);
+  await mount(undefined, allowed);
+  const section = panel("codebuddy_oauth");
+  for (const expanded of [false, true]) {
+    if (expanded) await click(trigger("codebuddy_oauth"));
+    expect(section.textContent).toContain(i18n.t("accounts.unused"));
+    buttonWithin(section, "Existing");
+    const create = Array.from(section.querySelectorAll("button")).filter(b => b.textContent === i18n.t("accounts.create"));
+    expect(create).toHaveLength(allowed ? 1 : 0);
+    if (allowed) {
+      await click(create[0]);
+      expect(mocks.create).toHaveBeenLastCalledWith("family.codebuddy_oauth", idle.id);
+    }
+  }
+});
+
+it.each(allProducts)("annotates the service account selector and hides bulk logout for %s", async provider => {
+  const item = fixture(provider, "Member");
+  const spare = fixture(provider, "Spare");
+  mocks.accounts = [item, spare];
+  client.setQueryData(["account-capabilities"], [capability(provider)]);
+  client.setQueryData(["managed-auth-status", provider], {
+    provider, authenticated: true, accounts: mocks.accounts, default_account_id: item.id,
+  });
+  const chooseAccount = vi.fn();
+  await act(async () => root.render(
+    <QueryClientProvider client={client}>
+      <AccountServices.Provider value={new Map([[item.id, [service("Existing", item)]]])}>
+        <ManagedAccountSection providerType={provider} selectedAccountId={item.id} onAccountSelect={chooseAccount} />
+      </AccountServices.Provider>
+    </QueryClientProvider>,
+  ));
+  await settle();
+  const option = container.querySelector<HTMLOptionElement>('option[value="Member"]')!;
+  expect(option?.textContent).toContain(i18n.t("accounts.usedBy", { name: "Existing" }));
+  expect(container.querySelector('option[value="Spare"]')?.textContent).not.toContain("Existing");
+  expect(container.textContent).toContain(i18n.t("accounts.shared"));
+  expect(container.querySelector(".lucide-log-out")).toBeNull();
+  const select = option.closest("select")!;
+  if (select.querySelector('option[value="none"]')) {
+    await act(async () => { select.value = "none"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+    expect(chooseAccount).toHaveBeenCalledWith(item.id);
   }
 });

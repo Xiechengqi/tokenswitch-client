@@ -1,3 +1,4 @@
+import { AccountUsageHint, useAccountUsageLabel } from "./AccountUsage";
 import { useAccountRemoval } from "./useAccountRemoval";
 import { AccountLoginExpired, ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useContext, useState } from "react";
@@ -90,6 +91,7 @@ export function MuseAccountSection({ provider, ...props }: Props) {
 }
 
 function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "provider">) {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const { accounts, refetchStatus, removeAccountAsync, invalidateAccountViews } = useManagedAuth("muse_web");
   const expired = useContext(AccountLoginExpired);
@@ -141,8 +143,9 @@ function MuseWebSection({ selectedAccountId, onAccountSelect }: Omit<Props, "pro
       <select className="w-full rounded border p-2" aria-label={t("muse.web")} value={id}
         onChange={(event) => choose(event.target.value)}>
         <option value="">{t("muse.web")}</option>
-        {accounts.map(account => <option key={account.id} value={account.id}>{account.email || account.id}</option>)}
+        {accounts.map(account => <option key={account.id} value={account.id}>{account.email || account.id}{usageLabel(account.id)}</option>)}
       </select>
+      <AccountUsageHint id={id} />
       {accounts.filter(a => a.id === id).map(a => (
         <div key={a.id} className="text-sm">
           <p>{[a.subscriptionLevel, quotaSummary(a, t)].filter(Boolean).join(" · ")}</p>

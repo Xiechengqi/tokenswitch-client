@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import React from "react";
 import {
@@ -17,13 +18,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -100,6 +95,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
   showLoggedInAccounts = false,
   allowDefaultAccountOption = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   const [copiedCode, setCopiedCode] = React.useState(false);
   const [copiedLink, setCopiedLink] = React.useState(false);
@@ -137,12 +133,6 @@ export const DeviceCodeManagedAccountSection: React.FC<
   React.useEffect(() => {
     onLoginBusyChange?.(loginBusy, loginSiteRef.current);
   }, [loginBusy, onLoginBusyChange]);
-
-  React.useEffect(() => {
-    if (!selectedAccountId && accounts.length === 1) {
-      onAccountSelect?.(accounts[0].id);
-    }
-  }, [accounts, onAccountSelect, selectedAccountId]);
 
   React.useEffect(() => {
     setCallbackUrl("");
@@ -450,7 +440,8 @@ export const DeviceCodeManagedAccountSection: React.FC<
           <Label className="text-sm text-muted-foreground">
             {t("accountAuth.selectAccount")}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("accountAuth.selectAccountPlaceholder")}
             value={
               selectedAccountId ??
               (allowDefaultAccountOption ? "none" : undefined)
@@ -459,24 +450,17 @@ export const DeviceCodeManagedAccountSection: React.FC<
               onAccountSelect(value === "none" ? null : value)
             }
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t("accountAuth.selectAccountPlaceholder")}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {allowDefaultAccountOption ? (
-                <SelectItem value="none">
-                  {t("accountAuth.useDefaultAccount")}
-                </SelectItem>
-              ) : null}
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  {managedAuthAccountLabel(account)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            {allowDefaultAccountOption ? (
+              <SelectItem value="none">
+                {t("accountAuth.useDefaultAccount")}
+              </SelectItem>
+            ) : null}
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                {managedAuthAccountLabel(account)}{usageLabel(account.id)}
+              </SelectItem>
+            ))}
+          </AccountSelect>
         </div>
       ) : null}
 
@@ -501,7 +485,7 @@ export const DeviceCodeManagedAccountSection: React.FC<
 
       {!loginRow && loginFeedback}
 
-      {hasAnyAccount && !reauthorizationOnly ? (
+      {showLoggedInAccounts && hasAnyAccount && !reauthorizationOnly ? (
         <Button
           type="button"
           variant="outline"

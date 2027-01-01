@@ -292,6 +292,91 @@ describe("Client navigation", () => {
     expect(location.search).toBe("?embed=1&view=providers");
   });
 
+  const member = (id: string) => ({
+    id, provider: "claude_oauth", login: id, authIdentityGeneration: 3, is_default: id === "first",
+    subscriptionExpiry: { capability: "automatic", rule: null },
+  } as auth.ManagedAuthAccount);
+
+  it.each([0, 1, 2])("offers the right home action for %i usable signed-in accounts", async count => {
+    const accounts = [member("first"), member("second")].slice(0, count);
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue([...accounts, { ...member("expired"), requiresReauthorization: true }]);
+    await mount("owner");
+    expect(!!control("accounts.createSignedIn")).toBe(count > 0);
+    if (!count) return;
+    await act(async () => control("accounts.createSignedIn").click());
+    await settle();
+    if (count === 1) {
+      expect(container.querySelector("#bundle-field-name")).toBeTruthy();
+      expect(container.querySelector("#bundle-title")?.parentElement?.textContent).toContain("first");
+    } else expect(dialog()?.querySelector("h2")?.textContent).toBe(i18n.t("settings.tabAuth"));
+  });
+
+  it.each(["back", "cancel", "embedded cancel", "tenant"])("creates from Accounts and returns there via %s", async action => {
+    if (action !== "embedded cancel") history.replaceState(null, "", "/");
+    const accounts = [member("first"), member("private-second")];
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue(accounts);
+    await mount(action === "tenant" ? "tenant" : "owner");
+    client.setQueryData(["account-capabilities"], [{
+      providerType: "claude_oauth", supportsStartLogin: true, credentialOwnership: "managed_account", inferenceBindingSupported: true,
+    }]);
+    client.setQueryData(["managed-auth-status", "claude_oauth"], { accounts });
+    await navigate(i18n.t("settings.tabAuth"));
+    const create = Array.from(dialog().querySelectorAll("button")).filter(b => b.textContent === i18n.t("accounts.create"));
+    expect(create).toHaveLength(action === "tenant" ? 0 : 2);
+    if (action === "tenant") return;
+    await act(async () => create[1].click());
+    await settle();
+    expect(dialog()).toBeNull();
+    expect(container.querySelector("#bundle-field-name")).toBeTruthy();
+    expect(container.querySelector("#bundle-title")?.parentElement?.textContent).toContain("Claude OAuth");
+    expect(container.querySelector("#bundle-title")?.parentElement?.textContent).toContain("private-second");
+    expect(JSON.stringify([location.href, history.state])).not.toContain("private-second");
+    if (action === "back") await traverse("back");
+    else await closeWithHistory(() => control("common.cancel").click());
+    expect(dialog()?.querySelector("h2")?.textContent).toBe(i18n.t("settings.tabAuth"));
+  });
+
+  it("keeps the service choice separate from the Codex default and guards usage links", async () => {
+    history.replaceState(null, "", "/");
+    const accounts = [member("first"), member("second")].map(a => ({ ...a, provider: "codex_oauth" as const }));
+    vi.spyOn(auth, "authListAccounts").mockResolvedValue(accounts);
+    const linked = {
+      ...service, name: "Existing", familyId: "family.openai_oauth",
+      surfaces: { codex: { app: "codex", credentialSlots: [], providerType: "codex_oauth",
+        provider: { id: service.id, name: "Existing", settingsConfig: {}, meta: { providerType: "codex_oauth",
+          authBinding: { accountId: "first", authProvider: "codex_oauth", source: "managed_account", authIdentityGeneration: 3 } } },
+      } },
+    };
+    await mount("owner", [linked]);
+    client.setQueryData(["account-capabilities"], [{
+      providerType: "codex_oauth", supportsStartLogin: true, credentialOwnership: "managed_account", inferenceBindingSupported: true,
+    }]);
+    client.setQueryData(["managed-auth-status", "codex_oauth"], { accounts, authenticated: true,
+      default_account_id: "first", codex_oauth: { status: "selected", activeAccountId: "first" } });
+    await navigate(i18n.t("settings.tabAuth"));
+    expect(control("accounts.create")).toBeTruthy();
+    await act(async () => control("accounts.create").click());
+    await settle();
+    expect(container.querySelector("#bundle-title")?.parentElement?.textContent).toContain("second");
+    expect(container.textContent).not.toContain(i18n.t("codexOauth.activeAccountBadge", { login: "second" }));
+    expect(container.textContent).toContain(i18n.t("accountAuth.selected") + " · second");
+    await act(async () => {
+      client.setQueryData(["provider-bundles"], [{ ...linked, surfaces: { codex: { ...linked.surfaces.codex,
+        provider: { ...linked.surfaces.codex.provider, meta: { authBinding: { accountId: "second", authProvider: "codex_oauth" } } },
+      } } }]);
+      const name = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "Edited");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await settle();
+    const link = Array.from(container.querySelectorAll("button")).find(b => b.textContent === linked.name)!;
+    await act(async () => link.click());
+    expect(control("provider.unsavedChanges.discard")).toBeTruthy();
+    await act(async () => control("provider.unsavedChanges.discard").click());
+    await settle();
+    expect(param("editBundle")).toBe(service.id);
+  });
+
   it("opens a fresh add form on forward and handles Escape", async () => {
     history.replaceState(null, "", "/");
     await mount("owner", [service]);
@@ -748,7 +833,8 @@ describe("Client console role parity", () => {
       await settle();
     }
     const text = action === "repair" ? i18n.t("accountRepair.login") : action === "service" ? linked.name : i18n.t("accounts.open");
-    const link = Array.from(document.querySelectorAll('[role="dialog"] button')).find(button => button.textContent === text);
+    const link = Array.from(document.querySelectorAll(action === "service"
+      ? '[data-account-product] li button' : '[role="dialog"] button')).find(button => button.textContent === text);
     await act(async () => (link as HTMLButtonElement).click());
     await settle();
     expect(dialog()).toBeNull();

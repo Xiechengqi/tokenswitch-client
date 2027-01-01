@@ -1,3 +1,4 @@
+import { AccountSelect, useAccountUsageLabel } from "./AccountUsage";
 import { ManagedAccountBadge } from "./ManagedAccountBadge";
 import { useWorkspaceCommand } from "@/lib/workspaceScope";
 import { useHostLock } from "@/components/settings/HostLocked";
@@ -9,13 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { SelectItem } from "@/components/ui/select";
 import {
   Check,
   Copy,
@@ -52,6 +47,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
   onAccountSelect,
   showLoggedInAccounts = false,
 }) => {
+  const usageLabel = useAccountUsageLabel();
   const { t } = useTranslation();
   // Reading the host machine's Kiro credentials is host-only: a tenant sees
   // the button locked in place.
@@ -95,7 +91,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
   } = useKiroOauth();
 
   const handleAccountSelect = (value: string) => {
-    onAccountSelect?.(value === "none" ? null : value);
+    onAccountSelect?.(value === "none" ? defaultAccountId : value);
   };
 
   const accountDisplayName = (account: {
@@ -302,35 +298,27 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
               defaultValue: "选择账号",
             })}
           </Label>
-          <Select
+          <AccountSelect
+            placeholder={t("kiroOauth.selectAccountPlaceholder", { defaultValue: "选择一个 AWS Builder ID 账号" })}
             value={selectedAccountId || "none"}
             onValueChange={handleAccountSelect}
           >
-            <SelectTrigger>
-              <SelectValue
-                placeholder={t("kiroOauth.selectAccountPlaceholder", {
-                  defaultValue: "选择一个 AWS Builder ID 账号",
+            <SelectItem value="none">
+              <span className="text-muted-foreground">
+                {t("kiroOauth.useDefaultAccount", {
+                  defaultValue: "使用默认账号",
                 })}
-              />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">
-                <span className="text-muted-foreground">
-                  {t("kiroOauth.useDefaultAccount", {
-                    defaultValue: "使用默认账号",
-                  })}
-                </span>
+              </span>
+            </SelectItem>
+            {accounts.map((account) => (
+              <SelectItem key={account.id} value={account.id}>
+                <div className="flex items-center gap-2">
+                  <User className="h-4 w-4 text-muted-foreground" />
+                  <span>{accountDisplayName(account)}{usageLabel(account.id)}</span>
+                </div>
               </SelectItem>
-              {accounts.map((account) => (
-                <SelectItem key={account.id} value={account.id}>
-                  <div className="flex items-center gap-2">
-                    <User className="h-4 w-4 text-muted-foreground" />
-                    <span>{accountDisplayName(account)}</span>
-                  </div>
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            ))}
+          </AccountSelect>
         </div>
       )}
 
@@ -658,7 +646,7 @@ export const KiroOAuthSection: React.FC<KiroOAuthSectionProps> = ({
         </div>
       )}
 
-      {hasAnyAccount && accounts.length > 1 && (
+      {showLoggedInAccounts && hasAnyAccount && accounts.length > 1 && (
         <Button
           type="button"
           variant="outline"

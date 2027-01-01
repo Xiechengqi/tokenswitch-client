@@ -1,5 +1,5 @@
 import { errorDetail } from "@/utils/errorUtils";
-import { useState, useCallback, useRef, useEffect } from "react";
+import { createContext, useContext, useState, useCallback, useRef, useEffect } from "react";
 import i18n from "i18next";
 import { repairError } from "@/lib/authBinding";
 import { type QueryClient, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -45,11 +45,15 @@ export function refreshAccountViews(client: QueryClient, provider: ManagedAuthPr
   return Promise.all(keys.map(queryKey => client.invalidateQueries({ queryKey })));
 }
 
+// Only a successful poll started in this editor should switch its binding.
+export const OnAccountLogin = createContext<((id: string) => void) | undefined>(undefined);
+
 export function useManagedAuth(
   authProvider: ManagedAuthProvider,
   githubDomain?: string,
   repair?: ManagedAuthAccount,
 ) {
+  const onLogin = useContext(OnAccountLogin);
   const loginError = (e: unknown) => repair ? repairError(e, repair) : e instanceof Error ? e.message : String(e);
   const queryClient = useQueryClient();
   const queryKey = ["managed-auth-status", authProvider];
@@ -214,6 +218,7 @@ export function useManagedAuth(
             setPollingState("success");
             await invalidateManagedAccountViews();
             if (!isCurrentOperation(completionGeneration)) return;
+            onLogin?.(newAccount.id);
             setPollingState("idle");
             setDeviceCode(null);
             setError(null);

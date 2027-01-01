@@ -5,6 +5,8 @@ import { Search } from "lucide-react";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import type { ManagedAuthAccount } from "@/lib/api/auth";
+import { managedAuthProvidersMatch } from "@/lib/authBinding";
 import { cn } from "@/lib/utils";
 import {
   profileById,
@@ -63,10 +65,12 @@ function categoryLabel(
 
 export function FamilyPicker({
   selectedFamilyId,
+  idleAccounts = [],
   onSelect,
 }: {
   /** Set only when there is a draft to come back to. */
   selectedFamilyId?: string;
+  idleAccounts?: ManagedAuthAccount[];
   onSelect: (familyId: string) => void;
 }) {
   const { t } = useTranslation();
@@ -172,6 +176,10 @@ export function FamilyPicker({
                     const supported = familySupportedApps(family);
                     const label = familyLabel(family, t);
                     const experimental = familyIsExperimental(family);
+                    const policy = profileById(family.credentialProfileId)?.credentialPolicy;
+                    const idle = policy?.mode === "managed_account"
+                      ? idleAccounts.filter(account => managedAuthProvidersMatch(account.provider, policy.accountProviderType)).length
+                      : 0;
                     // The group already says what to bring; a line is added only where that is not enough.
                     const guide = PLAN_KEY_GUIDES[family.familyId];
                     const note = guide
@@ -215,6 +223,7 @@ export function FamilyPicker({
                             ))}
                           </span>
                         </div>
+                        {idle > 0 && <span className="text-xs text-foreground">{t("accounts.idle", { count: idle })}</span>}
                         {note ? <span className="text-xs text-muted-foreground">{note}</span> : null}
                       </button>
                     );

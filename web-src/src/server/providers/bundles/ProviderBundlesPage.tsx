@@ -40,7 +40,7 @@ import { toast } from "sonner";
 import { ClaudeIcon, CodexIcon, GeminiIcon } from "@/components/BrandIcons";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { familyById, isArchivedFamily } from "@/server/providerRegistry";
-import { familyLabel } from "./familyCatalog";
+import { accountFamily, familyLabel } from "./familyCatalog";
 import { resolveBundleIcon } from "./bundleIcon";
 import { useProviderHealthMap } from "@/lib/query/providerHealth";
 import { healthTarget, serviceTrouble } from "./serviceTrouble";
@@ -115,7 +115,9 @@ export type ResolveShareService = (share: ShareRecord) => ShareService | undefin
 
 interface ProviderBundlesPageProps {
   navigation: ServerNavigation;
-  renderOverview?: (resolve: ResolveShareService, edit: EditAccountService, troubleCount: number, showTrouble: () => void) => ReactNode;
+  renderOverview?: (resolve: ResolveShareService, edit: EditAccountService, troubleCount: number, showTrouble: () => void,
+    create?: (familyId: string, accountId: string) => void) => ReactNode;
+  onOpenAccounts?: () => void;
   onOpenUsage?: (entry: UsageEntry) => void;
   onOpenShareSettings?: () => void;
   onOpenAlertSettings?: () => void;
@@ -168,6 +170,7 @@ function canFixAccountBinding(error: unknown) {
 export function ProviderBundlesPage({
   navigation,
   renderOverview,
+  onOpenAccounts,
   onOpenUsage,
   onOpenShareSettings,
   onOpenAlertSettings,
@@ -495,6 +498,16 @@ export function ProviderBundlesPage({
   };
   const editAccountService: EditAccountService = (bundle, repair) =>
     repair === "model" ? editService(bundle, "model") : editService(bundle, repair ? "repair" : undefined, repair?.id);
+  const canCreate = !tenant && (!commands || (
+    commands.has("upsert_provider_bundle") && commands.has("save_provider_bundle_share")
+  ));
+  const createService = canCreate
+    ? (familyId: string, accountId: string) => {
+        const create = () => openEditor({ mode: "create", familyId, accountId, fromAccounts: page.panel?.kind === "auth" });
+        if (leaveRef.current) leaveRef.current(create);
+        else create();
+      }
+    : undefined;
   const overview = renderOverview?.(share => {
     const matches = bundles.filter(bundle => sharesByBundle.get(bundle.id)?.id === share.id);
     const bundle = matches[0];
@@ -516,7 +529,7 @@ export function ProviderBundlesPage({
     };
     if (leaveRef.current) leaveRef.current(show);
     else show();
-  });
+  }, createService);
 
   if (editing) {
     return (
@@ -528,6 +541,8 @@ export function ProviderBundlesPage({
         navigation={navigation}
         leaveRef={leaveRef}
         bundles={bundles}
+        bundlesStatus={bundlesQuery.status}
+        initialAccountId={editing.mode === "create" ? editing.accountId : undefined}
         repairReason={!tenant && editing.mode === "edit" && editing.initialSection === "repair" &&
           publishErrors[editing.bundle.id]?.editAccount ? publishErrors[editing.bundle.id].message : undefined}
         repairAccountId={editing.mode === "edit" ? editing.repairAccountId : undefined}
@@ -594,6 +609,12 @@ export function ProviderBundlesPage({
     if (list) list.scrollTop = 0;
   };
 
+  const idle = createService && !allBundles.length && accountsQuery.isSuccess
+    ? accountsQuery.data.flatMap(account => {
+        const family = !account.requiresReauthorization && accountFamily(account.provider);
+        return family ? [{ familyId: family.familyId, accountId: account.id }] : [];
+      })
+    : [];
   const addLabel = tenant && !bundles.length ? t("provider.tenantTitle") : t("providers.addProvider");
   const filterClass = (pressed: boolean) => cn(
     "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary",
@@ -769,6 +790,12 @@ export function ProviderBundlesPage({
           <p className="mt-2 max-w-lg text-sm text-muted-foreground">
             {t("provider.noProvidersDescription")}
           </p>
+          {createService && idle.length > 0 && (
+            <Button className="mt-6 h-auto min-h-10 max-w-full whitespace-normal [overflow-wrap:anywhere]"
+              onClick={() => idle.length === 1 ? createService(idle[0].familyId, idle[0].accountId) : onOpenAccounts?.()}>
+              {t("accounts.createSignedIn")}
+            </Button>
+          )}
           <Button variant="outline" className="mt-6 focus-visible:ring-inset" onClick={() => openEditor({ mode: "create" })}>
             <Plus className="mr-2 h-4 w-4" />
             {t("providers.addProvider", { defaultValue: "添加服务" })}

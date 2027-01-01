@@ -24,7 +24,7 @@ interface ClaudePasteCodeParams {
   code: string;
 }
 
-export function useClaudeOauth() {
+export function useClaudeOauth(onLogin?: (id: string) => void) {
   const queryClient = useQueryClient();
   const queryKey = ["managed-auth-status", "claude_oauth"];
 
@@ -166,6 +166,7 @@ export function useClaudeOauth() {
               setAuthState("success");
               await invalidateClaudeAccountViews();
               if (!isCurrentOperation(completionGeneration)) return;
+              onLogin?.(newAccount.id);
               setAuthState("idle");
               setDeviceCode(null);
               setError(null);
@@ -204,13 +205,14 @@ export function useClaudeOauth() {
   const submitPasteCodeMutation = useMutation({
     mutationFn: async ({ deviceCode: dc, code }: ClaudePasteCodeParams) =>
       authApi.authSubmitOauthCode("claude_oauth", dc, code),
-    onSuccess: async (_, params) => {
+    onSuccess: async (account, params) => {
       const completionGeneration = retireOperation(params.operationGeneration);
       if (completionGeneration === null) return;
       stopPolling();
       setAuthState("success");
       await invalidateClaudeAccountViews();
       if (!isCurrentOperation(completionGeneration)) return;
+      onLogin?.(account.id);
       setAuthState("idle");
       setDeviceCode(null);
       setError(null);
