@@ -81,7 +81,7 @@ async function mount(allowed = true) {
 }
 async function openSettings() {
   await click(button("设置"));
-  const tab = buttons().find(b => b.role === "tab" && b.textContent === i18n.t("settings.tabShare"))!;
+  const tab = buttons().find(b => b.role === "tab" && b.textContent === i18n.t("settings.tabConnection"))!;
   await act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); });
   return document.querySelector<HTMLElement>('[role="tabpanel"] button:has(svg.lucide-activity)')!;
 }
@@ -232,7 +232,8 @@ const publicConnection = (status: string) => ({
 async function openConnection() {
   await openSettings();
   const trigger = document.querySelector<HTMLButtonElement>('[role="tabpanel"] button:has(svg.lucide-laptop)')!;
-  await click(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  expect(trigger.textContent).toContain("归属和地址");
   return trigger;
 }
 

@@ -4,9 +4,9 @@ Remote debugging is intended for diagnosing a Server through its Router Client T
 
 ## Access model
 
-1. Sign in to the Web admin once and open Settings → Advanced → API Management.
-2. Generate a debug token with a 1-24 hour lifetime.
-3. Enable only the required capabilities: runtime diagnostics, redacted logs, restart, or upgrade.
+1. Sign in to the Web admin once and open Settings → Advanced → Remote support.
+2. Choose a lifetime of 1 to 24 hours and select **Create temporary key**. This key is the debug token.
+3. Enable only the permissions you need. Expand **Request examples** for sample commands.
 4. Send the token as `Authorization: Bearer <debug-token>`.
 5. Revoke the token and disable state-changing capabilities after the investigation.
 

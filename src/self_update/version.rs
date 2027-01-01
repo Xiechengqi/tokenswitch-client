@@ -167,6 +167,8 @@ pub struct LatestReleaseMeta {
     pub etag: Option<String>,
     pub content_length: Option<u64>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
 }
 
 pub fn default_latest_release_meta() -> LatestReleaseMeta {
@@ -179,6 +181,7 @@ pub fn default_latest_release_meta() -> LatestReleaseMeta {
         etag: None,
         content_length: None,
         error: None,
+        error_code: None,
     }
 }
 
@@ -194,7 +197,11 @@ pub async fn fetch_latest_release_meta(client: &reqwest::Client) -> LatestReleas
             meta.commit_id = Some(commit_id);
         }
         Err(err) => {
-            meta.error = Some(format!("fetch latest release commit failed: {err}"));
+            meta.error_code = err.code;
+            meta.error = Some(format!(
+                "fetch latest release commit failed: {}",
+                err.detail
+            ));
             return meta;
         }
     }
@@ -218,7 +225,11 @@ pub async fn fetch_latest_release_meta(client: &reqwest::Client) -> LatestReleas
                 meta.error = Some(format!("binary probe HTTP {}", resp.status()));
             }
         }
-        Err(err) => meta.error = Some(format!("binary probe failed: {}", err.without_url())),
+        Err(err) => {
+            let failure = ReleaseLookupError::from(err);
+            meta.error_code = failure.code;
+            meta.error = Some(format!("binary probe failed: {}", failure.detail));
+        }
     }
 
     if meta.error.is_none() {
@@ -232,9 +243,35 @@ pub async fn fetch_latest_release_meta(client: &reqwest::Client) -> LatestReleas
     meta
 }
 
-pub(crate) async fn fetch_latest_release_commit(
+// Preserve the transport classification before turning diagnostics into text.
+// HTTP errors, invalid release metadata and JSON decode failures are distinct.
+struct ReleaseLookupError {
+    code: Option<&'static str>,
+    detail: String,
+}
+
+impl ReleaseLookupError {
+    fn other(detail: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<reqwest::Error> for ReleaseLookupError {
+    fn from(err: reqwest::Error) -> Self {
+        let network = err.is_connect() || err.is_timeout() || err.is_request() || err.is_body();
+        Self {
+            code: network.then_some("github_network"),
+            detail: err.without_url().to_string(),
+        }
+    }
+}
+
+async fn fetch_latest_release_commit(
     client: &reqwest::Client,
-) -> Result<String, String> {
+) -> Result<String, ReleaseLookupError> {
     let release = fetch_latest_release(client).await?;
     if is_commit_sha(&release.target_commitish) {
         return Ok(normalize_commit_id(&release.target_commitish));
@@ -243,35 +280,44 @@ pub(crate) async fn fetch_latest_release_commit(
         Ok(commit_id) => Ok(commit_id),
         Err(tag_err) => resolve_branch_head_commit(client, &release.target_commitish)
             .await
-            .map_err(|branch_err| format!("{tag_err}; {branch_err}")),
+            .map_err(|branch_err| ReleaseLookupError {
+                code: branch_err.code.or(tag_err.code),
+                detail: format!("{}; {}", tag_err.detail, branch_err.detail),
+            }),
     }
 }
 
-async fn fetch_latest_release(client: &reqwest::Client) -> Result<GithubLatestRelease, String> {
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+) -> Result<GithubLatestRelease, ReleaseLookupError> {
     let response = client
         .get(GITHUB_LATEST_RELEASE_API)
         .header("User-Agent", "tokenswitch-client/0.1 release-check")
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(8))
         .send()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+        .await?;
     if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
+        return Err(ReleaseLookupError::other(format!(
+            "HTTP {}",
+            response.status()
+        )));
     }
     response
         .json::<GithubLatestRelease>()
         .await
-        .map_err(|err| err.without_url().to_string())
+        .map_err(ReleaseLookupError::from)
 }
 
 async fn resolve_release_tag_commit(
     client: &reqwest::Client,
     tag_name: &str,
-) -> Result<String, String> {
+) -> Result<String, ReleaseLookupError> {
     let tag_name = tag_name.trim();
     if tag_name.is_empty() {
-        return Err("latest release is missing tag name".into());
+        return Err(ReleaseLookupError::other(
+            "latest release is missing tag name",
+        ));
     }
     let url = format!("{GITHUB_REPO_API}/git/ref/tags/{tag_name}");
     let response = client
@@ -280,26 +326,27 @@ async fn resolve_release_tag_commit(
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(8))
         .send()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+        .await?;
     if !response.status().is_success() {
-        return Err(format!("resolve release tag HTTP {}", response.status()));
+        return Err(ReleaseLookupError::other(format!(
+            "resolve release tag HTTP {}",
+            response.status()
+        )));
     }
-    let git_ref = response
-        .json::<GithubGitRef>()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+    let git_ref = response.json::<GithubGitRef>().await?;
     match git_ref.object.object_type.as_str() {
         "commit" => Ok(normalize_commit_id(&git_ref.object.sha)),
         "tag" => resolve_annotated_tag_commit(client, &git_ref.object.sha).await,
-        other => Err(format!("unsupported git ref object type: {other}")),
+        other => Err(ReleaseLookupError::other(format!(
+            "unsupported git ref object type: {other}"
+        ))),
     }
 }
 
 async fn resolve_annotated_tag_commit(
     client: &reqwest::Client,
     tag_object_sha: &str,
-) -> Result<String, String> {
+) -> Result<String, ReleaseLookupError> {
     let url = format!("{GITHUB_REPO_API}/git/tags/{tag_object_sha}");
     let response = client
         .get(url)
@@ -307,20 +354,19 @@ async fn resolve_annotated_tag_commit(
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(8))
         .send()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+        .await?;
     if !response.status().is_success() {
-        return Err(format!("resolve annotated tag HTTP {}", response.status()));
+        return Err(ReleaseLookupError::other(format!(
+            "resolve annotated tag HTTP {}",
+            response.status()
+        )));
     }
-    let tag = response
-        .json::<GithubAnnotatedTag>()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+    let tag = response.json::<GithubAnnotatedTag>().await?;
     if tag.object.object_type != "commit" {
-        return Err(format!(
+        return Err(ReleaseLookupError::other(format!(
             "annotated tag does not point to commit: {}",
             tag.object.object_type
-        ));
+        )));
     }
     Ok(normalize_commit_id(&tag.object.sha))
 }
@@ -328,10 +374,12 @@ async fn resolve_annotated_tag_commit(
 async fn resolve_branch_head_commit(
     client: &reqwest::Client,
     branch: &str,
-) -> Result<String, String> {
+) -> Result<String, ReleaseLookupError> {
     let branch = branch.trim();
     if branch.is_empty() {
-        return Err("latest release is missing target commit".into());
+        return Err(ReleaseLookupError::other(
+            "latest release is missing target commit",
+        ));
     }
     let url = format!("{GITHUB_REPO_API}/commits/{branch}");
     let response = client
@@ -340,21 +388,20 @@ async fn resolve_branch_head_commit(
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(8))
         .send()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+        .await?;
     if !response.status().is_success() {
-        return Err(format!("resolve branch head HTTP {}", response.status()));
+        return Err(ReleaseLookupError::other(format!(
+            "resolve branch head HTTP {}",
+            response.status()
+        )));
     }
     #[derive(Debug, Deserialize)]
     struct GithubCommitHead {
         sha: String,
     }
-    let commit = response
-        .json::<GithubCommitHead>()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+    let commit = response.json::<GithubCommitHead>().await?;
     if commit.sha.trim().is_empty() {
-        return Err("resolved branch head is empty".into());
+        return Err(ReleaseLookupError::other("resolved branch head is empty"));
     }
     Ok(normalize_commit_id(&commit.sha))
 }

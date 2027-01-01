@@ -70,9 +70,6 @@ export function ApiManagementPanel() {
     [],
   );
 
-  const expiresLabel = config.tokenExpiresAtMs
-    ? new Date(config.tokenExpiresAtMs).toLocaleString()
-    : t("settings.advanced.apiManagement.notConfigured");
   const origin =
     typeof window === "undefined"
       ? "https://server.example"
@@ -243,7 +240,11 @@ export function ApiManagementPanel() {
           ) : null}
         </div>
         <p className="text-xs text-muted-foreground">
-          {t("settings.advanced.apiManagement.expiresAt")}: {expiresLabel}
+          {config.tokenExpiresAtMs
+            ? t("settings.advanced.apiManagement.expiresAt", {
+                time: new Date(config.tokenExpiresAtMs).toLocaleString(),
+              })
+            : t("settings.advanced.apiManagement.notConfigured")}
         </p>
         {visibleToken ? (
           <div className="flex items-center gap-2">
@@ -344,16 +345,18 @@ export function ApiManagementPanel() {
         />
       </div>
 
-      <div className="space-y-2">
-        <Label>{t("settings.advanced.apiManagement.examples")}</Label>
+      <details className="space-y-2">
+        <summary className="cursor-pointer text-sm font-medium">{t("settings.advanced.apiManagement.examples")}</summary>
         <pre className="max-h-56 overflow-auto whitespace-pre-wrap break-all border bg-muted/30 p-3 font-mono text-[11px] leading-5">
           {examples.join("\n\n")}
         </pre>
-      </div>
+      </details>
 
       <ConfirmDialog
         isOpen={confirmCapability !== null}
-        title={t("settings.advanced.apiManagement.dangerTitle")}
+        title={t("settings.advanced.apiManagement.dangerTitle", {
+          action: t(confirmCapability === "restartEnabled" ? "settings.advanced.apiManagement.restartApi" : "settings.advanced.apiManagement.upgradeApi"),
+        })}
         message={t("settings.advanced.apiManagement.dangerMessage")}
         confirmText={t("common.confirm")}
         onCancel={() => setConfirmCapability(null)}
@@ -367,9 +370,7 @@ export function ApiManagementPanel() {
       <ConfirmDialog
         isOpen={confirmRevoke}
         title={t("settings.advanced.apiManagement.revokeToken")}
-        message={t("settings.advanced.apiManagement.revokeTokenConfirm", {
-          defaultValue: "撤销后，当前调试令牌将立即失效。",
-        })}
+        message={t("settings.advanced.apiManagement.revokeTokenConfirm")}
         onCancel={() => setConfirmRevoke(false)}
         onConfirm={async () => {
           if (await revoke()) setConfirmRevoke(false);
@@ -399,6 +400,7 @@ function CapabilityRow({
         <p className="text-xs text-muted-foreground">{description}</p>
       </div>
       <Switch
+        aria-label={label}
         checked={checked}
         disabled={disabled}
         onCheckedChange={onChange}

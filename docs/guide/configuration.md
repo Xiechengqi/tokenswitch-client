@@ -1,10 +1,21 @@
 # 配置参考
 
-> 状态：**权威文档**。最后核对：2026-12-07。
+> 状态：**权威文档**。最后核对：2027-01-01。
 >
 > 本文是配置项的完整清单。数据文件布局见 [`../architecture/storage.md`](../architecture/storage.md)。
 
-默认配置目录为 `~/.tokenswitch-client`。
+默认配置目录为 `~/.tokenswitch-client`。在「设置 → 高级 → 数据存放」可以复制实际路径。需要迁移时会自动展开，迁移完成后可在「技术信息」查看迁移时间和旧文件备份路径。
+
+| 设置分栏 | 可以做什么 |
+| --- | --- |
+| 通用 | 切换语言和主题、查看登录方式、设置[服务异常通知](service-alerts.md)、检查版本与升级、管理 Client。语言立即生效，主题只记在当前浏览器里 |
+| 连接 | 打开即见「归属和地址」，可查看归属邮箱、网页地址和 Router。展开「连接状态」查看详情 |
+| 备份 | 设置自动备份、下载和恢复备份。租客管理自己的工作区备份。达到 20 份时先显示前 10 份，点「显示全部」查看其余备份。详见[迁移指南](data-migration.md) |
+| 高级 | 调整请求超时和健康检查、设置日志、[远程排查](remote-debugging.md)、查看数据存放位置 |
+
+「请求超时」和「健康检查」分别保存。数字框下方列出允许范围。模型名为空或太长时，保存会提示更正。「还原」恢复这组上次保存的值。折叠不会清空草稿，离开前会提醒。单个服务的超时设置优先。
+
+「版本与升级」按浏览器本地日期显示当前版本，缺少日期时只显示短编号。没读到本地版本时点「重试」。如果检查更新时连不上 GitHub，请检查运行 Client 的机器能否访问 GitHub，再重试。检查到新版后可以升级。已下载的更新重启后生效。租客若无法比较版本，检查后仍可手动发起升级。自动升级开启后可设置检查间隔。
 
 ## 1. 进程与监听
 
@@ -24,7 +35,8 @@
 
 | 领域 | 配置 |
 | --- | --- |
-| 日志采集 | Web `设置 → 高级 → 日志管理` 中控制，默认开启；仅当本地日志开启且级别为 `info` 时记录请求生命周期、Provider 选择、重试/切换和终态等脱敏结构化 INFO 审计事件，并通过 installation 身份签名批量上传到当前 Router；不上传请求/响应正文、凭据、邮箱或任意 tracing 文本 |
+| 把请求记录发给 Router | 「设置 → 高级 → 日志」中默认开启，需同时启用本地日志且级别为「信息」(`info`)。Client 用安装身份签名，向当前 Router 批量发送请求记录，方便站长排查。记录可含请求编号、请求体摘要值、服务和账号代号、模型、重试或切换、耗时、用量、结果及错误分类。记录不含请求或响应正文、密钥、邮箱或原始日志文本 |
+| Router 查看日志 | 同一开关还允许 Router 按需读取当前进程最近最多 100 行日志。Client 会遮盖识别出的敏感字段和邮箱。此读取与批量发送请求记录分开，也与「远程排查」的临时密钥权限分开 |
 | 持久日志 | `<config-dir>/log/tokenswitch-client.log` 跨进程保留供本机诊断；单文件达到 8 MiB 后轮转，并在同目录保留最近 2 个备份，不按日志时间清理 |
 | 审计日志缓冲 | `<config-dir>/log/audit-events.jsonl` 是 Router 上传前的本地 spool；单文件达到 16 MiB 后轮转并保留最近 7 个备份，上传端按 cursor 增量读取且 batch 不跨 boot stream，cursor 通过私有临时文件写入、`fsync`、原子替换和父目录同步持久化；Router 不可用时按上限留存并指数退避重试；spool writer 遇到临时文件错误会保留待写事件并自动退避恢复，队列或 writer 不可用时新的推理请求保持 fail-closed，已接纳请求的 terminal 事件即使采集开关随后关闭或 writer 暂时降级仍会排队等待恢复，恢复后补记脱敏状态事件；规范化 Router API 地址或 installation 任一变化，以及 cursor 缺失或损坏时，都会先隔离既有 backlog，避免日志跨 Client 或跨 Router 泄露 |
 | Prometheus | `GET /metrics` 暴露账号并发、通用 retry/failover、Codex WS cache/fallback、Responses Lite/metadata/routing/文本 keepalive、Codex 限流作用域、Previous Response cache、图片 capability/心跳/静默时间、Provider outcome、warm-refresh 和版本闸门指标；公网部署需在反向代理层限制访问 |
@@ -38,7 +50,7 @@
 
 ## 3. Router 与请求体上限
 
-每台 Client 只登记到一个 Router。首次安装可选预设 Router 或填写自定义域名。「设置 → 分享 → Client」显示当前 Router，换绑归属邮箱只需验证新邮箱。
+每台 Client 只登记到一个 Router。首次安装可选预设 Router 或填写自定义域名。「设置 → 连接 → 归属和地址」显示当前 Router，换绑归属邮箱只需验证新邮箱。
 
 登记后，旧页面的 `configure_tunnel` 和已登录管理员的 `POST /api/router/config` 无法更换 Router。变更 `domain`、`url` 或 `apiBase` 会收到 HTTP 409 和 `client_router_immutable`，整次修改不生效。域名大小写、已知旧别名和末尾斜线等价，未单独设置的 `apiBase` 沿用 `url`。`region`、`sshHost` 等字段保留原有规则。界面读取时优先使用服务端域名。
 
@@ -69,7 +81,7 @@
 | 领域 | 配置 |
 | --- | --- |
 | Streaming 超时 | 等待首个业务事件默认 300 秒，与非流式请求的默认总时限一致。全局首字时限为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。后续事件的空闲时限仍为 300 秒。旧格式供应商可用 `STREAM_FIRST_BYTE_TIMEOUT_MS` / `UPSTREAM_STREAM_FIRST_BYTE_TIMEOUT_MS` / `FIRST_BYTE_TIMEOUT_MS` 覆盖首字时限，用 `STREAM_IDLE_TIMEOUT_MS` / `UPSTREAM_STREAM_IDLE_TIMEOUT_MS` / `IDLE_TIMEOUT_MS` 覆盖空闲时限，设为 `0` 关闭对应超时 |
-| 首字时限升级 | 首次加载旧版 `server.json` 时，只有 `providerRequestDefaults.streamFirstByteTimeoutSeconds` 恰好为 `120` 才会改成 `300`。Client 在文件顶层记录 `streamFirstByteTimeoutMigrated: true`。启动时若保存失败，Client 会记录警告，继续使用内存中的设置，下次启动再试。标记保存后，在「设置 → 高级 → 供应商请求默认值」中改回 120 秒，重启后仍会保留。单个供应商的首字时限不参与升级 |
+| 首字时限升级 | 首次加载旧版 `server.json` 时，只有 `providerRequestDefaults.streamFirstByteTimeoutSeconds` 恰好为 `120` 才会改成 `300`。Client 在文件顶层记录 `streamFirstByteTimeoutMigrated: true`。启动时若保存失败，Client 会记录警告，继续使用内存中的设置，下次启动再试。标记保存后，在「设置 → 高级 → 请求超时」中改回 120 秒，重启后仍会保留。单个供应商的首字时限不参与升级 |
 | Claude OAuth cache | billing block 固定不带 `cache_control`；identity/prompt block 默认保持 CLI 兼容的 5 分钟 TTL，`TOKENSWITCH_CLAUDE_CACHE_TTL=1h` 可启用 1 小时 prompt cache |
 | Claude OAuth CLI identity | 默认使用审计 profile 的 Claude Code `2.1.280`，`.env.example` 不再写死 override。`TOKENSWITCH_CLI_UA_VERSION` 仅接受不低于内建 profile 的有界三段数字版本；`TOKENSWITCH_CLI_UA` 仅接受以不低于内建 profile 的 `claude-cli/<三段数字版本>` 开头、无控制字符且长度有界的完整 UA，合法完整 UA 优先。两者仅用于上游版本门禁的紧急覆盖；无效或旧候选会被忽略，没有任何合法覆盖时 fail closed 到固定 profile。启动日志和 `tokenswitch_claude_wire_profile_info` 会显示 effective version、来源与 `stale_override_rejected` |
 | Codex WebSocket cache | 默认最多缓存 64 条空闲连接，容量和内存压力可继续缩减至 0 条，idle TTL 5 分钟、max age 55 分钟；`TOKENSWITCH_CODEX_WS_CACHE_MAX_CONNECTIONS`、`TOKENSWITCH_CODEX_WS_CACHE_IDLE_MS`、`TOKENSWITCH_CODEX_WS_CACHE_MAX_AGE_MS` 可覆盖，provider 的 `codexWebsocketEnabled=false` 可紧急关闭 WS |

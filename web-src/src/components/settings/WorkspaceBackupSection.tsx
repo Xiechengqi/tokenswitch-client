@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { BackupRows } from "./BackupRows";
 import { HostLockedNotice } from "@/components/settings/HostLocked";
 import { apiFetch, jsonFetch } from "@/lib/runtime";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
@@ -24,7 +25,7 @@ interface WorkspaceBackups {
 }
 
 /**
- * Tenant scope of Settings → Advanced → Backup: the lease's workspace
+ * Tenant scope of Settings → Backup: the lease's workspace
  * snapshots. Export downloads a zip; restore is offered only while the
  * backend reports the workspace `restorable`. The backup schedule belongs to
  * the host and stays locked.
@@ -131,8 +132,8 @@ export function WorkspaceBackupSection() {
                 {t("lease.restoreUnavailable")}
               </p>
             ) : null}
-            <ul className="max-h-48 space-y-1.5 overflow-y-auto">
-              {backups.map((id) => (
+            <BackupRows items={backups}>
+              {(id) => (
                 <li
                   key={id}
                   className="flex items-center justify-between gap-2 rounded-lg bg-muted/30 px-3 py-2 text-sm transition-colors hover:bg-muted/50"
@@ -153,8 +154,8 @@ export function WorkspaceBackupSection() {
                     </Button>
                   ) : null}
                 </li>
-              ))}
-            </ul>
+              )}
+            </BackupRows>
           </>
         )}
       </div>

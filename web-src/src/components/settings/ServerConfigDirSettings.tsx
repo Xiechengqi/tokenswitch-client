@@ -1,32 +1,15 @@
 import { useTranslation } from "react-i18next";
-import { Input } from "@/components/ui/input";
+import { CopyButton } from "./TechnicalInfo";
 
-interface ServerConfigDirSettingsProps {
-  configDir: string;
-}
-
-/** Read-only server data directory; token server does not manage per-client config paths. */
-export function ServerConfigDirSettings({
-  configDir,
-}: ServerConfigDirSettingsProps) {
+export function ServerConfigDirSettings({ configDir }: { configDir: string }) {
   const { t } = useTranslation();
-
   return (
-    <section className="space-y-4">
-      <header className="space-y-1">
-        <h3 className="text-sm font-medium">
-          {t("settings.serverConfigDir.title", {
-            defaultValue: "Server 配置目录",
-          })}
-        </h3>
-        <p className="text-xs text-muted-foreground">
-          {t("settings.serverConfigDir.description", {
-            defaultValue:
-              "providers、shares、ui-settings 等持久化文件所在目录。监听地址与端口由进程启动参数决定。",
-          })}
-        </p>
-      </header>
-      <Input value={configDir} readOnly className="font-mono text-sm" />
-    </section>
+    <div className="space-y-2">
+      <p className="text-xs text-muted-foreground">{t("settings.serverConfigDir.description")}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <code className="min-w-0 break-all">{configDir || "—"}</code>
+        {configDir && <CopyButton text={configDir} />}
+      </div>
+    </div>
   );
 }

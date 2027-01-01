@@ -52,6 +52,17 @@ afterEach(async () => {
 });
 
 describe("WorkspaceBackupSection", () => {
+  it("shows ten of twenty workspace backups before expanding in place", async () => {
+    const backups = Array.from({ length: 20 }, (_, i) => "snapshot-" + i);
+    mocks.jsonFetch.mockResolvedValueOnce({ backups, restorable: true });
+    await mount();
+    expect(container.querySelectorAll("li")).toHaveLength(10);
+    expect(container.querySelector("ul")?.className).not.toMatch(/overflow-y|max-h/);
+    await act(async () => buttons("Show all (20)")[0].click());
+    expect(buttons(i18n.t("lease.restore"))).toHaveLength(20);
+    expect(container.textContent).toContain("snapshot-19");
+  });
+
   it("lists workspace snapshots and offers restore only when restorable", async () => {
     mocks.jsonFetch.mockResolvedValueOnce({ backups: ["snap-a", "snap-b"], restorable: true });
     await mount();

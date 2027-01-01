@@ -160,9 +160,7 @@ export function SharePage({
                 className="shrink-0"
                 onClick={onOpenShareSettings}
               >
-                {t("share.openShareSettings", {
-                  defaultValue: "前往分享设置",
-                })}
+                {t("share.openShareSettings")}
               </Button>
             </div>
           </div>

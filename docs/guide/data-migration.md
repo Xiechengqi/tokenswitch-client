@@ -11,7 +11,7 @@ A backup belongs to one installation. Restoring it elsewhere does not merge two
 Clients, it replaces the target.
 
 1. On the old machine, sign in through the Router as the owner. Open
-   **Settings → Advanced → Backup & Restore**, choose **Backup Now**, then
+   **Settings → Backup**, choose **Backup Now**, then
    **Download** on that entry and set a password of at least 10 characters. The
    `.tsbackup` file holds accounts and keys, encrypted with this password.
    Nobody can open it without the password.
@@ -182,9 +182,11 @@ existing installation keeps its legacy JSON files authoritative until the
 administrator migrates it; USD-equivalent Share quotas stay unavailable until
 then.
 
-The usual path is the Web admin: **Settings → General → Data storage →
+The usual path is the Web admin: **Settings → Advanced → Data storage →
 Migrate and restart** (deep link `?view=settings&section=server-storage`).
-It records a one-shot request in `server-store-activation-request.json` and
+The section opens automatically when migration needs attention. Once complete, expand **Technical details** for the migration time and backup path.
+
+Choosing **Migrate and restart** records a one-shot request in `server-store-activation-request.json` and
 restarts the Server. The next start, holding the data-directory lock, rebuilds
 or verifies the shadow, writes the read-only legacy backup under
 `migration-backups/` and commits. If that fails before the `prepared` step, the

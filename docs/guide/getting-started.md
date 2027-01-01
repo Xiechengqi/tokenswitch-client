@@ -26,7 +26,7 @@ cargo run -- serve --host 127.0.0.1 --port 15721
 
 登录 Router，在 Client 列表里选择「加入」。确认命令中的邮箱属于应该管理这台主机的账号。该账号能进入控制台，启用 Web 终端时还能以服务账号执行命令。只在新主机上运行 Router 生成的命令。
 
-安装时选定 Router，Client 网页和所有分享共用它。安装后可在「设置 → 分享 → Client」查看。要使用其他 Router，请另装一个 Client 并在安装时选择。跨安装恢复备份会带回原来的身份和 Router，详见[备份恢复说明](../architecture/storage.md)。
+安装时选定 Router，Client 网页和所有分享共用它。安装后可在「设置 → 连接 → 归属和地址」查看。要使用其他 Router，请另装一个 Client 并在安装时选择。跨安装恢复备份会带回原来的身份和 Router，详见[备份恢复说明](../architecture/storage.md)。
 
 Client 没有本机密码。打开 Client URL 会跳到 Router 登录页，用 Owner 的 TokenSwitch 账号（邮箱验证码或密码）登录。首次登录同时确认服务器归属。升级的旧节点也改为在 Router 登录，原本机密码不再生效。
 

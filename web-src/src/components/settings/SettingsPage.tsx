@@ -4,7 +4,6 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -12,10 +11,7 @@ import { motion, type MotionProps } from "framer-motion";
 import {
   Loader2,
   LogOut,
-  Save,
-  FolderSearch,
   ScrollText,
-  HardDriveDownload,
   FlaskConical,
   Gauge,
   ShieldCheck,
@@ -24,6 +20,8 @@ import {
   Store,
 } from "lucide-react";
 import { toast } from "sonner";
+import { withErrorDetail } from "@/lib/providerErrors";
+import { extractErrorMessage } from "@/utils/errorUtils";
 import {
   Accordion,
   AccordionContent,
@@ -37,6 +35,10 @@ import { cn } from "@/lib/utils";
 import { PAGE_SHELL_PADDING_X } from "@/lib/layout";
 import {
   SERVER_SETTINGS_SECTIONS,
+  SERVER_STORAGE_SETTINGS_SECTION,
+  SERVICE_ALERTS_SETTINGS_SECTION,
+  settingsTab,
+  type SettingsTab,
   type ServerSettingsSection,
 } from "@/lib/serverView";
 import { LanguageSettings } from "@/components/settings/LanguageSettings";
@@ -48,7 +50,6 @@ import { LogConfigPanel } from "@/components/settings/LogConfigPanel";
 import { ApiManagementPanel } from "@/components/settings/ApiManagementPanel";
 import { ClientLifecycleSettings } from "./ClientLifecycleSettings";
 import { ServerSecuritySettings } from "@/components/settings/ServerSecuritySettings";
-import { ServerUpgradePolicySettings } from "@/components/settings/ServerUpgradePolicySettings";
 import { ServerVersionSettings } from "@/components/settings/ServerVersionSettings";
 import { ServerConfigDirSettings } from "@/components/settings/ServerConfigDirSettings";
 import { ServerStorageSettings } from "@/components/settings/ServerStorageSettings";
@@ -61,16 +62,12 @@ import {
   HostLockedNotice,
 } from "@/components/settings/HostLocked";
 import { useWorkspaceScope } from "@/lib/workspaceScope";
-import {
-  SERVER_STORAGE_SETTINGS_SECTION,
-  SERVICE_ALERTS_SETTINGS_SECTION,
-} from "@/lib/serverView";
 import { ShareSettingsTab } from "@/components/settings/ShareSettingsTab";
 import { useSettings } from "@/hooks/useSettings";
 import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "@/hooks/useSettings";
 
-export type SettingsTab = "general" | "share" | "advanced";
+export type { SettingsTab };
 
 interface SettingsDialogProps {
   troubleCount?: number;
@@ -79,7 +76,7 @@ interface SettingsDialogProps {
   embedded?: boolean;
   onOpenChange: (open: boolean) => void;
   onTabChange?: (tab: SettingsTab) => void;
-  defaultTab?: SettingsTab | "proxy" | "router" | "diagnostics" | "tunnel" | "backup";
+  defaultTab?: SettingsTab | "proxy" | "router" | "diagnostics" | "tunnel" | "share";
   /** Scroll to this section (its DOM id) once, on the tab that holds it. */
   focusSection?: ServerSettingsSection | null;
   onSignOut?: () => void;
@@ -118,30 +115,36 @@ export const SettingsPage = forwardRef<
     retryLoad,
     configDir,
     updateSettings,
-    saveSettings,
     autoSaveSettings,
     resetSettings,
   } = useSettings();
 
-  const [activeTab, setActiveTab] = useState<string>("general");
+  const initialTab = focusSection ? SERVER_SETTINGS_SECTIONS[focusSection] : settingsTab(defaultTab);
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [pendingNavigation, setPendingNavigation] =
     useState<PendingNavigation | null>(null);
   const tabScrollContainerRef = useRef<HTMLDivElement>(null);
-  const advancedDirty = activeTab === "advanced" && isDirty;
+  // Keep dirty forms mounted but hidden when their accordion closes.
+  const [timeoutsDirty, setTimeoutsDirty] = useState(false);
+  const [healthDirty, setHealthDirty] = useState(false);
+  const advancedDirty = activeTab === "advanced" && (isDirty || timeoutsDirty || healthDirty);
+  const [storageAttention, setStorageAttention] = useState(false);
+  const [expanded, setExpanded] = useState<string[]>(() =>
+    focusSection === SERVER_STORAGE_SETTINGS_SECTION ? [focusSection] : [],
+  );
 
   useEffect(() => {
-    if (open) {
-      const normalizedTab = focusSection
-        ? SERVER_SETTINGS_SECTIONS[focusSection]
-        : defaultTab === "proxy" || defaultTab === "tunnel" || defaultTab === "backup"
-          ? "advanced"
-          : defaultTab === "router" || defaultTab === "diagnostics"
-            ? "share"
-            : defaultTab;
-      setActiveTab(normalizedTab);
-      setPendingNavigation(null);
+    if (!open) return;
+    setActiveTab(initialTab);
+    setPendingNavigation(null);
+  }, [open, initialTab, focusSection]);
+
+  useEffect(() => {
+    if (storageAttention || focusSection === SERVER_STORAGE_SETTINGS_SECTION) {
+      setExpanded(current => current.includes(SERVER_STORAGE_SETTINGS_SECTION)
+        ? current : [...current, SERVER_STORAGE_SETTINGS_SECTION]);
     }
-  }, [open, defaultTab, focusSection]);
+  }, [storageAttention, focusSection]);
 
   useEffect(() => {
     if (!open || !advancedDirty) return;
@@ -164,7 +167,11 @@ export const SettingsPage = forwardRef<
   const focusedSectionRef = useRef<string | null>(null);
   const settingsReady = Boolean(settings);
   useEffect(() => {
-    if (!open || !focusSection || !settingsReady) return;
+    if (!open || !focusSection) {
+      focusedSectionRef.current = null;
+      return;
+    }
+    if (!settingsReady) return;
     if (activeTab !== SERVER_SETTINGS_SECTIONS[focusSection]) return;
     if (focusedSectionRef.current === focusSection) return;
     const frame = window.requestAnimationFrame(() => {
@@ -176,10 +183,6 @@ export const SettingsPage = forwardRef<
     });
     return () => window.cancelAnimationFrame(frame);
   }, [activeTab, focusSection, open, settingsReady]);
-
-  const closeAfterSave = useCallback(() => {
-    onOpenChange(false);
-  }, [onOpenChange]);
 
   const navigateWithoutGuard = useCallback(
     (navigation: PendingNavigation) => {
@@ -217,39 +220,22 @@ export const SettingsPage = forwardRef<
   const handleTabChange = useCallback(
     (nextTab: string) => {
       if (nextTab === activeTab) return;
-      if (nextTab === "general" || nextTab === "share" || nextTab === "advanced") {
-        requestNavigation({ kind: "tab", tab: nextTab });
-      }
+      requestNavigation({ kind: "tab", tab: settingsTab(nextTab) });
     },
     [activeTab, requestNavigation],
   );
 
   const discardPendingChanges = useCallback(() => {
     if (!pendingNavigation) return;
-    resetSettings();
+    if (isDirty) resetSettings();
+    setTimeoutsDirty(false);
+    setHealthDirty(false);
     navigateWithoutGuard(pendingNavigation);
-  }, [navigateWithoutGuard, pendingNavigation, resetSettings]);
+  }, [isDirty, navigateWithoutGuard, pendingNavigation, resetSettings]);
 
-  const handleSave = useCallback(async () => {
-    try {
-      const result = await saveSettings(undefined, { silent: false });
-      if (!result) return;
-      closeAfterSave();
-    } catch (error) {
-      console.error("[SettingsPage] Failed to save settings", error);
-    }
-  }, [closeAfterSave, saveSettings]);
-
-  // 通用设置即时保存（无需手动点击）
-  // 返回保存是否成功：需要在保存成功后追加动作的调用方（如统一会话历史
-  // 关闭后的备份还原）据此短路，其余调用方可忽略返回值。
   const handleAutoSave = useCallback(
     async (updates: Partial<SettingsFormState>): Promise<boolean> => {
       if (!settings || conflict || loadFailed || isSaving) return false;
-      // 乐观更新前捕获旧值：autoSaveSettings 发送的是全量表单状态，后端按
-      // diff 触发副作用（如统一会话开关的 live 重写与历史迁移）。保存失败
-      // 不回滚的话，失败的变更会滞留在表单里，被之后任意一次无关保存原样
-      // 重放，绕过确认弹窗。
       const previousValues = Object.fromEntries(
         Object.keys(updates).map((key) => [
           key,
@@ -262,20 +248,15 @@ export const SettingsPage = forwardRef<
         updateSettings(previousValues);
         return false;
       } catch (error) {
-        console.error("[SettingsPage] Failed to autosave settings", error);
         updateSettings(previousValues);
-        toast.error(
-          t("settings.saveFailedGeneric", {
-            defaultValue: "保存失败，请重试",
-          }),
-        );
+        toast.error(withErrorDetail(t("settings.saveFailedGeneric"), extractErrorMessage(error)));
         return false;
       }
     },
     [autoSaveSettings, conflict, isSaving, loadFailed, settings, t, updateSettings],
   );
 
-  const isBusy = useMemo(() => isLoading && !settings, [isLoading, settings]);
+  const isBusy = isLoading && !settings;
 
   return (
     <div
@@ -285,17 +266,18 @@ export const SettingsPage = forwardRef<
       )}
     >
       {conflict && (
-        <div role="alert" className="flex items-center justify-between gap-2 py-2 text-sm">
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
           <p>{t("settings.draftConflict")}</p>
           <Button variant="outline" onClick={resetSettings}>{t("settings.discardDraft")}</Button>
         </div>
       )}
-      {loadFailed ? (
-        <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3">
+      {loadFailed && (
+        <div role="alert" className="flex flex-wrap items-center justify-center gap-3 py-2">
           <p>{t("settings.loadFailed")}</p>
           <Button variant="outline" onClick={retryLoad}>{t("lease.retry")}</Button>
         </div>
-      ) : isBusy ? (
+      )}
+      {loadFailed && !settings ? null : isBusy ? (
         <div className="flex flex-1 items-center justify-center">
           <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
         </div>
@@ -303,16 +285,20 @@ export const SettingsPage = forwardRef<
         <Tabs
           value={activeTab}
           onValueChange={handleTabChange}
+          activationMode={advancedDirty ? "manual" : "automatic"}
           className="flex min-h-0 flex-1 flex-col"
         >
           <TabsList
-            className="glass mb-4 grid w-full grid-cols-3 rounded-lg sm:mb-6 [&>button]:min-w-0 [&>button]:whitespace-normal [&>button]:px-1 [&>button]:text-xs sm:[&>button]:text-sm"
+            className="glass mb-4 grid w-full grid-cols-4 rounded-lg sm:mb-6 [&>button]:min-w-0 [&>button]:whitespace-nowrap [&>button]:px-0 [&>button]:text-xs sm:[&>button]:text-sm"
           >
             <TabsTrigger value="general">
               {t("settings.tabGeneral")}
             </TabsTrigger>
-            <TabsTrigger value="share">
-              {t("settings.tabShare", { defaultValue: "分享" })}
+            <TabsTrigger value="connection">
+              {t("settings.tabConnection")}
+            </TabsTrigger>
+            <TabsTrigger value="backup">
+              {t("settings.tabBackup")}
             </TabsTrigger>
             <TabsTrigger value="advanced">
               {t("settings.tabAdvanced")}
@@ -345,17 +331,6 @@ export const SettingsPage = forwardRef<
                     />
                     <ThemeSettings />
                     {tenant ? <TenantSessionSettings /> : <ServerSecuritySettings independentLogin={!!onSignOut} />}
-                    <ServerVersionSettings />
-                    {tenant ? (
-                      <HostLockedCard
-                        id={SERVER_STORAGE_SETTINGS_SECTION}
-                        icon={Database}
-                        iconClassName="text-sky-600 dark:text-sky-400"
-                        title={t("settings.serverStorage.title")}
-                      />
-                    ) : (
-                      <ServerStorageSettings />
-                    )}
                     {tenant ? (
                       <HostLockedCard
                         id={SERVICE_ALERTS_SETTINGS_SECTION}
@@ -368,19 +343,17 @@ export const SettingsPage = forwardRef<
                         defaultOpen={focusSection === SERVICE_ALERTS_SETTINGS_SECTION}
                       />
                     )}
-                    <ServerUpgradePolicySettings />
+                    <ServerVersionSettings />
                     {!tenant && scope.canManageProcess && <ClientLifecycleSettings />}
                   </motion.div>
                 ) : (
                   <p className="text-sm text-muted-foreground">
-                    {t("settings.loadFailed", {
-                      defaultValue: "无法加载设置，请刷新页面后重试。",
-                    })}
+                    {t("settings.loadFailed")}
                   </p>
                 )}
               </TabsContent>
 
-              <TabsContent value="share" className="space-y-6 mt-0 pb-4">
+              <TabsContent value="connection" className="space-y-6 mt-0 pb-4">
                 <motion.div {...tabMotion}>
                   <ShareSettingsTab
                     troubleCount={troubleCount}
@@ -389,109 +362,56 @@ export const SettingsPage = forwardRef<
                 </motion.div>
               </TabsContent>
 
+              <TabsContent value="backup" className="mt-0 pb-4">
+                {settings && (
+                  <motion.div {...tabMotion} className="glass-card space-y-4 rounded-xl p-4 sm:p-6">
+                    <h3 className="text-sm font-medium">{t("settings.advanced.backup.title")}</h3>
+                    <p className="text-xs text-muted-foreground">
+                      {tenant ? t("lease.portableBackup") : t("settings.advanced.backup.description")}
+                    </p>
+                    {tenant ? <WorkspaceBackupSection /> : (
+                      <BackupListSection
+                        backupIntervalHours={settings.backupIntervalHours}
+                        backupRetainCount={settings.backupRetainCount}
+                        onSettingsChange={handleAutoSave}
+                      />
+                    )}
+                  </motion.div>
+                )}
+              </TabsContent>
+
               <TabsContent value="advanced" className="space-y-6 mt-0 pb-4">
                 {settings ? (
                   <motion.div {...tabMotion} className="space-y-4">
                     <Accordion
                       type="multiple"
-                      defaultValue={[]}
+                      value={expanded}
+                      onValueChange={setExpanded}
                       className="w-full space-y-4"
                     >
                       <AccordionItem
                         value="providerRequestDefaults"
                         className="rounded-xl glass-card overflow-hidden"
                       >
-                          <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
-                            <div className="flex min-w-0 flex-1 items-center gap-3">
-                              <Gauge className="h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" />
-                              <div className="min-w-0 space-y-1 text-left">
-                                <h3 className="text-sm font-medium leading-none">
-                                  {t("settings.advanced.providerDefaults.title", {
-                                    defaultValue: "供应商请求默认值",
-                                  })}
-                                </h3>
-                                <p className="text-xs font-normal text-muted-foreground">
-                                  {t(
-                                    "settings.advanced.providerDefaults.description",
-                                    {
-                                      defaultValue:
-                                        "非流式请求和流空闲超时默认均为 300 秒。全局首字节超时为默认的 300 秒时，OpenCode Zen 使用 120 秒。改为其他值后，Zen 跟随全局设置。单个供应商的设置优先。",
-                                    },
-                                  )}
-                                </p>
-                              </div>
-                            </div>
-                          </AccordionTrigger>
-                          <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
-                            <ProviderRuntimeDefaultsPanel />
-                          </AccordionContent>
-                      </AccordionItem>
-
-                      <AccordionItem
-                        value="directory"
-                        className="rounded-xl glass-card overflow-hidden"
-                      >
-                        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+                        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <FolderSearch className="h-5 w-5 shrink-0 text-primary" />
+                            <Gauge className="h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
-                                {t("settings.serverConfigDir.title", {
-                                  defaultValue: "Server 配置目录",
-                                })}
+                                {t("settings.advanced.providerDefaults.title")}
                               </h3>
                               <p className="text-xs font-normal text-muted-foreground">
-                                {t("settings.serverConfigDir.description", {
-                                  defaultValue:
-                                    "持久化数据目录（监听地址由启动参数配置）",
-                                })}
+                                {t("settings.advanced.providerDefaults.description")}
                               </p>
                             </div>
                           </div>
                         </AccordionTrigger>
-                        <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
-                          {tenant ? (
-                            <HostLockedNotice />
-                          ) : (
-                            <ServerConfigDirSettings configDir={configDir} />
-                          )}
-                        </AccordionContent>
-                      </AccordionItem>
-
-                      <AccordionItem
-                        value="backup"
-                        className="rounded-xl glass-card overflow-hidden"
-                      >
-                        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
-                          <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <HardDriveDownload className="h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
-                            <div className="min-w-0 space-y-1 text-left">
-                              <h3 className="text-sm font-medium leading-none">
-                                {t("settings.advanced.backup.title", {
-                                  defaultValue: "Backup & Restore",
-                                })}
-                              </h3>
-                              <p className="text-xs font-normal text-muted-foreground">
-                                {tenant ? t("lease.portableBackup") : t("settings.advanced.backup.description", {
-                                  defaultValue:
-                                    "View, download and restore backups. Use a downloaded backup to move to another machine",
-                                })}
-                              </p>
-                            </div>
-                          </div>
-                        </AccordionTrigger>
-                        <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
-                          {tenant ? (
-                            <WorkspaceBackupSection />
-                          ) : (
-                            <BackupListSection
-                              backupIntervalHours={settings.backupIntervalHours}
-                              backupRetainCount={settings.backupRetainCount}
-                              onSettingsChange={(updates) =>
-                                handleAutoSave(updates)
-                              }
-                            />
-                          )}
+                        <AccordionContent
+                          forceMount={timeoutsDirty || undefined}
+                          hidden={!expanded.includes("providerRequestDefaults")}
+                          className="px-6 pb-6 pt-4 border-t border-border/50"
+                        >
+                          <ProviderRuntimeDefaultsPanel onDirtyChange={setTimeoutsDirty} />
                         </AccordionContent>
                       </AccordionItem>
 
@@ -499,7 +419,7 @@ export const SettingsPage = forwardRef<
                         value="test"
                         className="rounded-xl glass-card overflow-hidden"
                       >
-                        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+                        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
                             <FlaskConical className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                             <div className="min-w-0 space-y-1 text-left">
@@ -512,8 +432,12 @@ export const SettingsPage = forwardRef<
                             </div>
                           </div>
                         </AccordionTrigger>
-                        <AccordionContent className="px-6 pb-6 pt-4 border-t border-border/50">
-                          <ModelTestConfigPanel />
+                        <AccordionContent
+                          forceMount={healthDirty || undefined}
+                          hidden={!expanded.includes("test")}
+                          className="px-6 pb-6 pt-4 border-t border-border/50"
+                        >
+                          <ModelTestConfigPanel onDirtyChange={setHealthDirty} />
                         </AccordionContent>
                       </AccordionItem>
 
@@ -521,7 +445,7 @@ export const SettingsPage = forwardRef<
                         value="logConfig"
                         className="rounded-xl glass-card overflow-hidden"
                       >
-                        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+                        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
                             <ScrollText className="h-5 w-5 shrink-0 text-cyan-600 dark:text-cyan-400" />
                             <div className="min-w-0 space-y-1 text-left">
@@ -543,17 +467,15 @@ export const SettingsPage = forwardRef<
                         value="apiManagement"
                         className="rounded-xl glass-card overflow-hidden"
                       >
-                        <AccordionTrigger className="px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+                        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
                           <div className="flex min-w-0 flex-1 items-center gap-3">
                             <ShieldCheck className="h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400" />
                             <div className="min-w-0 space-y-1 text-left">
                               <h3 className="text-sm font-medium leading-none">
-                                {t("settings.advanced.apiManagement.title")}
+                                {t(tenant ? "lease.tokenTitle" : "settings.advanced.apiManagement.title")}
                               </h3>
                               <p className="text-xs font-normal text-muted-foreground">
-                                {t(
-                                  "settings.advanced.apiManagement.description",
-                                )}
+                                {t(tenant ? "lease.tokenDescription" : "settings.advanced.apiManagement.description")}
                               </p>
                             </div>
                           </div>
@@ -562,13 +484,46 @@ export const SettingsPage = forwardRef<
                           {tenant ? <TenantApiTokenPanel /> : <ApiManagementPanel />}
                         </AccordionContent>
                       </AccordionItem>
+
+                      <AccordionItem
+                        id={SERVER_STORAGE_SETTINGS_SECTION}
+                        tabIndex={-1}
+                        value={SERVER_STORAGE_SETTINGS_SECTION}
+                        className="scroll-mt-4 rounded-xl glass-card overflow-hidden"
+                      >
+                        <AccordionTrigger className="min-w-0 px-6 py-4 hover:no-underline hover:bg-muted/50 data-[state=open]:bg-muted/50">
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
+                            <Database className="h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400" />
+                            <div className="min-w-0 space-y-1 text-left">
+                              <h3 className="text-sm font-medium leading-none">
+                                {t("settings.serverStorage.title")}
+                              </h3>
+                              {storageAttention && (
+                                <p className="text-xs text-amber-700 dark:text-amber-400">
+                                  {t("settings.serverStorage.attention")}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </AccordionTrigger>
+                        <AccordionContent
+                          forceMount
+                          hidden={!expanded.includes(SERVER_STORAGE_SETTINGS_SECTION)}
+                          className="space-y-4 px-6 pb-6 pt-4 border-t border-border/50"
+                        >
+                          {tenant ? <HostLockedNotice /> : (
+                            <>
+                              <ServerConfigDirSettings configDir={configDir} />
+                              <ServerStorageSettings onAttention={setStorageAttention} />
+                            </>
+                          )}
+                        </AccordionContent>
+                      </AccordionItem>
                     </Accordion>
                   </motion.div>
                 ) : (
                   <p className="text-sm text-muted-foreground">
-                    {t("settings.loadFailed", {
-                      defaultValue: "无法加载设置，请刷新页面后重试。",
-                    })}
+                    {t("settings.loadFailed")}
                   </p>
                 )}
               </TabsContent>
@@ -597,31 +552,6 @@ export const SettingsPage = forwardRef<
                 </div>
               </div>
             ) : null}
-            {activeTab === "advanced" && settings && (
-              <div
-                className="flex-shrink-0 pt-4 border-t border-border-default"
-                style={{ backgroundColor: "hsl(var(--background))" }}
-              >
-                <div className="flex items-center justify-end gap-3">
-                  <Button
-                    onClick={handleSave}
-                    disabled={isSaving || conflict || !advancedDirty}
-                  >
-                    {isSaving ? (
-                      <span className="inline-flex items-center gap-2">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        {t("settings.saving")}
-                      </span>
-                    ) : (
-                      <>
-                        <Save className="mr-2 h-4 w-4" />
-                        {t("common.save")}
-                      </>
-                    )}
-                  </Button>
-                </div>
-              </div>
-            )}
           </div>
         </Tabs>
       )}

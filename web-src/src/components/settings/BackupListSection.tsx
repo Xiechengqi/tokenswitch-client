@@ -18,6 +18,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { BackupRows } from "./BackupRows";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -384,9 +385,9 @@ export function BackupListSection({
             })}
           </div>
         ) : (
-          <div className="space-y-1.5 max-h-48 overflow-y-auto">
-            {backups.map((backup) => (
-              <div
+          <BackupRows items={backups}>
+            {(backup) => (
+              <li
                 key={backup.filename}
                 className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between px-3 py-2 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors text-sm"
               >
@@ -494,9 +495,9 @@ export function BackupListSection({
                     </Button>
                   </div>
                 )}
-              </div>
-            ))}
-          </div>
+              </li>
+            )}
+          </BackupRows>
         )}
       </div>
 

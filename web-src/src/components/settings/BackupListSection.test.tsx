@@ -89,6 +89,23 @@ afterEach(async () => {
 });
 
 describe("BackupListSection", () => {
+  it.each([19, 20, 25])("uses only tab scrolling for %i backups and expands long lists", async count => {
+    list.backups = Array.from({ length: count }, (_, i) => ({ ...list.backups[0], filename: "row-" + i }));
+    list.status.automaticSpaceLimit = 2;
+    await render();
+    const rows = () => container.querySelectorAll('[title^="row-"]');
+    expect(rows().length).toBe(count >= 20 ? 10 : count);
+    expect(rows()[0].closest(".overflow-y-auto, .max-h-48")).toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("硬盘空间不足，自动备份只保留最新 2 份");
+    const label = "显示全部（" + count + "）";
+    if (count >= 20) {
+      await act(async () => button(label, container).click());
+      expect(rows()).toHaveLength(count);
+      expect(rows()[count - 1].getAttribute("title")).toBe("row-" + (count - 1));
+    }
+    expect(button(label, container)).toBeUndefined();
+  });
+
   it("shows localized milliseconds, names, all five kinds, sizes and full IDs", async () => {
     await i18n.changeLanguage("ja");
     list.backups.push({ ...list.backups[1], filename: "backup-extra", displayName: "保存版" });
@@ -370,7 +387,7 @@ describe("BackupListSection", () => {
     for (const locale of ["zh", "zh-TW", "en", "ja"]) {
       await act(async () => {
         await i18n.changeLanguage(locale);
-        root.render(<ModelTestConfigPanel />);
+        root.render(<ModelTestConfigPanel onDirtyChange={vi.fn()} />);
       });
       for (const key of [
         ...kinds.map(kind => "kind." + kind), "schedule", "first", "disabled", "failed",

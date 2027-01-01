@@ -41,7 +41,7 @@ Run the checks manually at:
 ## 浏览器返回、前进和刷新
 
 - [ ] 在 390 和 1360 像素宽度下，从另一个网页进入独立 Client。分别打开账号、分享、使用统计、设置、添加与编辑供应商。用浏览器返回、手机侧滑或系统返回键回到来源页，检查焦点和滚动位置。前进应重新打开。再用关闭、取消或 Esc 连续开关五次，按一次返回应回到进入 Client 之前的网页。
-- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|share|advanced` 和 `section=service-alerts|server-storage`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见供应商，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
+- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|connection|backup|advanced` 和 `section=service-alerts|server-storage`。旧链接 `tab=share` 打开「连接」，页面写入 `tab=connection`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见供应商，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
 - [ ] 从首页失败记录进使用统计，筛选后点「打开服务」，返回时检查统计筛选。再检查分享进入设置、账号进入编辑、首页进入异常通知设置、诊断和连接弹窗。打开更多菜单、删除确认或邀请弹窗后返回，不应离站或触发确认。
 - [ ] 修改供应商或高级设置后返回，选择继续编辑，原值仍在。再次返回并放弃才关闭。保存进行中返回，检查保存结果只处理一次。登录失效后重新登录，核对当前页与返回行为。
 - [ ] 在 Router 的站长、租客和终端 iframe 中核对登录、切换和关闭，Client 不向宿主追加历史记录。保留 `routerOrigin` 和 `embed=1`，租客首次配置的 `add=1` 仅在空工作区打开一次。
@@ -83,7 +83,7 @@ Run the checks manually at:
 - [ ] 在 1360 和 390 像素宽度下分别触发个人额度、到期、名单、接口、个人并发和总并发限制。首页黄字显示邮箱或总上限与次数，长邮箱能换行，页面不横向溢出。并发前两次不提醒，第三次提醒。服务成功率和健康状态不变。
 - [ ] 点击单组提醒，核对授权名单搜索框的邮箱、添加用户按钮或总并发输入框的焦点。修正后重新请求成功，刷新后提醒消失。市场管理的授权、租户视角和概览读取失败时不显示提醒。能看名单但无编辑权限时，单组提醒只显示文字。
 - [ ] 多组时核对人数去重和次数合计，点击进入近 24 小时的分享被挡记录。使用统计核对分组、最近时间、已处理标记和打开服务入口，超过 5 组时先收起。查看记录时按分享、邮箱和具体原因筛选，记录显示分享名与原因，详情显示并发上限和处理建议。旧版通用 403 仍显示「请求没被接受」。
-- [ ] 在 1360 和 390 像素宽度下核对「异常 N」与卡片一致，叠加类型筛选后拖动只调整可见项，页面不横向溢出。「全部」或异常归零后恢复完整列表。设置 → 分享 → 连接状态分开显示连接和服务异常，普通暂停单列，状态无内部词。其余连接正常时，重试中、到期、额度用完的分享各一个应显示「3 项需要处理」，均不计入已连上。启用中的分享缺少隧道记录时显示「未连接」。修改路由节点后点「查看」，取消时保留输入，确认后回到首页顶部，只显示异常服务。
+- [ ] 在 1360 和 390 像素宽度下核对「异常 N」与卡片一致，叠加类型筛选后拖动只调整可见项，页面不横向溢出。「全部」或异常归零后恢复完整列表。设置 → 连接 → 连接状态分开显示连接和服务异常，普通暂停单列，状态无内部词。其余连接正常时，重试中、到期、额度用完的分享各一个应显示「3 项需要处理」，均不计入已连上。启用中的分享缺少隧道记录时显示「未连接」。修改路由节点后点「查看」，取消时保留输入，确认后回到首页顶部，只显示异常服务。
 - [ ] 在 1360 和 390 像素宽度下核对首页。无需悬停即可读到检测原因、相对时间和下一步，待复查为黄色。连续失败或需要重新登录时只显示对应提示。分享总览的异常标签旁有原因。
 - [ ] 点标签和「查看详情」都打开同一诊断。切换接口核对上次结果、建议、时间、模型、HTTP 状态和耗时。长错误可换行、可选中复制，无横向溢出。没有记录时不显示上次检测，访客看不到历史错误。编辑页健康检查也有原因。
 - [ ] 修好测试服务并保存，确认没有自动发起检测。点「现在检测」或「重新检测」，运行中不能重复点击。使用相同的检测模型成功后，无需等待定时刷新即可看到正常状态。无权限和不支持检测时没有检测按钮。
@@ -187,16 +187,21 @@ Run the checks manually at:
 
 ## Settings, Auth, Router, Backup
 
-- [ ] 站长和租客的设置只显示「通用、分享、高级」。核对保存和未保存时的关闭提醒，取消关闭后草稿保留。验证 `?view=settings`、`?view=shares` 和有权限时的 `?view=terminal`。在设置链接后分别加 `&section=service-alerts` 和 `&section=server-storage`，核对定位、焦点和关闭后的参数清理。
+- [ ] 站长和租客按顺序看到「通用、连接、备份、高级」。四种语言在 390 和 1360 像素宽度、浅色和深色模式下分栏名完整同排，无横向滚动。只用键盘可切换分栏、开合各项。备份直接显示设置和列表，租客看到工作区备份。
+- [ ] 分别准备 19、20 和 25 份备份，站长和租客的列表都随分栏一起滚动。19 份直接显示全部，20 份起先显示前 10 份。点「显示全部（总数）」后核对顺序和操作。模拟空间不足，确认上方仍显示实际保留的自动备份数量。
+- [ ] 通用依次显示语言、主题、登录、服务异常通知、版本与升级及有权限时的 Client 管理。语言和主题立即切换，主题只影响当前浏览器。核对 `?view=settings`、`?view=shares` 和有权限时的 `?view=terminal`。设置链接加 `&section=service-alerts` 定位通用，加 `&section=server-storage` 定位高级。检查自动展开、滚动、焦点及关闭后的参数清理。
+- [ ] 高级依次为请求超时、健康检查、日志、远程排查、数据存放，页底没有保存栏。前两项分别改动和同时改动，核对保存从灰色变可点，折叠再展开值仍在。切分栏、关闭、后退时选择继续编辑，刷新时取消浏览器确认，草稿仍在。还原或保存成功后本项保存变灰，另一项仍受保护。模拟保存失败和服务器设置冲突，草稿仍在。
+- [ ] 检查数字框下方的范围。分别输入空值、小数或越界数，保存时首个错误框获焦，框下提示准确范围。模型名正常时没有提示，留空或过长时保存分别显示「请填模型名」「模型名太长」。更正后保存收到成功提示，重新打开核对数值。确认首段等待时间下方的 Zen 说明及三个测试模型的名称。
+- [ ] 数据存放能复制目录。迁移完成后，存储类型、迁移时间和旧文件备份路径只在技术信息里。分别检查旧格式、已校验、已准备、待迁移、失败及未知状态，标题有提示并自动展开，迁移、重试、撤销和重启按状态可用。租客只能看到由机器所有者管理的提示。
 
-- [ ] 用四种语言在 390 和 1360 像素宽度及深色模式下检查「设置 → 分享」。Client 内显示只读 Router、安装说明和备份提示，长域名可换行。没有单独的 Router 栏或页底保存按钮。换绑归属邮箱直接验证新邮箱。首次安装仍可选择 Router。
+- [ ] 用四种语言在 390 和 1360 像素宽度及深色模式下检查「设置 → 连接」。默认展开「归属和地址」，「连接状态」收起，标题行保留状态摘要。首项显示只读 Router、安装说明和备份提示，长域名可换行。没有单独的 Router 栏或页底保存按钮。换绑归属邮箱直接验证新邮箱。首次安装仍可选择 Router。
 - [ ] 公开地址换绑时，错码或过期只提示一次并回焦验证码框，保留输入和登录。成功后核对结果中的新邮箱，确认旧邮箱不再刷新设置、分享或连接。分别用「用新邮箱登录」、Esc、点击遮罩进入 Router 登录，旧账号仍在线时也能选择其他邮箱。旧邮箱在另一个标签页收到 `client-web-forbidden` 时可换号，页面不显示归属邮箱。仍有效的本机或 API Token 登录应正常刷新、关闭弹窗并显示成功提示。
 - [ ] 用旧页面更换 Router 应看到拒绝原因，网页和已有分享仍可用。用旧版误改域名的测试数据启动，核对自动恢复后的本机网页地址、分享邀请和连接弹窗，以及再次重启后的连接。另检查正常分离部署与 Router 暂时不可达时域名不变。
 - Verify first setup, Router password and email code sign-in, API token access, Router configuration, Client tunnel status and backup/restore.
 - Open an owner console through a Client URL and in a Router frame. Settings → General explains where to sign out on the Router and has no sign-out button. Closing Settings keeps the console open. Signing out on the Router invalidates the window’s access.
 - In a tenant console, Leave workspace clears that window and returns to the tenant sign-in screen. Check the lease and Router session remain active. With independent credentials, Sign out clears the saved credential and does not trigger automatic Router sign-in.
-- Settings → Advanced → Backup defaults to 12 hours. Check the first or overdue backup runs about two minutes after launch. Restart again and change the retention count. Both should preserve the next deadline. Changing the interval recalculates it. Disabling stops automatic creation and keeps cleanup active. Check that a failed attempt shows the reason, time and retry notice until success.
-- At 1360 and 390 pixels, verify localized dates, sizes, names or types, and readable action buttons. Rename a backup and check the new name immediately. Check both confirmation dialogs identify the selection and restore warns of lost changes and a safety backup. Manual and renamed backups survive cleanup. By default keep three automatic backups plus three shared between pre-restore and other program-created backups. Check all three test model labels in the same tab.
+- Settings → Backup defaults to 12 hours. Check the first or overdue backup runs about two minutes after launch. Restart again and change the retention count. Both should preserve the next deadline. Changing the interval recalculates it. Disabling stops automatic creation and keeps cleanup active. Check that a failed attempt shows the reason, time and retry notice until success.
+- At 1360 and 390 pixels, verify localized dates, sizes, names or types, and readable action buttons. Rename a backup and check the new name immediately. Check both confirmation dialogs identify the selection and restore warns of lost changes and a safety backup. Manual and renamed backups survive cleanup. By default keep three automatic backups plus three shared between pre-restore and other program-created backups.
 - Without a downloaded copy, or 30 days after the last one, the Backup card says backups exist only on this machine. Nothing pops up. Download a backup: a short password or two different ones are refused in place, and the `.tsbackup` file arrives under the backup's date. The hint disappears.
 - Restore from file on the same Client: the entry is marked Imported backup, the usual confirmation opens, and the restore finishes without a restart or a question about another machine. Try a wrong password, a file cut in half and another file type. Each shows one clear sentence, adds no entry and changes nothing. Cancel an upload halfway and start another at once.
 - [ ] 备份后改两次分享权限和额度，每次确认 Router 已收到。分别用本机、租客工作区、换机和命令行恢复，核对原网址、权限和额度，确认后续修改也能同步。换机前停掉旧机器。连续恢复两次、恢复上次恢复后生成的备份、替换时断电和恢复失败都要核对数据。普通重启不应重置同步记录。
@@ -205,8 +210,8 @@ Run the checks manually at:
 - Stop a test Client and run `tokenswitch-client backup import <file>`. The password is not echoed. While the Client is running, the command is refused.
 - Rent out the Client: the owner's page is locked and the tenant sees only the workspace backup. Sign in with an API token on an unlisted Client: download and import explain that only the signed-in owner may do this.
 - At 1360 and 390 pixels in all four languages, open the download, import and restore dialogs. Nothing overflows sideways, and every step, including the file picker and the checkbox, works with the keyboard alone.
-- Server Web has no standalone Routing tab; Settings → Advanced starts with the API Routing card, which is collapsed by default and retains the same status/actions when expanded.
-- [ ] 公开地址「设置 → 分享 → Client」只提供「重新连接」或身份恢复时的「重新检查」，没有启停按钮及停止说明。核对「归属邮箱」和「换绑归属邮箱」用词一致。重连不中断分享。模拟 Router 无法签发租约，卡片内外显示失败原因，恢复后显示「运行中」。
+- [ ] 「日志」只解释所选级别，调试和跟踪提示用完调回。核对请求记录的内容、排除项、用途和 Router 按需查看最近最多 100 行脱敏日志的说明。关闭日志或切换到非信息级别时，发送开关不可用且显示原因。
+- [ ] 公开地址「设置 → 连接 → 归属和地址」只提供「重新连接」或身份恢复时的「重新检查」，没有启停按钮及停止说明。核对「归属邮箱」和「换绑归属邮箱」用词一致。重连不中断分享。模拟 Router 无法签发租约，卡片内外显示失败原因，恢复后显示「运行中」。
 - [ ] 经公开地址调用停止接口和旧版更新命令写入 `stopped` 均返回 409 `client_tunnel_stop_needs_local`。挂售、出租或待结算时直连停止也应被拒绝。租客不能重连。
 - [ ] 在简中、繁中、英语、日语下分别检查 390 和 1360 像素及深色模式。首次安装时子域名输入框和带文字的生成按钮在同一行，按钮位于右侧，点击后填入建议值。输入残缺邮箱时就地提示、不能提交。改为有效的长邮箱，提交前可读到完整收件地址且不横向溢出。
 - [ ] 用合成邮箱安装但暂不激活。本机只显示部分邮箱，核对命令可复制。分别从本机、公开地址、分享地址检查未登录的登录方式、上下文和安装状态响应，不含完整邮箱。停机后用 `owner-email --set` 更正，旧地址被占时用新地址登录。激活后本机提示消失，设置仍显示完整邮箱，换绑仍要验证新邮箱。
@@ -217,14 +222,16 @@ Run the checks manually at:
 - [ ] 本机网页、换机网页和命令行恢复均保留目标机停止选择。运行中恢复停止时的备份，重启仍能访问。已停止时恢复运行时的备份，重启仍停止。另测仅有旧版停止记录的目标机器和全新机器，前者保留停止，后者默认尝试连接。请求文件不随备份迁移。
 - [ ] 在简中、繁中、英语和日语下检查 1360、390、320 像素宽度和深色模式。长地址和命令可换行，状态与按钮不溢出，按钮高度至少 32px。
 - Client Tunnel Owner is read-only; saving tunnel settings changes only tunnel fields and cannot bypass verified Client Owner change.
-- Settings → Share → Payout Information persists one EVM address, explicit USDC/USDT selection, and one or more BSC/Base/Arbitrum One networks; warnings prohibit secrets and identify the address as public/self-declared.
-- Payout clear requires confirmation; Router outage leaves the local save active and visibly reports pending/failed sync.
+- [ ] 首页分享与设置中的连接分开。分享页的连接设置入口应打开「连接」，后退回到分享页。
+- For pages that offer Payout Information, verify one EVM address, explicit USDC/USDT selection, and one or more BSC/Base/Arbitrum One networks. Warnings prohibit secrets and identify the address as public/self-declared.
+- Payout clear requires confirmation. A Router outage leaves the local save active and visibly reports pending or failed sync.
 - Client-only settings are absent.
 - Destructive actions have clear confirmation or disabled states.
-- Settings → General → Current Version can start an upgrade from both localhost and a Router Client Tunnel URL; progress logs stream without 404/401 responses before process replacement, request URLs never contain access tokens, and the UI recovers the persisted task after the expected tunnel interruption.
-- Current Version shows the active server PID and a live process uptime counter; Upgrade and Restart are adjacent actions, and Restart always requires a confirmation dialog. After restart, PID and runtime instance id must change and uptime must reset, including when the server was started through `nohup`.
-- At 1360 and 390 px in all four languages, check the collapsed Upgrade Policy card in owner and tenant views. A staged release shows the short commit, local deadline and active count, then the imminent restart message at zero. Check both skip reasons and the normal description. All lines and dialogs must wrap without horizontal overflow.
-- Settings → General → Service Alerts sits above Upgrade Policy and is collapsed. With nothing set, no `service-alerts.json` exists. For each of the six channels, check the fields and hint. Changing the channel clears the address. Save and test: the address becomes a mask of channel, domain and last four characters. A failed test shows its reason beside the button, keeps the settings and turns the collapsed summary red.
+- [ ] 核对版本本地日期与短编号，无日期时只显示编号。检查前只有检查更新主按钮。检查后或已有结果时核对有新版、已是最新、失败后重试、备用信息来源和不支持升级。版本读取失败时显示「没读到版本」，版本操作只留「重试」。模拟 GitHub 网络故障，确认有检查本机网络的提示，技术详情默认折叠。已下载待重启时「重启」为主按钮。核对升级中、退回上一版及租客检查后可升级。自动升级关闭时不显示检查间隔。
+- Settings → General → Version and updates can start an upgrade from both localhost and a Router Client Tunnel URL; progress logs stream without 404/401 responses before process replacement, request URLs never contain access tokens, and the UI recovers the persisted task after the expected tunnel interruption.
+- Under Version and updates, expand Technical details and copy the PID, live uptime and build information. Restart always requires confirmation. After restart, PID and runtime instance id must change and uptime must reset, including when the server was started through `nohup`.
+- At 1360 and 390 px in all four languages, check the collapsed Automatic updates section inside Version and updates in owner and tenant views. A staged release shows the short commit, local deadline and active count, then the imminent restart message at zero. Check both skip reasons and the normal description. All lines and dialogs must wrap without horizontal overflow.
+- Settings → General → Service Alerts sits above Version and updates and is collapsed. With nothing set, no `service-alerts.json` exists. For each of the six channels, check the fields and hint. Changing the channel clears the address. Save and test: the address becomes a mask of channel, domain and last four characters. A failed test shows its reason beside the button, keeps the settings and turns the collapsed summary red.
 - Replace asks for the full address again and can be cancelled. Turning alerts off deletes the file without a confirmation. Toggle the quota switch and reload to confirm it was saved.
 - With a troubled service and no alerts set, the home page shows the "Notify me" button next to the trouble filter. It opens the card expanded. The button is gone once alerts are set or the trouble clears, and never appears for a tenant. A leased workspace shows the card locked.
 - At 1360 and 390 px in all four languages, check the Service Alerts card and the home button wrap without horizontal overflow. Complete the whole flow, including the channel list, with the keyboard only.
@@ -236,9 +243,9 @@ Run the checks manually at:
 - Publish a new mutable `latest` release and upgrade immediately: the staged binary commit must match the release target before the old process exits; a stale asset must fail before restart, and a replacement rollback must surface its final task logs after the Client Tunnel reconnects.
 - Keep a Client Tunnel page and `/web-api/events` subscription open for at least two Router lease TTL periods; renewal must retain the same connection without periodic `404 unregistered-subdomain`, `503 connection-lost`, or HTTP/2 stream errors.
 - Container deployments show self-update as unavailable and direct operators to deploy a new image.
-- Settings → Advanced → API Management owns the log, restart, upgrade, and runtime-diagnostics API switches; Log Management no longer contains remote API controls.
-- Settings → Advanced → Provider Request Defaults persists the three timeout defaults in seconds in `server.json`; saving recompiles runtime plans without materializing inherited values into Provider records.
-- Settings → Advanced → Health Checks & Model Tests persists probe timeout, retry, degradation threshold in seconds, and Claude/Codex/Gemini default test models in `server.json`. Manual, scheduled, and Router-triggered probes use the same settings and fixed minimal `ping` prompt.
+- Settings → Advanced → Remote support shows permissions for status, logs, restart and upgrade. Without a key, check that only the no-key message appears. With a key, check the localized expiry time and punctuation. Check the collapsed examples and confirmations for restart and upgrade. Tenants see only their lease key controls.
+- Settings → Advanced → Request timeouts persists the three timeout defaults in seconds in `server.json`; saving recompiles runtime plans without materializing inherited values into Provider records.
+- Settings → Advanced → Health checks persists probe timeout, retry, degradation threshold in seconds, and Claude/Codex/Gemini default test models in `server.json`. Manual, scheduled, and Router-triggered probes use the same settings and fixed minimal `ping` prompt.
 - A generated debug token is displayed once, expires within the selected 1-24 hour window, can be rotated/revoked, and never appears in `server.json` or API responses as plaintext.
 - Through a Router Client Tunnel URL, exact `/web-api/debug/*` endpoints accept the debug Bearer token without a Web admin session; `/web-api/invoke/*`, `/web-api/admin/*`, unknown debug paths, malformed operation IDs, and query-string tokens remain protected or rejected.
 - Debug log responses redact authorization, API-key, token, cookie, password, and secret assignments and do not disclose the host log path.
