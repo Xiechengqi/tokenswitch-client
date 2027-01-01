@@ -53,7 +53,7 @@
     },
     {
       "path": "src/state.rs",
-      "sha256": "ac4889a3ff180af2424c91b999776787ae63bee6c222c14c5d1aa0eefac2654e"
+      "sha256": "bc06980074fe3fd458bcee40ae0be817b59e6f20f87a6bf0f253defc7d651da5"
     },
     {
       "path": "src/state/antigravity_retirement.rs",

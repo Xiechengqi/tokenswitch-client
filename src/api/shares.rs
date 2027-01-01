@@ -232,6 +232,7 @@ pub(in crate::api) async fn import_shares(
     })
     .await?;
     drop(reference_guard);
+    state.reset_share_sync_gate();
     let filter_reserved = !reserved_filters.is_empty();
     if filter_reserved {
         reserved_ids.extend(reserved_filters);

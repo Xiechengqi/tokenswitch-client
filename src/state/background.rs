@@ -1428,10 +1428,12 @@ pub async fn report_installation_upgrade_status(state: &ServerState) -> anyhow::
 
 pub fn spawn_periodic_share_sync_retry(state: ServerState) {
     tokio::spawn(async move {
+        let mut activated = state.tunnels.subscribe_web_activated();
         loop {
             tokio::select! {
-                _ = sleep(Duration::from_secs(30)) => {},
+                _ = sleep(state.share_sync_gate.delay(Instant::now())) => {},
                 _ = state.router_share_sync_wakeup.notified() => {},
+                Ok(()) = activated.changed() => state.share_sync_gate.invalidate(),
             }
             if state.is_shutting_down() {
                 return;
@@ -1544,6 +1546,7 @@ pub fn spawn_value_quota_sweeper(state: ServerState) {
 }
 
 pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
+    state.share_sync_gate.consume_timer();
     if let Err(error) = state.finish_antigravity_retirement().await {
         tracing::warn!(%error, "Antigravity retirement cleanup remains pending");
     }
@@ -1552,6 +1555,7 @@ pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
         return;
     }
     if !client_control_tunnel_ready(state).await {
+        state.share_sync_gate.invalidate();
         if state
             .recovered_share_tunnels_pending
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1638,30 +1642,7 @@ pub(super) async fn run_periodic_share_sync_retry_once(state: &ServerState) {
         }
         return;
     }
-    let account_reset_supported = state.router_supports_account_reset().await;
-    let pending_ids = {
-        let shares = state.shares.read().await;
-        shares
-            .shares
-            .iter()
-            .filter(|share| {
-                shares.descriptor_projection_pending(share)
-                    || share.router_last_sync_error.is_some()
-                    || share.uses_account_reset()
-                    || (account_reset_supported
-                        && share
-                            .user_grants
-                            .values()
-                            .any(|grant| grant.account_reset_capability.is_some()))
-            })
-            .map(|share| share.id.clone())
-            .collect::<Vec<_>>()
-    };
-    for share_id in pending_ids {
-        if let Err(error) = sync_share_to_router_with_runtime_refresh(state, &share_id).await {
-            tracing::warn!(share_id = %share_id, error = %error, "periodic router share sync retry failed");
-        }
-    }
+    share_sync_gate::sync(state, &config).await;
     state.flush_router_model_health_refreshes(false).await;
 }
 

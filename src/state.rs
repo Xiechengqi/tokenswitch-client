@@ -190,6 +190,7 @@ pub use service_alerts::spawn_service_alerts;
 mod share_capability;
 mod share_counter_repair;
 mod share_edit_stream;
+mod share_sync_gate;
 mod share_value_quota;
 pub(crate) mod token_market;
 mod usage_finalizers;
@@ -1321,6 +1322,7 @@ pub struct ServerStateInner {
     router_request_log_sync_wakeup: Notify,
     edge_log_sync_deadline: AsyncMutex<Option<Instant>>,
     router_share_sync_wakeup: Notify,
+    share_sync_gate: share_sync_gate::Gate,
     router_provider_identity_sync_pending: std::sync::atomic::AtomicBool,
     /// Next time the background loop re-projects idle Shares' account cycles.
     account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64,
@@ -8545,6 +8547,7 @@ impl ServerStateInner {
             router_request_log_sync_wakeup: Notify::new(),
             edge_log_sync_deadline: AsyncMutex::new(None),
             router_share_sync_wakeup: Notify::new(),
+            share_sync_gate: share_sync_gate::Gate::default(),
             router_provider_identity_sync_pending: std::sync::atomic::AtomicBool::new(false),
             account_cycle_projection_sweep_due_ms: std::sync::atomic::AtomicI64::new(0),
             periodic_backup_wakeup: Notify::new(),
@@ -10114,6 +10117,7 @@ impl ServerStateInner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = grok_media_tasks;
         self.usage_recovery.replace_from(recovery, restored_backup);
+        self.reset_share_sync_gate();
         self.value_tariff_dirty.notify_one();
         finish_step("publish_usage_shares");
         self.config_persistence.mark_published();
@@ -12340,6 +12344,11 @@ impl ServerStateInner {
             Ok((prepared.preview, changed))
         })
         .await
+        .inspect(|result| {
+            if result.is_ok() {
+                self.reset_share_sync_gate();
+            }
+        })
     }
 
     pub async fn preview_adopt_provider_profile_command(
@@ -26366,6 +26375,10 @@ pub(crate) async fn sync_share_after_save(
     if filter_reserved {
         state.spawn_model_filter_reconciliation();
     }
+    refresh_after_sync(state, share_id).await
+}
+
+async fn refresh_after_sync(state: &ServerState, share_id: &str) -> anyhow::Result<()> {
     let Some(flight) = try_begin_router_share_runtime_refresh(state, share_id) else {
         return Ok(());
     };
@@ -26473,6 +26486,7 @@ async fn refresh_router_share_runtime_when_ready(
             );
         }
         let http_client = state.http_client().await;
+        state.share_sync_gate.refreshed(share_id, Instant::now());
         return client::notify_runtime_refresh(
             &http_client,
             &config,
@@ -26639,6 +26653,7 @@ async fn push_router_share_operations_once(
 ) -> anyhow::Result<client::ShareDescriptorSyncOutcome> {
     let strict_required =
         state.shares.read().await.router_descriptor_sync_mode == RouterDescriptorSyncMode::Strict;
+    let attempt = share_sync_gate::Attempt::start(state, config, &operations).await;
     let outcome = match client::push_share_descriptor_ops(
         http_client,
         config,
@@ -26674,6 +26689,7 @@ async fn push_router_share_operations_once(
     if let client::ShareDescriptorSyncOutcome::Strict(acks) = &outcome {
         validate_router_descriptor_acks(&operations, acks)?;
     }
+    attempt.accepted(state);
     Ok(outcome)
 }
 
