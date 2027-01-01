@@ -210,6 +210,8 @@ interface ProviderBundleCardProps {
   publishError?: string;
   shareActionDisabled?: boolean;
   onPrepareAccess: () => void;
+  menuOpen?: boolean;
+  onMenuChange?: (open: boolean) => void;
   onDelete: () => void;
   dragHandleProps?: {
     attributes: DraggableAttributes;
@@ -238,6 +240,8 @@ export function ProviderBundleCard({
   publishError,
   shareActionDisabled = false,
   onPrepareAccess,
+  menuOpen,
+  onMenuChange,
   onDelete,
   dragHandleProps,
 }: ProviderBundleCardProps) {
@@ -527,7 +531,7 @@ export function ProviderBundleCard({
               {t("common.edit")}
             </Button>}
             <MoreActions
-              {...{ share, disabled, onEditShare, onDuplicate, onDelete }}
+              {...{ share, disabled, onEditShare, onDuplicate, onDelete, menuOpen, onMenuChange }}
               connected={!!onConnect && !limits.stopped}
             />
           </div>
@@ -585,13 +589,16 @@ function MoreActions({
   connected,
   onEditShare,
   onDuplicate,
+  menuOpen,
+  onMenuChange,
   onDelete,
 }: Pick<
   ProviderBundleCardProps,
-  "share" | "onEditShare" | "onDuplicate" | "onDelete"
+  "share" | "onEditShare" | "onDuplicate" | "onDelete" | "menuOpen" | "onMenuChange"
 > & { disabled: boolean; connected: boolean }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const setOpen = onMenuChange ?? setLocalOpen;
   async function copyLink() {
     if (!share) return;
     try {
@@ -612,7 +619,7 @@ function MoreActions({
         disabled={blocked}
         className={cn("w-full justify-start", danger && "text-destructive hover:text-destructive")}
         onClick={() => {
-          setOpen(false);
+          if (!onMenuChange || action === copyLink) setOpen(false);
           action();
         }}
       >
@@ -621,7 +628,7 @@ function MoreActions({
     );
   }
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={menuOpen ?? localOpen} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
           size="icon"

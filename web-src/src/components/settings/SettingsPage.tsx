@@ -78,6 +78,7 @@ interface SettingsDialogProps {
   open: boolean;
   embedded?: boolean;
   onOpenChange: (open: boolean) => void;
+  onTabChange?: (tab: SettingsTab) => void;
   defaultTab?: SettingsTab | "proxy" | "router" | "diagnostics" | "tunnel" | "backup";
   /** Scroll to this section (its DOM id) once, on the tab that holds it. */
   focusSection?: ServerSettingsSection | null;
@@ -85,18 +86,18 @@ interface SettingsDialogProps {
 }
 
 export interface SettingsPageHandle {
-  requestClose: () => void;
+  requestClose: (leave?: () => void) => void;
 }
 
 type PendingNavigation =
-  | { kind: "close"; afterClose?: () => void }
-  | { kind: "tab"; tab: string };
+  | { kind: "close"; leave?: () => void }
+  | { kind: "tab"; tab: SettingsTab };
 
 export const SettingsPage = forwardRef<
   SettingsPageHandle,
   SettingsDialogProps
 >(function SettingsPage(
-  { open, embedded, onOpenChange, troubleCount, onViewTrouble, defaultTab = "general", focusSection, onSignOut },
+  { open, embedded, onOpenChange, onTabChange, troubleCount, onViewTrouble, defaultTab = "general", focusSection, onSignOut },
   ref,
 ) {
   const { t } = useTranslation();
@@ -185,27 +186,29 @@ export const SettingsPage = forwardRef<
       setPendingNavigation(null);
       if (navigation.kind === "tab") {
         setActiveTab(navigation.tab);
+        onTabChange?.(navigation.tab);
         return;
       }
-      onOpenChange(false);
-      navigation.afterClose?.();
+      if (navigation.leave) navigation.leave();
+      else onOpenChange(false);
     },
-    [onOpenChange],
+    [onOpenChange, onTabChange],
   );
 
   const requestNavigation = useCallback(
     (navigation: PendingNavigation) => {
+      if (isSaving && navigation.kind === "close") return;
       if (advancedDirty) {
         setPendingNavigation(navigation);
         return;
       }
       navigateWithoutGuard(navigation);
     },
-    [advancedDirty, navigateWithoutGuard],
+    [advancedDirty, isSaving, navigateWithoutGuard],
   );
 
   const requestClose = useCallback(
-    (afterClose?: () => void) => requestNavigation({ kind: "close", afterClose }),
+    (leave?: () => void) => requestNavigation({ kind: "close", leave }),
     [requestNavigation],
   );
 
@@ -214,11 +217,9 @@ export const SettingsPage = forwardRef<
   const handleTabChange = useCallback(
     (nextTab: string) => {
       if (nextTab === activeTab) return;
-      if (activeTab === "advanced") {
+      if (nextTab === "general" || nextTab === "share" || nextTab === "advanced") {
         requestNavigation({ kind: "tab", tab: nextTab });
-        return;
       }
-      setActiveTab(nextTab);
     },
     [activeTab, requestNavigation],
   );

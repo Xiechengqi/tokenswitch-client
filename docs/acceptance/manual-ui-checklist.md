@@ -33,6 +33,14 @@ Run the checks manually at:
 - No server-only hidden/excluded feature is visible.
 - No browser console or network error is ignored during manual inspection.
 
+## 浏览器返回、前进和刷新
+
+- [ ] 在 390 和 1360 像素宽度下，从另一个网页进入独立 Client。分别打开账号、分享、使用统计、设置、添加与编辑供应商。用浏览器返回、手机侧滑或系统返回键回到来源页，检查焦点和滚动位置。前进应重新打开。再用关闭、取消或 Esc 连续开关五次，按一次返回应回到进入 Client 之前的网页。
+- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|share|advanced` 和 `section=service-alerts|server-storage`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见供应商，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
+- [ ] 从首页失败记录进使用统计，筛选后点「打开服务」，返回时检查统计筛选。再检查分享进入设置、账号进入编辑、首页进入异常通知设置、诊断和连接弹窗。打开更多菜单、删除确认或邀请弹窗后返回，不应离站或触发确认。
+- [ ] 修改供应商或高级设置后返回，选择继续编辑，原值仍在。再次返回并放弃才关闭。保存进行中返回，检查保存结果只处理一次。登录失效后重新登录，核对当前页与返回行为。
+- [ ] 在 Router 的站长、租客和终端 iframe 中核对登录、切换和关闭，Client 不向宿主追加历史记录。保留 `routerOrigin` 和 `embed=1`，租客首次配置的 `add=1` 仅在空工作区打开一次。
+
 ## Providers
 
 - New Custom Bundles default to `Custom Provider` and a neutral sliders icon in both the Family picker and editor. Enabled Apps and authentication defaults come from the Registry. Missing Custom icons use the neutral display fallback; existing explicit names and icons are preserved.

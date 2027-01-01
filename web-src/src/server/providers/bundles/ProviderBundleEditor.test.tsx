@@ -15,6 +15,11 @@ import { formatShareTokens } from "@/utils/shareUtils";
 import { visitSection } from "./editorTestUtils";
 import { ProviderBundleEditor } from "./ProviderBundleEditor";
 import { ProviderBundlesPage } from "./ProviderBundlesPage";
+import { useServerNavigation } from "@/hooks/useServerNavigation";
+
+function Bundles() {
+  return <ProviderBundlesPage navigation={useServerNavigation()} />;
+}
 
 const mocks = vi.hoisted(() => ({
   connectInfo: vi.fn(), publicStatus: vi.fn(), tunnelStatus: vi.fn(),
@@ -151,6 +156,7 @@ function saveButton(): HTMLButtonElement {
 }
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/?embed=1");
   localStorage.clear();
   vi.resetAllMocks();
   mocks.accounts = [];
@@ -253,7 +259,7 @@ describe("Provider editor disclosures", () => {
     try {
       const scope: WorkspaceScopeValue = state === "tenant" ? { role: "tenant", commands: null } : OWNER_SCOPE;
       await act(async () => root.render(<QueryClientProvider client={client}><WorkspaceScope.Provider value={scope}>
-        <ProviderBundlesPage />
+        <Bundles />
       </WorkspaceScope.Provider></QueryClientProvider>));
       const openShare = async () => {
         const selector = 'article button[title="' + i18n.t("providerBundle.editShare") + '"]';
@@ -1357,6 +1363,45 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it("keeps a pending save alive on Back and returns to the saved list once", async () => {
+    history.replaceState(null, "", "/");
+    const bundle = fixture();
+    const saved = { ...bundle, name: "Updated", revision: 2 };
+    mocks.getBundles.mockResolvedValue([bundle]);
+    let finish!: (result: ProviderBundleView) => void;
+    mocks.upsertBundle.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const changed = () => new Promise(resolve => window.addEventListener("popstate", resolve, { once: true }));
+    try {
+      await act(async () => root.render(<QueryClientProvider client={client}><Bundles /></QueryClientProvider>));
+      await vi.waitFor(() => expect(control("common.edit", container)).toBeTruthy());
+      await act(async () => control("common.edit", container).click());
+      expect(new URLSearchParams(location.search).get("editBundle")).toBe(bundle.id);
+      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-nav-connection")!.click());
+      const field = container.querySelector<HTMLInputElement>("#bundle-field-name")!;
+      await act(async () => inputValue(field, saved.name));
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledOnce();
+      await act(async () => {
+        history.back();
+        await changed();
+        await changed();
+      });
+      expect(field.isConnected).toBe(true);
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      mocks.getBundles.mockResolvedValue([saved]);
+      await act(async () => { finish(saved); await changed(); });
+      expect(location.search).toBe("");
+      expect(container.querySelector("article")?.textContent).toContain(saved.name);
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+      container.remove();
+    }
+  });
+
   it("leaves legacy providers without access unchanged on unrelated edits", async () => {
     const view = editorFixture(),
       bundle = fixture();
@@ -1807,7 +1852,7 @@ describe("Provider Bundle editor save stages", () => {
     try {
       window.history.replaceState(null, "", "?view=providers&editBundle=archived");
       await act(async () => root.render(
-        <QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>,
+        <QueryClientProvider client={client}><Bundles /></QueryClientProvider>,
       ));
       await vi.waitFor(() => expect(container.textContent).toContain("Custom"));
       expect(container.textContent).not.toContain(archived.name);
@@ -1845,14 +1890,14 @@ describe("Provider Bundle editor save stages", () => {
     try {
       window.history.replaceState(null, "", "?view=providers&editBundle=custom-editor");
       await act(async () => root.render(
-        <QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>,
+        <QueryClientProvider client={client}><Bundles /></QueryClientProvider>,
       ));
       const mode = await vi.waitFor(() => {
         const tabs = requestFilterTabs(container)[0];
         expect(tabs?.querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
         return tabs;
       });
-      expect(window.location.search).toBe("?view=providers");
+      expect(window.location.search).toBe("?view=providers&editBundle=custom-editor");
       await act(async () => container.querySelector<HTMLInputElement>('input[type="search"]')!.focus());
       const ids = () => Array.from(container.querySelectorAll("button[aria-pressed]")).map(el=>el.textContent);
       await vi.waitFor(() => expect(ids()).toContain("menu-id"));
@@ -1903,7 +1948,7 @@ describe("Provider Bundle editor save stages", () => {
       const button = (key: string) => Array.from(container.querySelectorAll("button"))
         .find((item) => item.textContent === i18n.t(key));
       try {
-        await act(async () => root.render(<QueryClientProvider client={client}><ProviderBundlesPage /></QueryClientProvider>));
+        await act(async () => root.render(<QueryClientProvider client={client}><Bundles /></QueryClientProvider>));
         await vi.waitFor(() => expect(button("cursorRetirement.preview")).toBeDefined());
         await act(async () => button("cursorRetirement.preview")!.click());
         await vi.waitFor(() => expect(container.textContent).toContain("share-one, share-two"));

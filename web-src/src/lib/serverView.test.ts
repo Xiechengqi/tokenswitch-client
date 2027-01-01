@@ -57,6 +57,8 @@ describe("serverView", () => {
     expect(
       serverSettingsSectionUrl("server-storage", "https://alpha.example.com/?foo=1"),
     ).toBe("https://alpha.example.com/?foo=1&view=settings&section=server-storage");
+    expect(serverSettingsSectionUrl("server-storage", "https://alpha.example.com/?editBundle=b1&tab=share"))
+      .toBe("https://alpha.example.com/?view=settings&section=server-storage");
     expect(serverSettingsSectionUrl("server-storage", "not a url")).toBe(
       "?view=settings&section=server-storage",
     );

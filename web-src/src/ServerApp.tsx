@@ -7,8 +7,8 @@ import { OpenAccountService, type EditAccountService } from "@/components/provid
 import { AuthCenterPanel } from "@/components/settings/AuthCenterPanel";
 import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { SettingsPage, type SettingsPageHandle, type SettingsTab } from "@/components/settings/SettingsPage";
-import { UsageDashboard } from "@/components/usage/UsageDashboard";
+import { SettingsPage } from "@/components/settings/SettingsPage";
+import { UsageDashboard, type UsageSelection } from "@/components/usage/UsageDashboard";
 import { SharePage } from "@/components/share/SharePage";
 import { ServerEvents, ServerEventScope } from "@/hooks/useServerEvent";
 import { useOauthQuotaRefreshBridge } from "@/hooks/useOauthQuotaRefreshBridge";
@@ -20,23 +20,14 @@ import {
 } from "@/lib/layout";
 import {
   isEmbeddedServerView,
-  requestedSettingsSection,
   requestedServerView,
-  SERVER_VIEW_QUERY_PARAM,
-  SERVER_SETTINGS_SECTION_PARAM,
   SERVICE_ALERTS_SETTINGS_SECTION,
-  type ServerSettingsSection,
 } from "@/lib/serverView";
-import type { UsageEntry } from "@/types/usage";
+import { useServerNavigation, type Panel } from "@/hooks/useServerNavigation";
 import { cn } from "@/lib/utils";
 import { ProviderBundlesPage, type ResolveShareService } from "@/server/providers/bundles/ProviderBundlesPage";
 
 const TerminalPage = lazy(() => import("@/components/terminal/TerminalPage"));
-
-type Panel =
-  | { kind: "auth" | "shares" }
-  | { kind: "usage"; initial?: UsageEntry }
-  | { kind: "settings"; tab?: SettingsTab; section?: ServerSettingsSection | null };
 
 const navButtonClass = "h-11 min-w-0 flex-1 flex-col gap-1 p-0 text-[11px] leading-4 md:h-9 md:flex-none md:flex-row md:px-2 md:text-xs lg:gap-2 lg:px-3 lg:text-sm";
 
@@ -71,14 +62,10 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     () => launch && isEmbeddedServerView(window.location.search) && window.parent !== window,
   );
   const [terminal, setTerminal] = useState<"open" | "minimized" | "closed">(launch ? "open" : "closed");
-  const [panel, setPanel] = useState<Panel | null>(() => {
-    const search = typeof window === "undefined" ? "" : window.location.search;
-    const view = requestedServerView(search);
-    if (view === "settings") return { kind: view, section: requestedSettingsSection(search) };
-    return view === "shares" || view === "usage" ? { kind: view } : null;
-  });
+  const navigation = useServerNavigation();
+  const { page: { panel }, open, close: closePanel, settingsRef } = navigation;
+  const usageSelection = useRef<UsageSelection>();
   const opener = useRef<HTMLElement | null>(null);
-  const settingsPageRef = useRef<SettingsPageHandle>(null);
   const [embedded] = useState(() =>
     typeof window === "undefined" ? false : isEmbeddedServerView(window.location.search),
   );
@@ -92,19 +79,9 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     if (!panel && document.activeElement instanceof HTMLElement) {
       opener.current = document.activeElement;
     }
-    setPanel(next);
-  }, [panel]);
-
-  const closePanel = () => {
-    setPanel(null);
-    const view = requestedServerView(window.location.search);
-    if (view === "settings" || view === "shares" || view === "usage") {
-      const url = new URL(window.location.href);
-      url.searchParams.delete(SERVER_VIEW_QUERY_PARAM);
-      if (view === "settings") url.searchParams.delete(SERVER_SETTINGS_SECTION_PARAM);
-      window.history.replaceState(window.history.state, "", url);
-    }
-  };
+    if (next.kind === "usage") usageSelection.current = undefined;
+    open({ panel: next });
+  }, [panel, open]);
 
   const titles = {
     auth: t("settings.tabAuth", { defaultValue: "账号" }),
@@ -128,15 +105,12 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
     );
 
   const renderPanel = (resolveService: ResolveShareService, editService: EditAccountService, troubleCount: number, showTrouble: () => void) => panel && (
-    <OpenAccountService.Provider value={(bundle, repair) => {
-      closePanel();
-      editService(bundle, repair);
-    }}>
+    <OpenAccountService.Provider value={editService}>
     <Dialog
       open
       onOpenChange={(open) => {
         if (open) return;
-        if (panel.kind === "settings") settingsPageRef.current?.requestClose();
+        if (panel.kind === "settings") settingsRef.current?.requestClose();
         else closePanel();
       }}
     >
@@ -168,19 +142,18 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
         {panel.kind === "shares" && (
           <SharePage
             resolveService={resolveService}
-            onCloseOverview={closePanel}
             onOpenShareSettings={() => openPanel({ kind: "settings", tab: "share" })}
           />
         )}
         {panel.kind === "usage" && (
           <div className={cn(PAGE_SHELL_PADDING_X, "min-h-0 min-w-0 flex-1 overflow-y-auto py-4")}>
-            <UsageDashboard initial={panel.initial} />
+            <UsageDashboard initial={panel.initial} selection={usageSelection} />
           </div>
         )}
         {panel.kind === "settings" && (
           <div className="min-h-0 flex-1 py-4">
             <SettingsPage
-              ref={settingsPageRef}
+              ref={settingsRef}
               open
               embedded={embedded}
               onOpenChange={closePanel}
@@ -189,6 +162,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
                 showTrouble();
                 if (scrollArea.current) scrollArea.current.scrollTop = 0;
               }}
+              onTabChange={tab => open({ ...navigation.page, panel: { kind: "settings", tab } }, true)}
               defaultTab={panel.tab}
               focusSection={panel.section}
               onSignOut={onSignOut}
@@ -209,6 +183,7 @@ function Console({ onSignOut, enableWebTerminal = true }: ServerAppProps) {
       >
         <div className={cn(PAGE_SHELL_CLASS, PAGE_SHELL_PADDING_X, APP_VIEWPORT_PADDING_Y, "min-h-full")}>
           <ProviderBundlesPage
+            navigation={navigation}
             renderOverview={panel ? renderPanel : undefined}
             onOpenUsage={initial => openPanel({ kind: "usage", initial })}
             onOpenShareSettings={() => openPanel({ kind: "settings", tab: "share" })}
