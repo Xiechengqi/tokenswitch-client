@@ -139,7 +139,7 @@ pub(super) fn reprice_page_in_tx(
         };
         let clock = evidence::attempt_clock(w);
         let mut q = tx.prepare(&format!(
-            "SELECT a.started_at_ms,a.request_id,a.attempt_id FROM value_quota_attempts a
+            "SELECT a.started_at_ms,a.request_id,a.attempt_id FROM value_quota_attempts a INDEXED BY value_quota_unpriced_idx
              LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
              WHERE a.scope=?1 AND a.unpriced_reason IS NOT NULL AND a.unpriced_reason!='usage_unobserved'
              AND json_extract(a.scope,'$.routerUrl')=?2 AND json_extract(a.scope,'$.installationId')=?3
@@ -279,6 +279,7 @@ pub(super) fn reprice_row_in_tx(
     let mark = next_watermark(tx)?;
     // Terminal rows are re-settled below at their own revision; clearing the
     // digest lets that settlement replace the $0 result exactly once.
+    let change = account_hours::track(tx, request, attempt);
     tx.execute(
         "UPDATE value_quota_attempts SET frozen_tariff_json=?3,pricing_revision=?4,unpriced_reason=NULL,
          watermark=?5,observation_sha256=CASE WHEN ?6 THEN observation_sha256 ELSE NULL END
@@ -289,6 +290,7 @@ pub(super) fn reprice_row_in_tx(
         tx,
         &old.0,
         old.9,
+        Some(change),
         Some(Contribution {
             amount: &old.5,
             risk: &old.7,

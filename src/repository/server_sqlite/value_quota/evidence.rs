@@ -48,8 +48,10 @@ pub(super) fn read_fact(
 
 fn write_fact(conn: &Connection, request: &str, attempt: &str, fact: &Fact) -> anyhow::Result<()> {
     let json = serde_json::to_string(fact)?;
+    let before = account_hours::track(conn, request, attempt);
     conn.execute("UPDATE quota_metering_facts SET fact_json=?3,fact_sha256=?4 WHERE request_id=?1 AND attempt_id=?2",
         params![request,attempt,json,sha256_hex(json.as_bytes())])?;
+    account_hours::after_fact(conn, before);
     Ok(())
 }
 
@@ -89,9 +91,11 @@ pub(super) fn record_admission(
         verified,
     };
     let json = serde_json::to_string(&fact)?;
+    let before = account_hours::track(tx, a.request_id, a.attempt_id);
     tx.execute("INSERT INTO quota_metering_facts(scope,request_id,attempt_id,started_at_ms,accounted_at_ms,usage_revision,quota_tokens,request_count,fact_json,fact_sha256,account_key)
         VALUES(?1,?2,?3,?4,NULL,0,0,0,?5,?6,?7) ON CONFLICT(request_id,attempt_id) DO NOTHING",
         params![key,a.request_id,a.attempt_id,a.started_at_ms,json,sha256_hex(json.as_bytes()),attribution_key(a.attribution.as_ref())?])?;
+    account_hours::after_fact(tx, before);
     let stored: (String,i64)=tx.query_row("SELECT scope,started_at_ms FROM quota_metering_facts WHERE request_id=?1 AND attempt_id=?2",
         params![a.request_id,a.attempt_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     ensure!(
@@ -434,6 +438,7 @@ pub(crate) fn capture_log(
     // request total. Each fact contributes only its own generation, and the
     // first generation owns the single request count.
     let count_request = log.is_user_inference() && log.prior_generation_tokens.is_none();
+    let before = account_hours::track(tx, &log.request_id, &attempt);
     tx.execute("INSERT INTO quota_metering_facts(scope,request_id,attempt_id,started_at_ms,accounted_at_ms,usage_revision,quota_tokens,request_count,fact_json,fact_sha256,account_key)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(request_id,attempt_id) DO UPDATE SET
         accounted_at_ms=excluded.accounted_at_ms,usage_revision=excluded.usage_revision,quota_tokens=excluded.quota_tokens,
@@ -442,6 +447,7 @@ pub(crate) fn capture_log(
         params![identity.key()?,log.request_id,attempt,to_sql_u128(log.started_at_ms)?,to_sql_u128(log.created_at_ms)?,
             to_sql_u64(log.usage_revision)?,to_sql_u64(if quota_record {log.generation_tokens()} else {0})?,
             i64::from(count_request),json,sha256_hex(json.as_bytes()),attribution_key(fact.attribution.as_ref())?])?;
+    account_hours::after_fact(tx, before);
     Ok(())
 }
 
@@ -746,11 +752,7 @@ pub(super) fn account_aggregate(
         .map(|v| v.checked_sub(1).context("invalid account window"))
         .transpose()?
         .unwrap_or(i64::MAX);
-    let mut q = conn.prepare(
-        "SELECT a.usage_picos,a.pending_risk_picos,a.metering_status,a.watermark,a.pricing_revision
-        FROM quota_metering_facts f JOIN value_quota_attempts a USING(request_id,attempt_id)
-        WHERE f.scope=?1 AND f.account_key=?2 AND f.account_started_at_ms BETWEEN ?3 AND ?4",
-    )?;
+    let mut q = conn.prepare_cached(account_hours::ACCOUNT_ROWS)?;
     let mut rows = q.query(params![
         scope.key()?,
         w.account_key()?,
@@ -758,19 +760,12 @@ pub(super) fn account_aggregate(
         end
     ])?;
     while let Some(row) = rows.next()? {
-        aggregate.change(
-            row.get_ref(0)?.as_str()?,
-            row.get_ref(1)?.as_str()?,
-            row.get_ref(2)?.as_str()?,
-            Some(row.get_ref(4)?.as_str()?),
-            u64::try_from(row.get::<_, i64>(3)?)?,
-            true,
-        )?;
+        account_hours::add_attempt(&mut aggregate, row)?;
     }
     // Unattributed legacy amounts and gaps are uncertainty, never $0. They
     // require retained logs/evidence or an explicit reconciliation first.
     let unknown:i64=conn.query_row("SELECT
-        (SELECT count(*) FROM value_quota_attempts a LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
+        (SELECT count(*) FROM value_quota_attempts a INDEXED BY value_quota_scope_time_idx LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
          WHERE a.scope=?1 AND a.started_at_ms BETWEEN ?2 AND ?3 AND f.account_key IS NULL)+
         (SELECT count(*) FROM value_quota_gaps WHERE scope=?1 AND started_at_ms BETWEEN ?2 AND ?3)",
         params![scope.key()?,w.metered_start_ms(),end],|r|r.get(0))?;
@@ -800,7 +795,7 @@ pub(super) fn pending_tokens_in(
     exclude: Option<&str>,
 ) -> anyhow::Result<(u64, bool)> {
     let clock = fact_clock(w);
-    let mut q=conn.prepare(&format!("SELECT request_id,fact_json,quota_tokens FROM quota_metering_facts f WHERE scope=?1 AND {clock}>=?2
+    let mut q=conn.prepare(&format!("SELECT request_id,fact_json,quota_tokens FROM quota_metering_facts f INDEXED BY quota_facts_live_idx WHERE scope=?1 AND {clock}>=?2
         AND (?3 IS NULL OR {clock}<?3) AND (?4 IS NULL OR account_key=?4) AND (?5 IS NULL OR request_id!=?5)
         AND (json_extract(fact_json,'$.outcome')='inProgress' OR (accounted_at_ms IS NULL AND json_extract(fact_json,'$.outcome') IN ('final','finalConservative')))"))?;
     let rows = q.query_map(
@@ -824,7 +819,7 @@ pub(super) fn pending_tokens_in(
     // An empty fact query must not release that live risk on USD -> Token.
     // Missing account attribution is also uncertainty for every account cycle.
     let missing: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM value_quota_attempts a
+        "SELECT EXISTS(SELECT 1 FROM value_quota_attempts a INDEXED BY value_quota_status_time_idx
          LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
          WHERE a.scope=?1 AND a.started_at_ms>=?2 AND (?3 IS NULL OR a.started_at_ms<?3)
          AND (?5 IS NULL OR a.request_id!=?5) AND a.metering_status='pending'

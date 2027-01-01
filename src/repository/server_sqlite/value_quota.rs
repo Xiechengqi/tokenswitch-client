@@ -14,6 +14,7 @@ use crate::domain::usage::value_pricing::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod account_hours;
 pub(crate) mod breakdown;
 pub(crate) mod capacity;
 pub(crate) mod conversion;
@@ -833,7 +834,7 @@ fn ensure_restore_coverage(dir: &Path, scope: &Scope, window: &Window) -> anyhow
     );
     Ok(())
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     amount: String,
@@ -898,6 +899,18 @@ impl Checkpoint {
             counter(&mut self.revisions, revision, add)?;
         }
         self.watermark = self.watermark.max(mark);
+        Ok(())
+    }
+    fn replace(
+        &mut self,
+        old: Option<Contribution<'_>>,
+        new: Option<Contribution<'_>>,
+    ) -> anyhow::Result<()> {
+        for (item, add) in [(old, false), (new, true)] {
+            if let Some(c) = item {
+                self.change(c.amount, c.risk, c.state, c.revision, c.watermark, add)?;
+            }
+        }
         Ok(())
     }
     fn merge(&mut self, other: &Self) -> anyhow::Result<()> {
@@ -967,6 +980,7 @@ fn write_checkpoint(
         params![scope,day,json,sha256_hex(json.as_bytes())])?;
     Ok(())
 }
+#[derive(Clone, Copy)]
 struct Contribution<'a> {
     amount: &'a str,
     risk: &'a str,
@@ -981,17 +995,13 @@ fn update_checkpoint(
     tx: &Transaction<'_>,
     scope: &str,
     at: i64,
+    change: Option<account_hours::Change<'_>>,
     old: Option<Contribution<'_>>,
     new: Option<Contribution<'_>>,
 ) -> anyhow::Result<()> {
     let day = at.div_euclid(DAY_MS) * DAY_MS;
     let updated = read_checkpoint(tx, scope, day).and_then(|mut checkpoint| {
-        if let Some(c) = old {
-            checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, false)?;
-        }
-        if let Some(c) = new {
-            checkpoint.change(c.amount, c.risk, c.state, c.revision, c.watermark, true)?;
-        }
+        checkpoint.replace(old, new)?;
         Ok(checkpoint)
     });
     match updated {
@@ -1001,7 +1011,9 @@ fn update_checkpoint(
             rebuild_checkpoints_in_tx(tx, scope).map(|_| ())
         }
         Err(error) => Err(error),
-    }
+    }?;
+    account_hours::update(tx, scope, at, change, old, new);
+    Ok(())
 }
 /// Recompute every daily checkpoint of one scope from its attempt and gap
 /// rows. Used by the owner reconcile to repair corrupt/missing checkpoints.
@@ -1402,6 +1414,15 @@ fn status_with_coverage_in(
     window: &Window,
     require_coverage: bool,
 ) -> anyhow::Result<QuotaStatus> {
+    status_with_summary_in(connection, scope, window, require_coverage, None)
+}
+fn status_with_summary_in(
+    connection: &Connection,
+    scope: &Scope,
+    window: &Window,
+    require_coverage: bool,
+    summary: Option<&mut UnpricedSummary>,
+) -> anyhow::Result<QuotaStatus> {
     window.validate()?;
     let key = scope.key()?;
     let blocked = window_blocked(connection, &key, &window.id)?;
@@ -1418,8 +1439,11 @@ fn status_with_coverage_in(
     );
     let from = window.metered_start_ms();
     let aggregate = if window.account.is_some() {
-        evidence::account_aggregate(connection, scope, window)?
+        account_hours::aggregate(connection, scope, window, summary)?
     } else {
+        if let Some(out) = summary {
+            *out = unpriced_summary_in(connection, scope, window)?;
+        }
         let full_from = from
             .checked_add(DAY_MS - 1)
             .context("invalid value window")?
@@ -1448,32 +1472,24 @@ fn status_with_coverage_in(
             u64::try_from(actual_count)? == aggregate.count()?,
             "VALUE_QUOTA_CHECKPOINT_CORRUPT"
         );
-        let mut query = connection.prepare(
-        "SELECT usage_picos,pending_risk_picos,metering_status,watermark,pricing_revision FROM value_quota_attempts
-         WHERE scope=?1 AND started_at_ms>=?2 AND (?3 IS NULL OR started_at_ms<?3)
-         AND NOT(started_at_ms>=?4 AND started_at_ms<?5)")?;
-        let rows = query.query_map(
-            params![key, from, window.ends_at_ms, full_from, full_until],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
+        // Give SQLite both bounds on each fragment. A single NOT over the
+        // interior would still walk the index entries of every complete day.
+        let mut query = connection.prepare_cached(
+            "SELECT usage_picos,pending_risk_picos,metering_status,watermark,pricing_revision
+             FROM value_quota_attempts INDEXED BY value_quota_scope_time_idx
+             WHERE scope=?1 AND started_at_ms BETWEEN ?2 AND ?3",
         )?;
-        for row in rows {
-            let (amount, pending, state, mark, revision) = row?;
-            aggregate.change(
-                &amount,
-                &pending,
-                &state,
-                Some(&revision),
-                u64::try_from(mark)?,
-                true,
-            )?;
+        let last = window.ends_at_ms.map_or(i64::MAX, |end| end - 1);
+        for (left, right) in [
+            (from, last.min(full_from - 1)),
+            (full_until.max(full_from), last),
+        ] {
+            if left <= right {
+                let mut rows = query.query(params![key, left, right])?;
+                while let Some(row) = rows.next()? {
+                    account_hours::add_attempt(&mut aggregate, row)?;
+                }
+            }
         }
         let gaps: (i64, i64) = connection.query_row(
             "SELECT count(*),COALESCE(MAX(watermark),0) FROM value_quota_gaps
@@ -1554,7 +1570,7 @@ pub(super) fn unpriced_summary_in(
     let args = params![key, from, w.ends_at_ms, account];
     let clock = evidence::attempt_clock(w);
     let filter = format!(
-        "FROM value_quota_attempts a LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
+        "FROM value_quota_attempts a INDEXED BY value_quota_unpriced_idx LEFT JOIN quota_metering_facts f USING(request_id,attempt_id)
         WHERE a.scope=?1 AND a.unpriced_reason IS NOT NULL AND a.unpriced_reason!='usage_unobserved'
         AND {clock}>=?2 AND (?3 IS NULL OR {clock}<?3) AND (?4 IS NULL OR f.account_key=?4)"
     );
@@ -1630,10 +1646,8 @@ pub(crate) fn read_projection(
         .query_row([tariff::active_key(scope)], |r| r.get(0))
         .optional()?
         .context("VALUE_QUOTA_SNAPSHOT_UNAVAILABLE")?;
-    let status = fenced_status(&tx, scope, window, fenced)?;
-    let summary = unpriced
-        .then(|| unpriced_summary_in(&tx, scope, window))
-        .transpose()?;
+    let mut summary = unpriced.then(UnpricedSummary::default);
+    let status = fenced_status(&tx, scope, window, fenced, summary.as_mut())?;
     let status = project(revision, status, summary);
     let send = match sync_at {
         Some(at) => projection_needs_sync(&tx, scope, &status, at)?,
@@ -1648,8 +1662,9 @@ fn fenced_status(
     scope: &Scope,
     window: &Window,
     fenced: bool,
+    summary: Option<&mut UnpricedSummary>,
 ) -> anyhow::Result<QuotaStatus> {
-    let mut status = status_in_tx(conn, scope, window)?;
+    let mut status = status_with_summary_in(conn, scope, window, true, summary)?;
     if fenced {
         status.metering_status = "blocked".into();
     }
@@ -1670,7 +1685,7 @@ pub(crate) fn status(
     // different concurrent revisions and report a spurious corrupt ledger.
     let mut connection = open_database(&database_path(config_dir), true)?;
     let tx = connection.transaction()?;
-    let status = fenced_status(&tx, scope, window, fenced)?;
+    let status = fenced_status(&tx, scope, window, fenced, None)?;
     tx.commit()?;
     Ok(status)
 }
@@ -1878,7 +1893,7 @@ fn admit_with_allowance_in_tx(
     }
     if a.enforce {
         let expired = {
-            let mut q = tx.prepare("SELECT request_id,attempt_id FROM value_quota_attempts WHERE scope=?1 AND metering_status='pending' AND evidence_due_ms<=?2")?;
+            let mut q = tx.prepare("SELECT request_id,attempt_id FROM value_quota_attempts INDEXED BY value_quota_scope_evidence_due_idx WHERE scope=?1 AND metering_status='pending' AND evidence_due_ms<=?2")?;
             let rows = q.query_map(params![key, now_ms()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
@@ -2157,6 +2172,7 @@ fn admit_with_allowance_in_tx(
             unpriced_reason: reason.context("value quota tariff missing")?.into(),
         })?,
     };
+    let change = account_hours::track(tx, a.request_id, a.attempt_id);
     tx.execute(
         "INSERT INTO value_quota_attempts(request_id,attempt_id,scope,policy_epoch,window_id,started_at_ms,
          pricing_revision,effective_model,effective_tier,frozen_tariff_json,usage_revision,usage_picos,
@@ -2236,6 +2252,7 @@ fn admit_with_allowance_in_tx(
         tx,
         &key,
         a.started_at_ms,
+        Some(change),
         None,
         Some(Contribution {
             amount: "0",
@@ -2263,6 +2280,7 @@ fn admit_with_allowance_in_tx(
             tx,
             &key,
             at,
+            None,
             Some(Contribution {
                 amount: "0",
                 risk: "0",
@@ -3360,6 +3378,7 @@ fn write_settlement(
         "INSERT OR REPLACE INTO value_quota_revisions(request_id,attempt_id,usage_revision,observation_sha256,usage_picos,metering_status,watermark,observation_json)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![request_id,attempt_id,revision,digest,amount,state,watermark,observation_json])?;
+    let change = account_hours::track(tx, request_id, attempt_id);
     tx.execute(
         "UPDATE value_quota_attempts SET usage_revision=?3,usage_picos=?4,metering_status=?5,watermark=?6,
          observation_sha256=?7,pending_risk_picos=?8,unpriced_reason=?9,frozen_tariff_json=?10
@@ -3370,6 +3389,7 @@ fn write_settlement(
         tx,
         &old.0,
         old.9,
+        Some(change),
         Some(Contribution {
             amount: &old.5,
             risk: &old.7,
@@ -4892,6 +4912,7 @@ mod tests {
     include!("value_quota/retention_tests.rs");
     include!("value_quota/terminal_tests.rs");
     include!("value_quota/reservation_tests.rs");
+    include!("value_quota/account_hours_tests.rs");
     include!("value_quota/evidence_settlement_tests.rs");
     use crate::domain::usage::value_pricing::*;
     #[test]

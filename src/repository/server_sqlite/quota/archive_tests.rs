@@ -1,7 +1,9 @@
 use super::tests::log;
 use super::*;
 use crate::domain::sharing::quota_cycle::QuotaTimeBasis;
+use crate::domain::usage::quota_ledger::QuotaHistory;
 use crate::domain::usage::store::UsageState;
+use std::sync::atomic::Ordering;
 
 fn closed() -> Pins {
     let mut pins = Pins::default();
@@ -55,6 +57,155 @@ fn save(c: &Connection, record: &UsageLog) -> anyhow::Result<()> {
     upsert_usage_row(&tx, record)?;
     upsert_log(&tx, record)?;
     tx.commit().map_err(Into::into)
+}
+
+#[test]
+fn quota_projection_advances_across_observations_without_full_visits() -> anyhow::Result<()> {
+    let dir = Fixture::new()?;
+    let c = dir.database()?;
+    let mut item = log();
+    save(&c, &item)?;
+    let history = SqliteQuotaHistory::new(&dir.0);
+    let visits = || {
+        history
+            .visit_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let query = |cycle: &AccountQuotaCycle, mark| {
+        history
+            .query(cycle, "share", "U@example.com", mark)
+            .unwrap()
+    };
+    let mut cycle = window();
+    assert_eq!(query(&cycle, 1), (10, 1));
+    assert_eq!(visits(), 1);
+
+    // A downward correction and three new requests in the same delta.
+    item.usage_revision += 1;
+    item.total_tokens = Some(6);
+    save(&c, &item)?;
+    for n in 0..3 {
+        let mut next = log();
+        next.request_id = format!("new-{n}");
+        save(&c, &next)?;
+    }
+    cycle.observed_at_ms += 1;
+    let total = query(&cycle, 5);
+    assert_eq!(total, (36, 4));
+    assert_eq!(visits(), 1);
+    assert_eq!(history.projections.lock().unwrap().len(), 2);
+    // A fresh reader must visit the entire window at this watermark.
+    let cold = load_runtime(&dir.0, &c)?;
+    assert_eq!(cold.query(&cycle, "share", "u@example.com", 5), Ok(total));
+
+    cycle.cycle_revision += 1;
+    cycle.cycle_sequence += 1;
+    cycle.event_id = "refreshed".into();
+    cycle.basis = QuotaTimeBasis::DerivedFromWindow;
+    assert_eq!(query(&cycle, 5), total);
+    assert_eq!(visits(), 1);
+
+    // An explicit manual baseline stays hot as the current total advances.
+    assert_eq!(query(&cycle, 1), (10, 1));
+    assert_eq!(visits(), 1);
+    item.usage_revision += 1;
+    item.total_tokens = Some(8);
+    save(&c, &item)?;
+    cycle.observed_at_ms += 1;
+    assert_eq!(query(&cycle, 6), (38, 4));
+    assert_eq!(query(&cycle, 1), (10, 1));
+    assert_eq!(visits(), 1);
+    assert_eq!(history.projections.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn quota_projection_keeps_adjacent_watermarks_for_two_callers() -> anyhow::Result<()> {
+    let dir = Fixture::new()?;
+    let c = dir.database()?;
+    let history = SqliteQuotaHistory::new(&dir.0);
+    let query = |mark| history.query(&window(), "share", "u@example.com", mark);
+    let mut item = log();
+    save(&c, &item)?;
+    assert_eq!(query(1), Ok((10, 1)));
+    item.request_id = "next".into();
+    save(&c, &item)?;
+    assert_eq!(query(2), Ok((20, 2)));
+
+    // Both callers still have the previous ledger watermark.
+    assert_eq!(query(1), Ok((10, 1)));
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert_eq!(query(1), Ok((10, 1))));
+    });
+    assert_eq!(history.visit_calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn quota_projection_keeps_a_hot_baseline_within_the_per_key_limit() -> anyhow::Result<()> {
+    let dir = Fixture::new()?;
+    let c = dir.database()?;
+    let history = SqliteQuotaHistory::new(&dir.0);
+    let query = |share, mark| history.query(&window(), share, "u@example.com", mark);
+    let mut item = log();
+    save(&c, &item)?;
+    // The oldest entry globally belongs to a different key.
+    assert_eq!(query("other", 1), Ok((0, 0)));
+    assert_eq!(query("share", 1), Ok((10, 1)));
+    assert_eq!(history.visit_calls.load(Ordering::Relaxed), 2);
+    for mark in 2..=31 {
+        item.request_id = format!("new-{mark}");
+        save(&c, &item)?;
+        assert_eq!(query("share", mark), Ok((10 * mark, mark)));
+        assert_eq!(query("share", 1), Ok((10, 1)));
+        assert_eq!(history.visit_calls.load(Ordering::Relaxed), 2);
+        let cache = history.projections.lock().unwrap();
+        assert_eq!(cache.front().unwrap().share, "other");
+        assert_eq!(cache.len(), 1 + (mark as usize).min(8));
+    }
+    let cache = history.projections.lock().unwrap();
+    let marks: Vec<_> = cache
+        .iter()
+        .filter(|p| p.share == "share")
+        .map(|p| p.watermark)
+        .collect();
+    assert_eq!(marks, [25, 26, 27, 28, 29, 30, 31, 1]);
+    Ok(())
+}
+
+#[test]
+fn quota_projection_revisits_each_changed_window_bound() -> anyhow::Result<()> {
+    let dir = Fixture::new()?;
+    let c = dir.database()?;
+    save(&c, &log())?;
+    let mut last = log();
+    last.request_id = "last".into();
+    last.started_at_ms = 5_999;
+    last.quota_attribution.as_mut().unwrap().started_at_ms = 5_999;
+    last.created_at_ms = 5_999;
+    last.completed_at_ms = 6_000;
+    last.total_tokens = Some(20);
+    save(&c, &last)?;
+    let history = SqliteQuotaHistory::new(&dir.0);
+    let visits = || {
+        history
+            .visit_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let query =
+        |cycle: &AccountQuotaCycle| history.query(cycle, "share", "u@example.com", 2).unwrap();
+    let mut cycle = window();
+    cycle.starts_at_ms = 4_123;
+    assert_eq!(query(&cycle), (30, 2));
+    assert_eq!(visits(), 1);
+    cycle.starts_at_ms += 1;
+    assert_eq!(query(&cycle), (20, 1));
+    assert_eq!(visits(), 2);
+    cycle.starts_at_ms -= 1;
+    cycle.ends_at_ms = Some(5_999);
+    assert_eq!(query(&cycle), (10, 1));
+    assert_eq!(visits(), 3);
+    Ok(())
 }
 
 #[test]

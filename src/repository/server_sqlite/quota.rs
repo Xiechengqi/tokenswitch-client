@@ -1,4 +1,6 @@
 //! Exact revisions share the detail transaction but not its retention policy.
+use std::collections::VecDeque;
+
 use super::*;
 use crate::domain::sharing::quota_cycle::AccountQuotaCycle;
 use crate::domain::usage::quota_ledger::{QuotaUsageEntry, QuotaUsageLedger};
@@ -85,7 +87,9 @@ struct Projection {
 #[derive(Debug)]
 struct SqliteQuotaHistory {
     config_dir: PathBuf,
-    projections: std::sync::Mutex<std::collections::VecDeque<Projection>>,
+    projections: std::sync::Mutex<VecDeque<Projection>>,
+    #[cfg(test)]
+    visit_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
@@ -124,25 +128,28 @@ impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
     }
     fn query(
         &self,
-        cycle: &crate::domain::sharing::quota_cycle::AccountQuotaCycle,
+        cycle: &AccountQuotaCycle,
         share: &str,
         user: &str,
         watermark: u64,
     ) -> Result<(u64, u64), &'static str> {
+        // Observations can change without moving a single row. Unlike
+        // same_window, the half-open SQL range admits no boundary tolerance.
+        let same_key = |p: &Projection| {
+            p.cycle.same_cycle(cycle)
+                && p.cycle.starts_at_ms == cycle.starts_at_ms
+                && p.cycle.ends_at_ms == cycle.ends_at_ms
+                && p.share == share
+                && p.user.eq_ignore_ascii_case(user)
+        };
         let prior = {
             let mut cache = self.projections.lock().unwrap_or_else(|e| e.into_inner());
             let best = cache
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| {
-                    p.cycle == *cycle
-                        && p.share == share
-                        && p.user.eq_ignore_ascii_case(user)
-                        && p.watermark <= watermark
-                })
+                .filter(|(_, p)| p.watermark <= watermark && same_key(p))
                 .max_by_key(|(_, p)| p.watermark)
                 .map(|(index, _)| index);
-            // Keep active manual baselines hot across many new revisions.
             if let Some(i) = best {
                 if cache[i].watermark == watermark {
                     let entry = cache.remove(i).expect("index obtained under cache lock");
@@ -173,7 +180,18 @@ impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
             })?;
         }
         let mut cache = self.projections.lock().unwrap_or_else(|e| e.into_inner());
-        // Retain historical checkpoints too, for adjustments against a baseline.
+        // Another caller may have filled this watermark while we read SQLite.
+        // From the most recent end, the eighth match is this key's LRU.
+        let mut count = 0;
+        if let Some(i) = cache.iter().rposition(|p| {
+            if !same_key(p) {
+                return false;
+            }
+            count += 1;
+            p.watermark == watermark || count == 8
+        }) {
+            cache.remove(i);
+        }
         if cache.len() >= 512 {
             cache.pop_front();
         }
@@ -189,6 +207,15 @@ impl crate::domain::usage::quota_ledger::QuotaHistory for SqliteQuotaHistory {
 }
 
 impl SqliteQuotaHistory {
+    fn new(config_dir: &Path) -> Self {
+        Self {
+            config_dir: config_dir.into(),
+            projections: Default::default(),
+            #[cfg(test)]
+            visit_calls: Default::default(),
+        }
+    }
+
     fn advance(&self, prior: &Projection, watermark: u64) -> anyhow::Result<(u64, u64)> {
         let connection = open_database(&database_path(&self.config_dir), true)?;
         // watermark is unique and contiguous. Revisions are cumulative and
@@ -259,6 +286,9 @@ impl SqliteQuotaHistory {
         user_scope: Option<(&str, &str)>,
         visit: &mut dyn FnMut(&QuotaUsageEntry) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        self.visit_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = (|| -> anyhow::Result<_> {
             let connection = open_database(&database_path(&self.config_dir), true)?;
             let scope_filter = if user_scope.is_some() {
@@ -380,10 +410,7 @@ pub(super) fn load_runtime(
         ledger.storage.archived <= ledger.watermark,
         "invalid quota archive count"
     );
-    ledger.history = Some(std::sync::Arc::new(SqliteQuotaHistory {
-        config_dir: config_dir.into(),
-        projections: Default::default(),
-    }));
+    ledger.history = Some(std::sync::Arc::new(SqliteQuotaHistory::new(config_dir)));
     Ok(ledger)
 }
 
