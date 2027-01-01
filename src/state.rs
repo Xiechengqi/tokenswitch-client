@@ -14941,21 +14941,30 @@ impl ServerStateInner {
             let state = self.clone();
             let pending_ids = share_ids.clone();
             tokio::spawn(async move {
-                if !client_control_tunnel_ready(&state).await {
-                    state.router_share_sync_wakeup.notify_one();
-                    return;
+                let presentation = matches!(mode, AccountShareMetadataRefresh::QuotaPresentation);
+                let ready = client_control_tunnel_ready(&state).await;
+                if ready {
+                    match sync_shares_to_router_with_policy(&state, &pending_ids, presentation)
+                        .await
+                    {
+                        Ok(()) => return,
+                        Err(error) => tracing::warn!(
+                            share_count = pending_ids.len(),
+                            %error,
+                            "router Share runtime metadata sync remains pending"
+                        ),
+                    }
                 }
-                let result = if matches!(mode, AccountShareMetadataRefresh::QuotaPresentation) {
-                    sync_shares_to_router_with_policy(&state, &pending_ids, true).await
-                } else {
-                    sync_shares_to_router(&state, &pending_ids).await
-                };
-                if let Err(error) = result {
-                    tracing::warn!(
-                        share_count = pending_ids.len(),
-                        %error,
-                        "router Share runtime metadata sync remains pending"
-                    );
+                // An equal revision alone cannot trigger a retry. Reuse the
+                // capability backfill for disconnects and failures before an
+                // ACK can be recorded. Startup already forces a full snapshot.
+                if presentation {
+                    state
+                        .router_provider_identity_sync_pending
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                if !ready {
+                    state.router_share_sync_wakeup.notify_one();
                 }
             });
         }
@@ -15008,25 +15017,21 @@ impl ServerStateInner {
         let reset_confirmed = after.provider_type == ProviderType::ClaudeOAuth
             && before.quota_refreshed_at != after.quota_refreshed_at
             && self.has_new_claude_recovery(before, after).await;
-        let quota_presentation_changed = buddy_quota_changed
+        let mode = if expiry_changed || usage_block_changed {
+            AccountShareMetadataRefresh::Runtime
+        } else if quota_visual_changed
+            || banked_reset_changed
+            || buddy_quota_changed
             || devin_plan_period_changed
             || claude_resets_changed
-            || reset_confirmed;
-        if !expiry_changed
-            && !usage_block_changed
-            && !quota_visual_changed
-            && !banked_reset_changed
-            && !quota_presentation_changed
+            || reset_confirmed
         {
-            return Ok(false);
-        }
-
-        self.save_accounts().await?;
-        let mode = if quota_presentation_changed && !expiry_changed && !usage_block_changed {
             AccountShareMetadataRefresh::QuotaPresentation
         } else {
-            AccountShareMetadataRefresh::Runtime
+            return Ok(false);
         };
+
+        self.save_accounts().await?;
         self.refresh_account_share_metadata(after.provider_type, Some(&after.id), mode)
             .await?;
         Ok(true)
@@ -17156,7 +17161,11 @@ impl ServerStateInner {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(error) = state
-                .refresh_account_subscription_metadata(ProviderType::ClaudeOAuth, Some(&account.id))
+                .refresh_account_share_metadata(
+                    ProviderType::ClaudeOAuth,
+                    Some(&account.id),
+                    AccountShareMetadataRefresh::QuotaPresentation,
+                )
                 .await
             {
                 tracing::warn!(
@@ -43793,6 +43802,8 @@ mod tests {
         );
     }
 
+    include!("state/quota_presentation_tests.rs");
+
     #[tokio::test]
     async fn buddy_quota_changes_refresh_existing_share_without_changing_configuration() {
         use crate::domain::accounts::buddy_quota::current_buddy_account;
@@ -44079,7 +44090,7 @@ mod tests {
             .get("codex-reset-refresh-share")
             .cloned()
             .unwrap();
-        assert!(refreshed.config_revision > initial.config_revision);
+        assert_eq!(refreshed.config_revision, initial.config_revision);
         assert_eq!(
             refreshed.runtime_snapshot.as_ref().unwrap()["upstreamProvider"]["quota"]
                 ["bankedReset"]["availableCount"],
@@ -44103,13 +44114,43 @@ mod tests {
             .get("codex-reset-refresh-share")
             .cloned()
             .unwrap();
-        assert!(cleared.config_revision > refreshed.config_revision);
+        assert_eq!(cleared.config_revision, refreshed.config_revision);
         assert!(cleared
             .runtime_snapshot
             .as_ref()
             .unwrap()
             .pointer("/upstreamProvider/quota/bankedReset")
             .is_none());
+
+        // A real expiry change wins over a simultaneous reset count change.
+        let mut renewed = account(2, 500);
+        renewed
+            .quota
+            .as_mut()
+            .unwrap()
+            .extra_usage
+            .as_mut()
+            .unwrap()["subscription"] = json!({"expiresAt":"2035-01-01T00:00:00Z"});
+        state
+            .replace_account_store_for_test(AccountStore {
+                accounts: vec![renewed.clone()],
+                ..Default::default()
+            })
+            .await;
+        assert!(state
+            .refresh_account_runtime_metadata_if_changed(&exhausted, &renewed)
+            .await
+            .unwrap());
+        assert!(
+            state
+                .shares
+                .read()
+                .await
+                .get(&cleared.id)
+                .unwrap()
+                .config_revision
+                > cleared.config_revision
+        );
     }
 
     #[tokio::test]
@@ -44229,7 +44270,7 @@ mod tests {
             .get("claude-hint-refresh-share")
             .cloned()
             .unwrap();
-        assert!(with_hint.config_revision > initial_share.config_revision);
+        assert_eq!(with_hint.config_revision, initial_share.config_revision);
         assert_eq!(
             with_hint
                 .runtime_snapshot
@@ -44259,7 +44300,7 @@ mod tests {
             .get("claude-hint-refresh-share")
             .cloned()
             .unwrap();
-        assert!(without_hint.config_revision > with_hint.config_revision);
+        assert_eq!(without_hint.config_revision, with_hint.config_revision);
         assert!(without_hint
             .runtime_snapshot
             .as_ref()
