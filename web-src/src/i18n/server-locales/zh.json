@@ -2583,7 +2583,7 @@
     "requestLogsPrev": "上一页",
     "requestLogsRange": "显示第 {{start}} - {{end}} 条，共 {{total}} 条",
     "requestLogsRangeEmpty": "暂无记录",
-    "requestLogsSummary": "最近 {{count}} 条 · 成功 {{success}} · 失败 {{failed}} · 平均 {{avg}} ms",
+    "requestLogsSummary": "最近 {{count}} 条 · 成功 {{success}} · 失败 {{failed}} · 平均 {{avg}}",
     "requestModel": "模型",
     "requestsCount": "累计计入用量 {{count}} 次",
     "resetUsage": "重置 Token 计数",

@@ -1,6 +1,15 @@
 import type { TFunction } from "i18next";
 import type { BlockedCaller, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
+export function requestDurationMs(row: UsageRequest) {
+  return row.completedAtMs > 0 && row.outcome !== "pending" && row.endToEndDurationMs > 0
+    ? row.endToEndDurationMs : 0;
+}
+
+export function formatDurationMs(ms?: number | null) {
+  return ms && ms > 0 ? `${Math.round(ms)} ms` : "—";
+}
+
 export function usageService(t: TFunction, row: Pick<UsageRequest, "bundleId" | "providerName" | "shareName">) {
   if (row.bundleId === "unresolved-route" || row.bundleId === "pending-route") {
     return { name: row.shareName || t("usage.noService", "未选定服务"), id: undefined };

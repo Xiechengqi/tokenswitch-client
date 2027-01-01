@@ -27780,7 +27780,7 @@ pub(crate) async fn share_request_log_entry(
         error_message: log.error_message.clone(),
         status_code: log.status_code,
         latency_ms: clamp_u128_to_u64(if log.duration_ms == 0 {
-            log.end_to_end_duration_ms
+            log.measured_end_to_end_ms()
         } else {
             log.duration_ms
         }),
@@ -31031,6 +31031,17 @@ mod tests {
                 .latency_ms,
             180
         );
+        rejected.failure_kind = Some("server_restarted".into());
+        rejected.usage_state = UsageState::Interrupted;
+        rejected.outcome = UsageOutcome::Interrupted;
+        rejected.completed_at_ms = rejected.started_at_ms + 77_484_756;
+        rejected.end_to_end_duration_ms = 77_484_756;
+        for duration in [0, 123] {
+            rejected.duration_ms = duration;
+            let sent = share_request_log_entry(&state, &rejected).await.unwrap();
+            assert_eq!(sent.latency_ms, duration as u64);
+            assert_eq!(sent.first_token_ms, Some(42));
+        }
         assert_eq!(entry.share_id, "share-1");
         assert_eq!(entry.share_name, "Codex Share");
         assert_eq!(entry.first_token_ms, Some(42));

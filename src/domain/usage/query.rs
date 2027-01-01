@@ -155,6 +155,7 @@ pub struct UsageMetrics {
 struct MetricsAccumulator {
     metrics: UsageMetrics,
     end_to_end_sum_ms: u128,
+    end_to_end_count: u64,
     upstream_sum_ms: u128,
     completed_request_count: u64,
     usage_terminal_count: u64,
@@ -247,9 +248,11 @@ impl MetricsAccumulator {
             UsageState::Pending => {}
         }
         if log.completed_at_ms > 0 && log.outcome != UsageOutcome::Pending {
-            self.end_to_end_sum_ms = self
-                .end_to_end_sum_ms
-                .saturating_add(log.end_to_end_duration_ms);
+            let elapsed = log.measured_end_to_end_ms();
+            if elapsed > 0 {
+                self.end_to_end_sum_ms = self.end_to_end_sum_ms.saturating_add(elapsed);
+                self.end_to_end_count += 1;
+            }
             self.upstream_sum_ms = self
                 .upstream_sum_ms
                 .saturating_add(log.upstream_duration_ms);
@@ -279,9 +282,11 @@ impl MetricsAccumulator {
             self.metrics.usage_coverage =
                 self.metrics.observed_usage_count as f64 / self.usage_terminal_count as f64 * 100.0;
         }
-        if self.completed_request_count > 0 {
+        if self.end_to_end_count > 0 {
             self.metrics.average_end_to_end_ms =
-                Some(self.end_to_end_sum_ms as f64 / self.completed_request_count as f64);
+                Some(self.end_to_end_sum_ms as f64 / self.end_to_end_count as f64);
+        }
+        if self.completed_request_count > 0 {
             self.metrics.average_upstream_ms =
                 Some(self.upstream_sum_ms as f64 / self.completed_request_count as f64);
         }
@@ -2032,6 +2037,44 @@ mod tests {
             store.query_requests(&query, Some("timeout"), 1),
             Err(UsageCursorError::NotFound)
         ));
+    }
+
+    #[test]
+    fn restart_gaps_and_unknown_times_do_not_enter_the_latency_denominator() {
+        let mut old = usage_log(AppKind::Codex, "old", 100);
+        old.completed_at_ms = 100 + 77_484_756;
+        old.end_to_end_duration_ms = 77_484_756;
+        old.usage_state = UsageState::Interrupted;
+        old.outcome = UsageOutcome::Interrupted;
+        old.failure_kind = Some("server_restarted".into());
+        old.first_token_ms = Some(7);
+        let old = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        let mut totals = MetricsAccumulator::default();
+        totals.push(&old);
+        let mut unknown = usage_log(AppKind::Codex, "unknown", 200);
+        unknown.end_to_end_duration_ms = 0;
+        totals.push(&unknown);
+        assert_eq!(totals.clone().finish().average_end_to_end_ms, None);
+        for (kind, outcome, ms) in [
+            (None, UsageOutcome::Success, 20),
+            (Some("client_cancelled"), UsageOutcome::Interrupted, 40),
+            (Some("timeout"), UsageOutcome::Timeout, 90),
+            (Some("transport_error"), UsageOutcome::UpstreamError, 10),
+        ] {
+            let mut log = usage_log(AppKind::Codex, "real", 300);
+            log.outcome = outcome;
+            log.failure_kind = kind.map(str::to_owned);
+            log.completed_at_ms = log.started_at_ms + ms;
+            log.end_to_end_duration_ms = ms;
+            totals.push(&log);
+        }
+        let metrics = totals.finish();
+        assert_eq!(metrics.request_count, 6);
+        assert_eq!(metrics.failure_count, 4);
+        assert_eq!(metrics.average_end_to_end_ms, Some(40.0));
+        assert_eq!(metrics.average_upstream_ms, Some(20.0));
+        assert_eq!(metrics.average_first_token_ms, Some(7.0));
+        assert_eq!(old.end_to_end_duration_ms, 77_484_756);
     }
 
     #[test]

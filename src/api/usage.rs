@@ -1195,6 +1195,21 @@ mod dashboard_tests {
         log
     }
 
+    #[test]
+    fn request_view_hides_only_the_synthetic_restart_interval() {
+        let mut old = row("restart", "user@example.test", 100);
+        old.failure_kind = Some("server_restarted".into());
+        old.completed_at_ms = 77_484_856;
+        old.end_to_end_duration_ms = 77_484_756;
+        let view = |log| serde_json::to_value(UsageRequestView::from(log)).unwrap();
+        let response = view(old.clone());
+        assert_eq!(response["completedAtMs"], 77_484_856);
+        assert_eq!(response["endToEndDurationMs"], 0);
+        assert_eq!(response["durationMs"], 17);
+        old.end_to_end_duration_ms = 23;
+        assert_eq!(view(old)["endToEndDurationMs"], 23);
+    }
+
     fn job<R: UsageReport>(
         queue: &DashboardQueue,
         query: UsageQuery,

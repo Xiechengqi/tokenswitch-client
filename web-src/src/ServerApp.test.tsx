@@ -1325,6 +1325,25 @@ describe("Usage failure diagnostics", () => {
     expect(document.activeElement).toBe(row);
   });
 
+  it("shows an unknown duration and keeps the first token after a restart", async () => {
+    const pages = await open();
+    const request = {
+      requestId: "restart", app: "codex", supportedApps: ["codex"], recordKind: "user_inference",
+      statusCode: 0, outcome: "interrupted", usageState: "interrupted", failureKind: "server_restarted",
+      startedAtMs: 100, completedAtMs: 77484856, endToEndDurationMs: 0, firstTokenMs: 42,
+    } as UsageRequest;
+    pages.mockResolvedValue({ data: [request], meta: { total: 1, fromMs: 0, toMs: 10, generatedAtMs: 10 } });
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: request } as UsageResponse<UsageRequest>);
+    await click(i18n.t("usage.viewRecords"));
+    const row = dialog().querySelector<HTMLTableRowElement>("tbody tr")!;
+    expect(row.textContent).toContain("—");
+    expect(row.textContent).not.toContain("0 ms");
+    await act(async () => row.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.textContent).toContain("— · " + i18n.t("usage.firstToken") + " 42 ms");
+  });
+
   it("shows only recorded essentials before metering and keeps raw values and a copyable ID in technical details", async () => {
     const pages = await open();
     const request = {
@@ -1612,7 +1631,7 @@ describe("Share overview", () => {
   const button = (key: string) => Array.from(document.querySelectorAll("button"))
     .find(item => item.textContent === i18n.t(key))!;
   const page = (startedAtMs?: number, nextCursor?: string): UsageRequestPage => ({
-    data: startedAtMs ? [{ startedAtMs, requestId: "request", statusCode: 502, endToEndDurationMs: 45 } as UsageRequest] : [],
+    data: startedAtMs ? [{ startedAtMs, completedAtMs: startedAtMs + 45, requestId: "request", statusCode: 502, endToEndDurationMs: 45 } as UsageRequest] : [],
     meta: { fromMs: 0, toMs: Date.now(), generatedAtMs: Date.now(), total: startedAtMs ? 2 : 0, nextCursor },
   });
   async function open(count = 13) {
@@ -1856,6 +1875,17 @@ describe("Share overview", () => {
     await act(async () => root.render(<QueryClientProvider client={client}><SharePage readOnly /></QueryClientProvider>));
     await settle();
     expect(peopleButton(1)).toBeUndefined();
+  });
+
+  it.each([true, false])("averages only timed share requests (has sample=%s)", async timed => {
+    const base = page(Date.now()).data[0];
+    const restart = { ...base, completedAtMs: base.startedAtMs + 77484756, endToEndDurationMs: 0,
+      outcome: "interrupted", failureKind: "server_restarted" } as UsageRequest;
+    const done = { ...base, requestId: "timed", completedAtMs: base.startedAtMs + 45, outcome: "success" } as UsageRequest;
+    vi.spyOn(usageApi, "requests").mockResolvedValue({ ...page(1), data: timed ? [restart, done] : [restart] });
+    await open();
+    expect(dialog().textContent).toContain(timed ? "avg 45 ms" : "avg —");
+    expect(dialog().textContent).not.toContain("— ms");
   });
 
   it.each([true, false])("dates the last failure and only highlights it when still the latest settled request (recovered=%s)", async recovered => {

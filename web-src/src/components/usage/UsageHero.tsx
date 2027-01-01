@@ -9,7 +9,7 @@ import { UsagePeople } from "./UsagePeople";
 import type { ShareReport } from "./shareUsage";
 import { FailureReasons } from "./FailureReasons";
 import { UsageRecord } from "./UsageRecord";
-import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
+import { successRate, fmtInt, formatDurationMs, getLocaleFromLanguage } from "./format";
 
 interface UsageHeroProps {
   report: ShareReport;
@@ -65,10 +65,7 @@ export function UsageHero({ range, filters, refreshIntervalMs, onRecords, report
     },
     {
       label: t("usage.avgEndToEnd", "平均耗时"),
-      value:
-        metrics?.averageEndToEndMs != null
-          ? `${Math.round(metrics.averageEndToEndMs)} ms`
-          : "-",
+      value: formatDurationMs(metrics?.averageEndToEndMs),
       detail:
         metrics?.averageFirstTokenMs != null
           ? t("usage.avgFirstTokenValue", {
