@@ -620,6 +620,30 @@ async fn backup_transfer_failures_leave_every_existing_byte_in_place() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_transfer_rejects_a_bad_database_before_scheduling_restart() {
+    use crate::infra::backup::{backup_dir, COMPRESSED_DATABASE};
+
+    let source = capability_test_state().await;
+    let backup = source.create_consistent_backup(None).await.unwrap();
+    let target = test_state();
+    configure_transfer_identity(&target, "other-install", "otherhome").await;
+    let dir = &target.config_dir;
+    let copy = backup_dir(dir, &backup.id).unwrap();
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::rename(backup_dir(&source.config_dir, &backup.id).unwrap(), &copy).unwrap();
+    let path = copy.join(COMPRESSED_DATABASE);
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1; // Checksum only, with both lengths intact.
+    fs::write(path, bytes).unwrap();
+
+    let before = transfer_snapshot(dir, true);
+    let error = target.restart_into_backup(backup.id).await.unwrap_err();
+    assert!(error.is::<std::io::Error>(), "{error:#}");
+    assert!(!target.restart_in_place_required());
+    assert_eq!(transfer_snapshot(dir, true), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_transfer_that_fails_at_startup_keeps_the_data_and_says_why_once() {
     let (source, backup) = stopped_installation("startup-source", "startuphome").await;
     let file = export_stopped(&source, &backup);

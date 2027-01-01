@@ -115,7 +115,8 @@ HTTP 响应结束或被丢弃时，Client 在启动异步用量结算前登记�
 - 备份改名只写清单的可选字段 `displayName`，原有 `reason` 不变。旧清单的 `label:` 后缀作为名字，按手动备份处理。改名后的自动备份仍参与计时。
 - 启动、策略变更和普通备份创建后执行清理，同时移除未完成的暂存目录和符合编号格式但缺少清单的目录。恢复前创建安全备份时不裁剪，下一次清理时计入限额。
 - 新备份先写入同文件系统的私有 staging 目录，文件与 manifest 落盘后再原子 rename；创建失败不会
-  暴露新的 `backup-*` 目录。SQLite 权威模式同时包含 `server-store.sqlite3` 与 migration marker
+  暴露新的 `backup-*` 目录。SQLite 权威模式同时备份数据库与 migration marker。
+- 新建备份时，数据库用 zstd 压缩为 `server-store.sqlite3.zst`，手工取用请先在工作副本中执行 `zstd -d server-store.sqlite3.zst`。清单保留原文件名和原始长度，列表显示实际存储大小，下载归档仍包含未压缩的 `server-store.sqlite3`。
 - 创建、列出、裁剪、删除、重命名与恢复由 `ServerState` 的备份协调器串行化，避免保留清理与
   pre-restore 安全备份并发修改同一目录
 - 创建备份和恢复暂存共用同一套复制与长度校验。Linux 按可用内存和资源上限选择大文件的处理间隔，每复制 1 至 8 MiB 就提示内核释放已读页，目标文件完整同步后再提示释放。内核可以忽略提示，校验、权限、文件与目录同步仍然有效。
@@ -200,7 +201,7 @@ config → providers → accounts → usage → shares → ui_settings → servi
 - `usage_start_exceptions_idx` 仅保存开始和创建时间不一致的记录，用于缩小报表查询的读取范围。首次创建会读取旧记录。它与 Provider 统计索引都由 SQLite 在原写入事务中维护，无需修改已校验的迁移。
 - 新建及低版本迁移时为非探测记录增加 `usage_provider_statistics_idx_v2` 表达式索引。保留原有扩展校验值与旧索引。已有 v14 库核对已安装索引的 SQL 定义，缺少时沿用旧索引，测试检查 SQLite 指令是否直接读取索引中的字段。
 - `quota_usage_entries` 按request/revision保存精简账项、唯一watermark、来源/用户/开始毫秒索引与payload SHA256；metadata digest及完整水位连续性另校验，详情replace不删除精简账；
-- v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金；
+- v3 `value_quota_*` 保存 USD 等值额度的执行价目快照、请求预占及尝试结算；这是使用限额账本，不是平台资金。没有任何请求用过的价目快照保留 7 天和每个 Router 最新 3 份，每次整理最多删 8 份；
 - v4 `market_settlement_requests/market_settlement_receipts` 保存原市场 entitlement 的完整 admission／最终消费证据和不可变撤权回执，独立于展示日志保留；`market_settlement_ack_outbox` 在网络确认与 Share 标记持久化之间提供崩溃重试。真实归档起点及升级／ACK 规则见 [Share 市场退租](../share/market-termination.md)；
 - v11 `evidence_based_value_settlement` 给 `value_quota_attempts` 增加 `settlement_version/evidence_due_ms`，并新增 `value_quota_legacy_credits`、`value_quota_receipt_corrections`，用于基于证据的额度结算与回执更正；
 - v12 `value_quota_tool_charges` 按 request/attempt 保存软限额的原窗口、额度、计量与实扣上限，以及工具估价、独立回执和缺失部分。主账本与检查点的 `usage_picos` 仍表示实扣；

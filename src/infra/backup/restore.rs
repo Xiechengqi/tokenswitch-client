@@ -139,7 +139,7 @@ fn prepare(
     }
     let source = backup_dir(config_dir, &manifest.id)?;
     for file in &manifest.files {
-        if file.file_name == "server-store.sqlite3" {
+        if file.file_name == DATABASE_FILE_NAME {
             ensure_sqlite_quiescent(&source)?;
             ensure_sqlite_quiescent(config_dir)?;
         }
@@ -232,12 +232,7 @@ fn stage_file(source: &Path, incoming: &Path, file: &BackupFile) -> anyhow::Resu
             sync_directory(dest.parent().unwrap())?;
         }
     }
-    let path = source.join(relative);
-    ensure!(
-        fs::symlink_metadata(&path)?.is_file(),
-        "invalid backup source"
-    );
-    file_copy::stage(&path, &incoming.join(relative), Some(file.size_bytes))?;
+    file.stage(source, &incoming.join(relative))?;
     sync_directory(&dest)
 }
 

@@ -888,7 +888,7 @@ pub(super) async fn owner_export(
 }
 
 async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Response, ApiError> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let portable = if let Some(id) = &lease {
         Some(moves::export(state, id).await?)
     } else {
@@ -924,10 +924,11 @@ async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Respon
             )?;
             archive.write_all(&data)?;
         }
+        let sources = manifest.take_sources();
         archive.start_file(format!("{}/manifest.json", manifest.id), options)?;
         archive.write_all(&serde_json::to_vec(&manifest)?)?;
         let mut remaining = 128_u64 * 1024 * 1024;
-        for item in &manifest.files {
+        for item in sources {
             anyhow::ensure!(
                 crate::market_lease::portable_name(&item.file_name),
                 "invalid workspace backup entry"
@@ -935,12 +936,8 @@ async fn export_zip(state: &ServerState, lease: Option<String>) -> Result<Respon
             remaining = remaining
                 .checked_sub(item.size_bytes)
                 .ok_or_else(|| anyhow::anyhow!("workspace export exceeds 128 MiB"))?;
-            let file = std::fs::File::open(dir.join(&item.file_name))?;
             archive.start_file(format!("{}/{}", manifest.id, item.file_name), options)?;
-            anyhow::ensure!(
-                std::io::copy(&mut file.take(item.size_bytes), &mut archive)? == item.size_bytes,
-                "workspace backup changed"
-            );
+            item.copy_to(&dir, &mut archive)?;
         }
         Ok(archive.finish()?.into_inner())
     })

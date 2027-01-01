@@ -1,62 +1,98 @@
 //! A private, fully synced copy for both backup creation and restore staging.
 //! The caller checks the WAL, validates the path and syncs the parent directory.
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use anyhow::ensure;
+use zstd::stream::{read::Decoder, write::Encoder};
 
-pub(super) fn stage(
-    source: &Path,
-    destination: &Path,
-    manifest_size: Option<u64>,
-) -> anyhow::Result<u64> {
+use super::{BackupFile, COMPRESSED_DATABASE, DATABASE_FILE_NAME};
+
+fn open_source(source: &Path) -> anyhow::Result<File> {
+    ensure!(
+        source.symlink_metadata()?.is_file(),
+        "invalid backup source"
+    );
     let mut read = OpenOptions::new();
     read.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        read.custom_flags(libc::O_NOFOLLOW);
+    }
+    let input = read.open(source)?;
+    ensure!(input.metadata()?.is_file(), "invalid backup source");
+    Ok(input)
+}
+
+fn create_private(destination: &Path) -> io::Result<File> {
     let mut write = OpenOptions::new();
     write.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        read.custom_flags(libc::O_NOFOLLOW);
         write.mode(0o600);
     }
-    let input = read.open(source)?;
-    let metadata = input.metadata()?;
-    ensure!(metadata.is_file(), "invalid backup source");
-    let size = metadata.len();
-    if let Some(expected) = manifest_size {
-        ensure!(
-            size == expected,
-            "backup file size mismatch: manifest={expected}, actual={size}"
-        );
-    }
-    let mut output = write.open(destination)?;
+    let output = write.open(destination)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         output.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    Ok(output)
+}
+
+pub(super) fn backup(source: &Path, destination: &Path, name: &str) -> anyhow::Result<BackupFile> {
+    let input = open_source(source)?;
+    let before = input.metadata()?;
+    let size = before.len();
+    let mut entry = BackupFile::plain(name, size);
     #[cfg(target_os = "linux")]
     let chunk = crate::infra::resources::backup_copy_chunk(size);
     #[cfg(not(target_os = "linux"))]
     let chunk = None;
-    copy_exact(&input, &mut output, size, chunk)?;
-    output.sync_all()?;
-    ensure!(
-        output.metadata()?.len() == size,
-        "unexpected staged file length"
-    );
-    #[cfg(target_os = "linux")]
-    if chunk.is_some() {
-        release(&output, 0, size);
+    let output = if name == DATABASE_FILE_NAME {
+        let output = create_private(&destination.with_file_name(COMPRESSED_DATABASE))?;
+        // A single streaming frame, with no worker threads or intermediate copy.
+        let mut encoder = Encoder::new(output, 1)?;
+        encoder.include_checksum(true)?;
+        encoder.set_pledged_src_size(Some(size))?;
+        encoder.include_contentsize(true)?;
+        copy_exact(&input, &mut encoder, size, chunk)?;
+        let output = encoder.finish()?;
+        entry.compression = Some("zstd".into());
+        entry.compressed_size_bytes = Some(output.metadata()?.len());
+        output
+    } else {
+        let mut output = create_private(destination)?;
+        copy_exact(&input, &mut output, size, chunk)?;
+        ensure!(
+            output.metadata()?.len() == size,
+            "unexpected staged file length"
+        );
+        output
+    };
+    flush(&output)?;
+    let after = source.symlink_metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            (before.dev(), before.ino()) == (after.dev(), after.ino()),
+            "backup source replaced during staging"
+        );
     }
-    Ok(size)
+    ensure!(
+        after.is_file() && after.len() == size && before.modified()? == after.modified()?,
+        "backup file changed during staging"
+    );
+    Ok(entry)
 }
 
 fn copy_exact(
     input: &File,
-    output: &mut File,
+    output: &mut impl Write,
     size: u64,
     chunk: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -81,8 +117,73 @@ fn copy_exact(
     }
 }
 
+impl BackupFile {
+    /// This is the only translation from a manifest entry to its stored bytes.
+    pub(super) fn open(&self, dir: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
+        match (self.compression.as_deref(), self.compressed_size_bytes) {
+            (None, None) => Ok(Box::new(Reader::open(
+                &dir.join(&self.file_name),
+                self.size_bytes,
+            )?)),
+            (Some("zstd"), Some(size)) if self.file_name == DATABASE_FILE_NAME => {
+                let input = Reader::open(&dir.join(COMPRESSED_DATABASE), size)?;
+                let mut decoder = Decoder::new(input)?.single_frame();
+                decoder.window_log_max(22)?; // Limit even a corrupt frame to a 4 MiB window.
+                let header = decoder.get_mut().fill_buf()?;
+                // The frame descriptor after the magic must require a checksum.
+                ensure!(
+                    header.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes())
+                        && header.get(4).is_some_and(|flags| flags & 4 != 0)
+                        && zstd::zstd_safe::get_frame_content_size(header).ok()
+                            == Some(Some(self.size_bytes)),
+                    "invalid database backup frame or size"
+                );
+                Ok(Box::new(DatabaseReader(decoder)))
+            }
+            _ => anyhow::bail!("invalid backup compression metadata"),
+        }
+    }
+
+    pub(crate) fn copy_to(&self, dir: &Path, output: &mut impl Write) -> anyhow::Result<()> {
+        let mut input = self.open(dir)?.take(self.size_bytes.saturating_add(1));
+        ensure!(
+            io::copy(&mut input, output)? == self.size_bytes,
+            "backup file size mismatch"
+        );
+        Ok(())
+    }
+
+    pub(super) fn stage(&self, source: &Path, destination: &Path) -> anyhow::Result<()> {
+        let mut output = create_private(destination)?;
+        self.copy_to(source, &mut output)?;
+        ensure!(
+            output.metadata()?.len() == self.size_bytes,
+            "unexpected staged file length"
+        );
+        flush(&output)?;
+        Ok(())
+    }
+}
+
+struct DatabaseReader(Decoder<'static, BufReader<Reader>>);
+
+impl Read for DatabaseReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(out)?;
+        // single_frame stops before a second frame, even an empty one. Check
+        // the decoder's buffered input as well as the underlying file.
+        if n == 0 && !out.is_empty() && !self.0.get_mut().fill_buf()?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing database backup data",
+            ));
+        }
+        Ok(n)
+    }
+}
+
 /// Reads a file of a known size without keeping large ones in the page cache.
-pub(super) struct Reader {
+struct Reader {
     file: File,
     offset: u64,
     #[cfg(target_os = "linux")]
@@ -92,19 +193,12 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn open(path: &Path, size: u64) -> anyhow::Result<Self> {
-        let mut read = OpenOptions::new();
-        read.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            read.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = read.open(path)?;
-        let metadata = file.metadata()?;
+    fn open(path: &Path, size: u64) -> anyhow::Result<Self> {
+        let file = open_source(path)?;
+        let actual = file.metadata()?.len();
         ensure!(
-            metadata.is_file() && metadata.len() == size,
-            "backup file does not match its manifest"
+            actual == size,
+            "backup file size mismatch: manifest={size}, actual={actual}"
         );
         Ok(Self {
             file,
@@ -192,11 +286,11 @@ mod tests {
         let source = dir.join("source");
         let target = dir.join("target");
         std::fs::write(&source, b"original")?;
-        assert!(stage(&source, &target, Some(7)).is_err());
+        assert!(BackupFile::plain("source", 7).open(&dir).is_err());
         assert!(!target.exists());
-        assert_eq!(stage(&source, &target, Some(8))?, 8);
+        BackupFile::plain("source", 8).stage(&dir, &target)?;
         std::fs::write(&source, b"modified")?;
-        assert!(stage(&source, &target, None).is_err());
+        assert!(backup(&source, &target, "target").is_err());
         assert_eq!(std::fs::read(&target)?, b"original");
         std::fs::remove_dir_all(dir)?;
         Ok(())

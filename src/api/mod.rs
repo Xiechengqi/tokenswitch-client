@@ -4545,6 +4545,14 @@ mod grok_catalog_provider_tests {
                     .files
                     .iter()
                     .all(|f| crate::market_lease::portable_name(&f.file_name)));
+                let db = manifest
+                    .files
+                    .iter()
+                    .find(|f| f.file_name == "server-store.sqlite3")
+                    .unwrap();
+                assert!(db.compression.is_none() && db.compressed_size_bytes.is_none());
+                let path = format!("{}/{}", manifest.id, db.file_name);
+                assert_eq!(archive.by_name(&path).unwrap().size(), db.size_bytes);
                 state.restore_backup_command(manifest.id).await.unwrap();
                 assert_eq!(
                     state.config_snapshot().await.share_owner_email(),

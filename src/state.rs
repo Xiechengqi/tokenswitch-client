@@ -39297,10 +39297,10 @@ mod tests {
                 id: "backup-test".to_string(),
                 created_at_ms: 1,
                 reason: None,
-                files: vec![crate::infra::backup::BackupFile {
-                    file_name: file_name.to_string(),
-                    size_bytes: content.len() as u64,
-                }],
+                files: vec![crate::infra::backup::BackupFile::plain(
+                    file_name,
+                    content.len() as u64,
+                )],
             };
 
             let error = validate_server_backup_restore_stage(&config_dir, &stage_dir, &manifest)
@@ -39315,10 +39315,7 @@ mod tests {
             id: "backup-test".to_string(),
             created_at_ms: 1,
             reason: None,
-            files: vec![crate::infra::backup::BackupFile {
-                file_name: "accounts.key".to_string(),
-                size_bytes: 4,
-            }],
+            files: vec![crate::infra::backup::BackupFile::plain("accounts.key", 4)],
         };
         let error =
             validate_server_backup_restore_stage(&config_dir, &stage_dir, &manifest).unwrap_err();
@@ -39633,10 +39630,10 @@ mod tests {
             id: "backup-subscription-composition".to_string(),
             created_at_ms: 1,
             reason: None,
-            files: vec![crate::infra::backup::BackupFile {
-                file_name: "shares.json".to_string(),
-                size_bytes: staged_size,
-            }],
+            files: vec![crate::infra::backup::BackupFile::plain(
+                "shares.json",
+                staged_size,
+            )],
         };
 
         validate_server_backup_restore_stage(&config_dir, &stage_dir, &manifest).unwrap();

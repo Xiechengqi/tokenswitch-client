@@ -55,6 +55,10 @@ impl Fixture {
         }
         fs::write(usage.join("old.json"), b"restored").unwrap();
         let backup = create_backup(&dir, &targets, None, 3).unwrap();
+        assert!(backup_dir(&dir, &backup.id)
+            .unwrap()
+            .join(COMPRESSED_DATABASE)
+            .is_file());
         fs::remove_file(dir.join("accounts.key")).unwrap();
         for name in &files[1..] {
             fs::write(dir.join(name), b"original").unwrap();
@@ -151,12 +155,8 @@ fn an_empty_data_directory_needs_no_safety_backup() {
     let empty = std::env::temp_dir().join(generate_backup_id());
     let from = backup_dir(&f.dir, &f.id).unwrap();
     let to = backup_dir(&empty, &f.id).unwrap();
-    fs::create_dir_all(to.join("usage")).unwrap();
-    for file in read_manifest(&f.dir, &f.id).unwrap().files {
-        fs::copy(from.join(&file.file_name), to.join(&file.file_name)).unwrap();
-    }
-    let manifest = BACKUP_MANIFEST_FILE_NAME;
-    fs::copy(from.join(manifest), to.join(manifest)).unwrap();
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(from, to).unwrap();
     assert!(restore_backup(&empty, &f.id).unwrap().pre_restore.is_none());
     let moved = Fixture {
         dir: empty,
@@ -231,15 +231,24 @@ fn preflight_rejects_disk_exhaustion_and_truncated_sources() {
     let f = Fixture::new();
     let backup = backup_dir(&f.dir, &f.id).unwrap();
     let mut manifest = read_manifest(&f.dir, &f.id).unwrap();
-    let expected = manifest.files[0].size_bytes;
-    manifest.files[0].size_bytes = u64::MAX;
+    let db = manifest
+        .files
+        .iter()
+        .position(|file| file.file_name == DATABASE_FILE_NAME)
+        .unwrap();
+    let expected = manifest.files[db].size_bytes;
+    // A tiny compressed file must not make the declared restore fit.
+    manifest.files[db].size_bytes = u64::MAX;
     write_json_pretty(&backup.join(BACKUP_MANIFEST_FILE_NAME), &manifest).unwrap();
+    let error = preflight_restore(&f.dir, &f.id, &[]).unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&archive::ArchiveError::NoSpace));
     let error = f.restore().unwrap_err();
     assert!(restore_replacement_not_started(&error));
     assert!(error.to_string().contains("insufficient space"));
     f.assert_active(false);
+    assert_eq!(fs::read_dir(backups_dir(&f.dir)).unwrap().count(), 1);
 
-    manifest.files[0].size_bytes = expected;
+    manifest.files[db].size_bytes = expected;
     write_json_pretty(&backup.join(BACKUP_MANIFEST_FILE_NAME), &manifest).unwrap();
     fs::write(backup.join(&manifest.files[0].file_name), []).unwrap();
     let error = f.restore().unwrap_err();
