@@ -10120,7 +10120,8 @@ impl ServerStateInner {
             if crate::repository::server_sqlite::is_committed(&config_dir)? {
                 crate::repository::server_sqlite::checkpoint_authority(&config_dir)?;
             }
-            crate::infra::backup::restore_backup_with_validator(
+            let mut reserved_filters = Vec::new();
+            let restored = crate::infra::backup::restore_backup_with_validator(
                 &config_dir,
                 &backup_id,
                 |stage_dir, manifest| {
@@ -10145,7 +10146,7 @@ impl ServerStateInner {
                             if checked.is_err() {
                                 rejected.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
-                            checked?;
+                            reserved_filters = checked?;
                             backup_transfer::stage_share_sync_fence(
                                 stage_dir, manifest, &existing, shares,
                             )
@@ -10157,12 +10158,13 @@ impl ServerStateInner {
                     )?;
                     account_reset::write_restore_quota_fence(&config_dir)
                 },
-            )
+            )?;
+            Ok((restored, reserved_filters))
         })
         .await
         .context("backup restore task panicked")
         .and_then(|result| result);
-        let result = match restore_result {
+        let (result, reserved_filters) = match restore_result {
             Ok(result) => result,
             Err(error) if crate::infra::backup::restore_pending(&self.config_dir) => {
                 self.begin_shutdown();
@@ -10206,6 +10208,9 @@ impl ServerStateInner {
         self.recovered_share_tunnels_pending
             .store(true, std::sync::atomic::Ordering::Release);
         self.router_share_sync_wakeup.notify_one();
+        if !reserved_filters.is_empty() {
+            self.spawn_restored_model_filter_sync(reserved_filters);
+        }
         Ok(result)
     }
 
@@ -12824,7 +12829,8 @@ impl ServerStateInner {
             }
         }
 
-        self.reserve_provider_filter_changes(&shares, &current, &candidate)
+        let reserved_filters = self
+            .reserve_provider_filter_changes(&shares, &current, &candidate)
             .await?;
         let config_dir = self.config_dir.clone();
         let persisted_candidate = candidate.clone();
@@ -12905,7 +12911,11 @@ impl ServerStateInner {
                 &usage,
             )
             .await?;
-        if !changed_runtime_share_ids.is_empty() || !changed_capacity_share_ids.is_empty() {
+        let filter_reserved = !reserved_filters.is_empty();
+        if filter_reserved
+            || !changed_runtime_share_ids.is_empty()
+            || !changed_capacity_share_ids.is_empty()
+        {
             self.emit_event(
                 ServerEvent::new("share.changed", "share")
                     .message("provider_runtime_metadata_updated"),
@@ -12919,11 +12929,12 @@ impl ServerStateInner {
                     .into_iter()
                     .collect::<Vec<_>>()
             };
+            share_ids.extend(reserved_filters);
             share_ids.extend(changed_capacity_share_ids);
             share_ids.extend(changed_runtime_share_ids.iter().cloned());
             share_ids.sort();
             share_ids.dedup();
-            let force_router_sync = !changed_runtime_share_ids.is_empty();
+            let force_router_sync = filter_reserved || !changed_runtime_share_ids.is_empty();
             if !share_ids.is_empty()
                 && self
                     .config_snapshot()
@@ -12941,6 +12952,8 @@ impl ServerStateInner {
                             %error,
                             "Provider commit Share descriptor reconcile remains pending"
                         );
+                    } else if filter_reserved {
+                        state.spawn_model_filter_reconciliation();
                     }
                 });
             }
@@ -26206,9 +26219,20 @@ pub(crate) async fn sync_share_to_router_with_runtime_refresh(
     state: &ServerState,
     share_id: &str,
 ) -> anyhow::Result<()> {
+    sync_share_after_save(state, share_id, false).await
+}
+
+pub(crate) async fn sync_share_after_save(
+    state: &ServerState,
+    share_id: &str,
+    filter_reserved: bool,
+) -> anyhow::Result<()> {
     {
         let _sync = state.lock_router_share_sync().await;
         sync_one_share_to_router_locked(state, share_id).await?;
+    }
+    if filter_reserved {
+        state.spawn_model_filter_reconciliation();
     }
     let Some(flight) = try_begin_router_share_runtime_refresh(state, share_id) else {
         return Ok(());
@@ -35607,6 +35631,141 @@ mod tests {
         );
         drop(state);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_provider_filter_confirms_after_publication_and_heartbeat_retries_failure() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let published = events.clone();
+        let fail_clear = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let publish = move |Json(request): Json<Value>| async move {
+            let mut acks = Vec::new();
+            for op in request["ops"].as_array().unwrap() {
+                let share = &op["share"];
+                acks.push(json!({
+                    "shareId": share["shareId"],
+                    "descriptorFingerprint": share["descriptorFingerprint"],
+                    "descriptorGeneration": share["descriptorGeneration"],
+                    "applied": true
+                }));
+            }
+            published.send(json!({"op":"publish"})).unwrap();
+            Json(json!({"ok":true, "acks":acks}))
+        };
+        let intents = move |Json(request): Json<Value>| async move {
+            let payload = &request["payload"];
+            events.send(payload.clone()).unwrap();
+            if payload["op"] == "confirm" {
+                if payload["shares"]["filtershare"]["codex"]["filter"].is_null()
+                    && fail_clear.swap(false, AtomicOrdering::SeqCst)
+                {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({})));
+                }
+                return (StatusCode::OK, Json(json!({"receipts":{}})));
+            }
+            (
+                StatusCode::OK,
+                Json(json!({"receipts":{"filtershare":"reserved"}})),
+            )
+        };
+        let heartbeat = || async {
+            Json(json!({"capabilities":[
+                "shareProviderModelFilterV1", "shareProviderModelFilterPendingV1"
+            ]}))
+        };
+        let app = Router::new()
+            .route("/v1/shares/descriptor-batch-sync", post(publish))
+            .route("/v1/shares/model-filter-intents", post(intents))
+            .route("/v1/installations/heartbeat", post(heartbeat));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = test_state();
+        isolate_reset_test_http(&state).await;
+        let stored = state
+            .upsert_provider_command(
+                AppKind::Codex,
+                test_provider("filter-provider", "Filter"),
+                Some(ProfileId::parse("codex.openai_api_key").unwrap()),
+                None,
+                Some("create-filter-provider".into()),
+                test_api_key_credential(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut input = router_sync_share_input("filtershare", &stored.provider.id);
+        input.provider_type = stored.provider_type;
+        state
+            .mutate_shares_immediate(|shares| shares.upsert(input))
+            .await
+            .unwrap()
+            .unwrap();
+        configure_registered_test_router(&state, &url, "filter-installation").await;
+        state
+            .record_router_quota_capability(
+                &state.config_snapshot().await,
+                client::RouterShareCapabilities {
+                    share_contract_version: 10,
+                    capabilities: vec!["shareProviderModelFilterV1".into()],
+                },
+            )
+            .await;
+
+        let mut revision = stored.resource.revision;
+        for (name, filter) in [
+            ("Ordinary edit", Value::Null),
+            (
+                "Restrict",
+                json!({"mode":"allowlist","models":["relay-model"]}),
+            ),
+            ("Clear", Value::Null),
+        ] {
+            let mut provider = test_provider(&stored.provider.id, name);
+            provider.settings_config =
+                json!({"modelMapping":{"mode":"passthrough","requestFilter":filter}});
+            revision = state
+                .upsert_provider_command(
+                    AppKind::Codex,
+                    provider,
+                    None,
+                    Some(revision),
+                    None,
+                    BTreeMap::new(),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .resource
+                .revision;
+            if name == "Ordinary edit" {
+                while let Ok(Some(event)) =
+                    tokio::time::timeout(Duration::from_millis(200), received.recv()).await
+                {
+                    assert_eq!(event["op"], "publish");
+                }
+                continue;
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                for op in ["reserve", "publish", "pending", "confirm"] {
+                    let event = received.recv().await.unwrap();
+                    assert_eq!(event["op"], op);
+                    if op == "confirm" {
+                        assert_eq!(event["receipts"]["filtershare"], "reserved");
+                        assert_eq!(event["shares"]["filtershare"]["codex"]["filter"], filter);
+                    }
+                }
+            })
+            .await
+            .expect("a reserved save must confirm without waiting for a heartbeat");
+        }
+        // The failed confirm must release its writer locks before the heartbeat.
+        drop(state.lock_reference_mutations().await);
+        let (mut failures, mut warning) = (0, None);
+        assert!(run_installation_heartbeat_once(&state, &mut failures, &mut warning).await);
+        assert_eq!(received.try_recv().unwrap()["op"], "pending");
+        assert_eq!(received.try_recv().unwrap()["op"], "confirm");
+        server.abort();
     }
 
     #[tokio::test]

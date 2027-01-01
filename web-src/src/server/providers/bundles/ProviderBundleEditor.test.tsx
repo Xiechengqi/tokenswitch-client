@@ -131,13 +131,14 @@ function setRuntime(
     transportPolicy: { timeoutMs: 5_000, redirectPolicy: "same_origin", directConnection: true },
   };
 }
-function requestFilterTabs(container: Element) {
-  return Array.from(container.querySelectorAll<HTMLElement>('[role="tablist"]'))
-    .filter((tabs) => tabs.getAttribute("aria-label") === i18n.t("providerBundle.requestFilter"));
+function modelGroups(container: Element) {
+  return Array.from(container.querySelectorAll<HTMLElement>('fieldset[role="radiogroup"]'));
 }
 
-function selectTab(tab: Element) {
-  return act(async () => { tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })); });
+function chooseModel(value: string, root: ParentNode = document) {
+  const radio = root.querySelector<HTMLInputElement>('input[type="radio"][value="' + value + '"]');
+  expect(radio, value).not.toBeNull();
+  return act(async () => radio!.click());
 }
 
 async function openPanel(container: Element, selector: string) {
@@ -694,7 +695,7 @@ describe("Provider editor disclosures", () => {
       const bundle = listedBundle();
       mocks.shares![0].tokensUsed = 810_703;
       await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
-      await selectTab(control("providerBundle.modelSingle"));
+      await chooseModel("single");
       await act(async () => inputValue(view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!, "large"));
       await openPanel(view.container, "#bundle-card-share");
       await act(async () => inputValue(totalLimit(view.container), "1000000"));
@@ -718,7 +719,7 @@ describe("Provider editor disclosures", () => {
     const view = editorFixture();
     try {
       await view.render(listedBundle(), OWNER_SCOPE, { initialSection: "model" });
-      await selectTab(control("providerBundle.modelSingle"));
+      await chooseModel("single");
       const model = () => view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
       const name = "long-model".repeat(16);
       await act(async () => inputValue(model(), name));
@@ -812,6 +813,40 @@ describe("Provider editor disclosures", () => {
     }
   });
 
+  it.each([
+    ["SHARE_PROVIDER_MODEL_FILTER_ROUTER_REJECTED", 409, "Router 没有接受"],
+    ["SHARE_PROVIDER_MODEL_FILTER_ROUTER_UNAVAILABLE", 503, "无法获得 Router 的确认"],
+    ["SHARE_PROVIDER_MODEL_FILTER_ROUTER_UPGRADE_REQUIRED", 409, "升级 Router"],
+    ["share_market_contract_settings_protected", 409, "租约"],
+    ["share_model_filter_sync_pending", 409, "正在同步"],
+  ] as const)("keeps the list ready for retry after %s", async (code, status, expected) => {
+    const view = editorFixture();
+    const bundle = fixture();
+    await i18n.changeLanguage("zh");
+    mocks.upsertBundle.mockRejectedValueOnce(runtime.httpResponseError({ code, error: "raw rejection" }, status))
+      .mockResolvedValueOnce({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await chooseModel("allowlist");
+      const input = view.container.querySelector<HTMLInputElement>("#bundle-field-modelPolicy")!;
+      await act(async () => inputValue(input, "relay-model"));
+      await act(async () => saveButton().click());
+      expect(view.container.textContent).toContain("没有保存。");
+      expect(view.container.textContent).toContain(expected);
+      expect(view.container.textContent).not.toContain("raw rejection");
+      expect(mocks.getBundle).not.toHaveBeenCalled();
+      expect(input.value).toBe("relay-model");
+      expect(saveButton().disabled).toBe(false);
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle).toHaveBeenCalledTimes(2);
+      expect(mocks.upsertBundle.mock.calls[1][0].requestFilter).toEqual({ mode: "allowlist", models: ["relay-model"] });
+      expect(mocks.onSaved).toHaveBeenCalledOnce();
+    } finally {
+      await view.close();
+      await i18n.changeLanguage("en");
+    }
+  });
+
   it("validates before warning and checks metered impact again after a failed save", async () => {
     const view = editorFixture();
     mocks.validateBundleDraft.mockRejectedValueOnce(new Error("Invalid draft"));
@@ -887,14 +922,13 @@ describe("Provider editor disclosures", () => {
       await act(async () => control("providerSetup.check").click());
       expect(control("providerSetup.fixModel")).toBeUndefined();
       await openPanel(view.container, "#bundle-card-surfaces");
-      await openPanel(view.container, "#bundle-shared-policy");
-      await selectTab(control("providerBundle.modelSingle"));
+      await chooseModel("single");
       const input = view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
       expect(input.value).toBe("");
       expect(input.placeholder).toBe(i18n.t("serverProviderForm.model.upstreamModel"));
       await act(async () => inputValue(input, "chosen-model"));
-      await selectTab(control("providerBundle.modelPassthrough"));
-      await selectTab(control("providerBundle.modelSingle"));
+      await chooseModel("all");
+      await chooseModel("single");
       expect(view.container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!.value).toBe("chosen-model");
     } finally {
       await view.close();
@@ -1618,7 +1652,7 @@ describe("Provider editor disclosures", () => {
       await openPanel(container, "#bundle-card-surfaces");
       await openPanel(container, "#bundle-app-codex");
       expect(container.textContent).toContain(i18n.t("providerBundle.openRouterHint"));
-      await selectTab(control("providerBundle.modelSingle"));
+      await chooseModel("single");
       expect(container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel-codex")!.value)
         .toBe("openai/gpt-5.4");
     } finally {
@@ -1639,9 +1673,9 @@ describe("Provider editor disclosures", () => {
     try {
       await view.create(familyId);
       await openPanel(container, "#bundle-card-surfaces");
+      expect(container.querySelector("#bundle-card-surfaces")!.textContent).toContain(i18n.t("providerSetup.section.models"));
       await openPanel(container, "#bundle-app-claude");
-      await selectTab(control("providerBundle.filter_allowlist"));
-      await act(async () => control("providerEdit.browse").click());
+      await chooseModel("allowlist");
       const candidate = () => Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]"))
         .find((b) => b.textContent?.includes(id));
       await vi.waitFor(() => expect(candidate()).toBeDefined());
@@ -1652,7 +1686,7 @@ describe("Provider editor disclosures", () => {
       const models = copilot ? ["claude-sonnet-5", "gpt-5.5"] : ["claude-sonnet-4-8", "claude-sonnet-4-8"];
       for (const [i, app] of ["claude", "codex"].entries()) {
         await openPanel(container, "#bundle-app-" + app);
-        if (copilot || app === "claude") await selectTab(control("providerBundle.modelSingle"));
+        if (copilot || app === "claude") await chooseModel("single");
         expect(container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel-" + app)!.value).toBe(models[i]);
       }
       await act(async () => control("bundleActions.saveConnect").click());
@@ -1664,7 +1698,297 @@ describe("Provider editor disclosures", () => {
     }
   });
 
-  it("treats catalog search and empty filter modes as transient, then pastes exact IDs atomically", async () => {
+  it("focuses the selected model control and places the title above the scope", async () => {
+    const view = editorFixture();
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { initialSection: "model" });
+      const group = modelGroups(view.container)[0];
+      const scope = view.container.querySelector("#bundle-field-modelScope")!;
+      await vi.waitFor(() => expect(document.activeElement?.matches('input[type="radio"]:checked, [role="tab"][aria-selected="true"]')).toBe(true));
+      const title = Array.from(view.container.querySelectorAll("h2,h3,legend,span,p"))
+        .find((item) => item.textContent === i18n.t("serverProviderForm.model.title"))!;
+      expect(title.compareDocumentPosition(scope) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(group.getAttribute("aria-label") || group.getAttribute("aria-labelledby")).toBeTruthy();
+      expect(group.querySelector("label span.text-muted-foreground")?.classList.contains("font-normal")).toBe(true);
+    } finally { await view.close(); }
+  });
+
+  it("titles model impacts and names both unsaved sections only when both changed", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    await i18n.changeLanguage("zh");
+    try {
+      await view.render(listedBundle(), OWNER_SCOPE, { initialSection: "model" });
+      const footer = () => saveButton().parentElement!.querySelector('[role="status"]')!.textContent;
+      await chooseModel("allowlist");
+      await act(async () => inputValue(container.querySelector("#bundle-field-modelPolicy")!, "Manual"));
+      expect(footer()).toBe("");
+      expect(container.textContent).toContain("保存后，正在使用的人会受影响");
+      await openPanel(container, "#bundle-card-share");
+      await act(async () => inputValue(totalLimit(container), "1000000"));
+      expect(footer()).toBe("未保存：配置、共享");
+      await visitSection(container, "models");
+      await chooseModel("all");
+      expect(footer()).toBe("");
+    } finally { await view.close(); await i18n.changeLanguage("en"); }
+  });
+
+  it.each(["global", "per_app"] as const)("keeps a blank fixed model neutral and out of warnings in %s", async (scope) => {
+    const view = editorFixture();
+    const { container } = view;
+    const bundle = fixture();
+    bundle.modelPolicyScope = scope;
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      const separate = scope === "per_app";
+      if (separate) await openPanel(container, "#bundle-app-codex");
+      await chooseModel("single");
+      const input = container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel" + (separate ? "-codex" : ""))!;
+      const dots = () => container.querySelectorAll("#bundle-nav-models .bg-danger, #bundle-app-codex .bg-danger");
+      const hint = () => container.querySelector<HTMLButtonElement>("#bundle-issue")!;
+      expect(input.value).toBe("");
+      expect(saveButton().disabled).toBe(true);
+      expect(input.getAttribute("aria-invalid")).not.toBe("true");
+      expect(dots()).toHaveLength(0);
+      expect(hint().classList.contains("text-destructive")).toBe(false);
+      expect(modelGroups(container)[0].textContent).toContain(i18n.t("providerBundle.validation.upstreamModelRequired"));
+      expect(container.textContent).not.toContain(i18n.t("providerEdit.impact"));
+      if (separate) {
+        await act(async () => hint().click());
+        await vi.waitFor(() => expect(document.activeElement).toBe(input));
+        expect(input.getAttribute("aria-invalid")).toBe("true");
+        expect(dots()).toHaveLength(2);
+      }
+      await act(async () => inputValue(input, "relay-model"));
+      expect(saveButton().disabled).toBe(false);
+      expect(container.textContent).toContain(i18n.t("providerEdit.impact"));
+      await act(async () => inputValue(input, ""));
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      expect(dots()).toHaveLength(2);
+      expect(hint().classList.contains("text-destructive")).toBe(true);
+      expect(saveButton().disabled).toBe(true);
+      expect(container.textContent).not.toContain(i18n.t("providerEdit.impact"));
+      await chooseModel("all");
+      expect(hint()).toBeNull();
+    } finally { await view.close(); }
+  });
+
+  it("keeps an empty list neutral until explicitly cleared, even without a footer click", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { initialSection: "model" });
+      await chooseModel("allowlist");
+      const input = container.querySelector<HTMLInputElement>("#bundle-field-modelPolicy")!;
+      expect(input.getAttribute("aria-invalid")).not.toBe("true");
+      const redDots = () => container.querySelectorAll("#bundle-nav-models .bg-danger, #bundle-app-codex .bg-danger");
+      expect(redDots()).toHaveLength(0);
+      expect(container.querySelector("#bundle-issue")?.classList.contains("text-destructive")).toBe(false);
+      await act(async () => inputValue(input, "Manual"));
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await act(async () => control("providerEdit.clearModels").click());
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      expect(redDots()).toHaveLength(2);
+      expect(container.querySelector("#bundle-issue")?.classList.contains("text-destructive")).toBe(true);
+      expect(saveButton().disabled).toBe(true);
+    } finally { await view.close(); }
+  });
+
+  it("keeps matching text out of dirty state and the save across choices and scope changes", async () => {
+    const view = editorFixture();
+    const { container } = view;
+    const bundle = fixture();
+    for (const s of Object.values(bundle.surfaces)) if (s) setRuntime(s, bundle.id, ["old"]);
+    mocks.fetchSavedModels.mockResolvedValue({ models: [{ id: "gpt-one" }] });
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await vi.waitFor(() => expect(container.textContent).toContain("gpt-one"));
+      await act(async () => inputValue(container.querySelector("#bundle-field-modelPolicy")!, "gpt"));
+      expect(saveButton().disabled).toBe(true);
+      expect(container.textContent).not.toContain(i18n.t("providerEdit.pendingId", { model: "gpt" }));
+      await chooseModel("all");
+      await chooseModel("denylist");
+      const scope = (key: string) => act(async () => {
+        control("providerBundle.modelScope" + key).dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      });
+      await scope("PerApp");
+      await scope("Global");
+      await visitSection(container, "connection");
+      await act(async () => inputValue(container.querySelector("#bundle-field-name")!, "Edited"));
+      await visitSection(container, "models");
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle.mock.calls[0][0].requestFilter).toEqual({ mode: "denylist", models: ["old"] });
+    } finally { await view.close(); }
+  });
+
+  it("reclassifies pending text when the catalog arrives and keeps the search for multiple picks", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    setRuntime(bundle.surfaces.codex!, bundle.id);
+    let resolve!: (value: unknown) => void;
+    mocks.fetchSavedModels.mockReturnValue(new Promise((done) => { resolve = done; }));
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await chooseModel("allowlist");
+      const group = modelGroups(view.container)[0];
+      const input = group.querySelector<HTMLInputElement>('input[type="search"]')!;
+      const pending = i18n.t("providerEdit.pendingId", { model: "gpt" });
+      await act(async () => inputValue(input, "gpt"));
+      expect(group.textContent).toContain(pending);
+      expect(saveButton().disabled).toBe(false);
+      await act(async () => resolve({ models: [{ id: "gpt-one" }, { id: "gpt-two" }, { id: "other" }] }));
+      const options = () => group.querySelectorAll<HTMLButtonElement>("button[aria-pressed]");
+      await vi.waitFor(() => expect(options()).toHaveLength(2));
+      expect(group.textContent).not.toContain(pending);
+      expect(saveButton().disabled).toBe(true);
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      expect(saveButton().disabled).toBe(true);
+      for (const button of options()) {
+        await act(async () => button.click());
+        expect(input.value).toBe("gpt");
+        expect(button.getAttribute("aria-pressed")).toBe("true");
+      }
+      await act(async () => inputValue(input, "other"));
+      expect(group.textContent).not.toContain(i18n.t("providerEdit.pendingId", { model: "other" }));
+      await act(async () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      expect(options()[0].getAttribute("aria-pressed")).toBe("true");
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle.mock.calls[0][0].requestFilter).toEqual({
+        mode: "allowlist", models: ["gpt-one", "gpt-two", "other"],
+      });
+    } finally { await view.close(); }
+  });
+
+  it("saves a pending ID only when it has no catalog match", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    setRuntime(bundle.surfaces.codex!, bundle.id);
+    mocks.fetchSavedModels.mockResolvedValue({ models: [{ id: "gpt-one" }] });
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await chooseModel("allowlist");
+      const group = modelGroups(view.container)[0];
+      const input = group.querySelector<HTMLInputElement>('input[type="search"]')!;
+      await vi.waitFor(() => expect(group.textContent).toContain("gpt-one"));
+      await act(async () => inputValue(input, "gpt"));
+      expect(saveButton().disabled).toBe(true);
+      expect(input.getAttribute("aria-invalid")).not.toBe("true");
+      await act(async () => inputValue(input, "gpt-new"));
+      expect(group.textContent).toContain(i18n.t("providerEdit.pendingId", { model: "gpt-new" }));
+      await act(async () => saveButton().click());
+      expect(mocks.upsertBundle.mock.calls[0][0].requestFilter).toEqual({ mode: "allowlist", models: ["gpt-new"] });
+    } finally { await view.close(); }
+  });
+
+  it.each(["allowlist", "denylist"])("keeps an empty %s selected and links to its error", async (mode) => {
+    const view = editorFixture();
+    const { container } = view;
+    try {
+      await view.render(fixture(), OWNER_SCOPE, { initialSection: "model" });
+      const group = modelGroups(container)[0];
+      const radios = Array.from(group.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+      expect(radios.map((r) => r.value)).toEqual(["all", "allowlist", "denylist", "single"]);
+      expect(new Set(radios.map((r) => r.name)).size).toBe(1);
+      expect(radios[0].checked).toBe(true);
+      expect(group.querySelector('input[type="search"]')).toBeNull();
+      await chooseModel(mode);
+      const input = () => container.querySelector<HTMLInputElement>("#bundle-field-modelPolicy")!;
+      const empty = () => {
+        expect(group.querySelector<HTMLInputElement>("input:checked")!.value).toBe(mode);
+        expect(input().getAttribute("aria-invalid")).toBe("true");
+        const message = i18n.t("providerBundle.validation.requestFilterEmpty");
+        expect(group.querySelector('[role="alert"]')!.textContent).toBe(message);
+        expect(container.querySelector("#bundle-issue")?.textContent).toContain(message);
+        expect(saveButton().disabled).toBe(true);
+      };
+      expect(input().getAttribute("aria-invalid")).not.toBe("true");
+      expect(group.textContent).toContain(i18n.t("providerBundle.validation.requestFilterEmpty"));
+      expect(saveButton().disabled).toBe(true);
+      await visitSection(container, "connection");
+      await act(async () => container.querySelector<HTMLButtonElement>("#bundle-issue")!.click());
+      await vi.waitFor(() => expect(document.activeElement).toBe(input()));
+      empty();
+      const add = async () => {
+        await act(async () => inputValue(input(), "Manual"));
+        expect(saveButton().disabled).toBe(false);
+        await act(async () => input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      };
+      await add();
+      const remove = () => group.querySelector<HTMLButtonElement>('button[aria-label="' +
+        i18n.t("providerBundle.removeModelId", { model: "Manual" }) + '"]')!;
+      await act(async () => remove().click());
+      empty();
+      await add();
+      await chooseModel("single");
+      await act(async () => inputValue(group.querySelector("#bundle-field-upstreamModel")!, "fixed"));
+      await chooseModel("all");
+      expect(saveButton().disabled).toBe(true);
+      await chooseModel("single");
+      expect(group.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!.value).toBe("fixed");
+      await chooseModel(mode);
+      expect(remove()).not.toBeNull();
+      await act(async () => control("providerEdit.clearModels").click());
+      empty();
+      await chooseModel("all");
+      expect(container.querySelector("#bundle-issue")).toBeNull();
+      expect(saveButton().disabled).toBe(true);
+      expect(mocks.upsertBundle).not.toHaveBeenCalled();
+    } finally { await view.close(); }
+  });
+
+  it.each(["all", "empty", "allowlist", "denylist", "single"] as const)("reads %s without dirtying the editor", async (choice) => {
+    const view = editorFixture();
+    const bundle = fixture();
+    for (const s of Object.values(bundle.surfaces)) {
+      if (!s) continue;
+      setRuntime(s, bundle.id);
+      s.runtime!.modelPolicy = choice === "single" ? { mode: "single", upstreamModel: "old" } : {
+        mode: "passthrough", requestFilter: choice === "all" ? undefined : choice === "empty"
+          ? { mode: "allowlist", models: [] } : { mode: choice, models: ["old"] },
+      };
+    }
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      expect(modelGroups(view.container)[0].querySelector<HTMLInputElement>("input:checked")!.value)
+        .toBe(choice === "empty" ? "all" : choice);
+      expect(view.container.querySelector("#bundle-issue")).toBeNull();
+      expect(saveButton().disabled).toBe(true);
+    } finally { await view.close(); }
+  });
+
+  it("allows manual IDs after the catalog fails and ignores an inactive invalid list", async () => {
+    const view = editorFixture();
+    const bundle = fixture();
+    setRuntime(bundle.surfaces.codex!, bundle.id);
+    mocks.fetchSavedModels.mockRejectedValue(new Error("offline"));
+    mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
+    try {
+      await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
+      await chooseModel("allowlist");
+      const group = modelGroups(view.container)[0];
+      await vi.waitFor(() => expect(group.textContent).toContain(i18n.t("providerEdit.modelLoadFailed")));
+      const input = group.querySelector<HTMLInputElement>('input[type="search"]')!;
+      await act(async () => inputValue(input, "Manual"));
+      const add = Array.from(group.querySelectorAll("button")).find((b) =>
+        b.textContent === i18n.t("providerBundle.addModelId", { model: "Manual" }))!;
+      await act(async () => add.click());
+      expect(group.textContent).toContain(i18n.t("providerEdit.modelCount", { count: 1 }));
+      await act(async () => inputValue(input, "bad*"));
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      await chooseModel("single");
+      await act(async () => inputValue(group.querySelector("#bundle-field-upstreamModel")!, "only"));
+      await act(async () => saveButton().click());
+      const saved = mocks.upsertBundle.mock.calls[0][0];
+      expect(saved.modelPolicy).toBe("single");
+      expect(saved.upstreamModel).toBe("only");
+      expect(saved.requestFilter).toBeUndefined();
+    } finally { await view.close(); }
+  });
+
+  it("filters candidates in the exact ID field and pastes exact IDs atomically", async () => {
     const view = editorFixture(),
       bundle = fixture();
     const { container } = view;
@@ -1673,16 +1997,11 @@ describe("Provider editor disclosures", () => {
     mocks.upsertBundle.mockResolvedValue({ ...bundle, revision: 2 });
     try {
       await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
-      const tabs = requestFilterTabs(container)[0];
-      const mode = (key: string) =>
-        Array.from(tabs.querySelectorAll('[role="tab"]')).find(
-          (tab) => tab.textContent === i18n.t("providerBundle.filter_" + key),
-        )!;
-      await selectTab(mode("allowlist"));
-      await selectTab(mode("denylist"));
+      await chooseModel("allowlist");
+      await chooseModel("denylist");
       const search = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+      expect(search.id).toBe("bundle-field-modelPolicy");
       await act(async () => inputValue(search, "alp"));
-      expect(saveButton().disabled).toBe(true);
       const candidate = () =>
         Array.from(container.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")).find((b) =>
           b.textContent?.includes("Alpha"),
@@ -1690,6 +2009,7 @@ describe("Provider editor disclosures", () => {
       await vi.waitFor(() => expect(candidate()).toBeDefined());
       await act(async () => candidate()!.click());
       const exact = container.querySelector<HTMLInputElement>("#bundle-field-modelPolicy")!;
+      expect(exact.value).toBe("alp");
       const paste = (text: string) => {
         const event = new Event("paste", { bubbles: true, cancelable: true });
         Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
@@ -1791,7 +2111,8 @@ describe("Provider editor disclosures", () => {
       expect(container.querySelector('[role="tab"][id^="bundle-nav-"][aria-selected="true"]')?.id).toBe("bundle-nav-connection");
       expect(["claude", "codex", "gemini"].map((app) => expanded("bundle-interface-" + app))).toEqual(["false", "false", "false"]);
       await visitSection(container, "models");
-      expect(expanded("bundle-shared-policy")).toBe("false");
+      expect(container.querySelector("#bundle-shared-policy")).toBeNull();
+      expect(modelGroups(container)).toHaveLength(1);
       await visitSection(container, "advanced");
       expect(container.querySelectorAll('[id^="bundle-card-"][aria-expanded="true"]')).toHaveLength(0);
       await visitSection(container, "connection");
@@ -1840,7 +2161,8 @@ describe("Provider editor disclosures", () => {
     const saved = () => Object.entries(localStorage).filter(([key]) => key.startsWith("provider-disclosures:"));
     try {
       await view.render(bundle, OWNER_SCOPE, { initialSection: "model" });
-      expect(expanded("bundle-shared-policy")).toBe("true");
+      expect(container.querySelector("#bundle-shared-policy")).toBeNull();
+      expect(modelGroups(container)).toHaveLength(1);
       expect(saved()).toHaveLength(0);
       await openPanel(container, "#bundle-card-clients");
       const manual = saved();
@@ -1900,8 +2222,12 @@ describe("Provider Bundle editor save stages", () => {
       </QueryClientProvider>));
       expect(container.querySelector("#surface-gemini-enabled")?.getAttribute("aria-checked")).toBe("true");
       expect(container.querySelector("#bundle-field-modelScope")).toBeNull();
-      expect(container.textContent).toContain(i18n.t("providerBundle.modelProfileFixed"));
-      expect(requestFilterTabs(container)).toHaveLength(1);
+      expect(container.textContent).toContain(i18n.t("providerBundle.modelRequestedOnly"));
+      const group = modelGroups(container)[0];
+      const choices = group.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+      expect(Array.from(choices, (o) => o.value)).toEqual(["all", "allowlist", "denylist"]);
+      await chooseModel("allowlist", group);
+      expect(choices[1].closest("label")!.parentElement!.querySelector("input[type=search]")).not.toBeNull();
       expect(container.querySelector("#bundle-field-modelPolicy")).not.toBeNull();
       expect(container.querySelector("#bundle-field-upstreamModel")).toBeNull();
       await act(async () => root.render(<QueryClientProvider client={client}>
@@ -1910,7 +2236,7 @@ describe("Provider Bundle editor save stages", () => {
       await openPanel(container, "#bundle-card-surfaces");
       expect(container.querySelector("#bundle-app-gemini")?.hasAttribute("aria-expanded")).toBe(false);
       expect(container.querySelector("#surface-gemini-enabled")?.getAttribute("aria-checked")).toBe("true");
-      expect(requestFilterTabs(container)).toHaveLength(1);
+      expect(modelGroups(container)[0].querySelector<HTMLInputElement>("input:checked")!.value).toBe("all");
       expect(saveButton().disabled).toBe(true);
     } finally {
       await act(async () => root.unmount());
@@ -1940,7 +2266,7 @@ describe("Provider Bundle editor save stages", () => {
       const tab = findButton(container, "providerBundle.modelScopeGlobal");
       await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
       return Array.from(container.querySelectorAll("fieldset")).find((field) =>
-        field.querySelector(":scope > legend")?.textContent === i18n.t("providerBundle.modelScopeMergeTitle"))!;
+        field.querySelector(":scope > legend")?.textContent === i18n.t("providerBundle.modelScopeMergeTitle", { count: 3 }))!;
     };
     try {
       await act(async () => root.render(<QueryClientProvider client={client}>
@@ -1951,20 +2277,20 @@ describe("Provider Bundle editor save stages", () => {
       const dialog = await openMerge();
       expect(findButton(dialog, "providerBundle.modelScopeMergeConfirm").disabled).toBe(true);
       await act(async () => findButton(dialog, "common.cancel").click());
-      expect(requestFilterTabs(container)).toHaveLength(1);
+      expect(modelGroups(container)).toHaveLength(1);
       const row = container.querySelector<HTMLButtonElement>("#bundle-app-codex")!;
       await act(async () => row.click());
       expect(container.querySelector("#surface-codex-enabled")?.getAttribute("aria-checked")).toBe("true");
-      expect(requestFilterTabs(container)[0].querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
+      expect(modelGroups(container)[0].querySelector<HTMLInputElement>('input:checked')?.value).toBe("denylist");
       const reopened = await openMerge();
       const codex = Array.from(reopened.querySelectorAll("label"))
         .find((label) => label.textContent?.includes("codex-only"))!;
       await act(async () => codex.querySelector("input")!.click());
       expect(reopened.querySelector("[aria-live]")?.textContent).toContain("claude-only");
       await act(async () => findButton(reopened, "providerBundle.modelScopeMergeConfirm").click());
-      const filters = requestFilterTabs(container);
+      const filters = modelGroups(container);
       expect(filters).toHaveLength(1);
-      expect(filters[0].querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
+      expect(filters[0].querySelector<HTMLInputElement>('input:checked')?.value).toBe("denylist");
       await act(async () => saveButton().click());
       expect(mocks.upsertBundle).toHaveBeenCalledWith(expect.objectContaining({
         modelPolicyScope: "global", requestFilter: { mode: "denylist", models: ["codex-only"] },
@@ -2029,20 +2355,19 @@ describe("Provider Bundle editor save stages", () => {
         <QueryClientProvider client={client}><Bundles /></QueryClientProvider>,
       ));
       const mode = await vi.waitFor(() => {
-        const tabs = requestFilterTabs(container)[0];
-        expect(tabs?.querySelector('[aria-selected="true"]')?.textContent).toBe(i18n.t("providerBundle.filter_denylist"));
-        return tabs;
+        const group = modelGroups(container)[0];
+        expect(group?.querySelector<HTMLInputElement>('input:checked')?.value).toBe("denylist");
+        return group;
       });
       expect(window.location.search).toBe("?view=providers&editBundle=custom-editor");
-      await act(async () => container.querySelector<HTMLInputElement>('input[type="search"]')!.focus());
+      expect(mode.querySelectorAll('input[type="search"]')).toHaveLength(1);
       const ids = () => Array.from(container.querySelectorAll("button[aria-pressed]")).map(el=>el.textContent);
       await vi.waitFor(() => expect(ids()).toContain("menu-id"));
       expect(ids()).not.toContain("wire-alias");
       expect(mocks.fetchSavedModels).toHaveBeenCalledWith({
         app: "codex", providerId: bundle.id, providerRevision: codex.revision, runtimeFingerprint: "saved-codex",
       }, expect.anything());
-      await selectTab(Array.from(mode.querySelectorAll('[role="tab"]'))
-        .find((tab) => tab.textContent === i18n.t("providerBundle.filter_allowlist"))!);
+      await chooseModel("allowlist", mode);
       await act(async () => {
         const input = Array.from(container.querySelectorAll<HTMLInputElement>("input"))
           .find((item) => item.getAttribute("aria-label") === i18n.t("providerBundle.requestModelId"))!;
@@ -2433,7 +2758,6 @@ describe("Provider Bundle editor save stages", () => {
       expect(mocks.fetchDevinAccountModels).not.toHaveBeenCalled();
       await openPanel(container, "#bundle-card-diagnostics");
       await openPanel(container, "#bundle-card-surfaces");
-      await openPanel(container, "#bundle-shared-policy");
       const upstream = container.querySelector<HTMLInputElement>("#bundle-field-upstreamModel")!;
       const probe = container.querySelector<HTMLInputElement>("#provider-bundle-test-model")!;
       expect(upstream.value).toBe("swe-2-1-max");

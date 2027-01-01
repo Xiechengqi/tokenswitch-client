@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
-import type { ProviderBundleView } from "@/lib/api/providers";
-import { modelPoliciesForProfile, profileById, type CoreProviderApp } from "@/server/providerRegistry";
+import type { ProviderBundleView, ProviderRuntimePlan } from "@/lib/api/providers";
+import type { CoreProviderApp } from "@/server/providerRegistry";
 import { APP_LABELS } from "./bundleApps";
 import {
   effectiveSurfacePolicy,
@@ -15,14 +15,26 @@ type Policy = Pick<BundleSurfaceEditorDraft, "modelPolicy" | "upstreamModel" | "
 type Entry = { app: CoreProviderApp; fixed: boolean; policy: Policy };
 
 export function policySummary(policy: Policy, t: TFunction, compact = false) {
-  if (policy.modelPolicy === "single")
-    return [t("providerBundle.modelSingle"), policy.upstreamModel.trim()].filter(Boolean).join(" · ");
+  if (policy.modelPolicy === "single") {
+    const model = policy.upstreamModel.trim();
+    return model ? t("providerBundle.modelSummarySingle", { model }) : t("providerBundle.modelSingle");
+  }
   const filter = normalizeRequestFilter(policy.requestFilter);
-  if (!filter) return t("providerBundle.allPassthrough");
-  return [
-    t("providerBundle.filter_" + filter.mode),
-    compact ? String(filter.models.length) : filter.models.join(", "),
-  ].join(" · ");
+  if (!filter) return policy.requestFilter
+    ? t("providerBundle.filter_" + policy.requestFilter.mode)
+    : t("providerBundle.allPassthrough");
+  const label = t("providerBundle.summary_" + filter.mode, { count: filter.models.length });
+  return compact ? label : [label, filter.models.join(", ")].join(" · ");
+}
+
+function runtimePolicy(policy: ProviderRuntimePlan["modelPolicy"]): Policy {
+  return policy.mode === "single"
+    ? { modelPolicy: "single", upstreamModel: policy.upstreamModel }
+    : { modelPolicy: "passthrough", upstreamModel: "", requestFilter: normalizeRequestFilter(policy.requestFilter) };
+}
+
+export function runtimeModelSummary(policy: ProviderRuntimePlan["modelPolicy"], t: TFunction) {
+  return policySummary(runtimePolicy(policy), t, true);
 }
 
 function summarize(entries: Entry[], global: boolean, t: TFunction) {
@@ -30,22 +42,12 @@ function summarize(entries: Entry[], global: boolean, t: TFunction) {
   const shared = entries.filter((e) => !e.fixed);
   const combine =
     global && shared.length > 0 && new Set(shared.map((e) => modelPolicySignature(e.policy))).size === 1;
-  const prefix = t(global ? "providerBundle.modelScopeGlobal" : "providerBundle.modelScopePerApp");
   return [
-    prefix,
     combine &&
       [shared.map((e) => APP_LABELS[e.app]).join(" / "), policySummary(shared[0].policy, t, true)].join(" "),
     ...entries
       .filter((e) => !combine || e.fixed)
-      .map((e) =>
-        [
-          APP_LABELS[e.app],
-          e.fixed && t("providerBundle.modelProfileFixed"),
-          policySummary(e.policy, t, true),
-        ]
-          .filter(Boolean)
-          .join(" "),
-      ),
+      .map((e) => APP_LABELS[e.app] + " " + policySummary(e.policy, t, true)),
   ]
     .filter(Boolean)
     .join(" · ");
@@ -57,7 +59,7 @@ export function draftModelSummary(draft: ProviderBundleEditorDraft, t: TFunction
       .filter((s) => s.enabled)
       .map((s) => ({
         app: s.app,
-        fixed: modelPoliciesForSurface(s).length === 1,
+        fixed: !modelPoliciesForSurface(s).includes("passthrough"),
         policy: effectiveSurfacePolicy(draft, s),
       })),
     draft.modelPolicyScope === "global",
@@ -66,22 +68,11 @@ export function draftModelSummary(draft: ProviderBundleEditorDraft, t: TFunction
 }
 
 export function savedModelSummary(bundle: ProviderBundleView, t: TFunction) {
-  const entries: Entry[] = [];
-  for (const app of bundle.enabledApps) {
-    const resource = bundle.surfaces[app];
-    const policy = resource?.runtime?.modelPolicy;
-    if (!policy) continue;
-    const profile = resource.profileId && profileById(resource.profileId);
-    entries.push({
-      app,
-      fixed: !!profile && modelPoliciesForProfile(profile).length === 1,
-      policy:
-        policy.mode === "single"
-          ? { modelPolicy: "single", upstreamModel: policy.upstreamModel }
-          : { modelPolicy: "passthrough", upstreamModel: "", requestFilter: policy.requestFilter },
-    });
-  }
-  const groups = new Map<string, Entry[]>();
+  const entries = bundle.enabledApps.flatMap((app) => {
+    const policy = bundle.surfaces[app]?.runtime?.modelPolicy;
+    return policy ? [{ app, policy: runtimePolicy(policy) }] : [];
+  });
+  const groups = new Map<string, typeof entries>();
   for (const entry of entries) {
     const signature = modelPolicySignature(entry.policy);
     const group = groups.get(signature) ?? [];
@@ -120,18 +111,16 @@ export function providerChangeWarnings(
     else {
       const prev = effectiveSurfacePolicy(before, surface),
         next = effectiveSurfacePolicy(after, current);
-      if (
-        modelPolicySignature(prev) !== modelPolicySignature(next) &&
-        (prev.modelPolicy !== next.modelPolicy ||
-          normalizeRequestFilter(prev.requestFilter)?.mode !==
-            normalizeRequestFilter(next.requestFilter)?.mode)
-      ) {
-        changes.push(
-          [APP_LABELS[surface.app], policySummary(prev, t, true), "→", policySummary(next, t, true)].join(
-            " ",
-          ),
-        );
-      }
+      if (modelPolicySignature(prev) === modelPolicySignature(next)) continue;
+      if (next.modelPolicy === "single" && !next.upstreamModel.trim()) continue;
+      if (next.modelPolicy === "passthrough" && next.requestFilter && !normalizeRequestFilter(next.requestFilter))
+        continue;
+      const compact = policySummary(prev, t, true) !== policySummary(next, t, true);
+      changes.push(t("providerBundle.mergeChange", {
+        app: APP_LABELS[surface.app],
+        before: policySummary(prev, t, compact),
+        after: policySummary(next, t, compact),
+      }));
     }
   }
   return changes;

@@ -91,7 +91,7 @@ export function bundleMarketImpacts(
       if (next.modelPolicy === "single") {
         const before = prev.modelPolicy === "single" ? prev.upstreamModel.trim() : undefined;
         const after = next.upstreamModel.trim();
-        if (before !== after) impacts.push({ kind: "fixed", app, before, after });
+        if (after && before !== after) impacts.push({ kind: "fixed", app, before, after });
       } else if (blocksMore(prev.modelPolicy === "passthrough" ? prev.requestFilter : undefined, next.requestFilter)) {
         // A fixed model accepts any requested name, so a filter added with the switch blocks more.
         impacts.push({ kind: "filter", app });

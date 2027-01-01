@@ -2,6 +2,7 @@ import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { providersApi, type ProviderDraftCheckModel, type SavedModelScope, type SavedProviderModels } from "@/lib/api/providers";
 import { managedAccountKeys } from "@/lib/query/accounts";
+import { APP_LABELS } from "./bundleApps";
 import { EditableModelInput, type ModelInputProps } from "./EditableModelInput";
 
 export function useSavedModelQueries(scopes: SavedModelScope[], enabled: boolean) {
@@ -18,7 +19,24 @@ export function useSavedModelQueries(scopes: SavedModelScope[], enabled: boolean
   });
 }
 
-export function SavedModelSource({ catalog }: { catalog: SavedProviderModels }) {
+export function SavedModelSources({ catalogs }: { catalogs: SavedProviderModels[] }) {
+  const { t } = useTranslation();
+  const first = catalogs[0];
+  if (!first) return null;
+  const time = (catalog: SavedProviderModels) =>
+    catalog.fetchedAtMs != null ? new Date(catalog.fetchedAtMs).toLocaleString() : "";
+  const firstTime = time(first);
+  if (catalogs.every((c) => !c.stale && c.source === first.source && time(c) === firstTime)) {
+    if (firstTime)
+      return <span className="block text-xs text-muted-foreground">
+        {t("savedModels.updated", { time: firstTime })}
+      </span>;
+    return <SavedModelSource catalog={first} shared />;
+  }
+  return <>{catalogs.map((catalog, i) => <SavedModelSource key={i} catalog={catalog} />)}</>;
+}
+
+function SavedModelSource({ catalog, shared }: { catalog: SavedProviderModels; shared?: boolean }) {
   const { t } = useTranslation();
   const time = catalog.fetchedAtMs != null ? new Date(catalog.fetchedAtMs).toLocaleString() : "";
   const source = catalog.source === "registry_coding_plan" ? t("savedModels.plan")
@@ -26,7 +44,7 @@ export function SavedModelSource({ catalog }: { catalog: SavedProviderModels }) 
     : ["upstream", "upstream_coding_plan"].includes(catalog.source) ? t("savedModels.upstream")
     : t("savedModels.source", { source: catalog.source });
   return <span className="block text-xs text-muted-foreground">
-    {catalog.scope?.app} · {source}
+    {!shared && catalog.scope?.app && <>{APP_LABELS[catalog.scope.app]} · </>}{source}
     {time && <> · {catalog.stale ? t("buddyModels.stale", { time }) : time}</>}
   </span>;
 }
@@ -51,7 +69,7 @@ export function SavedUpstreamModelInput({ scopes, checked, ...input }: ModelInpu
     {fromCheck ? t("providerSetup.fromCheck", { count: checked!.length }) : !scopes.length ? t("savedModels.saveBinding") : fetching ? t("buddyModels.loading")
       : error ? t("buddyModels.failed", { message: error.message })
       : complete && <>
-        {catalogs.map((c, i) => <SavedModelSource key={scopes[i].app} catalog={c} />)}
+        <SavedModelSources catalogs={catalogs} />
         {!models.length && t(catalogs.length > 1 ? "oauthModelMenu.noCandidate" : "savedModels.empty")}
       </>}
   </div>;

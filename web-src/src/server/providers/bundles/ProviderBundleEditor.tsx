@@ -258,7 +258,7 @@ function RetiredProviderPreview({
             <li key={resource.app}>
               <strong>{APP_LABELS[resource.app]}</strong>
               {" · "}
-              {passthrough ? t("providerBundle.modelPassthrough") : model || "—"}
+              {passthrough ? t("providerBundle.allPassthrough") : model || "—"}
               {cursor && (
                 <>
                   {" · "}
@@ -603,13 +603,12 @@ function ActiveProviderBundleEditor({
     } else if (initialSection === "share") {
       focusWhenRendered(editorRef.current, "bundle-card-share", "start");
     } else if (initialSection === "model") {
-      if (hasSharedPanel) disclosures.reveal({ sharedPolicy: true });
-      else if (preferredApp) disclosures.reveal({ activeApp: preferredApp });
+      if (!hasSharedPanel && preferredApp) disclosures.reveal({ activeApp: preferredApp });
       focusWhenRendered(
         editorRef.current,
-        hasSharedPanel ? "bundle-shared-policy" : `bundle-app-${preferredApp}`,
+        'bundle-panel-models [role="radiogroup"] input:checked',
         "start",
-        "bundle-card-surfaces",
+        hasSharedPanel ? "bundle-card-surfaces" : `bundle-app-${preferredApp}`,
       );
     }
   }, [initialSection]); // A link navigates once, even if the draft or a disclosure changes later.
@@ -619,6 +618,11 @@ function ActiveProviderBundleEditor({
   useEffect(() => {
     if (validation) setAttempted(true);
   }, [validation]);
+  const visibleIssues = issues.filter((issue) => !issue.quiet);
+  // The radio choices block saving even while their empty-field hint is neutral.
+  // A model opened from connection diagnostics keeps its existing submit validation.
+  const emptyModel = visibleIssues.find((issue) => issue.quiet === false)
+    ?? issues.find((issue) => issue.quiet);
   const reportIssues = persisted || attempted;
   const [pendingFamily, setPendingFamily] = useState<string>();
   const navigateToStep = (step: "family" | "connect") => {
@@ -675,10 +679,10 @@ function ActiveProviderBundleEditor({
       path.more = true;
     }
     if (target === "models") {
+      setMergingPolicies(false);
       if (issue.surface) path.activeApp = issue.surface;
       else if (issue.field === "modelPolicy" || issue.field === "upstreamModel") {
-        if (hasSharedPanel) path.sharedPolicy = true;
-        else path.activeApp = draft.surfaces[0]?.app;
+        if (!hasSharedPanel) path.activeApp = draft.surfaces[0]?.app;
       }
     }
     const ownInterface = custom && target === "connection" ? issue.surface : undefined;
@@ -717,7 +721,7 @@ function ActiveProviderBundleEditor({
     disclosures.reveal({
       more: true,
       surfaces: true,
-      ...(hasSharedPanel ? { sharedPolicy: true } : { activeApp: preferredApp }),
+      ...(!hasSharedPanel && { activeApp: preferredApp }),
     });
     focusWhenRendered(editorRef.current, "bundle-card-surfaces", "start");
   };
@@ -732,7 +736,7 @@ function ActiveProviderBundleEditor({
   const shareUrl = existingShare?.tunnelUrl ?? existingShare?.subdomain;
   const showFamilyStep = !persisted && createStep === "family";
 
-  const readiness = bundleReadiness(draft, issues);
+  const readiness = bundleReadiness(draft, visibleIssues);
   const surfaceTone = (app: CoreProviderApp) => {
     const item = readiness.surfaces.find((entry) => entry.app === app);
     return item && (reportIssues || !item.gap) ? readinessTone(item) : "off";
@@ -773,13 +777,8 @@ function ActiveProviderBundleEditor({
         .filter(Boolean)
         .join(" · ")
     : draft.accountId;
-  const editIssue = validation ?? issues[0];
-  const changes = [
-    providerDirty && t("providerBundle.stepSupply"),
-    (shareDirty || shareSavePending) && t("providerBundle.stepShare"),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const editIssue = emptyModel ?? validation ?? issues[0];
+  const changes = providerDirty && shareDirty && t("providerEdit.unsavedBoth");
   const impacts = persisted && providerDirty ? providerChangeWarnings(baseline, draft, t) : [];
   if (shareDraft.enabled && !shareDraft.ownerOnly && shareDraft.freeAccess && (!existingShare?.freeAccess || existingShare.ownerOnly))
     impacts.push(t("providerEdit.impactPublic"));
@@ -821,7 +820,7 @@ function ActiveProviderBundleEditor({
   const modelsCard = (
     <ConfigCard
       id="bundle-card-surfaces"
-      title={t(custom ? "providerSetup.section.models" : "providerBundle.surfaces")}
+      title={t("providerSetup.section.models")}
       icon={<Layers className="h-4 w-4 text-muted-foreground" />}
       summary={surfacesSummary}
       wrapSummary
@@ -843,7 +842,6 @@ function ActiveProviderBundleEditor({
         merging={mergingPolicies}
         onMergeChange={setMergingPolicies}
         renderStatus={(app) => <StatusDot tone={surfaceTone(app)} />}
-        openOnIssue={false}
         onProviderToggle={custom ? undefined : (surface, enabled) => updateSurface({ ...surface, enabled })}
         renderDetails={(surface) => surface.runtime && <SurfaceRuntimeDetails surface={surface} />}
       />
@@ -1110,7 +1108,7 @@ function ActiveProviderBundleEditor({
     ),
   };
   const issueTone = (target: EditorSection): ReadinessTone | undefined =>
-    issues.some((issue) => sectionForField(issue.field, custom) === target) ? "gap" : undefined;
+    visibleIssues.some((issue) => sectionForField(issue.field, custom) === target) ? "gap" : undefined;
   const probeBlocked = draft.surfaces.some(({ app }) =>
     excludedProbeModel(draft, app, healthCheckConfig?.testModels[app]),
   );
@@ -1372,12 +1370,25 @@ function ActiveProviderBundleEditor({
                 ? t("providerEdit.sharePending")
                 : persisted && changes}
           </span>
-          {!saving && !showFamilyStep && reportIssues && editIssue && (
+          {!saving && !showFamilyStep && (reportIssues || emptyModel) && editIssue && (
             <button
               type="button"
               id="bundle-issue"
-              className="ml-1 max-w-full truncate align-middle text-destructive underline underline-offset-2 focus-visible:outline-offset-[-2px]"
+              className={cn(
+                "ml-1 max-w-full text-left align-middle [overflow-wrap:anywhere] underline underline-offset-2 focus-visible:outline-offset-[-2px]",
+                !editIssue.quiet && "text-destructive",
+              )}
               onClick={() => {
+                if (editIssue.quiet) {
+                  const target = editIssue.surface ? draft.surfaces.find((s) => s.app === editIssue.surface) : draft;
+                  if (target) {
+                    const patch = editIssue.field === "upstreamModel"
+                      ? { showEmptyModelError: true }
+                      : { requestFilter: { ...target.requestFilter!, showEmptyError: true } };
+                    if ("app" in target) updateSurface({ ...target, ...patch });
+                    else setDraft({ ...draft, ...patch });
+                  }
+                }
                 setValidation(editIssue);
                 focusIssue(editIssue);
               }}
@@ -1409,6 +1420,7 @@ function ActiveProviderBundleEditor({
             disabled={
               saving ||
               mergingPolicies ||
+              !!emptyModel ||
               shareUnavailable ||
               shareConflict ||
               (persisted && !dirty && sync?.status !== "rejected")

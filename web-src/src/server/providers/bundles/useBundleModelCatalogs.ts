@@ -147,6 +147,9 @@ export function useBundleModelCatalogs(
     const scopes = requestSavedScopes(apps);
     return scopes.length === apps.length ? scopes : [];
   }
-  return { accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes, fixedSavedScopes,
+  const requestLoading = buddyCatalog.isFetching || devinCatalog.isFetching || oauthModelMenu.isFetching;
+  const requestFailed = !!(buddyCatalog.error || devinCatalog.error || oauthModelMenu.error ||
+    (oauthModelMenu.data && oauthModelMenu.data.status !== "ready"));
+  return { requestLoading, requestFailed, accounts, buddyCatalog, devinCatalog, zenCatalog, oauthCatalog, requestCandidates, requestSavedScopes, fixedSavedScopes,
     checkedModels, accountCheck };
 }

@@ -33,7 +33,7 @@ export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStat
         <TableHeader>
           <TableRow>
             <TableHead>{t("usage.surface", "应用接口")}</TableHead>
-            <TableHead>{t("usage.actualModel", "实际上游模型")}</TableHead>
+            <TableHead>{t("usage.actualModel", "实际使用的模型")}</TableHead>
             <TableHead>{t("usage.requestedModels", "请求模型")}</TableHead>
             <TableHead className="text-right">{t("usage.requests", "请求数")}</TableHead>
             <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>

@@ -10,7 +10,8 @@ import type { CoreProviderApp } from "@/server/providerRegistry";
 import { bundleMarketImpacts, type BundleMarketImpact, type SoldShare } from "./bundleMarketImpact";
 import {
   editProviderBundleDraft,
-  normalizeRequestFilter,
+  modelPolicySignature,
+  requestFilterIssues,
   toProviderBundleWriteDraft,
   type ProviderBundleEditorDraft,
 } from "./bundleDraft";
@@ -121,8 +122,9 @@ async function writeProvider(
   } catch (error) {
     if (
       error instanceof HttpResponseError &&
-      error.status < 500 &&
-      error.status !== 408
+      ((error.status < 500 && error.status !== 408) ||
+        // Router confirmation failed before the Client could persist this change.
+        (error.status === 503 && error.code === "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UNAVAILABLE"))
     ) {
       throw error;
     }
@@ -139,26 +141,32 @@ export function renameBundle(id: string, expectedRevision: number, name: string)
   return writeProvider(id, () => providersApi.upsertBundle({ id, expectedRevision, name }));
 }
 
-// Ignore transient picker state (e.g. an empty denylist) without losing
-// incomplete field edits that cannot yet be converted into a write request.
 export function providerDraftFingerprint(draft: ProviderBundleEditorDraft) {
   const policy = (
     value: Pick<ProviderBundleEditorDraft, "modelPolicy" | "requestFilter" | "upstreamModel">,
+    active: boolean,
   ) => ({
-    requestFilter:
-      value.modelPolicy === "passthrough" ? normalizeRequestFilter(value.requestFilter) : undefined,
-    upstreamModel: value.modelPolicy === "single" ? value.upstreamModel : undefined,
+    modelPolicy: active ? modelPolicySignature(value) : undefined,
+    filterDrafts: undefined,
+    showEmptyModelError: undefined,
+    requestFilter: undefined,
+    upstreamModel: undefined,
   });
   // How a value was entered is not part of what will be saved.
   const { shared: _shared, ...saved } = draft;
   return stableStringify({
     ...saved,
-    ...policy(draft),
+    ...policy(draft, draft.modelPolicyScope === "global"),
     surfaces: draft.surfaces.map(({ follows: _follows, protocolMode: _mode, ...surface }) => ({
       ...surface,
-      ...policy(surface),
+      ...policy(surface, draft.modelPolicyScope === "per_app"),
     })),
   });
+}
+
+function assertValidRequestFilters(draft: ProviderBundleEditorDraft) {
+  const filterIssue = requestFilterIssues(draft).next().value;
+  if (filterIssue) throw new Error(filterIssue.message);
 }
 
 export async function prepareBundleProviderSave(
@@ -170,6 +178,7 @@ export async function prepareBundleProviderSave(
   | { kind: "saved"; bundle: ProviderBundleView }
   | { kind: "confirm"; confirmation: BundleSaveConfirmation }
 > {
+  assertValidRequestFilters(draft);
   const saved = baseline && editProviderBundleDraft(baseline);
   const unchangedBundle = saved && providerDraftFingerprint(draft) === providerDraftFingerprint(saved)
     ? baseline : undefined;
@@ -203,6 +212,7 @@ export async function applyBundleProviderSave(
   draft: ProviderBundleEditorDraft,
   confirmation: BundleSaveConfirmation,
 ): Promise<ProviderBundleView> {
+  assertValidRequestFilters(draft);
   const { writeDraft, preview } = confirmation;
   if (
     stableStringify(toProviderBundleWriteDraft(draft)) !==

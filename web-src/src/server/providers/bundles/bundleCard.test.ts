@@ -1,4 +1,4 @@
-import { savedModelSummary } from "./modelPolicySummary";
+import { savedModelSummary, providerChangeWarnings } from "./modelPolicySummary";
 import i18n from "@/i18n";
 import {
   createProviderBundleDraft, duplicateProviderBundleDraft, editProviderBundleDraft, toProviderBundleWriteDraft,
@@ -372,4 +372,45 @@ describe("bundleClientCoverage", () => {
     const custom = bundle("family.custom", { claude: resource("claude", "custom", {}) });
     expect(bundleClientCoverage(custom)[0].reviews).toEqual([]);
   });
+});
+
+it("summarizes old filters on cards and when changing the number of models", () => {
+  const t = i18n.getFixedT("zh");
+  const view = bundle("family.devin_oauth", {
+    claude: resource("claude", "claude.devin_oauth", {}, undefined, "https://example.com"),
+    codex: resource("codex", "codex.devin_oauth", {}, undefined, "https://example.com"),
+  });
+  view.modelPolicyScope = "global";
+  for (const s of Object.values(view.surfaces)) {
+    s!.runtime!.modelPolicy = { mode: "passthrough", requestFilter: { mode: "allowlist", models: [] } };
+  }
+  const all = editProviderBundleDraft(view);
+  expect(all.requestFilter).toBeUndefined();
+  expect(savedModelSummary(view, t)).toBe("Claude / Codex · 不限模型");
+  for (const mode of ["allowlist", "denylist"] as const) {
+    const requestFilter = { mode, models: ["a", "b"] };
+    for (const s of Object.values(view.surfaces))
+      s!.runtime!.modelPolicy = { mode: "passthrough", requestFilter };
+    const label = mode === "allowlist" ? "只允许" : "不允许";
+    expect(savedModelSummary(view, t)).toBe("Claude / Codex · " + label + " 2 个模型");
+    const saved = editProviderBundleDraft(view);
+    expect(providerChangeWarnings(all, saved, t)).toContain("Claude：不限模型 → " + label + " 2 个模型");
+    const next = { ...saved, requestFilter: { mode, models: ["a"] } };
+    expect(providerChangeWarnings(saved, next, t)).toContain("Claude：" + label + " 2 个模型 → " + label + " 1 个模型");
+    expect(toProviderBundleWriteDraft(duplicateProviderBundleDraft(view)).requestFilter).toEqual(requestFilter);
+  }
+});
+
+it.each(["zh", "zh-TW", "en", "ja"])("uses plain model choices and feedback in %s", (language) => {
+  for (const key of [
+    "serverProviderForm.model.title", "providerBundle.allPassthrough", "providerBundle.modelAllHint",
+    "providerBundle.filter_allowlist", "providerBundle.filter_denylist", "providerBundle.modelSingle",
+    "providerBundle.summary_allowlist", "providerBundle.summary_denylist", "providerBundle.modelSummarySingle",
+    "providerBundle.validation.requestFilterEmpty", "providerEdit.clearModels", "savedModels.updated",
+    "codexOauth.chatThrough", "codexOauth.bridgeSettings", "codexOauth.serviceTierPassthrough",
+  ]) {
+    const label = i18n.getResource(language, "translation", key);
+    expect(label, key).toBeTruthy();
+    expect(label).not.toMatch(/透[传傳過]|[黑白]名[单單]|策略|上游模型|pass[ -]?through|allowlist|denylist|policy|ポリシー|パススルー/i);
+  }
 });

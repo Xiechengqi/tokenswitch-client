@@ -1161,6 +1161,23 @@ pub fn spawn_public_ip_discovery(state: ServerState) {
     });
 }
 
+pub(super) async fn request_router_capabilities(
+    state: &ServerState,
+    config: &ServerConfig,
+) -> Result<client::RouterShareCapabilities, client::InstallationHeartbeatError> {
+    let http_client = state.http_client().await;
+    let public_ip = state.reported_public_ip().await;
+    let log_collection_enabled = state.router_log_collection_enabled().await;
+    client::send_installation_heartbeat(
+        &http_client,
+        config,
+        &state.process_instance_id,
+        public_ip.as_deref(),
+        log_collection_enabled,
+    )
+    .await
+}
+
 pub(super) async fn run_installation_heartbeat_once(
     state: &ServerState,
     consecutive_failures: &mut u32,
@@ -1198,18 +1215,7 @@ pub(super) async fn run_installation_heartbeat_once(
         }
         return false;
     }
-    let http_client = state.http_client().await;
-    let public_ip = state.reported_public_ip().await;
-    let log_collection_enabled = state.router_log_collection_enabled().await;
-    match client::send_installation_heartbeat(
-        &http_client,
-        &config,
-        &state.process_instance_id,
-        public_ip.as_deref(),
-        log_collection_enabled,
-    )
-    .await
-    {
+    match request_router_capabilities(state, &config).await {
         Ok(capabilities) => {
             let pending_filters = capabilities
                 .capabilities
@@ -1220,7 +1226,7 @@ pub(super) async fn run_installation_heartbeat_once(
                 .record_router_quota_capability(&config, capabilities)
                 .await;
             if pending_filters {
-                if let Err(error) = state.reconcile_model_filters(&config).await {
+                if let Err(error) = state.reconcile_model_filters(&config, false).await {
                     tracing::warn!(%error, "Provider model filter publication pending");
                 }
             }

@@ -297,6 +297,6 @@ export function ShareValueScheduledLine({ limitMicros, effectiveFromMs }: { limi
 export function ShareValueResourceToggle({value}: {value:boolean;onChange?:(value:boolean)=>void;disabled?:boolean}) {
   const {i18n}=useTranslation();
   return <p className="text-xs text-muted-foreground">{i18n.language.startsWith("zh")
-    ? `旧计价策略：${value?"包含已配置的资源价格":"文本价卡"}。请在独立能力配置中预览并采用。`
+    ? `旧计价方式：${value?"包含已配置的资源价格":"文本价卡"}。请在独立能力配置中预览并采用。`
     : `Legacy pricing: ${value?"includes configured resource rates":"text tariff"}. Preview and adopt independent capability control to manage extensions.`}</p>;
 }

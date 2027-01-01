@@ -1040,6 +1040,7 @@ impl RouterSyncReport {
 pub(in crate::api) async fn sync_saved_share_to_router(
     state: &ServerState,
     share: &Share,
+    filter_reserved: bool,
 ) -> RouterSyncReport {
     if !state
         .config_snapshot()
@@ -1048,8 +1049,10 @@ pub(in crate::api) async fn sync_saved_share_to_router(
     {
         return RouterSyncReport::new(RouterSyncReport::LOCAL_ONLY);
     }
-    let result = Box::pin(crate::state::sync_share_to_router_with_runtime_refresh(
-        state, &share.id,
+    let result = Box::pin(crate::state::sync_share_after_save(
+        state,
+        &share.id,
+        filter_reserved,
     ))
     .await;
     let error = match result {
@@ -2809,7 +2812,7 @@ pub(in crate::api) async fn web_save_provider_bundle_share_with_sync(
         )
         .await;
     }
-    let router_sync = sync_saved_share_to_router(state, &saved).await;
+    let router_sync = sync_saved_share_to_router(state, &saved, false).await;
     let saved = state
         .shares
         .read()
@@ -3024,7 +3027,7 @@ pub(in crate::api) async fn web_save_provider_share(
         crate::state::ensure_share_tunnel_running_for(state.clone(), &saved.id, "share_resumed")
             .await;
     }
-    let router_sync = sync_saved_share_to_router(state, &saved).await;
+    let router_sync = sync_saved_share_to_router(state, &saved, false).await;
     let saved = state
         .shares
         .read()

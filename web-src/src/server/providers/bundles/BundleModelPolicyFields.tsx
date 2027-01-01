@@ -4,7 +4,6 @@ import { useTranslation } from "react-i18next";
 import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { useProviderPanel } from "@/components/providers/providerDisclosures";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import {
@@ -35,7 +34,7 @@ import { RequestModelFilterEditor } from "./RequestModelFilterEditor";
 import { UpstreamModelInput } from "./UpstreamModelInput";
 import type { useBundleModelCatalogs } from "./useBundleModelCatalogs";
 
-type Policy = Pick<BundleSurfaceEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">;
+type Policy = Pick<BundleSurfaceEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter" | "filterDrafts" | "showEmptyModelError">;
 type Catalogs = ReturnType<typeof useBundleModelCatalogs>;
 export type ShareInterfaceState = Partial<
   Record<
@@ -60,8 +59,6 @@ type Props = {
   expandedApp: CoreProviderApp | null;
   onExpandApp: (app: CoreProviderApp | null) => void;
   onRevealApp?: (app: CoreProviderApp) => void;
-  /** Off where the page itself reveals the field an issue points at. */
-  openOnIssue?: boolean;
   renderDetails?: (surface: BundleSurfaceEditorDraft) => ReactNode;
   renderStatus?: (app: CoreProviderApp) => ReactNode;
   onProviderToggle?: (surface: BundleSurfaceEditorDraft, enabled: boolean) => void;
@@ -70,7 +67,7 @@ type Props = {
 };
 
 const tabStyle =
-  "h-8 min-w-0 rounded px-2.5 text-xs focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:enabled:opacity-100 data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-foreground";
+  "h-auto min-h-8 min-w-0 whitespace-normal rounded px-2.5 text-xs focus-visible:ring-inset focus-visible:ring-offset-0 data-[state=inactive]:enabled:opacity-100 data-[state=active]:bg-background data-[state=active]:font-semibold data-[state=active]:text-foreground";
 const disclosureStyle =
   "inline-flex min-w-0 items-center gap-2 rounded px-1 py-2 text-left text-sm hover:bg-muted/50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px]";
 
@@ -106,89 +103,118 @@ function ModelFields({
   const { t } = useTranslation();
   const suffix = app ? "-" + app : "";
   const locked = allowed.length === 1;
-  const invalid = validation?.field === "upstreamModel" && validation.surface === app;
-  return (
-    <div className="grid min-w-0 gap-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {locked ? (
-          <span className="text-sm">
-            {t("providerBundle.modelProfileFixed")} ·{" "}
-            {t(
-              policy.modelPolicy === "single"
-                ? "providerBundle.modelSingle"
-                : "providerBundle.modelPassthrough",
-            )}
-          </span>
-        ) : (
-          <Tabs
-            value={policy.modelPolicy}
-            onValueChange={(mode) => {
-              const modelPolicy = allowed.find((option) => option === mode);
-              if (modelPolicy)
-                onChange({
-                  modelPolicy,
-                  upstreamModel:
-                    modelPolicy === "single" && !policy.upstreamModel.trim()
-                      ? defaultModel
-                      : policy.upstreamModel,
-                });
-            }}
-          >
-            <TabsList
-              aria-label={t("serverProviderForm.model.title")}
-              className="h-auto max-w-full border bg-muted/40 p-0.5"
-            >
-              {allowed.map((mode) => (
-                <TabsTrigger key={mode} value={mode} className={tabStyle}>
-                  {t(mode === "single" ? "providerBundle.modelSingle" : "providerBundle.modelPassthrough")}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-        )}
-        {policy.modelPolicy === "single" ? (
-          locked ? (
-            <span className="break-all text-sm">{policy.upstreamModel}</span>
-          ) : (
-            <UpstreamModelInput
-              catalog={catalogs.buddyCatalog}
-              devinCatalog={catalogs.devinCatalog}
-              zenCatalog={catalogs.zenCatalog}
-              oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
-              savedScopes={catalogs.fixedSavedScopes(fixedApps)}
-              checkedModels={catalogs.checkedModels(fixedApps)}
-              id={"bundle-field-upstreamModel" + suffix}
-              aria-invalid={invalid}
-              aria-label={t("serverProviderForm.model.upstreamModel")}
-              placeholder={defaultModel || t("serverProviderForm.model.upstreamModel")}
-              className={cn(
-                "h-9 min-w-0 flex-1 basis-48 focus-visible:ring-inset focus-visible:ring-offset-0",
-                invalid && "border-destructive",
-              )}
-              value={policy.upstreamModel}
-              onValueChange={(upstreamModel) => onChange({ upstreamModel })}
-            />
-          )
-        ) : (
-          catalogs.buddyCatalog?.supported && (
-            <DetailPopover label={t("providerBundle.modelDetails")}>
-              <BuddyReasoningNotice catalog={catalogs.buddyCatalog} />
-            </DetailPopover>
-          )
-        )}
-      </div>
-      {policy.modelPolicy === "single" && (
-        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{t("providerBundle.modelSingleHint")}</p>
+  const emptyModel = !policy.upstreamModel.trim() && policy.showEmptyModelError !== undefined;
+  const invalid = emptyModel ? policy.showEmptyModelError
+    : validation?.field === "upstreamModel" && validation.surface === app;
+  const name = useId();
+  const selected = policy.modelPolicy === "single" ? "single" : policy.requestFilter?.mode ?? "all";
+  const choices = [
+    ["all", t("providerBundle.allPassthrough"), t("providerBundle.modelAllHint")],
+    ["allowlist", t("providerBundle.filter_allowlist"), t("providerEdit.effect_allowlist")],
+    ["denylist", t("providerBundle.filter_denylist"), t("providerEdit.effect_denylist")],
+    ["single", t("providerBundle.modelSingle"), t("providerBundle.modelSingleHint")],
+  ] as const;
+  function select(next: string) {
+    const current = policy.requestFilter;
+    const filterDrafts = current ? { ...policy.filterDrafts, [current.mode]: current } : policy.filterDrafts;
+    // Switching directly between lists starts with the selected IDs, as before.
+    // After that, each choice restores its own edits, including pending text.
+    const requestFilter = next === "allowlist" || next === "denylist"
+      ? filterDrafts?.[next] ?? { mode: next, models: current?.models ?? [] }
+      : undefined;
+    onChange({
+      modelPolicy: next === "single" ? "single" : "passthrough",
+      upstreamModel: next === "single" && !policy.upstreamModel.trim() ? defaultModel : policy.upstreamModel,
+      showEmptyModelError: next === "single" ? policy.showEmptyModelError ?? false : policy.showEmptyModelError,
+      requestFilter,
+      filterDrafts,
+    });
+  }
+
+  if (locked && selected === "single") {
+    return (
+      <p className="text-sm [overflow-wrap:anywhere]">
+        {t("providerBundle.modelFixedOnly", { model: policy.upstreamModel })}
+      </p>
+    );
+  }
+
+  const details = selected === "single" ? (
+    <>
+      <UpstreamModelInput
+        catalog={catalogs.buddyCatalog}
+        devinCatalog={catalogs.devinCatalog}
+        zenCatalog={catalogs.zenCatalog}
+        oauthCatalog={catalogs.oauthCatalog(fixedApps, "fixed")}
+        savedScopes={catalogs.fixedSavedScopes(fixedApps)}
+        checkedModels={catalogs.checkedModels(fixedApps)}
+        id={"bundle-field-upstreamModel" + suffix}
+        aria-invalid={invalid}
+        aria-describedby={emptyModel ? name + "-required" : undefined}
+        aria-label={t("serverProviderForm.model.upstreamModel")}
+        placeholder={defaultModel || t("serverProviderForm.model.upstreamModel")}
+        className={cn("h-9 min-w-0 focus-visible:ring-inset focus-visible:ring-offset-0", invalid && "border-destructive")}
+        value={policy.upstreamModel}
+        onValueChange={(upstreamModel) => onChange({
+          upstreamModel,
+          showEmptyModelError: !upstreamModel.trim() && (!!policy.upstreamModel.trim() || policy.showEmptyModelError),
+        })}
+      />
+      {emptyModel && (
+        <p id={name + "-required"} role={invalid ? "alert" : "status"}
+          className={invalid ? "text-sm text-destructive" : "text-xs text-muted-foreground"}>
+          {t("providerBundle.validation.upstreamModelRequired")}
+        </p>
       )}
-      {policy.modelPolicy === "passthrough" && (
-        <RequestModelFilterEditor
-          id={"bundle-field-modelPolicy" + suffix}
-          passthroughHint={passthroughHint}
-          candidates={catalogs.requestCandidates(requestApps)}
-          savedScopes={catalogs.requestSavedScopes(requestApps)}
-          value={policy.requestFilter}
-          onChange={(requestFilter) => onChange({ requestFilter })}
-        />
+    </>
+  ) : policy.requestFilter ? (
+    <RequestModelFilterEditor
+      id={"bundle-field-modelPolicy" + suffix}
+      candidates={catalogs.requestCandidates(requestApps)}
+      savedScopes={catalogs.requestSavedScopes(requestApps)}
+      loading={catalogs.requestLoading}
+      failed={catalogs.requestFailed}
+      value={policy.requestFilter}
+      onChange={(requestFilter) => onChange({ requestFilter })}
+    />
+  ) : passthroughHint && (
+    <p className="text-xs text-muted-foreground">{passthroughHint}</p>
+  );
+
+  return (
+    <div className="grid min-w-0 grid-cols-1 gap-2 [overflow-wrap:anywhere]">
+      <fieldset role="radiogroup" aria-label={t("serverProviderForm.model.title")} className="min-w-0 space-y-1">
+        {locked && <p className="text-sm text-muted-foreground">{t("providerBundle.modelRequestedOnly")}</p>}
+        {choices.filter(([value]) => !locked || value !== "single").map(([value, label, hint]) => (
+          <div
+            key={value}
+            className={cn("min-w-0 rounded-md border px-2", selected === value
+              ? "border-primary/50 bg-primary/5" : "border-transparent hover:bg-muted/50")}
+          >
+            <label className="flex cursor-pointer items-start gap-2 py-2">
+              <input
+                type="radio"
+                name={name}
+                value={value}
+                checked={selected === value}
+                onChange={() => select(value)}
+                className="mt-0.5 size-4 min-h-0 shrink-0 p-0 accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                aria-describedby={name + value}
+                aria-label={label}
+              />
+              <span className="min-w-0">
+                <span className="block text-sm font-medium">{label}</span>
+                <span id={name + value} className="block text-xs font-normal text-muted-foreground">{hint}</span>
+              </span>
+            </label>
+            {selected === value && details && <div className="min-w-0 pb-2 sm:pl-6">{details}</div>}
+          </div>
+        ))}
+      </fieldset>
+      {selected !== "single" && catalogs.buddyCatalog?.supported && (
+        <DetailPopover label={t("providerBundle.modelDetails")}>
+          <BuddyReasoningNotice catalog={catalogs.buddyCatalog} />
+        </DetailPopover>
       )}
     </div>
   );
@@ -205,7 +231,6 @@ export function BundleModelPolicyFields({
   expandedApp,
   onExpandApp,
   onRevealApp,
-  openOnIssue = true,
   renderDetails,
   renderStatus,
   onProviderToggle,
@@ -214,9 +239,7 @@ export function BundleModelPolicyFields({
 }: Props) {
   const { t } = useTranslation();
   const id = useId();
-  const sharedTrigger = useRef<HTMLButtonElement>(null);
   const scopeControl = useRef<HTMLDivElement>(null);
-  const sharedPanel = useProviderPanel("sharedPolicy", true);
   const [othersOpen, setOthersOpen] = useState(false);
   const [mergeApp, setMergeApp] = useState<CoreProviderApp>();
   const multi = draft.surfaces.length > 1;
@@ -257,8 +280,7 @@ export function BundleModelPolicyFields({
       onMergeChange(true);
       return;
     }
-    if (value === "global") sharedPanel.show(true);
-    else if (!expandedApp) {
+    if (value === "per_app" && !expandedApp) {
       const next = bound.find((s) => s.enabled) ?? bound[0];
       if (next) onRevealApp?.(next.app);
     }
@@ -272,18 +294,6 @@ export function BundleModelPolicyFields({
       scopeControl.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus(),
     );
   }
-  const showShared =
-    shared &&
-    (sharedPanel.open ||
-      (openOnIssue &&
-        !!validation &&
-        !validation.surface &&
-        ["modelPolicy", "upstreamModel"].includes(validation.field)));
-  function openShared() {
-    sharedPanel.show(true);
-    sharedTrigger.current?.focus();
-    sharedTrigger.current?.scrollIntoView?.({ block: "nearest" });
-  }
   function row(surface: BundleSurfaceEditorDraft) {
     const { app } = surface;
     const allowed = modelPoliciesForSurface(surface);
@@ -294,12 +304,9 @@ export function BundleModelPolicyFields({
     const canCollapse = multi;
     const expanded = expandedApp === app || !canCollapse;
     const hasDetail = !followsShared;
-    const summary = [
-      allowed.length === 1 && t("providerBundle.modelProfileFixed"),
-      policySummary(effective, t),
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    const summary = allowed.length === 1 && effective.modelPolicy === "single"
+      ? t("providerBundle.modelFixedOnly", { model: effective.upstreamModel })
+      : policySummary(effective, t, true);
     const panelId = id + "-" + app;
     const name = (
       <>
@@ -330,18 +337,7 @@ export function BundleModelPolicyFields({
             <span id={"bundle-app-" + app} tabIndex={-1} className="inline-flex items-center gap-2 py-2 text-sm font-medium">{name}</span>
           )}
           {renderDetails?.(surface)}
-          {followsShared ? (
-            <button
-              type="button"
-              className={cn(disclosureStyle, "max-w-full text-xs text-muted-foreground")}
-              aria-controls={id + "-shared"}
-              onClick={openShared}
-            >
-              <span className="truncate" title={summary}>
-                {t("providerBundle.sharedPolicy")} · {summary}
-              </span>
-            </button>
-          ) : (
+          {!followsShared && !expanded && (
             <span className="min-w-0 max-w-full truncate text-xs text-muted-foreground" title={summary}>
               {summary}
             </span>
@@ -396,6 +392,7 @@ export function BundleModelPolicyFields({
 
   return (
     <div className="min-w-0 space-y-2">
+      <h3 className="text-sm font-medium">{t("serverProviderForm.model.title")}</h3>
       {multi && (
         <div
           ref={scopeControl}
@@ -403,14 +400,13 @@ export function BundleModelPolicyFields({
           id="bundle-field-modelScope"
           tabIndex={-1}
         >
-          <span className="text-sm font-medium">{t("serverProviderForm.model.title")}</span>
           {required || !supportsPerAppModelPolicy(family) ? (
             <span className="text-sm">{t(scopeLabel)}</span>
           ) : (
-            <Tabs value={draft.modelPolicyScope} onValueChange={changeScope}>
+            <Tabs className="min-w-0 max-w-full" value={draft.modelPolicyScope} onValueChange={changeScope}>
               <TabsList
                 aria-label={t("providerBundle.modelScope")}
-                className="h-auto border bg-muted/40 p-0.5"
+                className="h-auto max-w-full border bg-muted/40 p-0.5"
               >
                 <TabsTrigger value="global" disabled={merging} className={tabStyle}>
                   {t("providerBundle.modelScopeGlobal")}
@@ -425,8 +421,7 @@ export function BundleModelPolicyFields({
       )}
       {merging && (
         <fieldset className="min-w-0 space-y-2 rounded-md border border-input p-3">
-          <legend className="px-1 text-sm font-medium">{t("providerBundle.modelScopeMergeTitle")}</legend>
-          <p className="text-sm">{t("providerBundle.modelScopeMergeMessage")}</p>
+          <legend className="px-1 text-sm font-medium">{t("providerBundle.modelScopeMergeTitle", { count: draft.surfaces.length })}</legend>
           {draft.surfaces.map((s, index) => (
             <label key={s.app} className="model-policy-merge-option text-sm">
               <input
@@ -470,7 +465,6 @@ export function BundleModelPolicyFields({
               disabled={!mergeSource}
               onClick={() => {
                 setDraft((current) => changeModelPolicyScope(current, "global", mergeApp));
-                sharedPanel.show(true);
                 finishMerge();
               }}
             >
@@ -481,30 +475,7 @@ export function BundleModelPolicyFields({
       )}
       {!merging && (
         <>
-          {shared && (
-            <div className="rounded-md border border-input bg-muted/20 px-2">
-              <button
-                id="bundle-shared-policy"
-                ref={sharedTrigger}
-                type="button"
-                className={cn(disclosureStyle, "flex-wrap")}
-                aria-expanded={showShared}
-                aria-controls={id + "-shared"}
-                onClick={() => sharedPanel.setOpen(!showShared)}
-              >
-                <ChevronRight aria-hidden className={cn("h-4 w-4", showShared && "rotate-90")} />
-                <span>{t("providerBundle.sharedPolicy")}</span>
-                <span className="text-xs text-muted-foreground">
-                  {sharedSurfaces.map((s) => APP_LABELS[s.app] + " API").join(" / ")}
-                </span>
-              </button>
-              {showShared && (
-                <div id={id + "-shared"} className="pb-3">
-                  {sharedFields()}
-                </div>
-              )}
-            </div>
-          )}
+          {shared && sharedFields()}
           <div>{bound.map(row)}</div>
           {others.length > 0 && (
             <details

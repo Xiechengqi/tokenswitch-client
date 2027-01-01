@@ -1,3 +1,4 @@
+import { runtimeModelSummary } from "@/server/providers/bundles/modelPolicySummary";
 import type { ServerNavigation } from "@/hooks/useServerNavigation";
 import { connectionBaseline, findConnectionFailure } from "./connectionHistory";
 import { ConnectionFailure, ConnectionRoute, RouterAdvice, type TestResult } from "./ConnectionDiagnosis";
@@ -845,10 +846,10 @@ function ConnectionPanel({
         )}
         {tab === "models" && (
           <div className="space-y-3">
-            {policy?.mode === "single" && (
+            {policy && (!zen || policy.mode === "single") && (
               <Callout tone="info" icon={Info}>
                 <span className="break-all">
-                  {t("providerBundle.modelSingle")} → <code className="font-mono">{policy.upstreamModel}</code>
+                  {runtimeModelSummary(policy, t)}
                 </span>
               </Callout>
             )}

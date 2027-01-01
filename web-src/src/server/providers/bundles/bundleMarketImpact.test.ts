@@ -19,6 +19,12 @@ function savedDraft(family = "family.custom_http") {
 }
 
 describe("bundleMarketImpacts", () => {
+  it("omits an unfinished fixed model from buyer impact until a model is chosen", () => {
+    const saved = savedDraft();
+    const next = updateBundleModel(structuredClone(saved), "single", "   ");
+    expect(bundleMarketImpacts(saved, next, sale())).toEqual([]);
+  });
+
   it("flags a global fixed model only on previously open interfaces", () => {
     const saved = savedDraft();
     const next = updateBundleModel(structuredClone(saved), "single", "  large  ");

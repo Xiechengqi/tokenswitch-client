@@ -5,7 +5,7 @@ import {
   clientCoverageFor,
   type ClientCoverage,
 } from "@/lib/agentClients";
-import { modelPoliciesForSurface, normalizeRequestFilter, type ProviderBundleEditorDraft } from "./bundleDraft";
+import { effectiveSurfacePolicy, type ProviderBundleEditorDraft } from "./bundleDraft";
 import { familyById, profileById } from "@/server/providerRegistry";
 
 export function isRetiredCursorBundle(bundle: ProviderBundleView): boolean {
@@ -180,17 +180,14 @@ export function bundleClientCoverage(bundle: ProviderBundleView, accounts: Manag
 export function draftClientCoverage(draft: ProviderBundleEditorDraft, account?: ManagedAuthAccount): ClientCoverage[] {
   return draft.surfaces.filter((surface) => surface.enabled).map((surface) => {
     const profile = profileById(surface.profileId);
-    const allowed = modelPoliciesForSurface(surface);
-    const shared = draft.modelPolicyScope === "global" && allowed.includes("passthrough");
-    const mode = shared && allowed.length > 1 ? draft.modelPolicy : surface.modelPolicy;
-    const filter = normalizeRequestFilter(shared ? draft.requestFilter : surface.requestFilter);
+    const policy = effectiveSurfacePolicy(draft, surface);
     return clientCoverageFor({
       familyId: draft.familyId,
       app: surface.app,
       profileId: surface.profileId,
       providerType: profile?.compatibilityProviderType,
       site: account?.buddy?.site,
-      restriction: mode === "single" ? "fixed" : filter?.mode,
+      restriction: policy.modelPolicy === "single" ? "fixed" : policy.requestFilter?.mode,
     });
   });
 }

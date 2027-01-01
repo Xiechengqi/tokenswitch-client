@@ -215,6 +215,6 @@ function PolicyForm({ target, family, initial }: { target: Target; family: Provi
         const row = shareApps?.[app];
         if (row && !row.locked) notify(target, { type: "setInterface", app, providerId: row.providerId, enabled });
       }} />
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {error && !validation?.quiet && <p role="alert" className="text-sm text-destructive">{error}</p>}
   </fieldset>;
 }

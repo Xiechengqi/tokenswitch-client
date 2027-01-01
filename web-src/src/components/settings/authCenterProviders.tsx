@@ -176,7 +176,7 @@ export function getAuthCenterProviders(
     {
       providerType: "trae_raw_chat_intl", value: "trae_raw_chat_intl",
       icon: <Sparkles className="h-5 w-5" />, title: "Trae Intl raw_chat",
-      description: t("settings.authCenter.trae_raw_chat_intl", { defaultValue: "国际站聊天账号，使用独立凭据并指定上游模型。" }),
+      description: t("settings.authCenter.trae_raw_chat_intl", { defaultValue: "国际站聊天账号，使用独立凭据并指定回答用的模型。" }),
       content: <TraeOAuthSection authProvider="trae_raw_chat_intl" showLoggedInAccounts />,
     },
   ];

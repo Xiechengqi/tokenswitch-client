@@ -102,6 +102,10 @@ export interface BundleHeaderDraft {
 // Keep uncommitted input in the draft so a direct save includes the last ID.
 export interface DraftRequestModelFilter extends RequestModelFilter {
   input?: string;
+  // Only an unmatched ID belongs in input. Search text stays local to the
+  // editor even when this draft is copied to a different interface.
+  search?: string;
+  showEmptyError?: boolean;
 }
 
 export interface BundleSurfaceEditorDraft {
@@ -110,6 +114,8 @@ export interface BundleSurfaceEditorDraft {
   profileId: string;
   modelPolicy: ProviderModelPolicy;
   requestFilter?: DraftRequestModelFilter;
+  filterDrafts?: Partial<Record<RequestModelFilter["mode"], DraftRequestModelFilter>>;
+  showEmptyModelError?: boolean;
   upstreamModel: string;
   endpoint: string;
   driverOptions: {
@@ -162,6 +168,8 @@ export interface ProviderBundleEditorDraft {
   modelPolicyScope: ProviderModelPolicyScope;
   modelPolicy: ProviderModelPolicy;
   requestFilter?: DraftRequestModelFilter;
+  filterDrafts?: Partial<Record<RequestModelFilter["mode"], DraftRequestModelFilter>>;
+  showEmptyModelError?: boolean;
   upstreamModel: string;
   testApp: CoreProviderApp;
   testModel: string;
@@ -618,7 +626,7 @@ function surfaceFromResource(
   const modelPolicy =
     runtime?.modelPolicy.mode ?? readModelPolicy(settings, profile);
   const requestFilter = runtime
-    ? (runtime.modelPolicy.mode === "passthrough" ? runtime.modelPolicy.requestFilter : undefined)
+    ? (runtime.modelPolicy.mode === "passthrough" ? normalizeRequestFilter(runtime.modelPolicy.requestFilter) : undefined)
     : (modelPolicy === "passthrough" ? storedRequestFilter(settings.modelMapping) : undefined);
   const upstreamModel =
     runtime?.modelPolicy.mode === "single"
@@ -973,7 +981,7 @@ export function updateSurfaceModel(
   policy: ProviderModelPolicy,
   upstreamModel: string,
 ): BundleSurfaceEditorDraft {
-  return { ...surface, modelPolicy: policy, upstreamModel };
+  return { ...surface, modelPolicy: policy, upstreamModel, showEmptyModelError: undefined };
 }
 
 export function normalizeRequestFilter(filter?: DraftRequestModelFilter): RequestModelFilter | undefined {
@@ -1001,7 +1009,8 @@ export function changeModelPolicyScope(
   if (nextScope === "global") {
     const source = draft.surfaces.find((surface) => surface.app === sourceApp) ?? draft.surfaces[0];
     return { ...draft, modelPolicyScope: nextScope, modelPolicy: source.modelPolicy,
-      upstreamModel: source.upstreamModel, requestFilter: source.requestFilter };
+      upstreamModel: source.upstreamModel, showEmptyModelError: source.showEmptyModelError,
+      requestFilter: source.requestFilter, filterDrafts: source.filterDrafts };
   }
   return {
     ...draft,
@@ -1013,14 +1022,17 @@ export function changeModelPolicyScope(
       const policy = allowed.includes(draft.modelPolicy)
         ? draft.modelPolicy
         : (allowed[0] ?? surface.modelPolicy);
-      return updateSurfaceModel(
-        { ...surface, requestFilter: policy === "passthrough" ? draft.requestFilter : undefined },
-        policy,
-        policy === "single"
+      return {
+        ...surface,
+        filterDrafts: draft.filterDrafts,
+        requestFilter: policy === "passthrough" ? draft.requestFilter : undefined,
+        modelPolicy: policy,
+        showEmptyModelError: draft.showEmptyModelError,
+        upstreamModel: policy === "single"
           ? draft.upstreamModel.trim() ||
               (draft.familyId === "family.custom_http" ? "" : surface.upstreamModel || defaultSingleModel(profile))
           : surface.upstreamModel,
-      );
+      };
     }),
   };
 }
@@ -1028,7 +1040,7 @@ export function changeModelPolicyScope(
 export function modelPolicySignature(policy: Pick<ProviderBundleEditorDraft, "modelPolicy" | "upstreamModel" | "requestFilter">) {
   return JSON.stringify(policy.modelPolicy === "single"
     ? ["single", policy.upstreamModel.trim()]
-    : ["passthrough", normalizeRequestFilter(policy.requestFilter)]);
+    : ["passthrough", normalizeRequestFilter(policy.requestFilter) ?? policy.requestFilter?.mode]);
 }
 
 export function perAppModelPoliciesDiffer(draft: ProviderBundleEditorDraft): boolean {
@@ -1292,6 +1304,7 @@ export type BundleValidationField =
   | "headers";
 
 export interface BundleValidationIssue {
+  quiet?: boolean;
   code: string;
   field: BundleValidationField;
   message: string;
@@ -1307,6 +1320,25 @@ function issue(
   slot?: string,
 ): BundleValidationIssue {
   return { code, field, message, ...(surface && { surface }), ...(slot && { slot }) };
+}
+
+// Stored empty lists are normalized on read. In an edit, an explicit empty
+// list means the user is still choosing models and must never be saved.
+export function* requestFilterIssues(draft: ProviderBundleEditorDraft): Generator<BundleValidationIssue> {
+  const policies = draft.modelPolicyScope === "global" ? [draft] : draft.surfaces;
+  for (const policy of policies) {
+    if (policy.modelPolicy !== "passthrough" || !policy.requestFilter) continue;
+    const filter = normalizeRequestFilter(policy.requestFilter);
+    const app = "app" in policy ? policy.app : undefined;
+    if (!filter) {
+      yield {
+        ...issue("requestFilterEmpty", "modelPolicy", "Select at least one model or allow all models", app),
+        quiet: !policy.requestFilter.showEmptyError,
+      };
+    } else if (filter.models.length > 100 || !filter.models.every(validRequestModelId)) {
+      yield issue("requestFilterInvalid", "modelPolicy", "Enter 1–100 exact request model IDs", app);
+    }
+  }
 }
 
 export function* bundleValidationIssues(
@@ -1442,13 +1474,7 @@ export function* bundleValidationIssues(
       "This Provider requires independent App model policies",
     );
   }
-  const policies = draft.modelPolicyScope === "global" ? [draft] : draft.surfaces;
-  for (const policy of policies) {
-    const filter = policy.modelPolicy === "passthrough" && normalizeRequestFilter(policy.requestFilter);
-    if (filter && (!filter.models.length || filter.models.length > 100 || !filter.models.every(validRequestModelId))) {
-      yield issue("requestFilterInvalid", "modelPolicy", "Enter 1–100 exact request model IDs", "app" in policy ? policy.app : undefined);
-    }
-  }
+  yield* requestFilterIssues(draft);
   if (draft.modelPolicyScope === "global") {
     const allowedModelPolicies = modelPoliciesForFamily(family);
     if (!allowedModelPolicies.includes(draft.modelPolicy)) {
@@ -1459,11 +1485,10 @@ export function* bundleValidationIssues(
       );
     }
     if (draft.modelPolicy === "single" && !draft.upstreamModel.trim()) {
-      yield issue(
-        "upstreamModelRequired",
-        "upstreamModel",
-        "Upstream model is required",
-      );
+      yield {
+        ...issue("upstreamModelRequired", "upstreamModel", "Upstream model is required"),
+        quiet: draft.showEmptyModelError === undefined ? undefined : !draft.showEmptyModelError,
+      };
     }
   } else if (!supportsPerAppModelPolicy(family)) {
     yield issue(
@@ -1498,12 +1523,10 @@ export function* bundleValidationIssues(
         );
       }
       if (surface.modelPolicy === "single" && !surface.upstreamModel.trim()) {
-        yield issue(
-          "surfaceUpstreamModelRequired",
-          "upstreamModel",
-          `${surface.app} upstream model is required`,
-          surface.app,
-        );
+        yield {
+          ...issue("surfaceUpstreamModelRequired", "upstreamModel", `${surface.app} upstream model is required`, surface.app),
+          quiet: surface.showEmptyModelError === undefined ? undefined : !surface.showEmptyModelError,
+        };
       }
     }
     if (profileAllowsEndpointEditing(profile)) {

@@ -120,7 +120,7 @@ pub(in crate::api) async fn import_shares(
             .map(|id| (id.clone(), shares.get(id).cloned()))
             .collect::<BTreeMap<_, _>>()
     };
-    state
+    let reserved_filters = state
         .reserve_share_filter_bindings(
             &config,
             input
@@ -232,11 +232,19 @@ pub(in crate::api) async fn import_shares(
     })
     .await?;
     drop(reference_guard);
+    let filter_reserved = !reserved_filters.is_empty();
+    if filter_reserved {
+        reserved_ids.extend(reserved_filters);
+        reserved_ids.sort();
+        reserved_ids.dedup();
+    }
     if !reserved_ids.is_empty() {
         let state = state.clone();
         tokio::spawn(async move {
             if let Err(error) = crate::state::sync_shares_to_router(&state, &reserved_ids).await {
                 tracing::warn!(%error, "Restored Share Router synchronization remains pending");
+            } else if filter_reserved {
+                state.spawn_model_filter_reconciliation();
             }
         });
     }
@@ -327,7 +335,7 @@ pub(in crate::api) async fn upsert_share(
             .map_err(map_share_patch_error)?;
         (previous, staged)
     };
-    state
+    let reserved_filters = state
         .reserve_share_filter_bindings(&config, [(previous.as_ref(), &staged)], &providers)
         .await
         .map_err(ApiError::provider_write)?;
@@ -412,11 +420,21 @@ pub(in crate::api) async fn upsert_share(
             .await;
     }
     let mut response = UpsertShareResponse::saved(share);
+    let filter_reserved = !reserved_filters.is_empty();
     if reserved_changes {
-        response.router_sync = Some(sync_saved_share_to_router(&state, &response.share).await);
+        response.router_sync =
+            Some(sync_saved_share_to_router(&state, &response.share, filter_reserved).await);
         if let Some(current) = state.shares.read().await.get(&response.share.id) {
             response.share = current.clone();
         }
+    } else if filter_reserved {
+        let state = state.clone();
+        let id = response.share.id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::state::sync_share_after_save(&state, &id, true).await {
+                tracing::warn!(%error, "Share binding publication remains pending");
+            }
+        });
     } else {
         spawn_share_upsert_sync(state.clone(), response.share.clone());
     }
@@ -986,7 +1004,7 @@ pub(in crate::api) async fn update_share_subdomain(
     )
     .await;
     let router_sync = if reserved_changes {
-        Some(sync_saved_share_to_router(&state, &share).await)
+        Some(sync_saved_share_to_router(&state, &share, false).await)
     } else {
         spawn_share_upsert_sync(state.clone(), share.clone());
         None

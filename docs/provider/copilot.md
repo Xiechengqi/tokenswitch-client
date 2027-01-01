@@ -12,7 +12,7 @@ Provider 固定绑定一个 `GitHubCopilot` ManagedAccount。GitHub OAuth token 
 
 ## 模型能力与协议选择
 
-网页新建服务时，Claude 和 Codex 默认全部透传，不筛选请求。健康检查和「模型调用」分别用 `claude-haiku-4.5` 和 `gpt-5-mini`。切回固定时分别预填 `claude-sonnet-5` 和 `gpt-5.5`。已保存的服务保持原设置。真实账号尚未验证。
+网页新建服务时，Claude 和 Codex 默认选「不限模型」。健康检查和「模型调用」分别用 `claude-haiku-4.5` 和 `gpt-5-mini`。选择「都换成同一个模型」时分别预填 `claude-sonnet-5` 和 `gpt-5.5`。已保存的服务保持原设置。真实账号尚未验证。
 
 运行时先按 Provider 权威单模型/显式模型映射及已审查拼写 alias 取得实际模型，再读取绑定账号的目录。精确模型必须存在；模型名字包含 Claude/Codex 不决定端点。只识别下面三条固定路径：
 

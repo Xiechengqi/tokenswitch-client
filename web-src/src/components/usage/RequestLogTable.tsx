@@ -56,7 +56,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
               <TableHead>{t("usage.time", "时间")}</TableHead>
               <TableHead>{t("usage.surface", "应用接口")}</TableHead>
               <TableHead>{t("usage.providerBundle", "服务")}</TableHead>
-              <TableHead>{t("usage.actualModel", "实际上游模型")}</TableHead>
+              <TableHead>{t("usage.actualModel", "实际使用的模型")}</TableHead>
               <TableHead>{t("usage.user", "用户")}</TableHead>
               <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>
               <TableHead className="text-right">{t("usage.endToEnd", "耗时")}</TableHead>

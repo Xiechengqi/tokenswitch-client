@@ -57,7 +57,6 @@ const providerBundleKeys = [
   "familySearchPlaceholder",
   "stepNavigation",
   "stepFamily",
-  "stepSupply",
   "stepShare",
   "shareAddressBuyers",
   "shareAddressChange",
@@ -161,12 +160,18 @@ describe("i18n resources", () => {
   });
   it("uses service creation wording", () => {
     expect(serverZh.providerBundle.stepFamily).toBe("选择供应商");
-    expect(serverZh.providerBundle.stepSupply).toBe("配置");
     expect(serverZh.providerBundle.stepShare).toBe("接入与授权");
     expect(serverZh.providerBundle.categorySubscription).toBe("登录账号");
     expect(serverZh.providerBundle.categoryPlanKey).toBe("套餐密钥");
     expect(serverZh.providerBundle.categoryApiKey).toBe("按量付费密钥");
     expect(serverZh.providerBundle.categoryCustom).toBe("自定义");
+  });
+
+  it.each(languages)("uses full impact and unsaved messages in %s", (language) => {
+    const { providerEdit, providerBundle } = serverLocales[language];
+    expect(providerBundle).not.toHaveProperty("stepSupply");
+    expect(providerEdit.impact.trim()).not.toBe("");
+    expect(providerEdit.unsavedBoth.trim()).not.toBe("");
   });
 
   it("provides every critical dialog string in all supported languages", () => {

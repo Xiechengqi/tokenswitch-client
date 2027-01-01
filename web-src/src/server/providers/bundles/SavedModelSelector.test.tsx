@@ -41,6 +41,10 @@ it.each(["complete", "stale", "empty", "failed"])("intersects exact saved target
     await render(scopes);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
     expect(fetchSaved).toHaveBeenCalledTimes(2);
+    if (mode !== "failed") {
+      expect(element.textContent).toContain("Claude · ");
+      expect(element.textContent).toContain("Codex · ");
+    }
     const button = element.querySelector<HTMLButtonElement>('button[aria-label="' + i18n.t("buddyModels.choose") + '"]')!;
     await act(async () => button.click());
     const options = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="option"]'));
@@ -58,6 +62,28 @@ it.each(["complete", "stale", "empty", "failed"])("intersects exact saved target
     expect(element.querySelector("input")!.value).toBe("manual-value");
     expect(document.querySelectorAll('button[role="option"]')).toHaveLength(0);
     expect(element.textContent).toContain(i18n.t("savedModels.saveBinding"));
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    element.remove();
+  }
+});
+
+it("shows a common catalog timestamp only once", async () => {
+  fetchSaved.mockImplementation(async (scope: SavedModelScope) => ({
+    scope, source: "upstream", fetchedAtMs: scope.app === "claude" ? 1000 : 1420, models: [],
+  }));
+  const client = new QueryClient();
+  const element = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(element);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <SavedUpstreamModelInput scopes={scopes} value="" onValueChange={vi.fn()} />
+    </QueryClientProvider>));
+    const time = new Date(1000).toLocaleString();
+    await vi.waitFor(() => expect(element.textContent).toContain(time));
+    expect(element.textContent?.split(time)).toHaveLength(2);
+    expect(element.textContent).toContain(i18n.t("savedModels.updated", { time }));
   } finally {
     await act(async () => root.unmount());
     client.clear();

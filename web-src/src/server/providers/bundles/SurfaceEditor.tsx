@@ -1,3 +1,4 @@
+import { runtimeModelSummary } from "./modelPolicySummary";
 import { BundleCredentialField } from "./BundleCredentialField";
 import { PRIMARY_SECRET_SLOT } from "./bundleDraft";
 import type { ProviderBundleView, ProviderRuntimePlan } from "@/lib/api/providers";
@@ -492,7 +493,7 @@ function RuntimeSummary({ runtime, app }: { runtime: ProviderRuntimePlan; app: B
                   {row.value == null ? (
                     <span className="font-sans text-muted-foreground">
                       {row.id === "model"
-                        ? t("providerBundle.modelPassthrough")
+                        ? runtimeModelSummary(runtime.modelPolicy, t)
                         : t("providerBundle.runtimeUnset", {
                             defaultValue: "默认",
                           })}

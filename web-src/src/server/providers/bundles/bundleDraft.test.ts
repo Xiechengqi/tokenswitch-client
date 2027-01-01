@@ -8,6 +8,8 @@ import type {
 import { customAuthSchemesForProtocol, familyById, profileById, providerRegistry } from "@/server/providerRegistry";
 import {
   excludedProbeModel,
+  bundleValidationIssues,
+  bundleModelPolicySignature,
   normalizeRequestFilter,
   automaticBundleProbeApp,
   bundleProbeModel,
@@ -1402,4 +1404,50 @@ it("saves a pending exact request ID and never serializes editor input", () => {
     mode: "allowlist", models: ["A", "B"],
   });
   expect(normalizeRequestFilter({ mode: "denylist", models: [], input: " " })).toBeUndefined();
+});
+
+it.each(["allowlist", "denylist"] as const)("validates active %s drafts before normalizing for the wire", (mode) => {
+  const all = createProviderBundleDraft(familyById("family.custom_http")!);
+  const draft = { ...all, requestFilter: { mode, models: [] as string[], input: " " } };
+  const errors = (value: typeof all) => [...bundleValidationIssues(value)].filter((i) => i.field === "modelPolicy");
+  expect(errors(draft)).toMatchObject([{ code: "requestFilterEmpty" }]);
+  expect(bundleModelPolicySignature(draft)).not.toBe(bundleModelPolicySignature(all));
+  const perApp = changeModelPolicyScope(draft, "per_app");
+  expect(errors(perApp).map((i) => i.surface)).toEqual(perApp.surfaces.map((s) => s.app));
+  perApp.surfaces[0].requestFilter = undefined;
+  expect(perAppModelPoliciesDiffer(perApp)).toBe(true);
+  draft.requestFilter.input = "界".repeat(86);
+  expect(errors(draft)).toMatchObject([{ code: "requestFilterInvalid" }]);
+  draft.requestFilter.input = "M";
+  draft.requestFilter.models = Array.from({ length: 100 }, (_, i) => "m" + i);
+  expect(errors(draft)).toMatchObject([{ code: "requestFilterInvalid" }]);
+  draft.requestFilter.models.pop();
+  expect(errors(draft)).toEqual([]);
+  expect(toProviderBundleWriteDraft(draft).requestFilter?.models).toHaveLength(100);
+  draft.requestFilter.models = [];
+  draft.requestFilter.input = "";
+  const fixed = updateBundleModel(draft, "single", "fixed");
+  expect(errors(fixed)).toEqual([]);
+  expect(toProviderBundleWriteDraft(fixed).requestFilter).toBeUndefined();
+});
+
+it("keeps Google OAuth interfaces separate and writes only the supported model fields", () => {
+  const family = familyById("family.google_oauth")!;
+  const draft = createProviderBundleDraft(family);
+  expect(changeModelPolicyScope(draft, "global").modelPolicyScope).toBe("per_app");
+  const claude = draft.surfaces.find((s) => s.app === "claude")!;
+  const gemini = draft.surfaces.find((s) => s.app === "gemini")!;
+  claude.modelPolicy = "single";
+  claude.upstreamModel = "fixed";
+  gemini.requestFilter = { mode: "denylist", models: [] };
+  expect([...bundleValidationIssues(draft)].find((i) => i.field === "modelPolicy"))
+    .toMatchObject({ code: "requestFilterEmpty", surface: "gemini" });
+  gemini.requestFilter.input = " exact ";
+  const write = toProviderBundleWriteDraft(draft);
+  expect(write.modelPolicy).toBeUndefined();
+  expect(write.requestFilter).toBeUndefined();
+  expect(write.surfaces.map((s) => [s.app, s.modelPolicy, s.upstreamModel, s.requestFilter])).toEqual([
+    ["claude", "single", "fixed", undefined],
+    ["gemini", undefined, undefined, { mode: "denylist", models: ["exact"] }],
+  ]);
 });

@@ -2533,18 +2533,28 @@ async fn write_share_save_intent(
     bail!("{context}: {status}: {body}");
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ModelFilterIntentError {
+    #[error("Router rejected the model filter request (HTTP {0})")]
+    Rejected(u16),
+    #[error("Router did not confirm the model filter request")]
+    Unavailable,
+}
+
 pub(crate) async fn model_filter_intents(
     http: &reqwest::Client,
     config: &ServerConfig,
     payload: serde_json::Value,
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    use ModelFilterIntentError::{Rejected, Unavailable};
     let base = config
         .router_api_base()
-        .context("Router API is not configured")?
+        .context(Unavailable)?
         .trim_end_matches('/');
-    let identity = config
-        .registered_router_identity()
-        .context("Router installation is not registered")?;
+    let identity = config.registered_router_identity().context(Unavailable)?;
+    // Router verifies a re-serialized Value. Sign and send the same sorted
+    // objects regardless of whether either peer preserves insertion order.
+    let payload = canonical_json_value(payload);
     let timestamp_ms = now_ms();
     let nonce = nonce();
     let signature = sign_payload(
@@ -2553,25 +2563,36 @@ pub(crate) async fn model_filter_intents(
         &payload,
         timestamp_ms,
         &nonce,
-    )?;
-    let response = http.post(format!("{base}/v1/shares/model-filter-intents")).json(&serde_json::json!({
-        "installationId": identity.installation_id, "payload":payload, "timestampMs":timestamp_ms, "nonce":nonce, "signature":signature
-    })).timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT).send().await?;
+    )
+    .context(Unavailable)?;
+    let response = http
+        .post(format!("{base}/v1/shares/model-filter-intents"))
+        .json(&serde_json::json!({
+            "installationId": identity.installation_id, "payload": payload,
+            "timestampMs": timestamp_ms, "nonce": nonce, "signature": signature
+        }))
+        .timeout(ROUTER_CONTROL_PLANE_SYNC_TIMEOUT)
+        .send()
+        .await
+        .context(Unavailable)?;
     let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
+    let body = response.text().await.context(Unavailable)?;
+    if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
         if let Some(rejection) =
             RouterCodedRejection::from_response("Router model filter", status, &body)
         {
-            return Err(rejection.into());
+            return Err(anyhow::Error::new(rejection).context(Rejected(status.as_u16())));
         }
-        bail!("Router model filter: {status}: {body}");
+        return Err(Rejected(status.as_u16()).into());
     }
+    anyhow::ensure!(status.is_success(), Unavailable);
     #[derive(Deserialize)]
     struct Confirmation {
         receipts: std::collections::BTreeMap<String, String>,
     }
-    Ok(serde_json::from_str::<Confirmation>(&body)?.receipts)
+    Ok(serde_json::from_str::<Confirmation>(&body)
+        .context(Unavailable)?
+        .receipts)
 }
 
 pub async fn push_share_ops(
@@ -4040,6 +4061,65 @@ mod tests {
             "claude-pro--client-alpha"
         );
         assert_eq!(operations[1].share_id.as_deref(), Some("share-deleted"));
+    }
+
+    #[tokio::test]
+    async fn model_filter_intents_verify_after_router_reserialization() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = Router::new().route(
+            "/v1/shares/model-filter-intents",
+            post(move |Json(request): Json<Value>| async move {
+                tx.send(request).await.unwrap();
+                Json(json!({"receipts": {}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ServerConfig::empty();
+        config.router.url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut identity = generate_identity_without_installation();
+        identity.installation_id = "inst-model-filter".into();
+        let public_key = STANDARD.decode(&identity.public_key).unwrap();
+        let key = VerifyingKey::from_bytes(&public_key.try_into().unwrap()).unwrap();
+        config.router.identity = Some(identity);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let filtered = json!({"s":{"codex":{"providerId":"p","filter":{
+            "mode":"allowlist","models":["z","a"]
+        }}}});
+        let cleared = json!({"s":{"codex":{"providerId":"p","filter":null}}});
+        let operation = uuid::Uuid::new_v4().to_string();
+        for payload in [
+            json!({"op":"reserve","operationId":operation,"shares":filtered}),
+            json!({"op":"reserve","operationId":operation,"shares":cleared}),
+            json!({"op":"pending"}),
+            json!({"op":"confirm","shares":filtered,"receipts":{"s":"receipt"}}),
+        ] {
+            model_filter_intents(&http, &config, payload.clone())
+                .await
+                .unwrap();
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request["payload"], payload);
+            let signature = Signature::from_slice(
+                &STANDARD
+                    .decode(request["signature"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut received = request["payload"].clone();
+            let wire = received.to_string();
+            // Emulate serde_json without preserve_order independently of the client helper.
+            received.sort_all_objects();
+            for serialized in [received.to_string(), wire] {
+                let canonical = format!(
+                    "{PROTOCOL_EPOCH}\n{}\nshare_provider_model_filter_v1\n{serialized}\n{}\n{}",
+                    request["installationId"].as_str().unwrap(),
+                    request["timestampMs"].as_i64().unwrap(),
+                    request["nonce"].as_str().unwrap(),
+                );
+                key.verify(canonical.as_bytes(), &signature).unwrap();
+            }
+        }
+        server.abort();
     }
 
     #[test]

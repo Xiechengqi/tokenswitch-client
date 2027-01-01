@@ -612,6 +612,7 @@ impl ApiError {
     }
 
     pub(crate) fn provider_write(error: anyhow::Error) -> Self {
+        use crate::clients::router::client::ModelFilterIntentError;
         if let Some(rejection) =
             error.downcast_ref::<crate::clients::router::client::RouterCodedRejection>()
         {
@@ -626,6 +627,19 @@ impl ApiError {
                 return Self::conflict_code(code, rejection.message.clone())
                     .with_details(rejection.details.clone());
             }
+        }
+        // Only the reservation runs on the write path, before local persistence.
+        if let Some(failure) = error.downcast_ref::<ModelFilterIntentError>() {
+            return match failure {
+                ModelFilterIntentError::Rejected(_) => Self::conflict_code(
+                    "SHARE_PROVIDER_MODEL_FILTER_ROUTER_REJECTED",
+                    "Not saved. Router rejected the model restriction change. Try again later.",
+                ),
+                ModelFilterIntentError::Unavailable => Self::service_unavailable_code(
+                    "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UNAVAILABLE",
+                    "Not saved. Router did not confirm the model restriction change. Try again later.",
+                ),
+            };
         }
         Self::internal(error)
     }
@@ -1247,6 +1261,64 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn model_filter_reserve_failures_are_distinct_from_uncertain_provider_writes() {
+        use crate::clients::router::client;
+        use crate::domain::settings::config::ServerConfig;
+        let mut config = ServerConfig::empty();
+        let mut identity = client::generate_identity_without_installation();
+        identity.installation_id = "inst-model-filter".into();
+        config.router.identity = Some(identity);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let unavailable = "SHARE_PROVIDER_MODEL_FILTER_ROUTER_UNAVAILABLE";
+        let rejected = "SHARE_PROVIDER_MODEL_FILTER_ROUTER_REJECTED";
+        for (status, body, expected, code) in [
+            (401, "signature verification failed", 409, rejected),
+            (
+                403,
+                r#"{"code":"unknown","message":"private"}"#,
+                409,
+                rejected,
+            ),
+            (408, "", 503, unavailable),
+            (502, "private", 503, unavailable),
+            (200, "{}", 503, unavailable),
+            (
+                409,
+                r#"{"code":"share_market_contract_settings_protected","details":{"app":"codex"}}"#,
+                409,
+                "share_market_contract_settings_protected",
+            ),
+            (
+                409,
+                r#"{"code":"share_model_filter_sync_pending"}"#,
+                409,
+                "share_model_filter_sync_pending",
+            ),
+        ] {
+            let app = axum::Router::new().route(
+                "/v1/shares/model-filter-intents",
+                axum::routing::post(move || async move {
+                    (StatusCode::from_u16(status).unwrap(), body)
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.router.url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client::model_filter_intents(&http, &config, json!({"op":"reserve"}))
+                .await
+                .unwrap_err();
+            server.abort();
+            let error = ApiError::provider_write(error);
+            assert_eq!(error.status.as_u16(), expected);
+            assert_eq!(error.code, Some(code));
+            assert!(!error.message.contains("private"));
+            if code == "share_market_contract_settings_protected" {
+                assert_eq!(error.details.unwrap()["app"], "codex");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn upstream_url_removal_preserves_all_inference_error_fields() {

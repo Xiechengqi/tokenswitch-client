@@ -154,3 +154,13 @@ it("omits transport and successful read-back from diagnostics", () => {
   expect(new BundleSaveUncertainError(customBundleFixture(), new HttpResponseError("gateway", 502)).diagnostics)
     .toBe("HTTP 502");
 });
+
+it.each(["global", "per_app"] as const)("never prepares a %s save that turns an empty selection into unrestricted access", async (scope) => {
+  const bundle = customBundleFixture();
+  bundle.modelPolicyScope = scope;
+  const draft = editProviderBundleDraft(bundle);
+  const policy = scope === "global" ? draft : draft.surfaces[0];
+  policy.requestFilter = { mode: "allowlist", models: [] };
+  await expect(prepareBundleProviderSave(draft, bundle)).rejects.toThrow();
+  expect(api.upsertBundle).not.toHaveBeenCalled();
+});
