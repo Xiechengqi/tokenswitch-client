@@ -1763,6 +1763,16 @@ fn admit_versioned_in_tx(
 ) -> anyhow::Result<Admitted> {
     admit_with_allowance_in_tx(tx, a, trial, evidence_only, 0)
 }
+
+// Keep this request's charges first. Without statistics SQLite can otherwise
+// start with every attempt in the scope, even for a request with no tools.
+const AMBIGUOUS_TOOL_ATTEMPT: &str = "SELECT EXISTS(
+    SELECT 1 FROM value_quota_tool_charges t CROSS JOIN value_quota_attempts a USING(request_id,attempt_id)
+    LEFT JOIN value_quota_revisions r ON r.request_id=a.request_id AND r.attempt_id=a.attempt_id AND r.usage_revision=a.usage_revision
+    WHERE t.request_id=?1 AND a.scope=?2 AND t.evidence_json IS NOT NULL AND
+    (a.metering_status!='observed' OR t.gross_picos!='0' OR COALESCE(json_extract(r.observation_json,'$.outcome'),'') NOT IN ('notSent','upstreamError','free'))
+)";
+
 fn admit_with_allowance_in_tx(
     tx: &Transaction<'_>,
     a: &Admission<'_>,
@@ -1883,12 +1893,10 @@ fn admit_with_allowance_in_tx(
     // A transport disconnect is ambiguous even if no output reached the client.
     // A retry can change route or remove tools, so check the original attempt.
     if a.enforce {
-        let ambiguous:bool=tx.query_row("SELECT EXISTS(
-            SELECT 1 FROM value_quota_tool_charges t JOIN value_quota_attempts a USING(request_id,attempt_id)
-            LEFT JOIN value_quota_revisions r ON r.request_id=a.request_id AND r.attempt_id=a.attempt_id AND r.usage_revision=a.usage_revision
-            WHERE t.request_id=?1 AND a.scope=?2 AND t.evidence_json IS NOT NULL AND
-            (a.metering_status!='observed' OR t.gross_picos!='0' OR COALESCE(json_extract(r.observation_json,'$.outcome'),'') NOT IN ('notSent','upstreamError','free'))
-        )",params![a.request_id,key],|r|r.get(0))?;
+        let ambiguous: bool =
+            tx.query_row(AMBIGUOUS_TOOL_ATTEMPT, params![a.request_id, key], |r| {
+                r.get(0)
+            })?;
         ensure!(!ambiguous,"CAPABILITY_REQUEST_INVALID: previous hosted generation may have executed; automatic replay is unavailable");
     }
     if a.enforce {
