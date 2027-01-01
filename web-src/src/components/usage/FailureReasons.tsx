@@ -32,17 +32,17 @@ export function FailureReasons({ overview, onRecords }: {
       )}
     </>;
   }
-  function more(total: number, open: boolean, setOpen: (open: boolean) => void) {
-    return total > 5 && (
+  function more(total: number, limit: number, open: boolean, setOpen: (open: boolean) => void) {
+    return total > limit && (
       <button type="button" className="text-primary hover:underline" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {open ? t("usage.collapseReasons") : t("usage.moreReasons", { count: total - 5 })}
+        {open ? t("usage.collapseReasons") : t("usage.moreReasons", { count: total - limit })}
       </button>
     );
   }
   return (
     <section className="space-y-3 rounded-md border bg-card p-4 text-sm">
       <h3 className="font-semibold">{t("usage.failureReasons")}</h3>
-      {(expanded ? rows : rows.slice(0, 5)).map(row => (
+      {(expanded ? rows : rows.slice(0, 3)).map(row => (
         <div key={`${row.bundleId}:${row.reason}`} className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <div className="min-w-0 flex-[1_1_16rem] [overflow-wrap:anywhere]">
             <strong>{serviceLabel(row).text}</strong> · {t(`usage.serviceFailure.${row.reason}`, t("usage.otherReason"))} · {t("usage.failureTimes", { count: row.count })}
@@ -50,7 +50,7 @@ export function FailureReasons({ overview, onRecords }: {
           {actions(row.lastAtMs, { bundleId: row.bundleId, failure: row.reason })}
         </div>
       ))}
-      {more(rows.length, expanded, setExpanded)}
+      {more(rows.length, 3, expanded, setExpanded)}
       {omittedServiceFailureCount > 0 && (
         <p className="text-xs text-muted-foreground">{t("usage.omittedFailures", { count: omittedServiceFailureCount })}</p>
       )}
@@ -68,7 +68,7 @@ export function FailureReasons({ overview, onRecords }: {
           </div>
         );
       })}
-      {more(blockedCallers.length, blocksExpanded, setBlocksExpanded)}
+      {more(blockedCallers.length, 5, blocksExpanded, setBlocksExpanded)}
       {omittedBlockedCallerCount > 0 && <p className="text-xs text-muted-foreground">{t("usage.omittedBlocks", { count: omittedBlockedCallerCount })}</p>}
       <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
         {others.map(([failure, count], index) => (

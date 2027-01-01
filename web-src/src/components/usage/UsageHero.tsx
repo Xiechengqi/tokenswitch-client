@@ -1,20 +1,26 @@
-import { Activity, CheckCircle2, Clock3, DatabaseZap, Gauge } from "lucide-react";
+import { Activity, CheckCircle2, Clock3, DatabaseZap } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { useUsageOverview } from "@/lib/query/usage";
 import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
+import { formatTokenAmount } from "@/utils/shareFormUtils";
+import { TokenAmount } from "./TokenAmount";
+import { UsagePeople } from "./UsagePeople";
+import type { ShareReport } from "./shareUsage";
 import { FailureReasons } from "./FailureReasons";
 import { UsageRecord } from "./UsageRecord";
 import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
 
 interface UsageHeroProps {
+  report: ShareReport;
+  onUser: (email?: string) => void;
   range: UsageRangeSelection;
   filters: UsageFilters;
   refreshIntervalMs: number;
   onRecords: (filters: UsageFilters) => void;
 }
 
-export function UsageHero({ range, filters, refreshIntervalMs, onRecords }: UsageHeroProps) {
+export function UsageHero({ range, filters, refreshIntervalMs, onRecords, report, onUser }: UsageHeroProps) {
   const { t, i18n } = useTranslation();
   const response = useUsageOverview({
     range,
@@ -29,21 +35,21 @@ export function UsageHero({ range, filters, refreshIntervalMs, onRecords }: Usag
   const items = [
     {
       label: t("usage.processedTokens", "Token 用量"),
-      value: fmtInt(metrics?.processedTokens ?? 0, locale),
-      detail: t("usage.supplementalTokens", {
-        count: metrics?.supplementalTokens ?? 0,
-        defaultValue: "内部调用用了 {{count}} Token",
-      }),
+      value: <TokenAmount value={metrics?.processedTokens ?? 0} locale={locale} />,
+      detail: <>
+        {!!metrics?.missingUsageOnSuccessCount && <UsageRecord metrics={metrics} onRecords={onRecords} detail />}
+        {!!metrics?.supplementalTokens && <div role="group" title={fmtInt(metrics.supplementalTokens, locale)}
+          aria-label={t("usage.supplementalTokens", { value: fmtInt(metrics.supplementalTokens, locale) })}>
+          <span aria-hidden>{t("usage.supplementalTokens", { value: formatTokenAmount(metrics.supplementalTokens, locale) })}</span>
+        </div>}
+      </>,
       icon: DatabaseZap,
       tone: "text-blue-600 dark:text-blue-400",
     },
     {
       label: t("usage.totalRequests", "请求数"),
       value: fmtInt(metrics?.requestCount ?? 0, locale),
-      detail: t("usage.pendingRequests", {
-        count: metrics?.pendingCount ?? 0,
-        defaultValue: "进行中 {{count}}",
-      }),
+      detail: metrics?.pendingCount ? t("usage.pendingRequests", { count: metrics.pendingCount }) : null,
       icon: Activity,
       tone: "text-neutral-700 dark:text-neutral-300",
     },
@@ -51,18 +57,11 @@ export function UsageHero({ range, filters, refreshIntervalMs, onRecords }: Usag
       label: t("usage.successRate", "成功率"),
       value: successRate(metrics),
       detail: [
-        `${t("usage.failureClass.service")} ${metrics?.serviceFailureCount ?? 0}`,
+        metrics?.serviceFailureCount ? `${t("usage.failureClass.service")} ${metrics.serviceFailureCount}` : "",
         metrics?.unknownFailureCount ? `${t("usage.failureClass.unknown")} ${metrics.unknownFailureCount}` : "",
       ].filter(Boolean).join(" · "),
       icon: CheckCircle2,
       tone: "text-emerald-600 dark:text-emerald-400",
-    },
-    {
-      label: t("usage.usageCoverage", "用量记录"),
-      value: <UsageRecord metrics={metrics} onRecords={onRecords} />,
-      detail: t("usage.successOnly"),
-      icon: Gauge,
-      tone: "text-amber-600 dark:text-amber-400",
     },
     {
       label: t("usage.avgEndToEnd", "平均耗时"),
@@ -84,20 +83,21 @@ export function UsageHero({ range, filters, refreshIntervalMs, onRecords }: Usag
 
   return (
     <>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-4 md:gap-3">
         {items.map(({ label, value, detail, icon: Icon, tone }) => (
-          <div key={label} className="min-w-0 [overflow-wrap:anywhere] min-h-[112px] rounded-md border bg-card px-4 py-3">
+          <div key={label} className="min-w-0 [overflow-wrap:anywhere] rounded-md border bg-card p-3 sm:px-4">
             <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
               <span>{label}</span>
               <Icon className={`h-4 w-4 shrink-0 ${tone}`} />
             </div>
-            <div className="mt-3 text-2xl font-semibold tabular-nums">{response.isLoading ? "-" : value}</div>
-            <div className="mt-1 text-xs text-muted-foreground" title={detail}>
+            <div className="mt-2 text-lg sm:text-2xl font-semibold tabular-nums">{response.isLoading ? "-" : value}</div>
+            <div className="mt-1 text-xs text-muted-foreground">
               {response.isLoading ? null : detail}
             </div>
           </div>
         ))}
       </div>
+      {!response.isLoading && metrics && <UsagePeople report={report} total={metrics} selected={filters.userEmail} onSelect={onUser} />}
       {overview && overview.metrics.failureCount > 0 && <FailureReasons overview={overview} onRecords={onRecords} />}
     </>
   );

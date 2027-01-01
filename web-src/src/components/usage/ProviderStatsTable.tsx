@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useProviderBundles } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
+import { TokenAmount } from "./TokenAmount";
 import { successRate, fmtInt, usageLabels, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = {
@@ -78,7 +79,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
                     </div>
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
+                  <TableCell className="text-right tabular-nums"><TokenAmount value={row.metrics.processedTokens} locale={locale} /></TableCell>
                   <TableCell className="text-right tabular-nums">{successRate(row.metrics)}</TableCell>
                   <TableCell className="text-right tabular-nums">{row.metrics.averageEndToEndMs == null ? "-" : `${Math.round(row.metrics.averageEndToEndMs)} ms`}</TableCell>
                 </TableRow>

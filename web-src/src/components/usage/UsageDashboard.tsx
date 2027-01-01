@@ -1,5 +1,5 @@
 import { type MutableRefObject, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2 } from "lucide-react";
+import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2, SlidersHorizontal, X } from "lucide-react";
 import { useIsFetching, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
@@ -14,7 +14,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useUsageEventBridge } from "@/hooks/useUsageEventBridge";
 import { agentClientLabel } from "@/lib/agentClients";
-import { usageKeys, useUsageFacets } from "@/lib/query/usage";
+import { usageKeys, useShareUsage, useUsageFacets } from "@/lib/query/usage";
 import { getUsageRangePresetLabel, resolveUsageRange } from "@/lib/usageRange";
 import { cn } from "@/lib/utils";
 import {
@@ -32,6 +32,7 @@ import { usageLabels, usageModel, getLocaleFromLanguage } from "./format";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
 import { RequestLogTable } from "./RequestLogTable";
+import { groupShareUsage } from "./shareUsage";
 import { ShareUsageTable } from "./ShareUsageTable";
 import { UsageDateRangePicker } from "./UsageDateRangePicker";
 import { UsageHero } from "./UsageHero";
@@ -74,6 +75,7 @@ export function UsageDashboard({ initial, selection }: {
   const [tab, setTab] = useState(selection?.current?.tab ?? "requests");
   const [jump, setJump] = useState(0);
   const [clientFamily, setClientFamily] = useState(selection?.current?.clientFamily);
+  const [more, setMore] = useState(false);
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
 
   useUsageEventBridge();
@@ -107,6 +109,9 @@ export function UsageDashboard({ initial, selection }: {
     range,
     options: { refetchInterval: refreshIntervalMs || false },
   }).data?.data;
+  const shares = useShareUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
+  const grouped = useMemo(() => groupShareUsage(shares.data?.data ?? []), [shares.data]);
+  const report = { ...grouped, isLoading: shares.isLoading, isError: shares.isError };
   const serviceLabel = usageLabels(t, facets?.bundles ?? []);
   const shareLabel = usageLabels(t, facets?.shares ?? []);
   // Grouped rows use the normalized address, while the options keep the recorded spelling.
@@ -177,65 +182,118 @@ export function UsageDashboard({ initial, selection }: {
     }
   };
 
+  const service = facets?.bundles.find(item => item.bundleId === bundleId);
+  const share = facets?.shares.find(item => item.shareId === shareId);
+  const models: { app: UsageApp; actualModel: string }[] = (facets?.models ?? []).filter(item => app === "all" || item.app === app);
+  if (parsedModel && !models.some(item => item.app === parsedModel.app && item.actualModel === parsedModel.actualModel)) {
+    models.push(parsedModel);
+  }
+  const states = new Set(["missing_on_success", ...(facets?.usageStates ?? []).map(item => item.value)]);
+  if (usageState) states.add(usageState);
+  const clients = new Set((facets?.clients ?? []).map(item => item.value));
+  if (clientFamily) clients.add(clientFamily);
+  const clientLabel = (value: string) => agentClientLabel(value, null, {
+    unrecorded: t("usage.clientUnrecorded"), other: t("usage.clientOther"),
+  });
+  const refreshLabel = (value: number) => value === 0 ? t("usage.refreshOff") : t("usage.refreshSeconds", { seconds: value / 1000 });
+  const refreshTitle = t("usage.filterValue", { label: t("usage.refreshInterval"), value: refreshLabel(refreshIntervalMs) });
+  const results = [
+    ...(["success", "pending"] as const).map(key => [key, t(`usage.outcomeValue.${key}`)]),
+    ["failed", t("usage.allFailed")],
+    ["service", t("usage.failureClass.service")],
+    ...SERVICE_FAILURE_REASONS.map(key => [key, t(`usage.serviceFailure.${key}`)]),
+    ["blocked", t("usage.failureClass.blocked")],
+    ...BLOCK_REASONS.map(key => [key, t(`usage.blockReason.${key}`)]),
+    ...(["stopped", "rejected", "unknown"] as const).map(key => [key, t(`usage.failureClass.${key}`)]),
+  ];
+  const chips = [
+    { label: t("usage.share"), value: share ? shareLabel(share).text : shareId?.slice(0, 8), remove: () => setShareId(undefined) },
+    { label: t("share.requestModel"), value: parsedModel && usageModel(t, parsedModel.actualModel), remove: () => changeModel(ALL) },
+    { label: t("usage.outcome"), value: results.find(([key]) => key === (failure ?? outcome))?.[1], remove: () => changeResult(ALL) },
+    { label: t("usage.usageStateLabel"), value: usageState && t(`usage.usageState.${usageState}`), remove: () => setUsageState(undefined) },
+    { label: t("usage.client"), value: clientFamily && clientLabel(clientFamily), remove: () => setClientFamily(undefined) },
+  ].filter(chip => chip.value);
+  const clearFilters = () => {
+    setApp("all");
+    setBundleId(undefined);
+    setUserEmail(undefined);
+    for (const chip of chips) chip.remove();
+  };
+
   return (
-    <div className="min-w-0 max-w-full space-y-6 pb-8">
+    <div className="min-w-0 max-w-full space-y-4 pb-8">
       <header className="flex w-full flex-wrap items-center gap-2">
+        <UsageDateRangePicker selection={range} triggerLabel={rangeLabel} onApply={setRange} />
         <div className="flex h-9 items-center rounded-md border bg-background p-1">
           {(["all", ...USAGE_APPS] as UsageAppFilter[]).map((value) => {
             const label = value === "all" ? t("common.all", "全部") : t(`usage.appFilter.${value}`, value);
-            return <button key={value} type="button" title={label} aria-label={label} onClick={() => changeApp(value)} className={cn("flex h-7 min-w-8 items-center justify-center rounded px-2", app === value ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground")}>
+            return <button key={value} type="button" title={label} aria-label={label} aria-pressed={app === value} onClick={() => changeApp(value)} className={cn("flex h-7 min-w-8 items-center justify-center rounded px-2", app === value ? "bg-muted text-foreground" : "text-muted-foreground hover:text-foreground")}>
               {value === "all" ? <LayoutGrid className="h-4 w-4" /> : <ProviderIcon icon={APP_ICONS[value]} name={value} size={16} />}
             </button>;
           })}
         </div>
 
         <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有服务")}>
+          {bundleId && !service && <SelectItem value={encoded(bundleId)}>{bundleId.slice(0, 8)}</SelectItem>}
           {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{serviceLabel(item).text}</SelectItem>)}
         </FilterSelect>
-        <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
-          {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{shareLabel(item).text}</SelectItem>)}
-        </FilterSelect>
         <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
+          {userOption && !facets?.users.some(item => item.userEmail === userOption) && <SelectItem value={encoded(userOption)}>{userOption}</SelectItem>}
           {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
         </FilterSelect>
-        <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
-          {(facets?.models ?? []).filter((item) => app === "all" || item.app === app).map((item) => {
-            const key = JSON.stringify([item.app, item.actualModel]);
-            return <SelectItem key={key} value={encoded(key)}>{t(`usage.appFilter.${item.app}`)} · {usageModel(t, item.actualModel)}</SelectItem>;
-          })}
-        </FilterSelect>
-        <FilterSelect value={encoded(failure ?? outcome)} onChange={changeResult} placeholder={t("usage.allOutcomes", "所有结果")}>
-          {(["success", "pending"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.outcomeValue.${key}`)}</SelectItem>)}
-          <SelectItem value={encoded("failed")}>{t("usage.allFailed")}</SelectItem>
-          <SelectItem value={encoded("service")}>{t("usage.failureClass.service")}</SelectItem>
-          {SERVICE_FAILURE_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.serviceFailure.${key}`)}</SelectItem>)}
-          <SelectItem value={encoded("blocked")}>{t("usage.failureClass.blocked")}</SelectItem>
-          {BLOCK_REASONS.map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.blockReason.${key}`)}</SelectItem>)}
-          {(["stopped", "rejected", "unknown"] as const).map(key => <SelectItem key={key} value={encoded(key)}>{t(`usage.failureClass.${key}`)}</SelectItem>)}
-        </FilterSelect>
-        <FilterSelect value={encoded(usageState)} onChange={(value) => {
-          const next = decoded(value) as UsageFilters["usageState"];
-          setUsageState(next);
-          if (next === "missing_on_success") {
-            setOutcome("success");
-            setFailure(undefined);
-          }
-        }} placeholder={t("usage.allUsageStates", "所有用量状态")}>
-          <SelectItem value={encoded("missing_on_success")}>{t("usage.usageState.missing_on_success")}</SelectItem>
-          {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, t("common.unknown"))}</SelectItem>)}
-        </FilterSelect>
-        <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
-          {(facets?.clients ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{agentClientLabel(item.value, null, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") })}</SelectItem>)}
-        </FilterSelect>
-
+        <button type="button" aria-expanded={more} onClick={() => setMore(!more)}
+          className="flex h-9 items-center gap-2 rounded-md border px-3 text-sm hover:bg-muted aria-expanded:bg-muted">
+          <SlidersHorizontal className="size-4" />{t("usage.moreFilters")}
+        </button>
         <Select value={String(refreshIntervalMs)} onValueChange={(value) => { setRefreshIntervalMs(Number(value)); void queryClient.invalidateQueries({ queryKey: usageKeys.all }); }}>
-          <SelectTrigger className="h-9 w-fit max-w-full gap-2" title={t("usage.refreshInterval", "刷新间隔")}><span className="flex items-center gap-2"><RefreshCw className="h-3.5 w-3.5" /><SelectValue /></span></SelectTrigger>
-          <SelectContent>{REFRESH_INTERVALS.map((value) => <SelectItem key={value} value={String(value)}>{value === 0 ? t("usage.refreshOff", "关闭") : t("usage.refreshSeconds", { seconds: value / 1_000 })}</SelectItem>)}</SelectContent>
+          <SelectTrigger className="h-9 w-fit gap-1 px-2" title={refreshTitle} aria-label={refreshTitle}>
+            <RefreshCw className="size-4" aria-hidden />
+          </SelectTrigger>
+          <SelectContent>{REFRESH_INTERVALS.map(value => <SelectItem key={value} value={String(value)}>{refreshLabel(value)}</SelectItem>)}</SelectContent>
         </Select>
-        <UsageDateRangePicker selection={range} triggerLabel={rangeLabel} onApply={setRange} />
+        {more && <div className="flex w-full flex-wrap gap-2">
+          <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
+            {shareId && !share && <SelectItem value={encoded(shareId)}>{shareId.slice(0, 8)}</SelectItem>}
+            {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{shareLabel(item).text}</SelectItem>)}
+          </FilterSelect>
+          <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
+            {models.map(item => {
+              const key = JSON.stringify([item.app, item.actualModel]);
+              return <SelectItem key={key} value={encoded(key)}>{t(`usage.appFilter.${item.app}`)} · {usageModel(t, item.actualModel)}</SelectItem>;
+            })}
+          </FilterSelect>
+          <FilterSelect value={encoded(failure ?? outcome)} onChange={changeResult} placeholder={t("usage.allOutcomes", "所有结果")}>
+            {results.map(([key, label]) => <SelectItem key={key} value={encoded(key)}>{label}</SelectItem>)}
+          </FilterSelect>
+          <FilterSelect value={encoded(usageState)} onChange={(value) => {
+            const next = decoded(value) as UsageFilters["usageState"];
+            setUsageState(next);
+            if (next === "missing_on_success") {
+              setOutcome("success");
+              setFailure(undefined);
+            }
+          }} placeholder={t("usage.allUsageStates", "所有用量状态")}>
+            {[...states].map(value => <SelectItem key={value} value={encoded(value)}>{t(`usage.usageState.${value}`, t("common.unknown"))}</SelectItem>)}
+          </FilterSelect>
+          <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
+            {[...clients].map(value => <SelectItem key={value} value={encoded(value)}>{clientLabel(value)}</SelectItem>)}
+          </FilterSelect>
+        </div>}
+        {(chips.length > 0 || bundleId || userEmail || app !== "all") && (
+          <div className="flex w-full flex-wrap items-center gap-2 text-xs">
+            {!more && chips.map(({ label, value, remove }) => {
+              const text = t("usage.filterValue", { label, value });
+              return <button key={label} type="button" onClick={remove} aria-label={t("usage.removeFilter", { filter: text })}
+                className="flex min-w-0 max-w-full items-center gap-1 rounded-md bg-muted px-2 py-1.5 text-left hover:underline">
+                <span className="min-w-0 [overflow-wrap:anywhere]">{text}</span><X aria-hidden className="size-3.5 shrink-0" />
+              </button>;
+            })}
+            <button type="button" className="py-1.5 text-primary hover:underline" onClick={clearFilters}>{t("usage.clearFilters")}</button>
+          </div>
+        )}
       </header>
 
-      <UsageHero onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} />
+      <UsageHero report={report} onUser={setUserEmail} onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} />
       <UsageTrendChart range={range} filters={filters} rangeLabel={rangeLabel} refreshIntervalMs={refreshIntervalMs} />
 
       <Tabs ref={records} value={tab} onValueChange={value => { setTab(value); jumpKey.current = null; }}>
@@ -249,7 +307,7 @@ export function UsageDashboard({ initial, selection }: {
         <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="providers" className="mt-4"><ProviderStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
         <TabsContent value="models" className="mt-4"><ModelStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
-        <TabsContent value="shares" className="mt-4"><ShareUsageTable onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
+        <TabsContent value="shares" className="mt-4"><ShareUsageTable report={report} onRecords={showRecords} /></TabsContent>
         <TabsContent value="clients" className="mt-4"><ClientStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
       </Tabs>
 
@@ -259,7 +317,7 @@ export function UsageDashboard({ initial, selection }: {
 
 function FilterSelect({ value, onChange, placeholder, children }: { value: string; onChange: (value: string) => void; placeholder: string; children: React.ReactNode }) {
   return <Select value={value} onValueChange={onChange}>
-    <SelectTrigger className="min-h-9 h-auto w-[145px] max-w-full py-1 [&>span]:whitespace-normal [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>span]:text-left [&>svg]:shrink-0" title={placeholder}><SelectValue /></SelectTrigger>
-    <SelectContent className="max-w-[320px] [overflow-wrap:anywhere]"><SelectItem value={ALL}>{placeholder}</SelectItem>{children}</SelectContent>
+    <SelectTrigger className="min-h-9 h-auto w-[calc(50%-0.25rem)] sm:w-[145px] max-w-full py-1 [&>span]:whitespace-normal [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>span]:text-left [&>svg]:shrink-0" title={placeholder}><SelectValue /></SelectTrigger>
+    <SelectContent className="max-w-[min(320px,calc(100vw-2rem))] [overflow-wrap:anywhere]"><SelectItem value={ALL}>{placeholder}</SelectItem>{children}</SelectContent>
   </Select>;
 }

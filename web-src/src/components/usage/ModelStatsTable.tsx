@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useModelUsage } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
+import { TokenAmount } from "./TokenAmount";
 import { successRate, fmtInt, usageModel, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai", gemini: "gemini" };
@@ -58,7 +59,7 @@ export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStat
                 <TableCell className="max-w-[280px] font-mono text-xs [overflow-wrap:anywhere]">{model}</TableCell>
                 <TableCell className="max-w-[280px] truncate font-mono text-xs text-muted-foreground" title={requested}>{requested || "-"}</TableCell>
                 <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
-                <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.processedTokens, locale)}</TableCell>
+                <TableCell className="text-right tabular-nums"><TokenAmount value={row.metrics.processedTokens} locale={locale} /></TableCell>
                 <TableCell className="text-right tabular-nums">{successRate(row.metrics)}</TableCell>
               </TableRow>
             );

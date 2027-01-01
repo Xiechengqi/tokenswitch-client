@@ -10,6 +10,7 @@ import {
   YAxis,
 } from "recharts";
 
+import { formatTokenAmount } from "@/utils/shareFormUtils";
 import { useUsageTrends } from "@/lib/query/usage";
 import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
 import { fmtInt, getLocaleFromLanguage } from "./format";
@@ -66,15 +67,23 @@ export function UsageTrendChart({
             <CartesianGrid strokeDasharray="3 3" vertical={false} opacity={0.35} />
             <XAxis dataKey="label" tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} tickLine={false} axisLine={false} />
             <YAxis
-              tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
+              tick={({ x, y, payload }) => {
+                const exact = fmtInt(payload.value, locale);
+                return <text x={x} y={y} dy="0.35em" textAnchor="end" fontSize={11} fill="hsl(var(--muted-foreground))" aria-label={exact}>
+                  <title>{exact}</title>{formatTokenAmount(Number(payload.value), locale)}
+                </text>;
+              }}
               tickLine={false}
               axisLine={false}
-              tickFormatter={(value) => fmtInt(Number(value), locale)}
-              width={56}
+              width={66}
             />
             <Tooltip
-              contentStyle={{ backgroundColor: "hsl(var(--popover))", color: "hsl(var(--popover-foreground))" }}
-              formatter={(value) => fmtInt(Number(value), locale)}
+              contentStyle={{ fontSize: 12, whiteSpace: "normal", maxWidth: "min(260px, 70vw)", backgroundColor: "hsl(var(--popover))", color: "hsl(var(--popover-foreground))" }}
+              formatter={(value) => {
+                const short = formatTokenAmount(Number(value), locale);
+                const exact = fmtInt(value, locale);
+                return <span aria-label={exact}>{short}{short !== exact && ` (${exact})`}</span>;
+              }}
             />
             <Legend wrapperStyle={{ fontSize: 12 }} />
             <Area type="monotone" dataKey="input" name={t("usage.freshInput", "输入")} stroke="hsl(var(--primary-text))" fill="hsl(var(--primary-text))" fillOpacity={0.08} />

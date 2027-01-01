@@ -539,10 +539,11 @@ describe("Client console role parity", () => {
     expect(buttons.map(button => button.textContent)).toEqual(["Accounts", "Sharing", "Usage", "Settings"]);
     await navigate(i18n.t("usage.title"));
     expect(Array.from(dialog().querySelectorAll("h2"), el => el.textContent)).toEqual(["Usage"]);
-    const firstFilter = dialog().querySelector("header > :first-child button");
-    expect(firstFilter?.getAttribute("aria-label")).toBe(i18n.t("common.all"));
+    const header = dialog().querySelector("header")!;
+    expect.soft(header.querySelector("button")?.textContent).toBe(i18n.t("usage.presetToday"));
+    expect.soft(header.querySelector('button[aria-pressed="true"]')?.getAttribute("aria-label")).toBe(i18n.t("common.all"));
     expect(dialog().querySelectorAll('[role="tab"]')).toHaveLength(5);
-    expect(dialog().querySelector('button[title="Auto-refresh interval"]')?.textContent).toBe("Every 30 seconds");
+    expect(header.querySelector('button[aria-label="Auto-refresh interval: Every 30 seconds"]')).not.toBeNull();
     expect(requests).not.toContain("/web-api/invoke/get_settings");
   });
 
@@ -1115,7 +1116,7 @@ describe("Home request history", () => {
     const [query] = fetchPage.mock.calls[0];
     expect(query.bundleId).toBe(bundle.id);
     expect(query.outcome).toBe("failed");
-    expect(dialog().querySelector(`button[title="${i18n.t("usage.allOutcomes")}"]`)?.textContent).toBe(i18n.t("usage.allFailed"));
+    expect(dialog().querySelector("header")?.textContent).toContain("Outcome: " + i18n.t("usage.allFailed"));
     expect(query.toMs - query.fromMs).toBe(86_400_000);
     await frame();
     expect(scroll).not.toHaveBeenCalled();
@@ -1163,6 +1164,7 @@ describe("Home request history", () => {
     const path = requests.find(path => path.startsWith("/web-api/usage/requests?"));
     expect(path).toContain("bundleId=example");
     expect(path).not.toContain("outcome=");
+    expect(dialog().querySelector("header")?.textContent).toContain(bundle.id);
   });
 
   it("translates every traffic label and reason in all four locales", async () => {
@@ -1395,8 +1397,10 @@ describe("Usage failure diagnostics", () => {
       await act(async () => buttons(view)[i].click());
       await settle();
       expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId, userEmail: emails[i], failure, bundleId: undefined, outcome: undefined });
-      const shown = Array.from(dialog().querySelectorAll('[role="combobox"]')).map(el => el.textContent);
-      expect(shown).toEqual(expect.arrayContaining([name, emails[i].toUpperCase(), i18n.t(`usage.blockReason.${failure}`)]));
+      const shown = dialog().querySelector("header")?.textContent;
+      expect(shown).toContain("Share: " + name);
+      expect(shown).toContain(emails[i].toUpperCase());
+      expect(shown).toContain("Outcome: " + i18n.t(`usage.blockReason.${failure}`));
     }
   });
 
@@ -1415,6 +1419,7 @@ describe("Usage failure diagnostics", () => {
     await settle();
     expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("usage.title"));
     expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: share.id, failure: "blocked" });
+    expect(dialog().querySelector("header")?.textContent).toContain("Outcome: " + i18n.t("usage.failureClass.blocked"));
     await closeDialog();
     expect(document.activeElement).toBe(alert);
   });
@@ -1429,14 +1434,14 @@ describe("Usage failure diagnostics", () => {
     const view = i18n.t("usage.viewRecords");
     const edit = i18n.t("usage.openService");
     const reason = i18n.t("usage.serviceFailure.network");
-    expect(buttons(view)).toHaveLength(5);
+    expect(buttons(view)).toHaveLength(3);
     expect(buttons(edit)).toHaveLength(1);
     expect(dialog().textContent).toContain(`Main · ${reason} · 4 failures`);
     expect(dialog().textContent).toContain(new Date(1700000000000).toLocaleString("en-US"));
     expect(dialog().textContent).toContain(i18n.t("usage.omittedFailures", { count: 1 }));
     expect(dialog().textContent).toContain("14.3%");
-    expect(dialog().textContent).toContain(i18n.t("usage.complete"));
-    await click(i18n.t("usage.moreReasons", { count: 1 }));
+    expect(dialog().textContent).not.toContain(i18n.t("usage.complete"));
+    await click(i18n.t("usage.moreReasons", { count: 3 }));
     expect(buttons(view)).toHaveLength(6);
     await tab("usage.modelStats");
     await click(view);
@@ -1454,7 +1459,7 @@ describe("Usage failure diagnostics", () => {
     await traverse("back");
     expect(dialog().querySelector("h2")?.textContent).toBe(i18n.t("usage.title"));
     expect(dialog().querySelector("tbody tr")?.textContent).toContain(reason);
-    expect(Array.from(dialog().querySelectorAll('[role="combobox"]'), el => el.textContent)).toContain(reason);
+    expect(dialog().querySelector("header")?.textContent).toContain("Outcome: " + reason);
   });
 
   it("asks before leaving an unsaved service and keeps the draft on cancel", async () => {
@@ -1492,11 +1497,11 @@ describe("Usage failure diagnostics", () => {
     const pages = await open({ metrics: complete, serviceFailures: [], omittedServiceFailureCount: 0, surfaces: [] });
     expect(dialog().textContent).not.toContain(i18n.t("usage.failureReasons"));
     const missing = i18n.t("usage.missingUsage", { count: 1 });
-    await click(missing);
+    await click(i18n.t("usage.missingUsageDetail", { count: 1 }));
     expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ outcome: "success", usageState: "missing_on_success" });
     await tab("usage.shareUsers");
-    expect(buttons(missing)).toHaveLength(3);
-    await act(async () => buttons(missing)[2].click());
+    expect(buttons(missing)).toHaveLength(1);
+    await act(async () => buttons(missing)[0].click());
     await settle();
     expect(pages.mock.calls.at(-1)?.[0]).toMatchObject({ shareId: "one", userEmail: "user@example.test", outcome: "success", usageState: "missing_on_success" });
   });

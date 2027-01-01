@@ -16,6 +16,7 @@ export interface WorkspaceScopeValue {
   /** Lease end, Unix seconds. */
   leaseExpiresAt?: number;
   tenantEmail?: string | null;
+  ownerEmail?: string | null;
   /** Owner only: the Client is listed on the Client Market. */
   marketListed?: boolean;
   configDir?: string;

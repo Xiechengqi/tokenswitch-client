@@ -117,7 +117,7 @@ export function outcomeLabelKey(row: UsageRequest) {
     : `usage.failureClass.${row.failureClass ?? "unknown"}`;
 }
 
-export function successRate(metrics?: UsageMetrics) {
+export function successRate(metrics?: Pick<UsageMetrics, "successCount" | "serviceFailureCount" | "unknownFailureCount">) {
   if (!metrics) return "-";
   const total = metrics.successCount + metrics.serviceFailureCount + metrics.unknownFailureCount;
   return total ? `${(100 * metrics.successCount / total).toFixed(1)}%` : "-";

@@ -50,8 +50,8 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
   return (
     <div className="space-y-3">
       <div className="overflow-x-auto rounded-md border bg-card">
-        <Table>
-          <TableHeader className="[&_th]:normal-case">
+        <Table className="max-sm:block max-sm:min-w-0">
+          <TableHeader className="max-sm:sr-only [&_th]:normal-case">
             <TableRow>
               <TableHead>{t("usage.time", "时间")}</TableHead>
               <TableHead>{t("usage.surface", "应用接口")}</TableHead>
@@ -64,7 +64,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
               <TableHead>{t("usage.outcome", "结果")}</TableHead>
             </TableRow>
           </TableHeader>
-          <TableBody>
+          <TableBody className="max-sm:block">
             {response.isLoading ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
             ) : response.isError ? (

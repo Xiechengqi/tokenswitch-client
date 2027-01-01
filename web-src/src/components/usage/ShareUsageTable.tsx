@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -9,75 +9,86 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { useShareUsage } from "@/lib/query/usage";
-import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
+import type { ShareUsage, UsageFilters } from "@/types/usage";
 import { UsageRecord } from "./UsageRecord";
 import { usageLabels, successRate, fmtInt, getLocaleFromLanguage } from "./format";
+import type { ShareReport } from "./shareUsage";
+import { TokenAmount } from "./TokenAmount";
 
 interface ShareUsageTableProps {
-  range: UsageRangeSelection;
-  filters: UsageFilters;
-  refreshIntervalMs: number;
+  report: ShareReport;
   onRecords: (filters: UsageFilters) => void;
 }
 
-export function ShareUsageTable({ range, filters, refreshIntervalMs, onRecords }: ShareUsageTableProps) {
+export function ShareUsageTable({ report, onRecords }: ShareUsageTableProps) {
   const { t, i18n } = useTranslation();
-  const response = useShareUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
-  const rows = response.data?.data ?? [];
-  const label = usageLabels(t, rows);
+  const [byUser, setByUser] = useState(true);
+  const { shares, people, isLoading, isError } = report;
+  const label = usageLabels(t, shares.map(row => row.share));
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
 
+  function row(metrics: ShareReport["people"][number]["metrics"], share?: ShareUsage, email?: string, child = false) {
+    const name = share && (!child || byUser) ? label(share) : undefined;
+    const shareName = name && <>
+      <div className="truncate font-medium" title={name.name}>{name.name}</div>
+      {name.shortId && <div className="font-mono text-xs text-muted-foreground">{name.shortId}</div>}
+    </>;
+    const user = email !== undefined && (!child || !byUser) && (
+      <div className="truncate text-xs" title={email || undefined}>{email || t("usage.unrecordedUser")}</div>
+    );
+    return (
+      <TableRow key={JSON.stringify([share?.shareId, email])} className={child ? undefined : "bg-muted/25"}>
+        <TableCell className={child ? "pl-6 pr-2" : "px-2"}>
+          {byUser ? <>{user}{shareName}</> : <>{shareName}{user}</>}
+        </TableCell>
+        <TableCell className="text-right tabular-nums"><TokenAmount value={metrics.processedTokens} locale={locale} /></TableCell>
+        <TableCell className="text-right tabular-nums">{fmtInt(metrics.requestCount, locale)}</TableCell>
+        <TableCell className="text-right tabular-nums">{successRate(metrics)}</TableCell>
+        <TableCell className="text-right tabular-nums">
+          <UsageRecord metrics={metrics} onRecords={email === "" ? undefined : onRecords} scope={{ shareId: share?.shareId, userEmail: email }} />
+        </TableCell>
+      </TableRow>
+    );
+  }
+
   return (
-    <div className="overflow-x-auto rounded-md border bg-card">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>{t("usage.share", "分享")}</TableHead>
-            <TableHead>{t("usage.userEmail", "用户邮箱")}</TableHead>
-            <TableHead className="text-right">{t("usage.requests", "请求数")}</TableHead>
-            <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>
-            <TableHead className="text-right">{t("usage.successRate", "成功率")}</TableHead>
-            <TableHead className="text-right">{t("usage.usageCoverage", "用量记录")}</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {response.isLoading ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
-          ) : response.isError ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
-          ) : rows.length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
-          ) : rows.map((share) => {
-            const { name, shortId } = label(share);
-            return (
-              <Fragment key={share.shareId}>
-                <TableRow className="bg-muted/25">
-                  <TableCell>
-                    <div className="font-medium">{name}</div>
-                    {shortId && <div className="font-mono text-xs text-muted-foreground">{shortId}</div>}
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">{t("usage.allUsers", "所有用户")}</TableCell>
-                  <TableCell className="text-right tabular-nums">{fmtInt(share.metrics.requestCount, locale)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{fmtInt(share.metrics.processedTokens, locale)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{successRate(share.metrics)}</TableCell>
-                  <TableCell className="text-right tabular-nums"><UsageRecord metrics={share.metrics} onRecords={onRecords} scope={{ shareId: share.shareId }} /></TableCell>
-                </TableRow>
-                {share.users.map((user) => (
-                  <TableRow key={`${share.shareId}:${user.userEmail}`}>
-                    <TableCell />
-                    <TableCell className="font-mono text-xs">{user.userEmail}</TableCell>
-                    <TableCell className="text-right tabular-nums">{fmtInt(user.metrics.requestCount, locale)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{fmtInt(user.metrics.processedTokens, locale)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{successRate(user.metrics)}</TableCell>
-                    <TableCell className="text-right tabular-nums"><UsageRecord metrics={user.metrics} onRecords={onRecords} scope={{ shareId: share.shareId, userEmail: user.userEmail }} /></TableCell>
-                  </TableRow>
-                ))}
-              </Fragment>
-            );
-          })}
-        </TableBody>
-      </Table>
+    <div className="space-y-2">
+      <div className="inline-flex rounded-md bg-muted p-1 text-xs">
+        {[true, false].map(value => (
+          <button key={String(value)} type="button" aria-pressed={byUser === value} onClick={() => setByUser(value)}
+            className="rounded px-3 py-1.5 text-muted-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-sm">
+            {t(value ? "usage.byUser" : "usage.byShare")}
+          </button>
+        ))}
+      </div>
+      <div className="overflow-x-auto rounded-md border bg-card">
+        <Table className="min-w-0 table-fixed [&_th]:px-2 [&_th]:normal-case [&_td:not(:first-child)]:px-2 [&_td]:py-2">
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-40 sm:w-auto">
+                {t(byUser ? "usage.user" : "usage.share")} / {t(byUser ? "usage.share" : "usage.user")}
+              </TableHead>
+              <TableHead className="w-24 text-right">{t("usage.tokens")}</TableHead>
+              <TableHead className="w-20 text-right">{t("usage.requests")}</TableHead>
+              <TableHead className="w-20 text-right">{t("usage.successRate")}</TableHead>
+              <TableHead className="w-32 text-right">{t("usage.usageCoverage")}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {isLoading || isError || !shares.length ? (
+              <TableRow><TableCell colSpan={5} className="h-28 text-center text-muted-foreground">
+                {t(isLoading ? "common.loading" : isError ? "usage.queryFailed" : "usage.noData")}
+              </TableCell></TableRow>
+            ) : byUser ? people.map(({ metrics, userEmail, shares: parts }) => [
+              row(metrics, parts.length === 1 ? parts[0].share : undefined, userEmail),
+              ...(parts.length > 1 ? parts.map(part => row(part.metrics, part.share, userEmail, true)) : []),
+            ]) : shares.map(({ share, users }) => [
+              row(share.metrics, share, users.length === 1 ? users[0].userEmail : undefined),
+              ...(users.length > 1 ? users.map(user => row(user.metrics, share, user.userEmail, true)) : []),
+            ])}
+          </TableBody>
+        </Table>
+      </div>
     </div>
   );
 }

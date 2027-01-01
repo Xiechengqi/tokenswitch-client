@@ -3,6 +3,8 @@ import { beforeAll, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { ClientStatsTable } from "./ClientStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
+import { groupShareUsage } from "./shareUsage";
+import type { UsageMetrics } from "@/types/usage";
 import { ShareUsageTable } from "./ShareUsageTable";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { RequestLogTable } from "./RequestLogTable";
@@ -10,7 +12,7 @@ import { RequestLogTable } from "./RequestLogTable";
 const uuid = "12345678-1234-4567-89ab-123456789abc";
 const deleted = "abcdef01-1234-4567-89ab-123456789abc";
 const props = { range: { preset: "7d" }, filters: {}, refreshIntervalMs: 0 } as const;
-const metrics = { failureCount: 14, requestCount: 14, successCount: 0, serviceFailureCount: 14, unknownFailureCount: 0 };
+const metrics = { processedTokens: 12000, failureCount: 14, requestCount: 14, successCount: 0, serviceFailureCount: 14, unknownFailureCount: 0 };
 const services = [
   ["svc-7", "Unique"], ["svc-7", "Unique"], ["svc-8", "Twin"], [uuid, "Twin"], [deleted, deleted],
 ].map(([bundleId, providerName], index) => ({
@@ -41,10 +43,14 @@ vi.mock("@/lib/query/usage", () => ({
   useClientUsage: () => ({ data: { data: [classified, { ...client, clientFamily: "workbuddy" }] } }),
   useProviderBundles: () => ({ data: { data: services.slice(1) } }),
   useUsageRequests: () => ({ data: { data: services } }),
-  useShareUsage: () => ({ data: { data: services.slice(1).map(row => ({
-    shareId: row.bundleId, shareName: row.providerName, users: [], metrics,
-  })) } }),
 }));
+
+const report = {
+  isLoading: false, isError: false,
+  ...groupShareUsage(services.slice(1).map(row => ({
+    shareId: row.bundleId, shareName: row.providerName, users: [], metrics: metrics as UsageMetrics,
+  }))),
+};
 
 beforeAll(() => i18n.changeLanguage("zh"));
 
@@ -69,7 +75,7 @@ it.each([true, false])("shows the full backend breakdown and uses a single total
 it.each([
   ["服务", <ProviderStatsTable {...props} />],
   ["请求记录", <RequestLogTable {...props} />],
-  ["分享", <ShareUsageTable {...props} onRecords={() => {}} />],
+  ["分享", <ShareUsageTable report={report} onRecords={() => {}} />],
 ] as const)("only disambiguates distinct IDs and missing names in %s", (name, table) => {
   const html = renderToStaticMarkup(table);
   if (name === "请求记录") {
@@ -92,4 +98,23 @@ it("distinguishes missing blocked model history from a literal model named unkno
   const rows = table.querySelectorAll("tbody tr");
   expect(rows[0].textContent).toContain("没记录");
   expect(rows[1].textContent).toContain("unknown");
+});
+
+it.each([<ProviderStatsTable {...props} />, <ModelStatsTable {...props} />])("shortens summary tokens with exact accessible values", table => {
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(table);
+  expect(host.querySelector('[title="12,000"][aria-label="12,000"]')?.textContent).toBe("1.2 万");
+});
+
+it("removes the global table minimum and cell rules for two-line mobile requests", () => {
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(<RequestLogTable {...props} />);
+  const table = host.querySelector("table")!;
+  const row = table.tBodies[0].rows[1];
+  expect.soft(table.classList.contains("max-sm:min-w-0")).toBe(true);
+  for (const rule of ["max-sm:[&>td]:border-0", "max-sm:[&>td]:h-auto", "max-sm:grid-cols-[auto_minmax(0,1fr)]"]) {
+    expect.soft(row.classList.contains(rule), rule).toBe(true);
+  }
+  expect.soft(row.cells[4].classList.contains("max-sm:col-span-2")).toBe(true);
+  expect.soft(row.cells[4].textContent).toContain("Unique");
 });

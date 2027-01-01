@@ -224,6 +224,7 @@ function ClientConsole() {
       };
     return {
       ...OWNER_SCOPE,
+      ownerEmail: context?.auth?.ownerEmail,
       onOwnerTransferred: (context?.ownerChangeRequiresLogin ?? (isRemoteWebMode() && !context?.localOwner))
         ? ownerTransferred : undefined,
       canManageProcess: context?.canManageProcess === true && (!isRemoteWebMode() || !usingApiToken()),
