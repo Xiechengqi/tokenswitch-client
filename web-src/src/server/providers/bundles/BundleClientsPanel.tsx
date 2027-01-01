@@ -141,7 +141,7 @@ export function BundleClientsPanel({ coverage, bundleId }: { coverage: ClientCov
               </h3>
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("providerBundle.clientObservationHint", {
-                  defaultValue: "按请求头自报的客户端统计经此供应商的请求，只用于发现问题，不代表兼容性结论。",
+                  defaultValue: "按请求头自报的客户端统计经此服务的请求，只用于发现问题，不代表兼容性结论。",
                 })}
               </p>
             </div>

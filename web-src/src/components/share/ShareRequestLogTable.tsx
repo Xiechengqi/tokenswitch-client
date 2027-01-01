@@ -5,7 +5,7 @@ import { formatRelativeTime } from "@/utils/providerQuotaUi";
 import { useUsageRequests } from "@/lib/query/usage";
 import { RequestLogRow } from "@/components/usage/RequestLogRow";
 import { useRequestDetail } from "@/components/usage/RequestDetailPanel";
-import { isFailedRequest, outcomeLabelKey } from "@/components/usage/format";
+import { isFailedRequest, outcomeLabelKey, usageLabels } from "@/components/usage/format";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -55,6 +55,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
   const [expanded, setExpanded] = useState(false);
   const { page, first, query: { data, isLoading, isError } } = history;
   const logs = data?.data ?? [];
+  const label = usageLabels(t, logs);
   const total = data?.meta?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const canGoPrev = page > 0;
@@ -156,7 +157,7 @@ export function ShareRequestLogTable({ history, shareScoped }: {
                 </TableHeader>
                 <TableBody className="block lg:table-row-group">
                   {!isLoading && logs.length ? logs.map(log => (
-                    <RequestLogRow key={log.requestId} row={log} compact onSelect={shareScoped ? undefined : select} />
+                    <RequestLogRow key={log.requestId} row={log} service={label(log)} compact onSelect={shareScoped ? undefined : select} />
                   )) : (
                     <TableRow className="block lg:table-row">
                       <TableCell colSpan={6} className="block h-24 text-center text-muted-foreground lg:table-cell">

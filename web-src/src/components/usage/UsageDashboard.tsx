@@ -28,7 +28,7 @@ import {
   type UsageRangeSelection,
 } from "@/types/usage";
 import { ClientStatsTable } from "./ClientStatsTable";
-import { usageService, usageModel, getLocaleFromLanguage } from "./format";
+import { usageLabels, usageModel, getLocaleFromLanguage } from "./format";
 import { ModelStatsTable } from "./ModelStatsTable";
 import { ProviderStatsTable } from "./ProviderStatsTable";
 import { RequestLogTable } from "./RequestLogTable";
@@ -107,6 +107,8 @@ export function UsageDashboard({ initial, selection }: {
     range,
     options: { refetchInterval: refreshIntervalMs || false },
   }).data?.data;
+  const serviceLabel = usageLabels(t, facets?.bundles ?? []);
+  const shareLabel = usageLabels(t, facets?.shares ?? []);
   // Grouped rows use the normalized address, while the options keep the recorded spelling.
   const userOption = facets?.users.find(item => item.userEmail.toLowerCase() === userEmail?.toLowerCase())?.userEmail ?? userEmail;
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
@@ -187,11 +189,11 @@ export function UsageDashboard({ initial, selection }: {
           })}
         </div>
 
-        <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有供应商")}>
-          {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{usageService(t, item).name}</SelectItem>)}
+        <FilterSelect value={encoded(bundleId)} onChange={(value) => setBundleId(decoded(value))} placeholder={t("usage.allProviders", "所有服务")}>
+          {(facets?.bundles ?? []).map((item) => <SelectItem key={item.bundleId} value={encoded(item.bundleId)}>{serviceLabel(item).text}</SelectItem>)}
         </FilterSelect>
         <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
-          {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{item.shareName || item.shareSlug || item.shareId}</SelectItem>)}
+          {(facets?.shares ?? []).map((item) => <SelectItem key={item.shareId} value={encoded(item.shareId)}>{shareLabel(item).text}</SelectItem>)}
         </FilterSelect>
         <FilterSelect value={encoded(userOption)} onChange={(value) => setUserEmail(decoded(value))} placeholder={t("usage.allUsers", "所有用户")}>
           {(facets?.users ?? []).map((item) => <SelectItem key={item.userEmail} value={encoded(item.userEmail)}>{item.userEmail}</SelectItem>)}
@@ -199,7 +201,7 @@ export function UsageDashboard({ initial, selection }: {
         <FilterSelect value={modelKey ? encoded(modelKey) : ALL} onChange={changeModel} placeholder={t("usage.allModels", "所有模型")}>
           {(facets?.models ?? []).filter((item) => app === "all" || item.app === app).map((item) => {
             const key = JSON.stringify([item.app, item.actualModel]);
-            return <SelectItem key={key} value={encoded(key)}>{item.app} · {usageModel(t, item.actualModel)}</SelectItem>;
+            return <SelectItem key={key} value={encoded(key)}>{t(`usage.appFilter.${item.app}`)} · {usageModel(t, item.actualModel)}</SelectItem>;
           })}
         </FilterSelect>
         <FilterSelect value={encoded(failure ?? outcome)} onChange={changeResult} placeholder={t("usage.allOutcomes", "所有结果")}>
@@ -220,7 +222,7 @@ export function UsageDashboard({ initial, selection }: {
           }
         }} placeholder={t("usage.allUsageStates", "所有用量状态")}>
           <SelectItem value={encoded("missing_on_success")}>{t("usage.usageState.missing_on_success")}</SelectItem>
-          {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, item.value)}</SelectItem>)}
+          {(facets?.usageStates ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{t(`usage.usageState.${item.value}`, t("common.unknown"))}</SelectItem>)}
         </FilterSelect>
         <FilterSelect value={encoded(clientFamily)} onChange={(value) => setClientFamily(decoded(value))} placeholder={t("usage.allClients", "所有客户端")}>
           {(facets?.clients ?? []).map((item) => <SelectItem key={item.value} value={encoded(item.value)}>{agentClientLabel(item.value, null, { unrecorded: t("usage.clientUnrecorded", "未记录"), other: t("usage.clientOther", "其他客户端") })}</SelectItem>)}
@@ -237,9 +239,9 @@ export function UsageDashboard({ initial, selection }: {
       <UsageTrendChart range={range} filters={filters} rangeLabel={rangeLabel} refreshIntervalMs={refreshIntervalMs} />
 
       <Tabs ref={records} value={tab} onValueChange={value => { setTab(value); jumpKey.current = null; }}>
-        <TabsList className="max-w-full flex-wrap justify-start [&>button]:min-w-0">
+        <TabsList className="max-w-full flex-wrap justify-start [&>button]:min-w-0 [&>button]:shrink-0">
           <TabsTrigger value="requests" className="gap-2"><ListFilter className="h-4 w-4" />{t("usage.requestLogs", "请求记录")}</TabsTrigger>
-          <TabsTrigger value="providers" className="gap-2"><Activity className="h-4 w-4" />{t("usage.providerStats", "供应商")}</TabsTrigger>
+          <TabsTrigger value="providers" className="gap-2"><Activity className="h-4 w-4" />{t("usage.providerStats", "服务")}</TabsTrigger>
           <TabsTrigger value="models" className="gap-2"><BarChart3 className="h-4 w-4" />{t("usage.modelStats", "模型")}</TabsTrigger>
           <TabsTrigger value="shares" className="gap-2"><Share2 className="h-4 w-4" />{t("usage.shareUsers", "分享和用户")}</TabsTrigger>
           <TabsTrigger value="clients" className="gap-2"><Bot className="h-4 w-4" />{t("usage.clientStats", "客户端")}</TabsTrigger>
@@ -257,7 +259,7 @@ export function UsageDashboard({ initial, selection }: {
 
 function FilterSelect({ value, onChange, placeholder, children }: { value: string; onChange: (value: string) => void; placeholder: string; children: React.ReactNode }) {
   return <Select value={value} onValueChange={onChange}>
-    <SelectTrigger className="h-9 w-[145px] max-w-full [&>span]:truncate [&>svg]:shrink-0" title={placeholder}><SelectValue /></SelectTrigger>
-    <SelectContent className="max-w-[320px]"><SelectItem value={ALL}>{placeholder}</SelectItem>{children}</SelectContent>
+    <SelectTrigger className="min-h-9 h-auto w-[145px] max-w-full py-1 [&>span]:whitespace-normal [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>span]:text-left [&>svg]:shrink-0" title={placeholder}><SelectValue /></SelectTrigger>
+    <SelectContent className="max-w-[320px] [overflow-wrap:anywhere]"><SelectItem value={ALL}>{placeholder}</SelectItem>{children}</SelectContent>
   </Select>;
 }

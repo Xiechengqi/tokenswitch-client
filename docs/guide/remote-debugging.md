@@ -1,6 +1,6 @@
 # Remote Debugging
 
-Remote debugging is intended for diagnosing a Server through its Router Client Tunnel without SSH access to the host. It does not make administrative APIs anonymous.
+Remote debugging is intended for diagnosing a Client through its Router tunnel without SSH access to the host. It does not make administrative APIs anonymous.
 
 ## Access model
 
@@ -25,7 +25,7 @@ GET  /web-api/debug/upgrade/status?taskId={taskId}
 GET  /web-api/debug/upgrade/stream?taskId={taskId}
 ```
 
-Router allows only these exact paths to bypass its Web login check and forwards the debug bearer token to Server for capability and expiration validation. Generic invoke/admin paths remain private.
+Router allows only these exact paths to bypass its Web login check and forwards the debug bearer token to Client for capability and expiration validation. Generic invoke/admin paths remain private.
 
 ## Restart evidence
 

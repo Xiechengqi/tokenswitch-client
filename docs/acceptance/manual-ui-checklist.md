@@ -7,7 +7,7 @@ scripts, or automated click flows.
 ## Scope
 
 - Validate the Web UI against Server product requirements, Server APIs, and `assets/contract/web-runtime-contract.json`.
-- Retained pages: Providers, Shares, Usage, Settings/Auth/Router/Backup, Accounts/OAuth/quota.
+- Retained pages: Services, Shares, Usage, Settings/Auth/Router/Backup, Accounts/OAuth/quota.
 - Excluded from server (must not appear): Universal Providers, import-current-CLI-config, skills, MCP, OpenClaw workspace/tools/agents, Hermes, OMO, Tauri shell, updater, deeplink, Claude Desktop profile writing, WebDAV/S3 sync, speedtest, local CLI session parsing, `codex_responses_ws`.
 
 ## Viewports
@@ -21,15 +21,15 @@ Run the checks manually at:
 
 - [ ] 在 390 和 1360 像素宽度下，分别用四种语言和浅色、深色主题检查操作失败提示。长英文原文应截短并换行，HTML、密钥、授权码和登录参数不得出现在页面、弹条或报错详情中。断网后提示检查网络，主动取消请求不提示断网。
 - [ ] 添加 Claude 账号时粘贴上次登录的授权码。确认返回 400，输入框下提示改用本次授权码，无需关闭表单即可重新粘贴。换绑归属邮箱时，验证码错误和次数耗尽仍在弹窗内显示。
-- [ ] 对缺少订阅身份、账号已变更或账号已不存在的服务点「连接」。确认站长只在卡片上看到原因，不重复弹条。「设置账号」打开对应服务的账号区，上方显示同一句原因。原账号重新登录后若绑定仍有效，直接重试连接。换了账号或身份版本时，重新选择并保存。连接成功后旧提示消失。
+- [ ] 对缺少订阅身份、账号已变更或账号已不存在的服务点「连接」。确认所有者只在卡片上看到原因，不重复弹条。「设置账号」打开对应服务的账号区，上方显示同一句原因。原账号重新登录后若绑定仍有效，直接重试连接。换了账号或身份版本时，重新选择并保存。连接成功后旧提示消失。
 - [ ] 检查重复地址前缀、无效前缀、两个窗口修改同一服务和无效账号文件的提示。版本冲突时先复制输入内容再重新打开编辑。保存时断网应保留草稿，按是否读到最新配置给出不同提示，仅在有 HTTP 错误状态时附上状态码。若收到订阅身份冲突，显示占用服务名，名称不可用时省略，不显示身份指纹。
 
 - Shell renders without blank first screen after setup/login state is known.
 - Navigation labels do not wrap into unreadable text or overlap icons.
 - Topbar actions remain clickable and do not cover page content.
 - [ ] 在 1360、768、390 和 320 像素宽度下切换简体中文、繁体中文、英文和日文。无需悬停即可依次看到「账号、分享、使用统计、终端、设置」的图标与文字，名称完整，页面不横向滚动。账号用人物图标，使用统计用柱状图标。按 Tab 核对焦点顺序与画面一致，读屏名称与文字一致。
-- [ ] 768 像素及以上时，导航与标志、刷新、添加供应商同一行，添加按钮有文字。窄屏时，刷新和添加只显示图标，读屏能区分两项。导航单独占第二行，各项等宽，图标在上，文字在下，触控高度至少 44 像素。滚动后只有这两行固定，总高不超过 120 像素。筛选条随列表滚动，键盘焦点不被遮挡。
-- [ ] 分别用禁用终端的站长和租客工作区核对四个入口均匀排列，仍能打开使用统计。有终端权限时，打开、最小化和关闭终端，核对按钮高亮与按下状态。
+- [ ] 768 像素及以上时，导航与标志、刷新、添加服务同一行，添加按钮有文字。窄屏时，刷新和添加只显示图标，读屏能区分两项。导航单独占第二行，各项等宽，图标在上，文字在下，触控高度至少 44 像素。滚动后只有这两行固定，总高不超过 120 像素。筛选条随列表滚动，键盘焦点不被遮挡。
+- [ ] 分别用禁用终端的所有者和租客工作区核对四个入口均匀排列，仍能打开使用统计。有终端权限时，打开、最小化和关闭终端，核对按钮高亮与按下状态。
 - Tables scroll horizontally when needed instead of overflowing the viewport.
 - Buttons and inputs keep stable dimensions while loading or changing state.
 - Input and textarea placeholder text stays visibly lighter than entered values in both themes.
@@ -40,40 +40,40 @@ Run the checks manually at:
 
 ## 浏览器返回、前进和刷新
 
-- [ ] 在 390 和 1360 像素宽度下，从另一个网页进入独立 Client。分别打开账号、分享、使用统计、设置、添加与编辑供应商。用浏览器返回、手机侧滑或系统返回键回到来源页，检查焦点和滚动位置。前进应重新打开。再用关闭、取消或 Esc 连续开关五次，按一次返回应回到进入 Client 之前的网页。
-- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|connection|backup|advanced` 和 `section=service-alerts|server-storage`。旧链接 `tab=share` 打开「连接」，页面写入 `tab=connection`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见供应商，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
+- [ ] 在 390 和 1360 像素宽度下，从另一个网页进入独立 Client。分别打开账号、分享、使用统计、设置、添加与编辑服务。用浏览器返回、手机侧滑或系统返回键回到来源页，检查焦点和滚动位置。前进应重新打开。再用关闭、取消或 Esc 连续开关五次，按一次返回应回到进入 Client 之前的网页。
+- [ ] 刷新或复制链接到新窗口，核对 `?view=auth|shares|usage|settings`、设置的 `tab=general|connection|backup|advanced` 和 `section=service-alerts|server-storage`。旧链接 `tab=share` 打开「连接」，页面写入 `tab=connection`。分栏切换不增加返回次数。`?editBundle=<编号>` 只打开当前工作区的可见服务，无效编号回首页。`?add=1` 刷新后打开空表单。地址、历史状态和浏览器存储不应新增密钥、邮箱、搜索词或草稿内容。
 - [ ] 从首页失败记录进使用统计，筛选后点「打开服务」，返回时检查统计筛选。再检查分享进入设置、账号进入编辑、首页进入异常通知设置、诊断和连接弹窗。打开更多菜单、删除确认或邀请弹窗后返回，不应离站或触发确认。
-- [ ] 修改供应商或高级设置后返回，选择继续编辑，原值仍在。再次返回并放弃才关闭。保存进行中返回，检查保存结果只处理一次。登录失效后重新登录，核对当前页与返回行为。
-- [ ] 在 Router 的站长、租客和终端 iframe 中核对登录、切换和关闭，Client 不向宿主追加历史记录。保留 `routerOrigin` 和 `embed=1`，租客首次配置的 `add=1` 仅在空工作区打开一次。
+- [ ] 修改服务或高级设置后返回，选择继续编辑，原值仍在。再次返回并放弃才关闭。保存进行中返回，检查保存结果只处理一次。登录失效后重新登录，核对当前页与返回行为。
+- [ ] 在 Router 的 Client 所有者、租客和终端 iframe 中核对登录、切换和关闭，Client 不向宿主追加历史记录。保留 `routerOrigin` 和 `embed=1`，租客首次配置的 `add=1` 仅在空工作区打开一次。
 
-## Providers
+## Services
 
 - New Custom Bundles default to `Custom Provider` and a neutral sliders icon in both the Family picker and editor. Enabled Apps and authentication defaults come from the Registry. Missing Custom icons use the neutral display fallback; existing explicit names and icons are preserved.
 - Neither Custom creation nor editing exposes a Quick preset control, including in advanced settings. Configure enabled APIs, upstream protocol, authentication and model policy through their dedicated fields; there is no template action that silently disables other APIs or changes model-policy scope. Existing Anthropic Bearer relays keep their names, icons, enabled APIs, bindings, stored credentials and model policies when opened or saved with an unrelated edit. Bearer authentication remains explicitly configurable in advanced compatibility settings; retained Registry recipes are compatibility/coverage evidence, not UI actions.
 - A new Custom Provider asks once for an address and API Key, then lets the operator tick the interfaces to open. Each interface row shows the URL it will call. All interfaces send the Key as a Bearer token so that one Share can serve them; a lone interface returns to its native protocol and authentication. An interface can use its own address, Key, protocol or authentication from its row. Interfaces that cannot share one address show an inline warning with a repair action where one exists. Ticking another interface on a saved Provider asks for the Key again. Advanced compatibility starts collapsed; selecting another protocol updates recommended authentication from the Registry, independent of the client App. Only Driver-supported combinations appear in advanced settings, and URL-parameter authentication carries a key-exposure warning.
 - Existing Custom Bearer relays keep their stored authentication when opened, when advanced settings are expanded, and when unrelated fields are saved. Choosing protocol recommendations is explicit and any actual binding change still requires the rebind preview/confirmation. Saved bindings stay pinned across restart; no authentication probing or automatic inference retry occurs.
 - Saving a Custom draft first validates the unsaved endpoints, credential patches and sharing intent. A mismatch identifies the affected App and opens its relevant field/advanced settings without writing a partial Provider. Authentication or tenant conflicts never show the generic refresh message reserved for actual revision/preview expiry. The editor is disabled while saving.
-- Protocol-only rebinds with unchanged credential source preserve capacity pools; Provider saves/rebinds preserve Share URLs, grants, Token/USD-equivalent usage, pending quota policies and manual corrections. No production upstream or Router acceptance is implied by a local validation success.
+- Protocol-only rebinds with unchanged credential source preserve capacity pools; service saves/rebinds preserve share URLs, grants, Token/USD-equivalent usage, pending quota policies and manual corrections. No production upstream or Router acceptance is implied by a local validation success.
 
-- The page lists Provider Bundles rather than separate per-App Provider records. Each Bundle title shows the logos for every supported Claude, Codex, and Gemini Surface.
+- The page lists services rather than separate per-App service records. Each Bundle title shows the logos for every supported Claude, Codex, and Gemini Surface.
 - Check the compact editor header, upstream account or credential summary, API and model summary, Agent clients, health checks and Access and permissions at 320, 375, 390, 768 and 1366 pixels in English and Chinese with both themes. Long IDs wrap within their cards. Check keyboard navigation, focus and visible errors.
 - Agent clients follows Application interfaces. The summary groups client names and logos by reviewed support, including local-test-only clients. Verify the expanded limitations and saved request observations. Draft compatibility follows enabled interfaces. Observations never change reviewed support.
 - The edit page has five sections: Connection, APIs and models, Access, Health checks and Advanced. On wide screens they form a left navigation and on phones a horizontally scrolling tab strip. Each status dot matches its section and has a text equivalent. Switching sections keeps the draft, needs no save and hides any revealed Key. Collapsible details inside a section start collapsed, and manual changes persist per workspace and Bundle. Deep links and error navigation open the right section and temporarily reveal the relevant control without overwriting saved preferences.
 - Search for 百炼 and distinguish the China and International entries. Filtering keeps the selected type, ID and draft. Selecting a type card opens the connect page directly; there is no Next button. Change the type from the connect page, cancel, and verify notes and credentials survive. Confirm it and verify the old configuration is discarded. The connect page starts at the top, shows only required fields and keeps the rest under More settings. A blank form shows no errors until Check or Save is used; then focus moves to the first problem.
 - Opening or expanding a saved static-key Bundle must issue zero credential reads. Reveal one AWS slot, cancel a delayed read, collapse and reopen, then replace and undo a change. Clear and undo the optional session token. Duplicating a managed Bundle retains its account binding. No duplicate copies credentials or Share grants.
-- Enter an invalid Share-wide limit alongside a Provider edit. Verify zero writes before correction. Paused Shares retain editable fields. Editing an old Provider without a Share never creates access until Connect is selected. During a delayed initial read or a read failure, Share activation and saving are unavailable. Check recovery after retry and a conflicting revision or deletion.
+- Enter an invalid share-wide limit alongside a service edit. Verify zero writes before correction. Paused shares retain editable fields. Editing an old service without a share never creates access until Connect is selected. During a delayed initial read or a read failure, share activation and saving are unavailable. Check recovery after retry and a conflicting revision or deletion.
 - Verify pending and rejected Router responses remain visible with a refresh action. The saved revision, exact access error and pending retry must reflect server responses. Verify a successful refresh, including a local-only Client.
 - Create a Custom Bundle with only Codex enabled. After saving, change Responses to Chat or change authentication, save, and confirm the binding summary. Reopen and verify the protocol, auth field, endpoint, and retained credential; disabled Claude/Gemini must not require credentials. Cancelling confirmation leaves all server data unchanged.
-- If Share saving fails after Provider saving succeeds, the page must say which stage failed, retain the Share draft, and allow retry without writing the Provider again. A lost Provider response must trigger a read-back and preserve entered values; it must not silently report success or automatically repeat credential writes.
-- Add Provider starts with one Family selector sourced from the Server Provider registry. Selecting a Family automatically creates its complete authoritative Surface set; the operator never adds or removes arbitrary App records.
-- Choose a type, configure credentials and use Save and connect without opening optional Access and permissions. Check the new address and connection dialog after sync. Duplicate a Provider and verify that the new Share grants access only to the workspace owner.
+- If share saving fails after service saving succeeds, the page must say which stage failed, retain the share draft, and allow retry without writing the service again. A lost service response must trigger a read-back and preserve entered values; it must not silently report success or automatically repeat credential writes.
+- “Add service” starts with “Choose provider”. Selecting a provider creates the complete set of interfaces defined in the registry. The user cannot add or remove arbitrary interfaces.
+- Choose a provider, configure credentials and use Save and connect without opening optional Access and permissions. Check the new address and connection dialog after sync. Duplicate a service and verify that the new share grants access only to the workspace owner.
 - The Family selector has four product categories in fixed order: Custom, Sign in with an account, Plan keys, and Pay-as-you-go keys. Custom is pinned first without a repeated heading. Every other category carries one line saying what to bring, and fully verified types come first inside it. Every typed coding plan and Ollama API Key belongs to Plan keys. A future Family without an explicit category defaults to Pay-as-you-go keys.
 - [ ] Each plan card names the plan and site. After choosing one, the key field says which key to use and links to where it is issued. A key with a documented pay-as-you-go prefix (Bailian, Xiaomi MiMo, MiniMax) shows a warning that disappears after correction and never blocks saving. Experimental types explain that real accounts have not been verified.
 - [ ] Searching 千问, 豆包, 方舟, moonshot, 亚马逊, 订阅 and 套餐 finds the matching types. Searching claude lists only Claude accounts, the Anthropic key and Bedrock. A search without results offers Custom and opens its form directly. App buttons still filter by supported App.
 - [ ] Volcengine Coding Plan saves with only the plan key. Its Access Key pair sits in an optional usage group that recommends a read-only sub-user. One key without the other is refused at the empty field. The card says usage is hidden and its link focuses the Access Key ID field. Plans without a usage lookup say so in gray, without a refresh button.
 - Every visible, creatable Family appears exactly once, including Custom, and the matrix matches the provider coverage audit. OpenCode, OpenClaw, Hermes, Claude Desktop, Universal Providers, raw env/TOML editors, automatic failover, and outbound proxy controls never appear.
-- Selecting Grok OAuth shows Claude and Codex interface rows. Existing Cursor OAuth and API Key bundles open a read-only migration preview with their saved models and Share references. Starting Grok setup opens a new OAuth binding. Expanding another interface retains the current Bundle draft.
-- Bundle name, Family identity, OAuth/managed account, shared credentials, common endpoint, shared driver options, test configuration, Provider-level timeouts, and Access and permissions controls remain at Bundle level.
+- Selecting Grok OAuth shows Claude and Codex interface rows. Existing Cursor OAuth and API Key bundles open a read-only migration preview with their saved models and share references. Starting Grok setup opens a new OAuth binding. Expanding another interface retains the current Bundle draft.
+- Bundle name, Family identity, OAuth/managed account, shared credentials, common endpoint, shared driver options, test configuration, service-level timeouts, and Access and permissions controls remain at Bundle level.
 - At 1360 and 390 px, create a Custom service with just a name, address and Key. All three APIs share unrestricted passthrough. Check an upstream listing only `relay-model`. The amber summary and each API warning must wrap without horizontal scrolling. With one API enabled the warning appears in the result. Save remains available.
 - Use the warning action. Only that API switches to a fixed model. Focus moves to the empty required input. Select a checked model and save. Verify that missing default test models use listed alternatives, manual choices survive, and editing or copying a saved service preserves its fixed models.
 - [ ] 在 1360 和 390 像素宽度下新建 OpenRouter 服务，确认新建页、保存内容和首页摘要均为 Claude / Codex 全部透传，连接命令不含自动检测模型，切回固定时 Codex 预填 `openai/gpt-5.4`，编辑或复制旧服务保留原模型。
@@ -89,7 +89,7 @@ Run the checks manually at:
 - [ ] 修好测试服务并保存，确认没有自动发起检测。点「现在检测」或「重新检测」，运行中不能重复点击。使用相同的检测模型成功后，无需等待定时刷新即可看到正常状态。无权限和不支持检测时没有检测按钮。
 - [ ] 默认健康检查和「模型调用」先用 Codex，Copilot 用 `gpt-5-mini`，Kiro 用固定模型。关闭 Codex 后，两者都用 Claude 的 `claude-haiku-4.5`。两者的连接说明都不写自动选的测试模型，只提示核对模型名。用户自己填的测试模型仍会写入。Kiro 的 Codex 不指定客户端模型。真实账号尚未验证。
 - The Application interfaces card follows the saved scope or the new service defaults. A shared policy is editable once and its effective value appears on every applicable interface. Families with mixed mode capabilities require independent policies. A fixed-passthrough interface can still filter exact request model IDs.
-- Under Pass through, Denylist and Allowlist are mutually exclusive. An unconfigured Provider opens on Denylist. Clearing the last model and saving allows all request models. In Application interfaces, expand a row and edit its independent rule. Merge to a shared rule, choose the source when rules differ, and verify each row's effective rule before saving. In Router, close one interface on the Share, save and reopen. Verify the same Provider policy and the original Provider enablement in Client Web. Cancelling discards the draft.
+- Under Pass through, Denylist and Allowlist are mutually exclusive. An unconfigured service opens on Denylist. Clearing the last model and saving allows all request models. In Application interfaces, expand a row and edit its independent rule. Merge to a shared rule, choose the source when rules differ, and verify each row's effective rule before saving. In Router, close one interface on the share, save and reopen. Verify the same service policy and the original service enablement in Client Web. Cancelling discards the draft.
 - In independent mode, expand an interface to edit its policy. Keep custom endpoint, protocol, authentication, credentials and headers editable, including on a single-interface Family. Shared rows without editable fields have no disclosure arrow. The enable switch works independently.
 - In Client, hover over the interface info icon to inspect the saved runtime. Switch between summary and JSON and copy the JSON. A draft change must leave saved values intact. Router Share editing must not expose the runtime.
 - For WorkBuddy and CodeBuddy, inspect the All, Selectable and Restricted tabs in both sites. Check the CLI counts, comparison differences, per-ID restrictions, context, price and default reasoning. Search for a disabled or comparison-only model and verify it cannot change the draft. Switch accounts while discovery is pending. A failed comparison must leave the primary list and admin session intact. Confirm a signed manual Share refresh never advertises diagnostic rows.
@@ -99,15 +99,15 @@ Run the checks manually at:
 - Use Check beside the Key before the first save, with a valid Key, an invalid Key, an unreachable address and an upstream without a model list. Results name each interface, its latency, HTTP status and a next step. A missing model list is not reported as a failed connection. Found models are offered in the model fields, and a fixed model the upstream does not list is named with a link to its setting. Send test message issues one real request per interface and may be billed; Check alone does not generate. Changing the address, Key or interfaces clears the result, and leaving the page cancels a running check. No Provider, Share, usage or health record is created. On a saved Provider, Check uses the stored Key unless a new one is typed.
 - Automatic health-check App is read-only and always follows Codex → Claude → Gemini among enabled, probe-capable Surfaces. No manual selector appears; an untestable Bundle is labelled unsupported. The model resolves as Surface override → that App's Provider override → that App's Server default. Provider and Surface override inputs stay blank when inheriting and show the inherited value as a light placeholder that disappears on focus.
 - Opening a legacy Bundle configured to test Claude while Codex is enabled displays Codex without applying Claude's model override to it. Disabling Codex changes the read-only App to Claude, then Gemini if appropriate. A failing or rate-limited selected App does not silently select a different API. Saving and reopening keep the fixed automatic policy.
-- Request, first-byte, and stream-idle timeouts resolve field by field as Provider override → Server default. All three are entered and displayed in seconds. They appear once at Bundle scope, outside individual interface rows; blank inputs preserve inheritance and show the Server values as light placeholders that disappear on focus.
+- Request, first-byte, and stream-idle timeouts resolve field by field as service override → Client default. All three are entered and displayed in seconds. They appear once at Bundle scope, outside individual interface rows; blank inputs preserve inheritance and show the Client values as light placeholders that disappear on focus.
 - No editable raw Provider JSON, env object, TOML, `settingsConfig`, `meta`, cache/thinking/governance switch, image model, or video model appears. Saved Surfaces may expose the secret-free compiled Runtime Plan under a collapsed, read-only Effective Runtime Configuration diagnostic with a copy action.
-- Custom Header and Query authentication require an explicit header or query-parameter name. Custom Header names, extra Header names, URL fields, timeout ranges, and test-model length reject invalid values before save and are revalidated by the Server.
+- Custom Header and Query authentication require an explicit header or query-parameter name. Custom Header names, extra Header names, URL fields, timeout ranges, and test-model length reject invalid values before save and are revalidated by the Client.
 - Managed Families require one explicitly selected compatible Account shared by their enabled Surfaces. Account and quota refresh updates do not mark unrelated Bundle fields dirty.
 - Static secrets use authenticated slot-scoped reveal and password controls. Opening or revealing a secret does not dirty the draft; edits submit `replace`, an unchanged secret submits `keep`, and clearing an optional secret submits `clear`. List and detail responses remain redacted.
 - Disabling a Surface removes it from the Bundle's enabled App set. That Surface requires no credential, is absent from the active runtime index and routes, and is excluded from Bundle Share bindings; a read-only compile diagnostic may still be returned for editing.
 - Fixed Family/Profile identity, canonical website, endpoint, protocol, and auth fields cannot be changed through display-name or metadata edits. The Custom Family exposes only the explicit custom controls allowed by the registry.
 - The editor has exactly one global Save action at the bottom. There are no per-tab Save buttons, and saving submits the complete Bundle plus the one Bundle-scoped Share configuration.
-- Create/edit/test/fetch-model actions follow the capability gates of the active Surface without introducing a current/selected Provider state.
+- Create/edit/test/fetch-model actions follow the capability gates of the active Surface without introducing a current/selected service state.
 - Bundle cards and the editor expose no Switch, Select, Set Current, Clear Current, or hot-switch action. Runtime routing is resolved from the request route, Bundle Surface, or Share binding.
 - Bundle cards show the explicit Global or Per-App scope and each enabled App's effective model policy. A Global summary is compacted once, while fixed Profile exceptions remain labelled separately and long model names truncate without resizing actions.
 - Saving, reloading, editing, and deleting a Bundle preserve its complete Surface set and revision. One confirmation removes an exclusively bound Share and its Bundle. Stale revisions, mixed bindings, active rentals and in-flight requests must block removal.
@@ -116,51 +116,51 @@ Run the checks manually at:
 
 - [ ] 在 1360 和 390 宽度下检查总额度用到 90% 或距到期 3 天的提醒，确认用完或到期后首页显示原因，点击可定位上限或到期时间，调高上限、清零或延期并保存后可再次调用，手动暂停仍保留，页面无横向溢出。
 - [ ] 同一 Bundle 开启 Claude/Codex/Gemini 多个 API 后，Router Client 卡片连接按钮左侧
-  只显示一个供应商 Logo，且与 Server 保存的图标/颜色一致，App 图标独立显示。
+  只显示一个供应商 Logo，且与 Client 保存的图标/颜色一致，接口图标独立显示。
 - [ ] 修改名称/Logo/颜色后自动同步；页面刷新、runtime 更新和进程重启不恢复旧值。
 - [ ] MiniMax、智谱、百炼、自定义等多 API 分享在市场只归入真实供应商的一个分类；
   自定义选择 OpenAI Logo 仍属于自定义，不按协议或名称猜品牌。
-- [ ] 老 Server 缺身份时为未识别；历史多 Bundle 为混合，不归入任一绑定品牌。
-- [ ] 先升级 Router 后升级 Server，已有分享自动补发；已有租约仍有效，额度、健康历史、
+- [ ] 老 Client 缺身份时为未识别；历史多 Bundle 为混合，不归入任一绑定品牌。
+- [ ] 先升级 Router 后升级 Client，已有分享自动补发；已有租约仍有效，额度、健康历史、
   快照和计费不因展示更新变化。此项须真实环境单独验收，不能由离线测试代替。
 
-- Share status, owner, tunnel/subdomain, provider binding, private/public-free access, authorized users and quotas, Router-managed grants, pending edits, and connect info are visible.
-- One Provider Bundle maps to at most one Share. All enabled Claude, Codex, and Gemini Surface bindings use that same Share record, subdomain, and Share URL; no per-App Share URL is created.
-- The Bundle editor keeps Access and permissions at Bundle level and uses the same bottom Save action. The Server derives bindings from enabled Surfaces.
-- Custom multi-App sharing runs a Server-owned, read-only credential-source preflight. Matching primary keys, service/tenant scopes and authentication carriers permit one Share; mismatched keys, hosts, tenant paths, carriers or extra authentication headers must show a localized reason without revealing credentials. A disabled, unconfigured Surface does not block sharing. Rejection retains the draft and creates no Share.
-- Changing one enabled Custom Surface's key to a different value while sharing is rejected atomically. Changing all enabled Surfaces together, or an explicit protocol/auth rebind that retains the existing Share binding types and a matching credential source, preserves the Share URL, grants, limits and consumed usage. A rebind that changes a referenced compatibility Provider type is rejected without writes; explicit rebind must not silently replace a Share binding. Restart retains the valid Share and its derived capacity pool. These are manual acceptance items, not a claim of live upstream or deployed acceptance.
-- Enabling or disabling a Bundle Surface and saving reconciles that one Share's bindings without changing its URL, access policy, limits, grants, or tunnel identity.
-- Share Owner is read-only and displays the tenant in a rented workspace or the Client owner otherwise. Provider Share create/save requests do not submit an independent owner. Changing Client Owner through verified email ownership updates every Share and preserves a valid previous owner as shared access.
+- Share status, owner, tunnel/subdomain, service binding, private/public-free access, authorized users and quotas, Router-managed grants, pending edits, and connect info are visible.
+- One service maps to at most one share. All enabled Claude, Codex, and Gemini Surface bindings use that same share record, subdomain, and share URL; no per-App share URL is created.
+- The Bundle editor keeps Access and permissions at Bundle level and uses the same bottom Save action. The Client derives bindings from enabled Surfaces.
+- Custom multi-App sharing runs a Client-owned, read-only credential-source preflight. Matching primary keys, service/tenant scopes and authentication carriers permit one share; mismatched keys, hosts, tenant paths, carriers or extra authentication headers must show a localized reason without revealing credentials. A disabled, unconfigured Surface does not block sharing. Rejection retains the draft and creates no share.
+- Changing one enabled Custom Surface's key to a different value while sharing is rejected atomically. Changing all enabled Surfaces together, or an explicit protocol/auth rebind that retains the existing share binding types and a matching credential source, preserves the share URL, grants, limits and consumed usage. A rebind that changes a referenced compatibility service type is rejected without writes; explicit rebind must not silently replace a share binding. Restart retains the valid share and its derived capacity pool. These are manual acceptance items, not a claim of live upstream or deployed acceptance.
+- Enabling or disabling a Bundle Surface and saving reconciles that one share's bindings without changing its URL, access policy, limits, grants, or tunnel identity.
+- Share owner is read-only and displays the tenant in a rented workspace or the Client owner otherwise. Share create/save requests do not submit an independent owner. Changing Client owner through verified email ownership updates every share and preserves a valid previous owner as shared access.
 - New Bundle access is private by default. Verify that anonymous and unrelated visitors cannot see the card, detail URLs or map events. Check owner and authorized viewers, the public display preference, Free access and listing overrides, and the return to personal visibility.
-- Select Private or Public free in the Provider editor. Public free permits signed-in Router users to invoke the Share for free. The UI has no For Sale mode, authorized-email text box, Token Market selector or official-price-percentage input.
+- Select Private or Public free in the service editor. Public free permits signed-in Router users to invoke the share for free. The UI has no For Sale mode, authorized-email text box, Token Market selector or official-price-percentage input.
 - Check that the reserved market role is read-only and links to the exact Share on the bound Router. Reject local creation and bulk edits for this identity. A user named token at another domain remains editable.
 - Use an owner plus 0, 100 and 500 other users. Search email and filter roles, quota units and expiry. Check 25 rows per page. Select all editable matches across pages, change the filter to clear selection, then apply a batch and verify excluded users and protected grants remain unchanged. On mobile, each user has a compact row with all actions available. Editing Provider notes keeps the grant table stable.
-- For Token and USD users, blank concurrency saves as 10. Explicit Unlimited retains historical unlimited grants. Unchecking restores the previous finite value. Share-wide concurrency is a separate setting. It starts at 8 for a new Share; saved Shares keep their value. The user dialog names the Share total when it is the lower limit.
+- For Token and USD users, blank concurrency saves as 10. Explicit Unlimited retains historical unlimited grants. Unchecking restores the previous finite value. Share-wide concurrency is a separate setting. It starts at 8 for a new share; saved shares keep their value. The user dialog names the share total when it is the lower limit.
 - “Authorized users and quotas” is the only manual ShareTo editor. Adding/removing a user updates `userGrants`; no second email list can diverge. In public-free mode these entries remain individual quota overrides rather than an exclusive allowlist.
-- Router Share Market-managed grants are labelled and read-only. Saving ordinary Share settings preserves them even when other authorized users are added, edited, batch-edited, or removed.
-- Switching to public-free while the Router reports an active Share Market listing/subscription fails visibly and leaves the Share private; after all market entitlements are released, the same save can succeed.
-- With Just me for now off, Share cards and read-only views summarize access as Private or Public free and derive the authorized-user list from active `userGrants`, not legacy ACL projections.
+- Router Share Market-managed grants are labelled and read-only. Saving ordinary share settings preserves them even when other authorized users are added, edited, batch-edited, or removed.
+- Switching to public-free while the Router reports an active Share Market listing/subscription fails visibly and leaves the share private; after all market entitlements are released, the same save can succeed.
+- With Just me for now off, share cards and read-only views summarize access as Private or Public free and derive the authorized-user list from active `userGrants`, not legacy ACL projections.
 - Managed access has no stop or delete action. Paused legacy access requires explicit resumption. Restoring transport never resumes expired or exhausted access.
-- [ ] 在 390 像素宽度下检查“访问方式”下的“先只给自己用”。开关有名称和说明，无横向溢出。切换后底部保存才生效，摘要与首页卡片同步更新。分别验证私有和公开免费访问，站长能用，其他普通用户被挡。关闭并保存后恢复访问，授权名单、额度和已用量保留。正在出租或挂售时不能开启，已有付费授权仍可用。
+- [ ] 在 390 像素宽度下检查“访问方式”下的“先只给自己用”。开关有名称和说明，无横向溢出。切换后底部保存才生效，摘要与首页卡片同步更新。分别验证私有和公开免费访问，所有者能用，其他普通用户被挡。关闭并保存后恢复访问，授权名单、额度和已用量保留。正在出租或挂售时不能开启，已有付费授权仍可用。
 - [ ] 简体中文、繁体中文、英文和日文下，在 390 和 1360 像素宽度、浅色和深色模式检查「接入与授权」。核对「地址前缀」及其报错、「接口地址」的工具用途，以及「连接」里分享链接旁的登录说明。
 - [ ] 用键盘添加用户。默认只填邮箱，核对摘要中的额度、实际并发上限和有效期。输入错误格式、大小写不同的重复邮箱，核对即时提示。展开限制后检查无已用量校准，非法值不会藏在折叠区。添加后焦点回到原按钮，列表提示还没保存。编辑和批量编辑仍可校准用量、恢复系统统计。
 - [ ] 私有分享分别新增 1、3 和 11 个邮箱后保存。逐人核对邀请中的邮箱、分享名和链接，复制结果与画面相同，不含其他人的邮箱、密钥、接口地址、上游信息或后台名称。长列表可滚动，按 Esc 关闭后焦点回到首页。重开编辑页可再次复制。所有者、未保存用户、市场管理的授权和租户视角没有邀请按钮。
 - [ ] 用单独的合成用户打开分享链接，以受邀邮箱登录，在对应卡片右上角点链条图标，核对能生成自己的 Key 并看到配置步骤。核对系统不会自动发邀请。只改名称、只改已有额度、保存失败或公开免费时不弹邀请。开启「先只给自己用」、停用、到期、额度用尽或断开连接后，核对不可用原因和恢复后的重新复制。
 - Share connect info can be inspected without exposing excluded client-only features.
-- Automatic Share monitoring selects one probe-capable App from the Share's own enabled bindings in fixed Codex → Claude → Gemini order. A Claude-only Share does not cause an extra unused Codex Bundle probe. Router-driven monitoring and the local fallback reuse an identical runtime's half-hour observation; historical other-App records remain history. Manual per-App connection tests remain available and do not change automatic selection. Local tests do not imply deployed Router or upstream acceptance.
+- Automatic share monitoring selects one probe-capable App from the share's own enabled bindings in fixed Codex → Claude → Gemini order. A Claude-only share does not cause an extra unused Codex Bundle probe. Router-driven monitoring and the local fallback reuse an identical runtime's half-hour observation; historical other-App records remain history. Manual per-App connection tests remain available and do not change automatic selection. Local tests do not imply deployed Router or upstream acceptance.
 - The full Shares page scrolls vertically to the bottom at both target viewports; expanding settings or request logs does not leave content clipped below the shell.
-- Request logs show the selected Share's recent seven-day history with correct token, status, latency, range, and pagination values; the table remains horizontally scrollable on narrow screens.
+- Request logs show the selected share's recent seven-day history with correct token, status, latency, range, and pagination values; the table remains horizontally scrollable on narrow screens.
 - After a server restart, requests written since the last usage snapshot still appear, and a completed streaming request keeps its final token and latency values.
 - User Token periods show Lifetime, Daily, UTC calendar week, Every 7 days, Calendar month, and Every 30 days. The two fixed periods require a non-future UTC start time, preserve minute precision, and hide/clear that field for all calendar periods.
-- Two Share users with the same fixed period but different starts show independent current windows and reset countdowns. Changing a user's period or start recomputes the current window from request history instead of resetting usage to zero.
+- Two share users with the same fixed period but different starts show independent current windows and reset countdowns. Changing a user's period or start recomputes the current window from request history instead of resetting usage to zero.
 - Editing one user's quota shows the current-period consumed Token count, the current effective baseline, and the UTC window. Saving an explicit `0` is distinct from leaving the field blank; blank leaves the Server baseline unchanged, while “Clear baseline” removes it.
 - A consumed-token edit accepts a past fixed-period start (including the previous 7/30-day phase), rejects a target below observed history, and after the save the next request is added to the saved target rather than replacing it. Router Share Market-managed grants remain read-only.
-- The consumed-token dialog reads the effective value, the observed history floor, the UTC window, and the standing manual correction from the Server-returned `usageQuota` view. The browser never re-derives them from `usageRebase`, so a Server-side formula change cannot leave the dialog quietly disagreeing with the save it is about to submit.
-- The Share settings form exposes a Share-total consumed-Token field separately from the per-user quota editor. It appears only for an existing Share, submits only when the operator actually edits it, and leaving it untouched never overwrites requests that landed while the form was open.
-- Setting the Share total below its Token limit clears the `exhausted` state to `paused`; the Share stays disabled until the operator resumes it explicitly. Setting it at or above the limit re-exhausts and disables the Share. Clearing sets zero.
-- The Share total is a plain accumulator: unlike a per-user quota it is never rebuilt from Usage history, so an edit is a direct set and later requests continue accumulating on top of it.
+- The consumed-token dialog reads the effective value, the observed history floor, the UTC window, and the standing manual correction from the Client-returned `usageQuota` view. The browser never re-derives them from `usageRebase`, so a Client-side formula change cannot leave the dialog quietly disagreeing with the save it is about to submit.
+- The share settings form exposes a share-total consumed-Token field separately from the per-user quota editor. It appears only for an existing share, submits only when the operator actually edits it, and leaving it untouched never overwrites requests that landed while the form was open.
+- Setting the share total below its Token limit clears the `exhausted` state to `paused`; the share stays disabled until the operator resumes it explicitly. Setting it at or above the limit re-exhausts and disables the share. Clearing sets zero.
+- The share total is a plain accumulator: unlike a per-user quota it is never rebuilt from Usage history, so an edit is a direct set and later requests continue accumulating on top of it.
 - Provider official quota (upstream subscription/rate-limit state shown on Accounts/OAuth) stays display-only. It is external upstream data the Server cannot rebase; the only supported action is refreshing it from the upstream, never editing it locally.
-- Reset usage on a Share clears both the derived per-user snapshots and their operator baselines. After a reset no previously saved baseline reappears on the next request or reload.
+- Reset usage on a share clears both the derived per-user snapshots and their operator baselines. After a reset no previously saved baseline reappears on the next request or reload.
 
 ## Usage
 
@@ -176,19 +176,22 @@ Run the checks manually at:
 - [ ] 成功和进行中的详情无处理建议，首屏无空值占位符和内部代码。核对模型变更箭头、客户端版本、耗时和首字、输入输出和缓存读写及合计、超过一次的尝试、图片数量和尺寸。零值仍可见。必要信息后可按原方式展开「用量与美元额度」。默认收起的「技术信息」首行能复制请求 ID，展开后核对原始结果、错误、路由、账号、推理等级、FAST、流状态和用量信息。
 
 - Overview cards and trends use the same half-open time range and global filters as every table. Request count includes only user inference; supplemental calls add Token volume without adding requests; health probes stay absent.
-- The five tabs are Requests, Providers, Models, Share / Users, and Clients. Provider rows aggregate a Bundle once and show its Claude/Codex/Gemini Surface breakdown; models are grouped by `(Surface, actual upstream model)`; clients are grouped by `(client family, version)` with non-success outcomes, the top failure kinds, and the last success and failure times. Records written before client detection appear as Not recorded.
-- Filters for Claude/Codex/Gemini Surface, Provider Bundle, Share, normalized user email, `(Surface, actual model)`, outcome, Usage state, agent client, and time range remain usable. Selecting a model also selects its Surface.
+- [ ] 390 像素宽度下逐一切换四种语言，核对「请求记录、服务、模型、分享和用户、客户端」以及筛选项和按钮，文字完整、不溢出。英文标签为 Requests、Services、Models、Shares and users、Clients。
+- [ ] 服务按 ID 聚合，接口计数显示为「Claude 2 · Codex 51 · Gemini 120」。模型按接口和实际上游模型分组。客户端按名称和版本分组，保留最近成功与失败时间，历史缺失项显示「未记录」。
+- [ ] 核对服务、请求记录、分享和用户及筛选菜单。唯一名称下不显示 ID，重名时仅显示前 8 位，短 ID 保持原样。同一服务的多条记录不算重名。只剩标识的服务显示「已删除的服务」和短标识。单条详情仍能查完整 ID 和原始代号。
+- [ ] 在相同时间和筛选条件下，对照「失败原因」、客户端表和服务详情。各客户端按原因合并后应与总览各项一致，次数递减，合计等于失败总数。核对超过五类失败时仍全部列出，后端未查明的显示「未查明」，仅旧版接口缺少原因统计时显示「其他原因」。表格和悬浮提示中没有原始代号。
+- Filters for Claude/Codex/Gemini interface, service, share, normalized user email, `(Surface, actual model)`, outcome, Usage state, agent client, and time range remain usable. Selecting a model also selects its Surface.
 - The request detail's Request client shows the detected client and version (for example `WorkBuddy 5.11.3`), never the raw `User-Agent`. Client identity is self-reported by headers and is observation only.
 - Request records use cursor pagination, preserve filter state, show final outcome/status, attempt count, Token observation state, and end-to-end latency, and open a complete lifecycle detail dialog without turning numeric zero into a missing value.
-- All `/web-api/usage/*` requests require an authenticated Server session, return `{ data, meta }`, reject ranges over the 32-day detail window, and treat the selected range as `[fromMs, toMs)`. Trend queries reject a granularity that would exceed 2,000 points.
+- All `/web-api/usage/*` requests require an authenticated Client session, return `{ data, meta }`, reject ranges over the 32-day detail window, and treat the selected range as `[fromMs, toMs)`. Trend queries reject a granularity that would exceed 2,000 points.
 - Restart recovery marks unfinished requests interrupted, and completed streaming requests retain their terminal Token and latency values after reload.
 - No model-cost CRUD, USD totals, cost columns, or provider cost-limit warnings are present.
-- OAuth quota remains display-only unless the upstream reports an explicit, unexpired rate-limit or exhaustion state; Share Token limits and Share Market seat pricing remain available in their owning screens.
+- OAuth quota remains display-only unless the upstream reports an explicit, unexpired rate-limit or exhaustion state; share Token limits and Share Market seat pricing remain available in their owning screens.
 
 ## Settings, Auth, Router, Backup
 
-- [ ] 站长和租客按顺序看到「通用、连接、备份、高级」。四种语言在 390 和 1360 像素宽度、浅色和深色模式下分栏名完整同排，无横向滚动。只用键盘可切换分栏、开合各项。备份直接显示设置和列表，租客看到工作区备份。
-- [ ] 分别准备 19、20 和 25 份备份，站长和租客的列表都随分栏一起滚动。19 份直接显示全部，20 份起先显示前 10 份。点「显示全部（总数）」后核对顺序和操作。模拟空间不足，确认上方仍显示实际保留的自动备份数量。
+- [ ] 所有者和租客按顺序看到「通用、连接、备份、高级」。四种语言在 390 和 1360 像素宽度、浅色和深色模式下分栏名完整同排，无横向滚动。只用键盘可切换分栏、开合各项。备份直接显示设置和列表，租客看到工作区备份。
+- [ ] 分别准备 19、20 和 25 份备份，所有者和租客的列表都随分栏一起滚动。19 份直接显示全部，20 份起先显示前 10 份。点「显示全部（总数）」后核对顺序和操作。模拟空间不足，确认上方仍显示实际保留的自动备份数量。
 - [ ] 通用依次显示语言、主题、登录、服务异常通知、版本与升级及有权限时的 Client 管理。语言和主题立即切换，主题只影响当前浏览器。核对 `?view=settings`、`?view=shares` 和有权限时的 `?view=terminal`。设置链接加 `&section=service-alerts` 定位通用，加 `&section=server-storage` 定位高级。检查自动展开、滚动、焦点及关闭后的参数清理。
 - [ ] 高级依次为请求超时、健康检查、日志、远程排查、数据存放，页底没有保存栏。前两项分别改动和同时改动，核对保存从灰色变可点，折叠再展开值仍在。切分栏、关闭、后退时选择继续编辑，刷新时取消浏览器确认，草稿仍在。还原或保存成功后本项保存变灰，另一项仍受保护。模拟保存失败和服务器设置冲突，草稿仍在。
 - [ ] 检查数字框下方的范围。分别输入空值、小数或越界数，保存时首个错误框获焦，框下提示准确范围。模型名正常时没有提示，留空或过长时保存分别显示「请填模型名」「模型名太长」。更正后保存收到成功提示，重新打开核对数值。确认首段等待时间下方的 Zen 说明及三个测试模型的名称。
@@ -221,7 +224,7 @@ Run the checks manually at:
 - [ ] 离线时执行 `resume` 后再启动，确认会恢复。关闭标记和停止状态同时存在时，一次命令处理两者。带 `--no-start` 不启动进程。两者都没有时不改动数据。损坏或过期的请求不能导致启动失败或恢复新的停止。
 - [ ] 本机网页、换机网页和命令行恢复均保留目标机停止选择。运行中恢复停止时的备份，重启仍能访问。已停止时恢复运行时的备份，重启仍停止。另测仅有旧版停止记录的目标机器和全新机器，前者保留停止，后者默认尝试连接。请求文件不随备份迁移。
 - [ ] 在简中、繁中、英语和日语下检查 1360、390、320 像素宽度和深色模式。长地址和命令可换行，状态与按钮不溢出，按钮高度至少 32px。
-- Client Tunnel Owner is read-only; saving tunnel settings changes only tunnel fields and cannot bypass verified Client Owner change.
+- Client tunnel owner is read-only; saving tunnel settings changes only tunnel fields and cannot bypass verified Client owner change.
 - [ ] 首页分享与设置中的连接分开。分享页的连接设置入口应打开「连接」，后退回到分享页。
 - For pages that offer Payout Information, verify one EVM address, explicit USDC/USDT selection, and one or more BSC/Base/Arbitrum One networks. Warnings prohibit secrets and identify the address as public/self-declared.
 - Payout clear requires confirmation. A Router outage leaves the local save active and visibly reports pending or failed sync.
@@ -244,7 +247,7 @@ Run the checks manually at:
 - Keep a Client Tunnel page and `/web-api/events` subscription open for at least two Router lease TTL periods; renewal must retain the same connection without periodic `404 unregistered-subdomain`, `503 connection-lost`, or HTTP/2 stream errors.
 - Container deployments show self-update as unavailable and direct operators to deploy a new image.
 - Settings → Advanced → Remote support shows permissions for status, logs, restart and upgrade. Without a key, check that only the no-key message appears. With a key, check the localized expiry time and punctuation. Check the collapsed examples and confirmations for restart and upgrade. Tenants see only their lease key controls.
-- Settings → Advanced → Request timeouts persists the three timeout defaults in seconds in `server.json`; saving recompiles runtime plans without materializing inherited values into Provider records.
+- Settings → Advanced → Request timeouts persists the three timeout defaults in seconds in `server.json`; saving recompiles runtime plans without materializing inherited values into service records.
 - Settings → Advanced → Health checks persists probe timeout, retry, degradation threshold in seconds, and Claude/Codex/Gemini default test models in `server.json`. Manual, scheduled, and Router-triggered probes use the same settings and fixed minimal `ping` prompt.
 - A generated debug token is displayed once, expires within the selected 1-24 hour window, can be rotated/revoked, and never appears in `server.json` or API responses as plaintext.
 - Through a Router Client Tunnel URL, exact `/web-api/debug/*` endpoints accept the debug Bearer token without a Web admin session; `/web-api/invoke/*`, `/web-api/admin/*`, unknown debug paths, malformed operation IDs, and query-string tokens remain protected or rejected.
@@ -255,16 +258,16 @@ Run the checks manually at:
 ## Accounts, OAuth, Quota
 
 - OpenAI OAuth → 功能开关。窄屏下“服务档位”保持横排。图片接口、Responses WebSocket 默认开启，明确关闭后重开仍关闭。“端到端长连接”默认关闭，Responses WebSocket 关闭时它显示为关且不可操作，重新开启后恢复已保存的值。聊天自动生图默认关闭，关闭图片接口时隐藏相关子选项，折叠摘要只计算生效项。直连图片方式不显示文本驱动模型。用模拟请求核对未授权用户无法生成或编辑图片。
-- OpenAI OAuth → 账号运维。Banked Reset 与邀请奖励各有独立卡片。使用本地模拟明细确认新账号和未配置账号默认开启，提前 3 分钟，打开页面不写入。关闭后重新进入仍关闭。重新开启或修改时间时显示跨入口扣券确认。取消不写入，越界值不能提交，其他关联供应商重开可见同一策略。检查旧 Share 提示、关闭所有自动重置、下次检查、预计执行、最近回执和待核对提示。切换工作区后旧页面保存必须冲突。
+- OpenAI OAuth → 账号运维。Banked Reset 与邀请奖励各有独立卡片。使用本地模拟明细确认新账号和未配置账号默认开启，提前 3 分钟，打开页面不写入。关闭后重新进入仍关闭。重新开启或修改时间时显示跨入口扣券确认。取消不写入，越界值不能提交，其他关联服务重开可见同一策略。检查旧分享提示、关闭所有自动重置、下次检查、预计执行、最近回执和待核对提示。切换工作区后旧页面保存必须冲突。
 - 邀请奖励仅用模拟数据。中文界面月度发送规则显示“本月已使用 0 / 10 个邀请”。分别检查奖励次数为 0、只有奖励规则、只有邀请规则和无次数信息的情况。不可把邀请余额当作奖励余额，查看时不得发送邀请。
 - Manual/import-only account templates, refresh plan, quota refresh, Codex banked reset, Copilot/Kiro device flow, and OAuth preview/finish states are visible where supported.
-- In Server mode, AuthCenter and every managed-account Provider editor use `/api/accounts/capabilities` as the authority. Loading or request failure must not expose an unverified binding control; metadata-only, deprecated, missing, or `inferenceBindingSupported=false` account types remain hidden or disabled. Static API Key/AWS credentials stay in the Provider form.
-- CodeBuddy OAuth and WorkBuddy OAuth appear as separate AuthCenter entries with their local product logos, including before any account or Provider exists. Each uses the existing browser login/poll/cancel, credential preview/import, list/default/remove/logout operations and the correct product type.
-- AuthCenter Buddy login/import site choices are independent per product, survive collapsing/reopening within the page, and reset on leaving/reloading the page. They never save a Provider preference or rebind a Provider. Each account row shows its own validated China/International site (unknown remains unknown), alongside the existing safe account label.
+- In Client mode, AuthCenter and every managed-account service editor use `/api/accounts/capabilities` as the authority. Loading or request failure must not expose an unverified binding control; metadata-only, deprecated, missing, or `inferenceBindingSupported=false` account types remain hidden or disabled. Static API Key/AWS credentials stay in the service form.
+- CodeBuddy OAuth and WorkBuddy OAuth appear as separate AuthCenter entries with their local product logos, including before any account or service exists. Each uses the existing browser login/poll/cancel, credential preview/import, list/default/remove/logout operations and the correct product type.
+- AuthCenter Buddy login/import site choices are independent per product, survive collapsing/reopening within the page, and reset on leaving/reloading the page. They never save a service preference or rebind a service. Each account row shows its own validated China/International site (unknown remains unknown), alongside the existing safe account label.
 - Buddy login/import pins its starting site and locks competing actions. A completed import refreshes shared account/quota views even after closing its form, while obsolete responses cannot restore old credentials, previews, site choices, or account selection. Referenced-account removal/logout failures remain visible and preserve the account and bindings.
 - Saving AuthCenter quota-refresh settings invalidates both existing Buddy quota roots only when their authoritative capabilities advertise live refresh.
 - Trae SOLO, CN raw_chat and Intl raw_chat use a plain `http://127.0.0.1:<port>/authorize` browser callback and S256 challenge. After confirming on the Trae website, a remote user can paste the final callback URL from the browser's unreachable-loopback page into the same active login; localhost/SSH forwarding completes automatically. Parallel tabs cannot import another flow or ProviderType. Cancelled/expired/replayed callbacks never import credentials; the callback page, account view and logs never reveal codes, verifiers or device private keys. Real account acceptance remains `live_pending` until a separate browser receipt is recorded.
-- AuthCenter and Provider creation omit Antigravity OAuth. Older authenticated login or Project commands receive the retirement response. Verify that a mixed Share retains its other interface after migration.
+- AuthCenter and service creation omit Antigravity OAuth. Older authenticated login or Project commands receive the retirement response. Verify that a mixed share retains its other interface after migration.
 - Verify that archived DeepSeek Official accounts are absent from the provider list, search, filters, edit links and account center. A renamed historical Web provider stays hidden. Sorting other providers preserves its position. DeepSeek API Key remains selectable for Claude and Codex.
 - Quota refresh settings appear only when the capability matrix contains at least one `quotaCapability=live_refresh` entry with `supportsLiveQuotaRefresh=true`. Saving invalidates only authoritative live-refresh roots; imported-snapshot and cached-only accounts are not presented as live polling support.
 - Claude and Grok subscription expiry uses the same monthly/yearly rule control; monthly day, yearly month/day, IANA time zone, next occurrence, automatic Grok precedence, legacy-date migration, save/clear states, and narrow viewport wrapping are verified.
@@ -288,7 +291,7 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 - Server-owned zh/zh-TW/en/ja locale coverage remains statically validated. Human reviewers still need to check translated text fit in real viewports.
 - Manual wide and narrow viewport checks remain pending for a human reviewer.
 
-### 已绑定供应商的模型目录
+### 已绑定服务的模型目录
 
 - [ ] CodeBuddy 与 WorkBuddy 分别切换两个站点。主 CLI 列出且声明推理能力的新原生 ID 可以选择，只有对照目录返回的 ID 不可选。
 - [ ] Kimi Code 账号和 Kimi API Key 各自使用当前凭据。刷新得到空目录后，新选择与共享列表均不显示上一轮候选，已填写的固定值不被覆盖。
@@ -309,7 +312,7 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 
 ### Buddy 登录与导入站点
 
-- [ ] CodeBuddy / WorkBuddy 分别切换中国站和国际站，仅改站点即可保存；刷新、重新编辑、复制和 Server 重启后保持已保存偏好。保存失败时保留选择，取消编辑后保持原值。
+- [ ] CodeBuddy / WorkBuddy 分别切换中国站和国际站，仅改站点即可保存；刷新、重新编辑、复制和 Client 重启后保持已保存偏好。保存失败时保留选择，取消编辑后保持原值。
 - [ ] 旧记录优先采用绑定账号实际站点，无可用账号资料时显示国际站；打开页面及异步加载账号均不产生未保存修改，手动选择不被晚到数据覆盖。
 - [ ] 当前绑定账号实际站点与新登录／导入偏好分别显示；切换偏好不会更换已有账号或模型，无效或世代不匹配的账号显示实际站点未知。
 - [ ] 登录启动、轮询和导入请求期间锁定站点，登录与导入互斥；成功、失败、取消后解锁。导入预览随站点／产品切换清除，离开后旧响应不影响新表单。
@@ -327,26 +330,26 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 
 ### WorkBuddy 和 CodeBuddy 自动签到时间
 
-- [ ] 将多个账号的签到时间设为 09:00。核对输入框和折叠摘要保留 09:00，“下次执行”按各账号调度时区显示 09:00:00 至 09:10:00 之间的计划时间。同一账号当天刷新页面、重启服务或切换绑定供应商后，排期保持一致。
+- [ ] 将多个账号的签到时间设为 09:00。核对输入框和折叠摘要保留 09:00，“下次执行”按各账号调度时区显示 09:00:00 至 09:10:00 之间的计划时间。同一账号当天刷新页面、重启服务或切换绑定服务后，排期保持一致。
 - [ ] 将时间改为 23:59，核对计划不跨日。手动签到、首次核实时区、失败退避及待确认查询保持既有节奏。签到确认后检查次日排期。
 
 ### CodeBuddy 国际个人账号签到权益（真实验收待执行）
 
-- [ ] 编辑已保存的国际个人账号供应商，展开“账号运维 → 签到领积分”。确认账号名称、桌面参与路径、官方规则链接、四个套餐的每日与三档额外积分。窄屏、深色模式和四种语言下表格可读。
+- [ ] 编辑已保存的国际个人账号服务，展开“账号运维 → 签到领积分”。确认账号名称、桌面参与路径、官方规则链接、四个套餐的每日与三档额外积分。窄屏、深色模式和四种语言下表格可读。
 - [ ] 切换新登录站点不影响卡片。国内、企业、缺少权益标记、未保存改绑、身份版本变化时隐藏。需要重新授权时禁用刷新并保留原账号修复入口。
 - [ ] 打开卡片只读取本地策略和积分缓存。点击“刷新积分”仅刷新原账号额度。核对未识别包名、部分数据、过期、冷却、刷新失败和跨账号迟到结果。旧服务端只提供权益标记时保留原说明和积分查询。没有签到历史列表、国内成长活动或推算的月进度。
 - [ ] 首次有效绑定和无显式策略的旧账号默认开启 09:00，官方规则和风险提示可见。没有单独的查询按钮。核对列表摘要、编辑页及折叠状态能分别辨认今日状态和自动签到设置。关闭或修改时间后重启、重新绑定仍保留。恢复旧备份后保持关闭。
 - [ ] 无需打开编辑页，旧缓存缺时区或首次核实由后台只读查询。核实前能关停或改时。有效活动时区优先，仅缺时区时显示“本地调度 · 北京时间”。调度到点重新查证未签后才提交。无状态、时区无效或冲突、需验证或登录域没有该接口时，停止提交并保留桌面参与方式。
 - [ ] “立即签到”在首次使用或自动关闭时仍先核对状态，仅明确可签时提交一次。已有时区或来源改变时只更新状态并关闭原策略。未决提交跨日仍只核对。
-- [ ] 同一账号的多个已启用供应商当日只提交一次。关停、解绑、时区变化或身份过期时阻止在途自动提交。核对未知回执只查状态，确认后按原账号刷新真实额度，期间不切换凭据或计费域。
+- [ ] 同一账号的多个已启用服务当日只提交一次。关停、解绑、时区变化或身份过期时阻止在途自动提交。核对未知回执只查状态，确认后按原账号刷新真实额度，期间不切换凭据或计费域。
 
 ### WorkBuddy 每日签到与活动（真实验收待执行）
 
-- [ ] 在 WorkBuddy 供应商编辑页展开“账号运维”，核对操作账号、“自动签到”开关、帮助提示、签到时间和“立即签到”。收起后显示已保存的签到时间、关闭或暂停状态，再展开时保留未保存的时间。重新授权提示在卡片外仍然可见。
+- [ ] 在 WorkBuddy 服务编辑页展开“账号运维”，核对操作账号、“自动签到”开关、帮助提示、签到时间和“立即签到”。收起后显示已保存的签到时间、关闭或暂停状态，再展开时保留未保存的时间。重新授权提示在卡片外仍然可见。
 - [ ] 国内和国际账号即使已有多条签到记录，也只显示签到状态、排期和相关提示，不再列出签到历史。修改时间后才显示“保存时间”。国际站当天最新回执可显示明确的零积分和连续签到天数。
-- [ ] “上游连接”下方没有独立的签到卡片，认证中心及 OAuth 登录区域没有签到控件。新建或改绑未保存时仅提示保存，供应商列表仅显示摘要。
+- [ ] “上游连接”下方没有独立的签到卡片，认证中心及 OAuth 登录区域没有签到控件。新建或改绑未保存时仅提示保存，服务列表仅显示摘要。
 - [ ] 中国站个人账号首次有效绑定和无显式策略的已有绑定默认开启，起始时间为每天北京时间 09:00。刷新页面、重启和迁移后保持明确关闭、自定义时间及当天已签到记录。
-- [ ] 多个应用或供应商绑定同账号共享一份策略。修改开关和时间单独保存，打开页面不执行签到。移除最后一个有效绑定后停止自动提交，待确认结果仍可只读核对。
+- [ ] 多个接口或服务绑定同账号共享一份策略。修改开关和时间单独保存，打开页面不执行签到。移除最后一个有效绑定后停止自动提交，待确认结果仍可只读核对。
 - [ ] 企业账号和 CodeBuddy 不提供 WorkBuddy 签到或活动动作。切换新登录站点不改变现有资格，过期绑定和载入失败不会操作替换账号。
 - [ ] 签到失败文案含“已签到天数”时不确认成功。处理中仅允许按退避核实。国际站已签到但无有效时区时显示上次核实结果，保留“只查签到状态”，禁用“立即签到”。补齐时区后以新查询为准。
 - [ ] 授权失效时反复打开编辑页，控制台保持登录，原有模型和草稿保留，显示暂停状态和“重新授权原账号”。按绑定产品和站点完成授权。登录其他账号时保持原绑定。重新授权成功后恢复目录及到期签到。真实管理员会话过期仍续期或退出。
@@ -364,7 +367,7 @@ Record manual findings in the relevant implementation note or PR/commit summary:
 - [ ] 修改或关闭本组时，保存前仍按原策略运行，取消可还原。关闭并保存后重启、重新绑定仍保持关闭。“一键全开”可恢复整组，保留卡数及其他卡片设置不变。核对已有活动策略、已关闭计费签到及恢复旧备份的账号。
 - [ ] 活跃、计费签到、连续签到分别显示。昨日缺少分数、不可补或卡数不超过保留量时不自动消耗。每天自动用卡最多一张。缺周期、未解锁或独立领取规则不明确、有冲突时不自动兑换。兑换所得次数不自动启动抽奖。
 - [ ] 常规抽奖和限时活动分别设置上限与保留次数。手动操作只在对应卡片内二次确认。确认时快照或策略变更会阻止提交，收起卡片再开需要重新选择。活动记录中仍可核对奖励和未决结果。重复点击、响应丢失、客户端断开和重启不触发重复扣减。恢复旧备份后自动策略暂停，未决记录保留。
-- [ ] 两类 Buddy 的管理员可展开套餐、资源包和最近 7 天或 30 天官方用量。核对部分结果、零倍率、优惠时区及失效时间，确认 Share 未收到活动、报价或账单明细。
+- [ ] 两类 Buddy 的管理员可展开套餐、资源包和最近 7 天或 30 天官方用量。核对部分结果、零倍率、优惠时区及失效时间，确认分享未收到活动、报价或账单明细。
 - [ ] 在授权真实账号上另行核对实际资源包奖励与周期，并记录真实回执。本轮离线测试不勾选该项。
 
 ## Claude OAuth manual limit resets

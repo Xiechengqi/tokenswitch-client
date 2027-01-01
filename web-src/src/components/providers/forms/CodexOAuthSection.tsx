@@ -347,7 +347,7 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
             <p className="text-xs text-muted-foreground">
               {t("codexOauth.fastModeDescription", {
                 defaultValue:
-                  "The server removes client service tiers when FAST is off and forces priority only for supported models when FAST is on.",
+                  "仅对明确支持的模型强制使用 priority 服务层，可能降低延迟，但也可能更快消耗 ChatGPT 配额。",
               })}
             </p>
           </div>
@@ -365,20 +365,20 @@ export const CodexOAuthSection: React.FC<CodexOAuthSectionProps> = ({
             <div className="flex items-center gap-2">
               <Image className="h-4 w-4 text-muted-foreground" />
               <Label className="text-sm font-medium">
-                {t("codexOauth.imageGeneration", "生成图片")}
+                {t("codexOauth.imageGeneration", "图片生成接口")}
               </Label>
             </div>
             <p className="text-xs text-muted-foreground">
               {t("codexOauth.imageGenerationDescription", {
                 defaultValue:
-                  "Enable OpenAI-compatible /v1/images/generations through the ChatGPT Codex backend.",
+                  "开放图片生成和编辑接口。每位用户仍需分别获得生成或编辑权限，绑定的账号也要支持相应功能。",
               })}
             </p>
           </div>
           <Switch
             checked={imageGenerationEnabled}
             onCheckedChange={onImageGenerationChange}
-            aria-label={t("codexOauth.imageGeneration", "生成图片")}
+            aria-label={t("codexOauth.imageGeneration", "图片生成接口")}
           />
         </div>
       )}

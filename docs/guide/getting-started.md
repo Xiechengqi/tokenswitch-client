@@ -28,7 +28,7 @@ cargo run -- serve --host 127.0.0.1 --port 15721
 
 安装时选定 Router，Client 网页和所有分享共用它。安装后可在「设置 → 连接 → 归属和地址」查看。要使用其他 Router，请另装一个 Client 并在安装时选择。跨安装恢复备份会带回原来的身份和 Router，详见[备份恢复说明](../architecture/storage.md)。
 
-Client 没有本机密码。打开 Client URL 会跳到 Router 登录页，用 Owner 的 TokenSwitch 账号（邮箱验证码或密码）登录。首次登录同时确认服务器归属。升级的旧节点也改为在 Router 登录，原本机密码不再生效。
+Client 没有本机密码。打开 Client URL 会跳到 Router 登录页，用所有者的 TokenSwitch 账号（邮箱验证码或密码）登录。首次登录同时确认 Client 归属。升级的旧节点也改为在 Router 登录，原本机密码不再生效。
 
 ### 2.2 本机 CLI 初始化
 
@@ -44,21 +44,21 @@ tokenswitch-client init \
 
 ### 2.3 独立 Web 或 HTTP 初始化
 
-尚未初始化的服务可以在 `http://127.0.0.1:15721` 完成向导，或使用 `scripts/bootstrap/server-init-http.sh`。请仅在受信任的本机或私有管理通道执行。初始化不签发登录凭据。完成后打开公网 Client URL 验证邮箱。
+尚未初始化的 Client 可以在 `http://127.0.0.1:15721` 完成向导，或使用 `scripts/bootstrap/server-init-http.sh`。请仅在受信任的本机或私有管理通道执行。初始化不签发登录凭据。完成后打开公网 Client URL 验证邮箱。
 
 ## 3. 远程 OpenAI CLI OAuth
 
-通过非本机 Client URL 管理 Server 时，OpenAI 仍只接受官方 `http://localhost:1455/auth/callback`，Server 不替换或伪造 redirect URI。Web 管理面在 HTTPS 下提供安全的手工回传流程：
+通过非本机 Client URL 管理 Client 时，OpenAI 仍只接受官方 `http://localhost:1455/auth/callback`，Client 不替换或伪造 redirect URI。Web 管理面在 HTTPS 下提供安全的手工回传流程：
 
 1. 在 Codex OAuth 账号区选择 CLI OAuth 并打开授权链接。
 2. 浏览器授权后会跳转到本机 `localhost:1455`；页面不可达是远程部署下的预期现象。
-3. 从地址栏提交完整的 `http://localhost:1455/auth/callback?code=...&state=...` URL，Server 校验固定 scheme/host/port/path、state、当前管理员主体和会话期限后交换 token。
+3. 从地址栏提交完整的 `http://localhost:1455/auth/callback?code=...&state=...` URL，Client 校验固定 scheme/host/port/path、state、当前管理员主体和会话期限后交换 token。
 
-只有 Server 实际绑定 loopback 地址、请求未经过 forwarded host 且 `Host` 也是 loopback 时才允许本机例外；监听 `0.0.0.0`、`::` 或其他非 loopback 地址时，伪造 loopback `Host` 不会降级安全要求。非 loopback Client URL 必须是 Server 配置中的 HTTPS Client URL，并由同源 Web 页面发起；只接受完整 callback URL，不接受裸 code。Device OAuth 保持可用。
+只有 Client 实际绑定 loopback 地址、请求未经过 forwarded host 且 `Host` 也是 loopback 时才允许本机例外；监听 `0.0.0.0`、`::` 或其他非 loopback 地址时，伪造 loopback `Host` 不会降级安全要求。非 loopback Client URL 必须是 Client 配置中的 HTTPS Client URL，并由同源 Web 页面发起；只接受完整 callback URL，不接受裸 code。Device OAuth 保持可用。
 
-存在一条 Codex 凭据时该账号自动成为账号中心操作目标；存在多条凭据时可在 Web 管理面显式选择，`needs_selection` 只阻断依赖该偏好的账号中心操作，不影响已明确绑定账号的 Share 数据面。`GET /api/accounts` 等控制面响应只返回凭据存在性和运行状态，不返回或导出 access/refresh/id token、API key、extra headers、profile 或 raw 上游载荷。
+存在一条 Codex 凭据时该账号自动成为账号中心操作目标；存在多条凭据时可在 Web 管理面显式选择，`needs_selection` 只阻断依赖该偏好的账号中心操作，不影响已明确绑定账号的分享数据面。`GET /api/accounts` 等控制面响应只返回凭据存在性和运行状态，不返回或导出 access/refresh/id token、API key、extra headers、profile 或 raw 上游载荷。
 
-其他 Provider 的登录细节见 [`../provider/claude-oauth.md`](../provider/claude-oauth.md)、[`../provider/codex-oauth.md`](../provider/codex-oauth.md)、[`../provider/grok-oauth.md`](../provider/grok-oauth.md)、[`../provider/kimi-code.md`](../provider/kimi-code.md)、[`../provider/cursor.md`](../provider/cursor.md)。
+其他供应商的登录细节见 [`../provider/claude-oauth.md`](../provider/claude-oauth.md)、[`../provider/codex-oauth.md`](../provider/codex-oauth.md)、[`../provider/grok-oauth.md`](../provider/grok-oauth.md)、[`../provider/kimi-code.md`](../provider/kimi-code.md)、[`../provider/cursor.md`](../provider/cursor.md)。
 
 ## 4. 常用命令
 
@@ -107,7 +107,7 @@ RUN_TESTS=1 RUN_REAL=0 RUN_DEPLOYMENT_TESTS=1 scripts/release-readiness.sh
 
 ## 6. 真实验收
 
-有真实 Router、Share grant、Client Market、provider 或 OAuth 端到端环境时，把变量写入**私有** env 文件后运行：
+有真实 Router、Share grant、Client 市场、provider 或 OAuth 端到端环境时，把变量写入**私有** env 文件后运行：
 
 ```bash
 set -a

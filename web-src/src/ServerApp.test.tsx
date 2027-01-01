@@ -519,8 +519,8 @@ describe("Client console role parity", () => {
       expect(button.hasAttribute("title") || button.hasAttribute("aria-label")).toBe(false);
     }
     const refresh = container.querySelector('button[aria-label="Refresh"]');
-    const add = container.querySelector('button[aria-label="Add provider"]');
-    expect(add?.textContent).toBe("Add provider");
+    const add = container.querySelector('button[aria-label="Add service"]');
+    expect(add?.textContent).toBe("Add service");
     const controls = Array.from(container.querySelectorAll("main a, main button")).slice(1, 8);
     expect(controls).toEqual(desktop ? [...buttons, refresh, add] : [refresh, add, ...buttons]);
     const terminal = nav!.querySelector<HTMLButtonElement>("[data-terminal-launch]")!;

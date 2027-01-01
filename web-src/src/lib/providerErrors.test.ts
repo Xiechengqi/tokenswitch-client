@@ -19,7 +19,7 @@ it("has a translation in each locale without fallback", () => {
 
 it("separates the original diagnostics from the localized message", () => {
   const error = httpResponseError({ code: "future_code", error: "bad input" }, 400);
-  expect(error.message).toBe("没有完成。服务器返回：bad input");
+  expect(error.message).toBe("没有完成。返回内容：bad input");
   expect(error.detail).toBe("bad input");
   expect(httpResponseError({ error: "x".repeat(500) }, 500).message.length).toBeLessThan(260);
   expect(httpResponseError({ code: "provider_oauth_state_mismatch", error: "internal" }, 400).message)
@@ -63,7 +63,7 @@ it("keeps meaningful, short plain text but discards HTML and callback credential
   vi.stubGlobal("fetch", vi.fn()
     .mockResolvedValueOnce(new Response("Error: invalid settings", { status: 422 }))
     .mockResolvedValueOnce(new Response("<!DOCTYPE html><title>private</title>", { status: 502 })));
-  await expect(jsonFetch("/web-api/context")).rejects.toMatchObject({ message: "没有完成。服务器返回：invalid settings" });
+  await expect(jsonFetch("/web-api/context")).rejects.toMatchObject({ message: "没有完成。返回内容：invalid settings" });
   await expect(jsonFetch("/web-api/context")).rejects.toMatchObject({ message: "连不上 Client，请检查网络后重试。" });
   for (const detail of ["private#old", "authorization_code=private", "client_secret=private", "sk-private"]) {
     expect(httpResponseError({ error: detail }, 400).message).not.toContain("private");
@@ -101,7 +101,7 @@ it.each([
   ["quota_revision_conflict", "", "The initialization operation has a different payload"],
 ])("keeps non-revision causes for %s %s", (code, reason, error) => {
   expect(httpResponseError({ code, details: { reason }, error }, 409).message)
-    .toBe("没有完成。服务器返回：" + error);
+    .toBe("没有完成。返回内容：" + error);
 });
 
 it("only replaces the import reason when the server reports no credentials", () => {
@@ -111,27 +111,27 @@ it("only replaces the import reason when the server reports no credentials", () 
   expect(error.message).toBe("这份内容里没有可用的登录信息。请粘贴完整的登录文件内容。");
   expect(error.detail).toBe(reason);
   expect(httpResponseError({ code, error: reason, details: { reason } }, 400).message)
-    .toBe("无法导入账号。服务器返回：" + reason);
+    .toBe("无法导入账号。返回内容：" + reason);
 });
 
 it("uses the import reason, falling back to the public error or guidance", () => {
   const code = "account_import_invalid";
   const error = "invalid signature";
   expect.soft(httpResponseError({ code, error, details: { reason: "missing refreshToken" } }, 400).message)
-    .toBe("无法导入账号。服务器返回：missing refreshToken");
-  expect.soft(httpResponseError({ code, error }, 400).message).toBe("无法导入账号。服务器返回：" + error);
+    .toBe("无法导入账号。返回内容：missing refreshToken");
+  expect.soft(httpResponseError({ code, error }, 400).message).toBe("无法导入账号。返回内容：" + error);
   expect(httpResponseError({ code }, 400).message).toBe(i18n.t("operationError.badImport"));
   expect(httpResponseError({ code, details: { reason: "refreshToken=private" } }, 400).message)
-    .toBe("无法导入账号。服务器返回的内容含敏感信息，没有显示。");
+    .toBe("无法导入账号。返回的内容含敏感信息，没有显示。");
 });
 
 it.each(["status code: 400", "exit code: 1", "error code: 1234", "code=12345"])("allows %s", error => {
-  expect(httpResponseError({ error }, 400).message).toBe("没有完成。服务器返回：" + error);
+  expect(httpResponseError({ error }, 400).message).toBe("没有完成。返回内容：" + error);
 });
 
 it.each(["code:  123456", "code=1234abc", "code=1234-private", "state=1234", "authorization_code=1234",
   "code: 400 Bearer private", "access_token=private"])("explains withheld credentials (%s)", error => {
-  expect(httpResponseError({ error }, 400).message).toBe("没有完成。服务器返回的内容含敏感信息，没有显示。");
+  expect(httpResponseError({ error }, 400).message).toBe("没有完成。返回的内容含敏感信息，没有显示。");
   expect(httpResponseError({ error }, 502).message).toContain("含敏感信息");
 });
 
@@ -166,7 +166,7 @@ it("distinguishes share revision conflicts from unrelated save restrictions", ()
 it("does not describe every address refusal as a taken address", () => {
   const code = "SHARE_SUBDOMAIN_CONFLICT";
   const error = "client tunnel must be claimed first";
-  expect(httpResponseError({ code, error }, 409).message).toBe("没有完成。服务器返回：" + error);
+  expect(httpResponseError({ code, error }, 409).message).toBe("没有完成。返回内容：" + error);
   expect(httpResponseError({ code, error: "share subdomain is already used by another share" }, 400).message)
     .toBe("这个地址前缀已被使用。请换一个。");
 });

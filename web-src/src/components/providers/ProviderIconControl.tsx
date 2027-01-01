@@ -56,7 +56,7 @@ export function ProviderIconControl({
           >
             <ProviderIcon
               icon={icon}
-              name={providerName || "Provider"}
+              name={providerName || t("usage.providerBundle")}
               color={iconColor}
               size={compact ? 28 : 48}
             />

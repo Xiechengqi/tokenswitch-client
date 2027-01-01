@@ -84,7 +84,7 @@ export function useModelTest(appId: AppId) {
             }),
             {
               description: t("streamCheck.modelNotFoundHint", {
-                defaultValue: "",
+                defaultValue: "该模型可能已被供应商弃用。请更新 Client 默认值或服务的测试模型。",
               }),
               duration: 10000,
               closeButton: true,
@@ -140,7 +140,7 @@ export function useModelTest(appId: AppId) {
           toast.warning(
             t("streamCheck.codexOauthTokenInvalidated", {
               providerName,
-              defaultValue: `${providerName} OAuth token has been invalidated`,
+              defaultValue: "{{providerName}} 的 OAuth 令牌已被上游撤销",
             }),
             {
               description: t("streamCheck.codexOauthTokenInvalidatedHint", {
@@ -155,7 +155,7 @@ export function useModelTest(appId: AppId) {
           toast.warning(
             t("streamCheck.tokenInvalidated", {
               providerName,
-              defaultValue: `${providerName} authentication token has been invalidated`,
+              defaultValue: "{{providerName}} 的认证令牌已被上游撤销",
             }),
             {
               description: t("streamCheck.tokenInvalidatedHint", {

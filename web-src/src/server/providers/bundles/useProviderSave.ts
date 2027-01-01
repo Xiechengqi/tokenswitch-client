@@ -238,7 +238,7 @@ export function useProviderSave({
         else openShare();
         return;
       } else {
-        toast.success(tenant ? t("provider.tenantSaved") : t("providerBundle.saved", { defaultValue: "供应商已保存" }));
+        toast.success(tenant ? t("provider.tenantSaved") : t("providerBundle.saved", { defaultValue: "服务已保存" }));
       }
       const invitation = !tenant && savedShare && newInvitations(effectiveShare, savedShare);
       if (invitation) {

@@ -72,7 +72,7 @@ export function ShareOwnerChangeEmailDialog({
         <DialogHeader className="relative pr-12">
           <DialogTitle>
             {t("share.ownerChange.title", {
-              defaultValue: "Change Owner Email",
+              defaultValue: "换绑归属邮箱",
             })}
           </DialogTitle>
           <DialogDescription>
@@ -96,7 +96,7 @@ export function ShareOwnerChangeEmailDialog({
           <div className="space-y-2">
             <Label htmlFor="share-owner-new-email">
               {t("share.ownerChange.newEmailLabel", {
-                defaultValue: "New owner email",
+                defaultValue: "新归属邮箱",
               })}
             </Label>
             <Input
@@ -185,7 +185,7 @@ export function ShareOwnerChangeEmailDialog({
             }
           >
             {t("share.ownerChange.submit", {
-              defaultValue: "Change Owner",
+              defaultValue: "确认换绑",
             })}
           </Button>
         </DialogFooter>

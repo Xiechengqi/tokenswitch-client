@@ -65,7 +65,7 @@ export function SavedChecks({
         </div>
       )}
       {!fixedApp && bundle.enabledApps.length > 1 && (
-        <div role="group" aria-label="App" className="inline-flex flex-wrap gap-1 rounded-lg bg-muted p-1">
+        <div role="group" aria-label={t("usage.surface")} className="inline-flex flex-wrap gap-1 rounded-lg bg-muted p-1">
           {bundle.enabledApps.map((item) => (
             <button
               key={item}

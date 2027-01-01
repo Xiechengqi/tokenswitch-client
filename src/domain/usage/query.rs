@@ -379,6 +379,18 @@ pub struct ModelUsage {
     pub metrics: UsageMetrics,
 }
 
+/// Complete, untruncated breakdown using the overview's service reasons and
+/// the four remaining failure classes. All keys are fixed by the classifier.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientFailureReasons {
+    #[serde(flatten)]
+    pub service: BTreeMap<FailureReason, u64>,
+    pub stopped: u64,
+    pub blocked: u64,
+    pub rejected: u64,
+    pub unknown: u64,
+}
+
 /// Usage of one agent client version. Client identity is self-reported by
 /// request headers, so these rows are observation only.
 #[derive(Debug, Clone, Serialize)]
@@ -392,6 +404,7 @@ pub struct ClientUsage {
     pub failure_outcomes: Vec<ValueFacet>,
     /// Most frequent failure kinds, at most five.
     pub failure_kinds: Vec<ValueFacet>,
+    pub failure_reasons: ClientFailureReasons,
     pub last_success_at_ms: Option<u128>,
     pub last_failure_at_ms: Option<u128>,
 }
@@ -401,6 +414,7 @@ struct ClientAccumulator {
     metrics: MetricsAccumulator,
     failure_outcomes: BTreeMap<String, u64>,
     failure_kinds: BTreeMap<String, u64>,
+    service_failures: BTreeMap<FailureReason, u64>,
     last_success_at_ms: Option<u128>,
     last_failure_at_ms: Option<u128>,
 }
@@ -1315,6 +1329,11 @@ impl UsageStore {
                         Some(group.last_success_at_ms.unwrap_or(0).max(log.started_at_ms));
                 }
                 outcome => {
+                    if let Traffic::Failure(reason) = classify(log) {
+                        *budget
+                            .entry(&mut group.service_failures, reason, 0)?
+                            .or_default() += 1;
+                    }
                     *group
                         .failure_outcomes
                         .entry(outcome.as_str().to_string())
@@ -1336,10 +1355,18 @@ impl UsageStore {
             .map(|((client_family, client_version), group)| {
                 let mut failure_kinds = ranked_facets(group.failure_kinds);
                 failure_kinds.truncate(CLIENT_FAILURE_KIND_LIMIT);
+                let metrics = group.metrics.finish();
                 ClientUsage {
                     client_family,
                     client_version,
-                    metrics: group.metrics.finish(),
+                    failure_reasons: ClientFailureReasons {
+                        service: group.service_failures,
+                        stopped: metrics.stopped_count,
+                        blocked: metrics.blocked_count,
+                        rejected: metrics.rejected_count,
+                        unknown: metrics.unknown_failure_count,
+                    },
+                    metrics,
                     failure_outcomes: ranked_facets(group.failure_outcomes),
                     failure_kinds,
                     last_success_at_ms: group.last_success_at_ms,
@@ -1989,6 +2016,71 @@ mod tests {
         log.client_family = client.map(|(family, _)| family.to_string());
         log.client_version = client.map(|(_, version)| version.to_string());
         log
+    }
+
+    #[test]
+    fn client_failure_reasons_match_overview_without_the_kind_limit() {
+        let mut stream = failed("stream", 18, 502, "upstream_error");
+        stream.stream_status = Some("timeout".into());
+        let mut missing_kind = failed("no-kind", 19, 503, "upstream_error");
+        missing_kind.failure_kind = None;
+        missing_kind.bundle_id = "second".into();
+        let mut logs = vec![
+            failed("upstream", 10, 502, "upstream_error"),
+            failed("timeout", 11, 504, "upstream_error"),
+            failed("network", 12, 502, "upstream_connect_error"),
+            failed("response", 13, 404, "upstream_response_invalid"),
+            failed("stopped", 14, 499, "client_cancelled"),
+            failed("blocked", 15, 403, "value_quota_exhausted"),
+            failed("rejected", 16, 404, "tokenswitch_not_found"),
+            failed("unknown", 17, 502, "tokenswitch_forward_failed"),
+        ];
+        for log in &mut logs {
+            log.client_family = Some("codex".into());
+        }
+        logs.extend([
+            stream,
+            missing_kind,
+            usage_log(AppKind::Claude, "success", 20),
+        ]);
+        let store = UsageStore {
+            logs,
+            ..Default::default()
+        };
+        let query = UsageQuery::default();
+        let overview = store.query_overview(&query).unwrap();
+        let clients = store.query_clients(&query).unwrap();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(clients[0].failure_kinds.len(), CLIENT_FAILURE_KIND_LIMIT);
+        let mut actual = BTreeMap::<String, u64>::new();
+        for client in clients {
+            let reasons = serde_json::to_value(&client.failure_reasons).unwrap();
+            let mut total = 0u64;
+            for (reason, count) in reasons.as_object().unwrap() {
+                let count = count.as_u64().unwrap();
+                *actual.entry(reason.clone()).or_default() += count;
+                total += count;
+            }
+            assert_eq!(total, client.metrics.failure_count);
+        }
+        let metrics = overview.metrics;
+        let mut expected = BTreeMap::from([
+            ("stopped".to_owned(), metrics.stopped_count),
+            ("blocked".to_owned(), metrics.blocked_count),
+            ("rejected".to_owned(), metrics.rejected_count),
+            ("unknown".to_owned(), metrics.unknown_failure_count),
+        ]);
+        for row in overview.service_failures {
+            let reason = serde_json::to_value(row.reason).unwrap();
+            *expected
+                .entry(reason.as_str().unwrap().to_owned())
+                .or_default() += row.count;
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(actual["upstream"], 2);
+        assert_eq!(actual["timeout"], 2);
+        assert_eq!(actual.values().sum::<u64>(), metrics.failure_count);
+        assert_eq!(metrics.failure_count, 10);
     }
 
     #[test]

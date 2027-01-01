@@ -346,7 +346,7 @@ function ShareOwnerAuthBar({
           ) : canManageShare ? (
             <span className="text-emerald-700 dark:text-emerald-300">
               {t("share.routerOwner.signedInOwner", {
-                defaultValue: "已以 owner {{email}} 登录，可编辑配置",
+                defaultValue: "已以所有者 {{email}} 登录，可编辑配置",
                 email: sessionEmail ?? "",
               })}
             </span>
@@ -354,7 +354,7 @@ function ShareOwnerAuthBar({
             <span className="text-amber-700 dark:text-amber-300">
               {t("share.routerOwner.signedInReadOnly", {
                 defaultValue:
-                  "当前登录 {{email}}，只有 owner {{owner}} 可以编辑配置",
+                  "当前登录 {{email}}，只有所有者 {{owner}} 可以编辑配置",
                 email: sessionEmail ?? "",
                 owner: share?.ownerEmail ?? "-",
               })}
@@ -362,7 +362,7 @@ function ShareOwnerAuthBar({
           ) : (
             <span className="text-muted-foreground">
               {t("share.routerOwner.signInPrompt", {
-                defaultValue: "使用 share owner 邮箱登录后可编辑配置",
+                defaultValue: "用归属邮箱登录后可编辑配置",
               })}
             </span>
           )}

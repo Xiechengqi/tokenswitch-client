@@ -576,12 +576,12 @@ export function capabilityStatus(row: CapabilityRow, lang: 0 | 1) {
   const reason = row.unavailableReason;
   if (reason === "provider_disabled")
     return lang === 0
-      ? "需先在供应商设置中开启"
-      : "Enable in Provider settings first";
+      ? "需先在服务设置中开启"
+      : "Enable in service settings first";
   if (reason === "runtime_unavailable")
     return lang === 0
-      ? "供应商配置需要处理"
-      : "Provider configuration needs attention";
+      ? "服务配置需要处理"
+      : "Service configuration needs attention";
   if (reason === "account_unsupported" || row.accountSupport === "unsupported")
     return lang === 0 ? "账号明确不支持" : "Account does not support this";
   if (reason === "driver_not_implemented" || !row.controllable)

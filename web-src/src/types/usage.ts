@@ -198,6 +198,8 @@ export interface ClientUsage {
   metrics: UsageMetrics;
   failureOutcomes: ValueFacet[];
   failureKinds: ValueFacet[];
+  /** Complete overview counts, absent on older Clients. */
+  failureReasons?: Partial<Record<ServiceFailureReason | Exclude<FailureClass, "service">, number>>;
   lastSuccessAtMs?: number | null;
   lastFailureAtMs?: number | null;
 }

@@ -87,11 +87,11 @@ export function FamilyPicker({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t("providerBundle.familySearchPlaceholder", {
-              defaultValue: "Search name, App, or auth method",
+              defaultValue: "搜索名称、套餐或模型",
             })}
             className="pl-9"
             aria-label={t("providerBundle.familySearchPlaceholder", {
-              defaultValue: "Search name, App, or auth method",
+              defaultValue: "搜索名称、套餐或模型",
             })}
           />
         </div>
@@ -110,7 +110,7 @@ export function FamilyPicker({
               onClick={() => setAppFilter(app)}
             >
               {app === "all" ? (
-                t("providerBundle.appFilterAll", { defaultValue: "All Apps" })
+                t("providerBundle.appFilterAll", { defaultValue: "全部接口" })
               ) : (
                 <>
                   <AppLogo app={app} size={14} />

@@ -254,7 +254,7 @@ it("routes active share blocks to the right control or filtered history and hide
     for (const [reason, text, target] of [
       ["user_exhausted", "alice@example.com 的额度已用完", { email }],
       ["user_expired", "alice@example.com 的授权已到期", { email }],
-      ["owner_only", "只给站长自己用，alice@example.com 暂时无法调用", "ownerOnly"],
+      ["owner_only", "只给自己用，alice@example.com 暂时无法调用", "ownerOnly"],
       ["unauthorized", "alice@example.com 不在授权名单里", "addUser"],
       ["app_not_allowed", "alice@example.com 不能用这个接口", { email }],
       ["user_parallel_limit", "alice@example.com 超过个人并发上限 1", { email }],

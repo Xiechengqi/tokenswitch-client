@@ -269,7 +269,7 @@ it.each([
   ["zh", "换绑归属邮箱"],
   ["zh-TW", "換綁擁有者信箱"],
   ["en", "Change owner email"],
-  ["ja", "所有者のメールアドレスを変更"],
+  ["ja", "オーナーのメールアドレスを変更"],
 ])("uses the owner email label for the change button in %s", (language, action) => {
   expect(i18n.getResource(language, "translation", "share.ownerChange.action")).toBe(action);
 });

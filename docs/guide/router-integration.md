@@ -4,21 +4,21 @@
 >
 > 协议与契约细节见 [`../architecture/router-contract.md`](../architecture/router-contract.md)；验收剧本见 [`../acceptance/router-share-acceptance.md`](../acceptance/router-share-acceptance.md)。
 >
-> Router 内建 Token Market、Share Market 与 Client Market。旧独立市场的注册、出售与代理接口仍返回 `410 Gone`。
+> Router 内建 Token 市场、Share 市场 与 Client 市场。旧独立市场的注册、出售与代理接口仍返回 `410 Gone`。
 
 ## 1. 联调步骤
 
-1. 启动 server，打开 `http://server-host:15721` 完成 setup。
+1. 启动 Client，打开 `http://server-host:15721` 完成 setup。
 2. Router URL 填 router API base，例如 `https://router.example.com`。
-3. setup 会同步执行 `register → owner bind → client tunnel claim`；子域名冲突会在初始化阶段直接报错。Router 不可达时允许完成本地 setup，但健康状态会提示隧道未注册。子域名留空时 server 会自动生成唯一名称。
-4. 添加 provider 或 account 后创建 share；未填写 share subdomain 时，server 会自动生成。
-5. 点击 share tunnel start 后，server 会 claim share subdomain、申请 `http` lease 并建立 SSH reverse tunnel。
+3. setup 会同步执行 `register → owner bind → client tunnel claim`；子域名冲突会在初始化阶段直接报错。Router 不可达时允许完成本地 setup，但健康状态会提示隧道未注册。子域名留空时 Client 会自动生成唯一名称。
+4. 点击「添加服务」，选择供应商并配置账号或密钥，点击「保存并连接」创建分享。分享子域名留空时由 Client 自动生成。
+5. 启动分享隧道后，Client 会认领分享子域名、申请 `http` lease 并建立 SSH reverse tunnel。
 6. share descriptor 会在创建、修改、删除时自动同步，并在 client 启动或重新注册 router 后自动校准，无需人工全量同步。
-7. Router 内建 Share Market entitlement 会通过 pending share edit 下发；Server 后台监听 edit event，也可手动调用 `POST /api/router/share-edits/pull` 拉取并回写 ack。
+7. Router 内建 Share 市场 entitlement 会通过 pending share edit 下发；Client 后台监听 edit event，也可手动调用 `POST /api/router/share-edits/pull` 拉取并回写 ack。
 8. router 优先经 client tunnel、再经在线 share tunnel 调 `/_share-router/health`、`/_share-router/request-logs`、`/_share-router/share-runtime` 和 `/_share-router/model-health/batch-v2`；`batch`/单目标 `model-health` 仅保留兼容用途。
    Router 还可独立签名读取 `GET /_share-router/supplier-models` 获取安装级定价目录，支持 ETag，无需选择 Share。
 9. `/_ctl/apply_share_settings` 和 `/_ctl/refresh_share_usage` 使用 router `control_secret` HMAC、timestamp、nonce 防重放。
-10. Router Share URL 请求由已验签 ingress context 中的 Share 身份选择 binding。Server 只同步 Router Share/Gateway observation 所需的脱敏 request log；Router migration 21 已将可安全关联的旧 usage 最小化迁入 canonical Share log，并物理删除旧 Market 明细与 archive。
+10. Router Share URL 请求由已验签 ingress context 中的 Share 身份选择 binding。Client 只同步 Router Share/Gateway observation 所需的脱敏 request log；Router migration 21 已将可安全关联的旧 usage 最小化迁入 canonical Share log，并物理删除旧 Market 明细与 archive。
 
 ## 2. 联调验收重点
 
@@ -26,14 +26,14 @@
 - router share 表能看到 server share 的 owner、subdomain、app runtime、provider 和 quota 展示字段。
 - signed Gateway/Share route 能调度 server share（真实 Gateway 输入缺失时标记 blocked）。
 - Router Share URL 能经 Router 调用 server Share，request log 不重复且保留 country/IP/source。
-- Router 内建 Share Market entitlement add/revoke 能通过 pending share edit 幂等应用到 Server Share。
-- Router 每个 UTC 半小时只为 Share 选择一个带可执行 `modelProbe` 的已启用 App（Codex → Claude → Gemini；不可测试项顺延），Server 按 Provider runtime 去重探测；v2 重试返回相同 `observationId` 和稳定结果，不重复消耗模型请求。
-- Client 与 Share Market 侧边栏热力图只使用半小时 Provider 模型探针，不混入每 30 秒一次的 tunnel 连通性结果。
+- Router 内建 Share 市场 entitlement add/revoke 能通过 pending share edit 幂等应用到 Client 的分享。
+- Router 每个 UTC 半小时只为 Share 选择一个带可执行 `modelProbe` 的已启用 App（Codex → Claude → Gemini；不可测试项顺延），Client 按服务的运行配置 去重探测；v2 重试返回相同 `observationId` 和稳定结果，不重复消耗模型请求。
+- Client 与 Share 市场 侧边栏热力图只使用半小时 Provider 模型探针，不混入每 30 秒一次的 tunnel 连通性结果。
 
 ### 站内 Token 市场
 
 1. 先升级 Router 再升级 Client，使用隔离站点和可丢弃的测试钱包。核对 v16、`tokenMarketV2`、`tokenMarketSourceV1`、`tokenMarketListingV1` 和 `tokenMarketExecutionV1`。
-2. Router Owner 在「管理 → 设置」发布供应商、API、策略、模型和价格。自定义来源由站长单独指定。仅 Share Owner 能在「Token 市场 → 挂售」提交范围、时段及额度，普通授权表只读。
+2. Router 站长在「管理 → 设置」发布供应商、API、策略、模型和价格。自定义来源由 Router 站长单独指定。仅分享所有者能在「Token 市场 → 挂售」提交范围、时段及额度，普通授权表只读。
 3. 用专用 Key 核对 `/v1/models` 与授权范围。确认在允许时段内完成受控的付费请求，超出时段或撤销后不再获取新许可。核对用量、订单与钱包凭证，勿在日志中记录凭据。
 
 回环联调命令和恢复场景见[站内 Token 市场联调](../share/access-policy.md#站内-token-市场联调)。

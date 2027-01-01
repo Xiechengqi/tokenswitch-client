@@ -286,7 +286,7 @@ describe("BackupListSection", () => {
     await act(async () => button("下载").click());
     await settle();
     expect(dialog()!.querySelector('[role="alert"]')?.textContent)
-      .toBe("只有这台 Client 的主人登录后才能下载或导入备份，出租期间也不行。");
+      .toBe("只有这台 Client 的所有者登录后才能下载或导入备份，出租期间也不行。");
   });
 
   it("imports another installation, asks for a stopped original and announces the move", async () => {

@@ -1176,7 +1176,7 @@ function ActiveProviderBundleEditor({
             {persisted ? draft.name || title : t(tenant ? "provider.tenantTitle" : "providerBundle.create")}
           </h1>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-            <span className="truncate">
+            <span className={showFamilyStep ? "break-words" : "truncate"}>
               {showFamilyStep
                 ? t(tenant ? "provider.tenantHint" : "providerSetup.pickHint")
                 : !persisted || draft.name !== title

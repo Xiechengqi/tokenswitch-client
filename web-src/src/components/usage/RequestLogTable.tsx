@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { usageLabels } from "./format";
 import { RequestLogRow } from "./RequestLogRow";
 import { useRequestDetail } from "./RequestDetailPanel";
 import { Button } from "@/components/ui/button";
@@ -36,6 +37,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
     options: { refetchInterval: refreshIntervalMs || false },
   });
   const rows = response.data?.data ?? [];
+  const label = usageLabels(t, rows);
   const meta = response.data?.meta;
 
   const nextPage = () => {
@@ -53,7 +55,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
             <TableRow>
               <TableHead>{t("usage.time", "时间")}</TableHead>
               <TableHead>{t("usage.surface", "应用接口")}</TableHead>
-              <TableHead>{t("usage.providerBundle", "供应商")}</TableHead>
+              <TableHead>{t("usage.providerBundle", "服务")}</TableHead>
               <TableHead>{t("usage.actualModel", "实际上游模型")}</TableHead>
               <TableHead>{t("usage.user", "用户")}</TableHead>
               <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>
@@ -70,7 +72,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
             ) : rows.length === 0 ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
             ) : rows.map(row => (
-              <RequestLogRow key={row.requestId} row={row} onSelect={select} />
+              <RequestLogRow key={row.requestId} row={row} service={label(row)} onSelect={select} />
             ))}
           </TableBody>
         </Table>

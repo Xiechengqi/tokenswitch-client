@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/table";
 import { useProviderBundles } from "@/lib/query/usage";
 import type { UsageApp, UsageFilters, UsageRangeSelection } from "@/types/usage";
-import { successRate, fmtInt, usageService, getLocaleFromLanguage } from "./format";
+import { successRate, fmtInt, usageLabels, getLocaleFromLanguage } from "./format";
 
 const APP_ICONS: Record<UsageApp, string> = {
   claude: "claude",
@@ -33,6 +33,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
     options: { refetchInterval: refreshIntervalMs || false },
   });
   const rows = response.data?.data ?? [];
+  const label = usageLabels(t, rows);
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
 
   return (
@@ -40,7 +41,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>{t("usage.providerBundle", "供应商")}</TableHead>
+            <TableHead>{t("usage.providerBundle", "服务")}</TableHead>
             <TableHead>{t("usage.surfaces", "应用接口")}</TableHead>
             <TableHead className="text-right">{t("usage.requests", "请求数")}</TableHead>
             <TableHead className="text-right">{t("usage.tokens", "Tokens")}</TableHead>
@@ -57,12 +58,12 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>
           ) : (
             rows.map((row) => {
-              const service = usageService(t, row);
+              const service = label(row);
               return (
                 <TableRow key={row.bundleId}>
                   <TableCell>
                     <div className="font-medium">{service.name}</div>
-                    <div className="max-w-[260px] truncate font-mono text-xs text-muted-foreground" title={service.id}>{service.id}</div>
+                    {service.shortId && <div className="font-mono text-xs text-muted-foreground">{service.shortId}</div>}
                   </TableCell>
                   <TableCell>
                     <div className="flex min-w-[120px] items-center gap-2">
@@ -73,7 +74,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
                       ))}
                     </div>
                     <div className="mt-1 text-xs text-muted-foreground">
-                      {row.surfaces.map((surface) => `${surface.app}: ${surface.metrics.requestCount}`).join(" · ")}
+                      {row.surfaces.map((surface) => `${t(`usage.appFilter.${surface.app}`)} ${fmtInt(surface.metrics.requestCount, locale)}`).join(" · ")}
                     </div>
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{fmtInt(row.metrics.requestCount, locale)}</TableCell>
