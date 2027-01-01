@@ -1015,7 +1015,7 @@ impl UsageReport for RecentSharesReport {
         let failure_class = failure_class(log);
         let row = RecentShareRequest {
             started_at_ms: log.started_at_ms,
-            end_to_end_duration_ms: log.end_to_end_duration_ms,
+            end_to_end_duration_ms: log.measured_end_to_end_ms(),
             outcome: log.outcome,
             failure_class,
             service_failure_reason: match classify(log) {
@@ -1649,11 +1649,20 @@ mod tests {
         let mut other = usage_log(AppKind::Codex, "other", 1);
         other.share_id = Some("second".into());
         report.observe(&query, &other).unwrap();
+        let mut restarted = usage_log(AppKind::Codex, "restarted", 2);
+        restarted.share_id = Some("second".into());
+        restarted.failure_kind = Some("server_restarted".into());
+        restarted.completed_at_ms = 77_484_856;
+        restarted.end_to_end_duration_ms = 77_484_854;
+        report.observe(&query, &restarted).unwrap();
         let rows = report.finish(&query, &UsageStore::default()).unwrap();
         assert_eq!(rows["first"].len(), 10);
         assert_eq!(rows["first"][0].started_at_ms, 11);
         assert_eq!(rows["first"][9].started_at_ms, 2);
-        assert_eq!(rows["second"].len(), 1);
+        assert_eq!(rows["second"].len(), 2);
+        // Nobody measured the request a restart closed; the card must not show hours.
+        assert_eq!(rows["second"][0].end_to_end_duration_ms, 0);
+        assert!(rows["second"][1].end_to_end_duration_ms > 0);
     }
 
     #[test]

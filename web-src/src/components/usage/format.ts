@@ -1,8 +1,11 @@
 import type { TFunction } from "i18next";
 import type { BlockedCaller, RecentShareRequest, ShareFacet, UsageMetrics, UsageRequest } from "@/types/usage";
 
-export function requestDurationMs(row: UsageRequest) {
-  return row.completedAtMs > 0 && row.outcome !== "pending" && row.endToEndDurationMs > 0
+/** The recent Share rows carry no end time; the server already reports 0 when it is unknown. */
+export function requestDurationMs(
+  row: Pick<UsageRequest, "outcome" | "endToEndDurationMs"> & Partial<Pick<UsageRequest, "completedAtMs">>,
+) {
+  return row.completedAtMs !== 0 && row.outcome !== "pending" && row.endToEndDurationMs > 0
     ? row.endToEndDurationMs : 0;
 }
 
