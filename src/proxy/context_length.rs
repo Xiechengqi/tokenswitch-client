@@ -4,8 +4,11 @@ use super::{policy::Signal, ProxyRoute};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 pub(super) const CODE: &str = "context_length_exceeded";
+/// With less room than this left to answer, the prompt is too long.
+pub(super) const MIN_ROOM: u64 = 2048;
 const FALLBACK: &str = "Input exceeds the context window of this model.";
 
 fn conflicting(value: &str) -> bool {
@@ -94,6 +97,24 @@ fn matches_message(message: &str) -> bool {
         || MODEL_LIMIT.is_match(&text)
 }
 
+/// vLLM blames the output parameter even when the prompt fills the window.
+fn without_full_window(message: &str) -> Cow<'_, str> {
+    static FULL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)'max_tokens' or 'max_completion_tokens' is too large: [0-9]+\. ",
+            r"This model's maximum context length is ([0-9]+) tokens ",
+            r"and your request has ([0-9]+) input tokens\b",
+        ))
+        .unwrap()
+    });
+    FULL.replace(message, |found: &regex::Captures| {
+        match (found[1].parse::<u64>(), found[2].parse()) {
+            (Ok(window), Ok(prompt)) if window.saturating_sub(prompt) < MIN_ROOM => String::new(),
+            _ => found[0].to_owned(),
+        }
+    })
+}
+
 fn safe_message(message: &str) -> String {
     static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)https?://[^\s<>"']+|\bsk-[a-z0-9_-]+|\bAIza[a-z0-9_-]+"#).unwrap()
@@ -156,7 +177,9 @@ fn classify(value: &Value, mut status: u16) -> Option<String> {
     .flatten()
     .find(|s| !s.trim().is_empty())
     .unwrap_or_default();
-    if conflicting(message) || (!explicit && !glm && !matches_message(message)) {
+    if conflicting(&without_full_window(message))
+        || (!explicit && !glm && !matches_message(message))
+    {
         return None;
     }
     if status == 413 && !explicit {
@@ -283,6 +306,8 @@ mod tests {
             "Tokens to keep from the initial prompt is greater than the context length",
             "Invalid params, context window exceeds limit",
             "Prompt contains 140012 tokens, too large for model with 131072 maximum context length",
+            "This model's maximum context length is 32768 tokens. However, your request has 40000 input tokens. Please reduce the length of the input messages.",
+            "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 30721 input tokens (32000 > 32768 - 30721).",
         ] {
             for text in [message.to_owned(), message.to_ascii_uppercase()] {
                 let document = json!({"error":{"message":text}});
@@ -307,6 +332,9 @@ mod tests {
             "max_tokens is too large. Please reduce the length of the messages or completion.",
             "max_completion_tokens exceeds the model's maximum context length",
             "Rate limit exceeded. Context window exceeded",
+            // 2048 tokens are left to answer: the prompt fits.
+            "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 30720 input tokens (32000 > 32768 - 30720).",
+            "Rate limit exceeded. 'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 30721 input tokens (32000 > 32768 - 30721).",
         ] {
             let doc = json!({"error":{"message":message}});
             assert!(

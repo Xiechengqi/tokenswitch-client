@@ -23,6 +23,7 @@ mod openai_ws;
 use openai_ws::Submission;
 mod openai_steering;
 mod openai_streams;
+mod output_limit;
 pub(super) mod sealed_reasoning;
 use super::context_length;
 use super::execution::transport::ResponsesClient;
@@ -4988,8 +4989,7 @@ async fn forward_with_attempt_inner(
         }
         let chat_scope = chat_http::scope(&execution, route, final_model.as_deref());
         if let Some(scope) = chat_scope {
-            let mut omit = chat_http::cached(scope);
-            omit.extend(&attempt_context.chat_rejected);
+            let mut omit = chat_http::known(scope, &attempt_context.chat_rejected);
             if final_model.as_deref().is_some_and(|model| {
                 super::request_governance::explicit_image_support_for_model(
                     &stored.provider.settings_config,
@@ -8919,8 +8919,14 @@ async fn forward_with_attempt_inner(
             &mut request_context,
         )
         .await;
-        let rejection = policy_signal
-            .is_none()
+        // When a shorter answer makes the prompt fit, the prompt is not too long.
+        let output_rejected = chat_scope
+            .filter(|_| policy_signal.is_none())
+            .map(|scope| {
+                chat_http::output_rejected(scope, status, &decoded.body, &adapter_request.body)
+            })
+            .unwrap_or_default();
+        let rejection = (policy_signal.is_none() && output_rejected.is_empty())
             .then(|| context_length::http(status, &decoded.body))
             .flatten();
         let mut context_rejected = rejection.is_some();
@@ -8966,7 +8972,8 @@ async fn forward_with_attempt_inner(
                 && !version_gate_rewritten
         }) {
             let refusal = chat_http::refused(scope, status, &bytes, &adapter_request.body);
-            let rejected = refusal.fields;
+            let mut rejected = refusal.fields;
+            rejected.extend(&output_rejected);
             if !rejected.is_empty() {
                 // Kimi's bare Invalid request Error is not model evidence by itself.
                 // Cache it only after the rewritten request actually succeeds.
@@ -8986,6 +8993,8 @@ async fn forward_with_attempt_inner(
                             "tool_reference"
                         } else if rejected.contains(&chat_http::Field::SystemMessage) {
                             "system_message"
+                        } else if !output_rejected.is_empty() {
+                            "output_limit"
                         } else {
                             "chat_optional_fields"
                         },
@@ -40631,6 +40640,7 @@ pub(crate) mod tests {
     include!("forwarder/image_input_tests.rs");
     include!("forwarder/file_input_tests.rs");
     include!("forwarder/message_input_tests.rs");
+    include!("forwarder/output_limit_tests.rs");
     include!("forwarder/claude_tool_name_wire_tests.rs");
     include!("forwarder/context_length_tests.rs");
     include!("forwarder/server_tool_tests.rs");

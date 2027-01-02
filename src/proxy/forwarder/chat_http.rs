@@ -1,9 +1,9 @@
 //! Negotiate what a generic HTTP upstream accepts: optional fields on Chat
-//! requests, image or file input on Chat, Messages and Responses requests, and
-//! newer Claude Code input on Messages requests.
+//! requests, image or file input and the output limit on Chat, Messages and
+//! Responses requests, and newer Claude Code input on Messages requests.
 use super::{
-    adapters, file_input, image_input, message_input, AppKind, Bytes, ProviderExecution,
-    ProxyError, ProxyRoute, StatusCode, Value,
+    adapters, file_input, image_input, message_input, output_limit, AppKind, Bytes,
+    ProviderExecution, ProxyError, ProxyRoute, StatusCode, Value,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,9 @@ pub(super) enum Field {
     File,
     ToolReference,
     SystemMessage,
+    MaxTokensName,
+    OutputLimit(u64),
+    Window(output_limit::Window),
 }
 pub(super) type Fields = BTreeSet<Field>;
 type Key = [u8; 32];
@@ -31,6 +34,7 @@ pub(super) struct Scope {
     pub(super) files: bool,
     pub(super) kimi_file_errors: bool,
     pub(super) messages: bool,
+    pub(super) output_limit: bool,
 }
 
 pub(super) struct Refusal {
@@ -76,6 +80,13 @@ pub(super) fn scope(
         kimi_file_errors: kimi,
         // Kimi takes Messages from Claude clients and Chat from the others.
         messages: messages || (kimi && execution.plan.provider_key.app == AppKind::Claude),
+        output_limit: generic
+            && matches!(
+                route,
+                ProxyRoute::ClaudeMessages
+                    | ProxyRoute::CodexResponses
+                    | ProxyRoute::CodexChatCompletions
+            ),
     })
 }
 
@@ -90,6 +101,21 @@ pub(super) fn cached(scope: Scope) -> Fields {
         .collect()
 }
 
+/// What the next send of a request avoids. The upstream's count for this very
+/// request beats an estimate from an earlier one.
+pub(super) fn known(scope: Scope, rejected: &Fields) -> Fields {
+    let mut fields = cached(scope);
+    for field in rejected {
+        if let Field::Window(window) = field {
+            fields.retain(|field| !matches!(field, Field::Window(_)));
+            fields.extend(window.limit().map(Field::OutputLimit));
+        } else {
+            fields.insert(*field);
+        }
+    }
+    fields
+}
+
 pub(super) fn remember(scope: Scope, fields: &Fields) {
     let Ok(mut entries) = REJECTED.lock() else {
         return;
@@ -97,6 +123,9 @@ pub(super) fn remember(scope: Scope, fields: &Fields) {
     let now = Instant::now();
     entries.retain(|_, at| now.duration_since(*at) < TTL);
     for field in fields {
+        if matches!(field, Field::Window(_)) {
+            entries.retain(|(key, old), _| *key != scope.key || !matches!(old, Field::Window(_)));
+        }
         entries.insert((scope.key, *field), now);
     }
     while entries.len() > MAX_ENTRIES {
@@ -288,6 +317,21 @@ pub(super) fn refused(scope: Scope, status: StatusCode, error: &[u8], wire: &Byt
     }
 }
 
+/// An output parameter this upstream just refused and the request can change.
+pub(super) fn output_rejected(
+    scope: Scope,
+    status: StatusCode,
+    error: &[u8],
+    wire: &Bytes,
+) -> Fields {
+    if !scope.output_limit || !matches!(status.as_u16(), 400 | 422) {
+        return Fields::new();
+    }
+    plain_error(error)
+        .map(|error| output_limit::rejected(status, &error, wire, scope.chat_fields))
+        .unwrap_or_default()
+}
+
 pub(super) fn image_rejected(status: StatusCode, error: &[u8]) -> bool {
     plain_error(error).is_some_and(|error| image_rejection(status, &error).is_some())
 }
@@ -371,6 +415,10 @@ fn remove_field(body: &mut Value, field: Field) -> bool {
         Field::File => file_input::replace(body),
         Field::ToolReference => message_input::replace_tool_references(body).any(),
         Field::SystemMessage => message_input::replace_system_messages(body),
+        Field::MaxTokensName => output_limit::rename_max_tokens(body),
+        Field::OutputLimit(limit) => output_limit::lower(body, limit),
+        // Depends on the length of the finished body, see `omit`.
+        Field::Window(_) => false,
     }
 }
 
@@ -387,7 +435,13 @@ pub(super) fn omit(wire: &mut Bytes, mut fields: Fields) -> Result<(), ProxyErro
     if fields.contains(&Field::SystemMessage) && !message_input::may_contain_system_message(wire) {
         fields.remove(&Field::SystemMessage);
     }
-    if fields.is_empty() {
+    let window = fields.iter().find_map(|field| match field {
+        Field::Window(window) => Some(*window),
+        _ => None,
+    });
+    fields.retain(|field| !matches!(field, Field::Window(_)));
+    let shared_limit = |wire: &Bytes| window.and_then(|window| window.limit_at(wire.len() as u64));
+    if fields.is_empty() && shared_limit(wire).is_none() {
         return Ok(());
     }
     let mut body: Value = serde_json::from_slice(wire)?;
@@ -396,6 +450,9 @@ pub(super) fn omit(wire: &mut Bytes, mut fields: Fields) -> Result<(), ProxyErro
         changed |= remove_field(&mut body, field);
     }
     if changed {
+        *wire = Bytes::from(serde_json::to_vec(&body)?);
+    }
+    if shared_limit(wire).is_some_and(|limit| output_limit::lower(&mut body, limit)) {
         *wire = Bytes::from(serde_json::to_vec(&body)?);
     }
     Ok(())

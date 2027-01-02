@@ -1,5 +1,35 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 输出上限
+
+Claude Code 每次请求固定带 `max_tokens: 32000`，OpenCode 等工具也会带较大的值。上游模型的上限更小时直接返回 400，第一句就失败，之后每句都失败。依据为下列公开编号和模拟上游，没有用真实账号验证。
+
+| 来源 | 上游文案 |
+| --- | --- |
+| 阿里云百炼：[musistudio/claude-code-router #116](https://github.com/musistudio/claude-code-router/issues/116) | `Range of max_tokens should be [1, 16384]` |
+| DeepSeek：[musistudio/claude-code-router #1249](https://github.com/musistudio/claude-code-router/issues/1249)、[MoonshotAI/kimi-code #3731](https://github.com/MoonshotAI/kimi-code/issues/3731) | `the valid range of max_tokens is [1, N]`，中转会把上游 JSON 整段放进文字里 |
+| 火山方舟：[danielmiessler/LifeOS #657](https://github.com/danielmiessler/LifeOS/issues/657) | `integer above maximum value, expected a value <= 32768, but got 64000` |
+| OpenAI 与 Anthropic：[vastsa/PI-Desktop #2156](https://github.com/vastsa/PI-Desktop/issues/2156) | `This model supports at most N completion tokens`；`max_tokens: 32000 > N, which is the maximum allowed number of output tokens` |
+| OpenAI 改名：[ericc-ch/copilot-api #222](https://github.com/ericc-ch/copilot-api/issues/222) | `'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.` |
+| vLLM：[musistudio/claude-code-router #1182](https://github.com/musistudio/claude-code-router/issues/1182) | `maximum context length is 32768 tokens`，同时写出 `16147 in the messages, 32000 in the completion` |
+| vLLM v0.11.0：[源码 `serving_engine.py` 第 674 至 688 行](https://github.com/vllm-project/vllm/blob/v0.11.0/vllm/entrypoints/openai/serving_engine.py#L674-L688) | 输出放不下：`'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 9000 input tokens (32000 > 32768 - 9000).`；提示放不下：`However, your request has 40000 input tokens. Please reduce the length of the input messages.` |
+| 其他报告：[HarvardMadSys/cloud-agent PR #2776](https://github.com/HarvardMadSys/cloud-agent/pull/2776) | 输出参数超过模型上限 |
+
+规则在 `src/proxy/forwarder/output_limit.rs`，适用于使用 Chat、Messages 或 Responses 格式的通用服务，入口是 Claude Messages、Chat 和 Responses。数字只取自上游自己的错误，不按型号名推断，也没有内置型号表。没有报错的上游收到的内容不变。
+
+- 只认 400 和 422 中点名 `max_tokens`、`max_completion_tokens` 或 `max_output_tokens` 并写出上限数字的错误。余额、额度、限流和每分钟用量不触发，错误里回显的请求内容不参与判断。
+- 上限小于已发出的值且不低于 256 时，只改请求里已有的字段。Messages 的 `thinking.type: "enabled"` 同时把 `budget_tokens` 降到上限的一半以内，最低 1024；上限不超过 1024 时改为 `disabled`。`adaptive` 不变。
+- 上游要求 `max_completion_tokens` 时，只对 Chat 格式改名。两个字段都在时只留 `max_completion_tokens`。
+- 错误同时写出总窗口、消息和输出三个数字时，剩余空间为总窗口减去消息（工具定义单列时一并减去）。剩余不少于 2048 时，输出改为剩余的四分之三，不再当作提示太长；少于 2048 时仍按提示太长处理，由客户端压缩。
+- 点名的上限和改名按服务、上游地址和模型记忆 30 分钟。总窗口不记成固定数字，只记窗口大小、提示 token 数和当时的正文字节数，新数字覆盖旧的。之后每次按正文字节数折算提示长度，再算剩余空间；折算后不足 2048 时不改，由上游判断。两种数字同时存在时取小的。
+- 与图片、文件等改写共用最多 3 次请求的上限。
+
+vLLM 的新写法即使提示几乎占满窗口，也只说输出参数太大。`src/proxy/context_length.rs` 因此补认这一句，且只在剩余空间不足 2048 时当作提示太长。
+
+Gemini 格式上游的 `generationConfig.maxOutputTokens` 本轮不处理：这类上游不走这套通用改写，它拒绝时的文案也没有核对。官方账号类产品、有自己规则的产品和 OpenCode Zen 不变。已核对 [Provider 覆盖表](coverage.md)，入口不变。
+
+同一轮补充了 `role: "system"` 的一种拒绝写法：`Invalid discriminator value. Expected 'user' | 'assistant' at messages.1.role`，来自 [CherryHQ/cherry-studio #28743](https://github.com/CherryHQ/cherry-studio/issues/28743)，处理方式见 [Messages 上游不认的新写法](#messages-上游不认的新写法)。
+
 ## 2027-01-02 · 由上游执行的工具遇到 Chat 上游
 
 Claude Code 的 `WebSearch` 会单独发一次请求，`tools` 里只有 `{"type":"web_search_20250305","name":"web_search","max_uses":8}`，搜索由上游执行。Gemini CLI 的搜索同样是只带 `googleSearch` 的单独请求。通用 Chat Completions 没有这类工具，把它转成没有参数的普通函数后，不会有人执行，客户端却把这次搜索当作成功，模型可能自己编出处。

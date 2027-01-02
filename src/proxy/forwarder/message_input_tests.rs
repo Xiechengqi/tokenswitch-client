@@ -133,6 +133,7 @@ mod message_input_tests {
             files: true,
             kimi_file_errors: false,
             messages: true,
+            output_limit: false,
         }
     }
 
@@ -187,6 +188,10 @@ mod message_input_tests {
                 SYSTEM,
             ),
             (SYSTEM_ERROR, SYSTEM),
+            (
+                "Invalid discriminator value. Expected 'user' | 'assistant' at messages.1.role",
+                SYSTEM,
+            ),
             ("invalid role: system", SYSTEM),
             ("角色信息不正确", SYSTEM),
             ("Tool reference 'x' not found in available tools", NONE),
@@ -219,6 +224,14 @@ mod message_input_tests {
             ),
             ("Unexpected role \"tool\"", NONE),
             ("invalid role: systems", NONE),
+            (
+                "Invalid discriminator value. Expected 'user' | 'assistant' | 'system' at messages.1.role",
+                NONE,
+            ),
+            (
+                "Invalid discriminator value. Expected 'text' | 'image' at messages.1.content.0.type",
+                NONE,
+            ),
         ] {
             let plain = json!({"error":{"message":message}});
             for status in 400..600 {
@@ -316,7 +329,14 @@ mod message_input_tests {
                 Image => Some(File),
                 File => Some(ToolReference),
                 ToolReference => Some(SystemMessage),
-                SystemMessage => None,
+                SystemMessage => Some(MaxTokensName),
+                MaxTokensName => Some(OutputLimit(8192)),
+                OutputLimit(_) => Some(Window(output_limit::Window {
+                    size: 32_768,
+                    prompt: 9_000,
+                    bytes: 40_000,
+                })),
+                Window(_) => None,
             }
         }
         let all: Vec<_> =

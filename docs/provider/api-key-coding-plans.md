@@ -20,6 +20,10 @@
 
 通用服务或 Kimi Code 使用 Messages 格式时，上游在回答前[点名拒绝](protocol-evidence.md#messages-上游不认的新写法) `tool_reference`、`defer_loading` 或 `messages` 里的 `role: "system"`，服务会换成旧写法再发送同一请求。记忆时间、请求次数上限和用量记录与图片改写相同，`count_tokens` 同样适用。
 
+## 输出上限
+
+通用服务在错误里写明输出上限时，服务把请求里的输出参数降到该数字再发送同一请求。[适用的写法](protocol-evidence.md#2027-01-02--输出上限)包括点名上限、要求改用 `max_completion_tokens`，以及消息放得下但加上输出超过总窗口。前两种按上游给的结果记忆。总窗口只记窗口大小和提示长度的折算比例，之后每次按当次请求的长度计算，新对话不受之前长对话影响。记忆时间、请求次数上限和用量记录与图片改写相同。
+
 ## Claude Messages 功能声明
 
 Claude API Key、自定义 Claude 格式及兼容服务使用 `http.anthropic_messages` 驱动时，来自 Claude Messages 和 `count_tokens` 的请求沿用调用方有效的 `anthropic-version`，缺失或无效时用 `2023-06-01`。站长配置的同名请求头优先。服务不复制调用方的工作区、客户端身份或 SDK 头。

@@ -121,6 +121,13 @@ impl Claims {
                     && role.starts_with(".role: input should be 'user' or 'assistant'")
             })
             || message
+                .split("invalid discriminator value. expected 'user' | 'assistant' at messages.")
+                .skip(1)
+                .any(|rest| {
+                    let role = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                    role.len() < rest.len() && starts_with_word(role, ".role")
+                })
+            || message
                 .split("invalid role:")
                 .skip(1)
                 .any(|rest| starts_with_word(rest.trim_start_matches([' ', '\'']), "system"))
