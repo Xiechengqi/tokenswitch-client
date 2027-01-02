@@ -529,6 +529,7 @@ fn terminal_stream_error(
         return details.stream_error;
     }
     let code = match details.stream_status.as_deref()? {
+        "context_length_exceeded" => "context_length_exceeded",
         "transform_error" => "transform_error",
         "protocol_error" => "protocol_error",
         "memory_capacity" => "memory_capacity",
@@ -1204,6 +1205,7 @@ mod tests {
 
         let (state, state_directory) = test_state("late-stream-error");
         for (name, upstream, expected) in [
+            ("context_length_exceeded", 400, 400),
             ("transform_error", 502, 502),
             ("protocol_error", 502, 502),
             ("protocol_error", 413, 413),

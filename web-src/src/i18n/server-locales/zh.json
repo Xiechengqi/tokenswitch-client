@@ -3624,6 +3624,7 @@
     "modelUnavailable": "模型不可用",
     "tokenTotal": "合计",
     "bundleId": "服务组 ID",
+    "contextLengthExceeded": "对话太长，超过了这个模型能接收的长度",
     "serverRestarted": "被 Client 重启打断",
     "resultWithLimit": "{{reason}}：{{limit}}",
     "requestAdvice": {
@@ -3631,6 +3632,7 @@
       "rejected": "请调用方检查请求内容或模型。",
       "unknown": "先到诊断里再测一次。如果还是不行，把请求 ID 和时间发给对方服务的客服。",
       "blocked": "请检查分享的授权名单、额度和有效期。",
+      "contextLengthExceeded": "在 Codex 或 Claude Code 里输入 /compact 压缩对话，或换一个能接收更长内容的模型",
       "serverRestarted": "让调用方重试。",
       "timeout": "请稍后再试，如果经常超时，请换个模型或检查对方服务。",
       "blockAction": "{{action}}。"

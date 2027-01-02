@@ -2812,7 +2812,9 @@ fn classify_log(
     // rejections such as 429/529/400 execute nothing.
     if no_evidence
         && ((log.status_code == 401
-            || log.failure_kind.as_deref() == Some("upstream_declared_rejection"))
+            || log.failure_kind.as_deref() == Some("upstream_declared_rejection")
+            || log.upstream_declared_rejection
+                && log.failure_kind.as_deref() == Some("context_length_exceeded"))
             || matches!(
                 log.failure_kind.as_deref(),
                 Some("request_not_sent" | "upstream_auth_rejected")
@@ -6381,6 +6383,18 @@ mod tests {
             classify_log(&error, "model", "standard", Some(&meta), false).0,
             ObservedOutcome::Free
         );
+        error.status_code = 400;
+        error.failure_kind = Some("context_length_exceeded".into());
+        assert_eq!(
+            classify_log(&error, "model", "standard", Some(&meta), false).0,
+            ObservedOutcome::Unknown
+        );
+        error.upstream_declared_rejection = true;
+        assert_eq!(
+            classify_log(&error, "model", "standard", Some(&meta), false).0,
+            ObservedOutcome::Free
+        );
+        error.upstream_declared_rejection = false;
         // A first-party server failure without output charges the input
         // estimate only, never the output ceiling.
         error.status_code = 503;

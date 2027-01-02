@@ -3622,6 +3622,7 @@
     "modelUnavailable": "モデルを利用できません",
     "tokenTotal": "合計",
     "bundleId": "サービスグループ ID",
+    "contextLengthExceeded": "会話が長すぎて、このモデルが受け取れる長さを超えています",
     "serverRestarted": "Client の再起動により中断",
     "resultWithLimit": "{{reason}}：{{limit}}",
     "requestAdvice": {
@@ -3629,6 +3630,7 @@
       "rejected": "リクエストの内容やモデルを確認するよう呼び出し元に伝えてください。",
       "unknown": "まず診断でもう一度確認してください。それでも失敗する場合は、リクエスト ID と時刻を相手のサポート窓口に伝えてください。",
       "blocked": "共有の許可リスト、利用枠、有効期限を確認してください。",
+      "contextLengthExceeded": "Codex または Claude Code で /compact と入力して会話を圧縮するか、より長い入力に対応したモデルに切り替えてください。",
       "serverRestarted": "呼び出し元に再試行を依頼してください。",
       "timeout": "しばらく待ってから再試行し、頻繁にタイムアウトする場合はモデルを変えるか、相手のサービスを確認してください。",
       "blockAction": "{{action}}。"

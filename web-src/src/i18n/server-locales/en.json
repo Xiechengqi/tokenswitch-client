@@ -3639,6 +3639,7 @@
     "modelUnavailable": "Model unavailable",
     "tokenTotal": "Total",
     "bundleId": "Service bundle ID",
+    "contextLengthExceeded": "This conversation is too long for the model",
     "serverRestarted": "Interrupted by a Client restart",
     "resultWithLimit": "{{reason}}: {{limit}}",
     "requestAdvice": {
@@ -3646,6 +3647,7 @@
       "rejected": "Ask the caller to check the request content or model.",
       "unknown": "Run another check in Diagnostics first. If it still fails, send the request ID and time to the service’s support team.",
       "blocked": "Check the share’s access list, quota and expiration date.",
+      "contextLengthExceeded": "Type /compact in Codex or Claude Code to shorten the conversation, or switch to a model that accepts longer inputs.",
       "serverRestarted": "Ask the caller to retry.",
       "timeout": "Try again later, and if timeouts persist, switch models or check the service.",
       "blockAction": "{{action}}."

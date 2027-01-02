@@ -61,6 +61,7 @@ pub(crate) mod grok_resources;
 pub(crate) use forwarder::grok_resources::lookup as lookup_response;
 pub(crate) use forwarder::grok_voice::probe as grok_voice_probe;
 pub(crate) use forwarder::openai_background::poll_pending as poll_openai_responses;
+mod context_length;
 mod grok_timing;
 pub(crate) mod kimi;
 pub(crate) mod kimi_runtime;
@@ -580,7 +581,16 @@ impl ProxyError {
         }
     }
 
+    const CONTEXT_PREFIX: &'static str = "[CC_CONTEXT_LENGTH] ";
+
+    pub(super) fn context_length(message: &str) -> Self {
+        Self::bad_request(format!("{}{message}", Self::CONTEXT_PREFIX))
+    }
+
     pub fn client_message(&self) -> &str {
+        if let Some(message) = self.message.strip_prefix(Self::CONTEXT_PREFIX) {
+            return message;
+        }
         if let Some((_, message)) = self.model_rejection() {
             return message;
         }
@@ -831,7 +841,8 @@ impl ProxyError {
             return "unsupported_feature";
         }
         if self.status == axum::http::StatusCode::BAD_REQUEST
-            && Some(self.message.as_str()) == GrokError::Context(None).message()
+            && (self.message.starts_with(Self::CONTEXT_PREFIX)
+                || Some(self.message.as_str()) == GrokError::Context(None).message())
         {
             return "context_length_exceeded";
         }
@@ -1081,6 +1092,9 @@ impl ProxyError {
     }
 
     pub fn error_param(&self) -> Option<&'static str> {
+        if self.error_code() == context_length::CODE {
+            return Some("input");
+        }
         let message = self.message_without_retry_metadata();
         if message.starts_with(Self::RESPONSE_CONTEXT_UNAVAILABLE_PREFIX)
             || message.starts_with(Self::CODEX_PARENT_UNAVAILABLE_PREFIX)

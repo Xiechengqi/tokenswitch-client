@@ -16139,10 +16139,11 @@ impl ServerStateInner {
                 // HTTP finalization has only a generic status code. Keep the
                 // response validator's evidence, including passthrough HTTP 200.
                 if !interrupted
-                    && crate::domain::usage::store::ResponseFailure::from_code(
-                        log.failure_kind.as_deref(),
-                    )
-                    .is_some()
+                    && (log.failure_kind.as_deref() == Some("context_length_exceeded")
+                        || crate::domain::usage::store::ResponseFailure::from_code(
+                            log.failure_kind.as_deref(),
+                        )
+                        .is_some())
                 {
                     log.outcome = if outcome == UsageOutcome::Success {
                         UsageOutcome::UpstreamError

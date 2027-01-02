@@ -48,6 +48,8 @@ pub(super) struct StreamEventTransformer {
     bridge: Option<StreamBridgeState>,
     chat_compat: Option<super::openai_chat_compat::OpenAiChatStreamCanonicalizer>,
     bridged_chat_terminal: Option<super::openai_chat_compat::ChatStreamTerminal>,
+    context_rejected: bool,
+    normalize_context: bool,
     copilot_items: Option<CopilotItemIds>,
     gemini_terminal: Option<GeminiStreamTerminalState>,
     gemini_router_tail: Option<GeminiRouterTail>,
@@ -315,6 +317,12 @@ impl StreamEventTransformer {
             bridge,
             chat_compat,
             bridged_chat_terminal,
+            context_rejected: false,
+            normalize_context: stored.provider_type != ProviderType::OpenCodeZen
+                && matches!(
+                    downstream,
+                    UpstreamFormat::OpenAiResponses | UpstreamFormat::OpenAiChat
+                ),
             copilot_items: (stored.provider_type == ProviderType::GitHubCopilot
                 && route == ProxyRoute::CodexResponses
                 && upstream == Some(UpstreamFormat::OpenAiResponses))
@@ -500,6 +508,9 @@ impl StreamEventTransformer {
             Bytes::new()
         } else {
             let mut output = self.drain_complete_events(true)?.to_vec();
+            if self.context_rejected {
+                return Ok(Bytes::from(output));
+            }
             if let Some(terminal) = self.bridged_chat_terminal.as_ref() {
                 terminal.finish()?;
             }
@@ -571,6 +582,9 @@ impl StreamEventTransformer {
     }
 
     fn transform_event(&mut self, event: &[u8]) -> Result<String, ProxyError> {
+        if self.context_rejected {
+            return Ok(String::new());
+        }
         let text = std::str::from_utf8(event).map_err(|error| {
             crate::metrics::record_stream_transform_protocol_error("invalid_utf8");
             ProxyError::bad_gateway(format!("upstream SSE event is not UTF-8: {error}"))
@@ -600,6 +614,33 @@ impl StreamEventTransformer {
             crate::metrics::record_stream_transform_protocol_error("invalid_json");
             ProxyError::bad_gateway(format!("upstream SSE data is not valid JSON: {error}"))
         })?;
+        // Recognize the source error before Gemini or Messages conversion can
+        // discard it. Retain the existing response ID and prior output on bridges.
+        if self.normalize_context {
+            if let Some(message) = super::context_length::event(&value) {
+                self.context_rejected = true;
+                let mut value = value;
+                if self.downstream == UpstreamFormat::OpenAiChat {
+                    if let Some(error) = value.pointer_mut("/response/error") {
+                        value = json!({"error":error.take()});
+                    }
+                    super::context_length::chat_error(&mut value, &message);
+                    return Ok(encode_stream_frames(&[StreamFrame::json(value)]));
+                }
+                if value["error"]["code"] != super::context_length::CODE {
+                    value["error"] = super::context_length::error(&message);
+                }
+                let frames = match self.bridge.as_mut() {
+                    Some(StreamBridgeState::ChatResponses(state)) => state.fail(&value),
+                    Some(StreamBridgeState::AnthropicResponses(state)) => state.fail(&value),
+                    _ => {
+                        super::context_length::failed_event(&mut value, &message);
+                        vec![StreamFrame::json(value)]
+                    }
+                };
+                return Ok(encode_stream_frames(&frames));
+            }
+        }
         if let Some(terminal) = self.bridged_chat_terminal.as_mut() {
             terminal.observe(&value, false)?;
         }
@@ -7718,6 +7759,31 @@ mod tests {
     }
 
     #[test]
+    fn context_length_gemini_errors_survive_fragmented_responses_conversion() {
+        let stored = fixture_stored_provider(
+            crate::domain::providers::model::AppKind::Codex,
+            ProviderType::Gemini,
+        );
+        let mut transformer = StreamEventTransformer::new_with_formats(
+            &stored,
+            ProxyRoute::CodexResponses,
+            Default::default(),
+            false,
+            Some(UpstreamFormat::GeminiNative),
+        );
+        let wire = b"data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"The input token count (1025) exceeds the maximum number of tokens allowed (1024)\"}}\n\n";
+        let mut out = Vec::new();
+        for chunk in wire.chunks(5) {
+            out.extend_from_slice(&transformer.push(Bytes::copy_from_slice(chunk)).unwrap());
+        }
+        out.extend_from_slice(&transformer.finish().unwrap());
+        let text = std::str::from_utf8(&out).unwrap();
+        assert_eq!(text.matches("context_length_exceeded").count(), 1);
+        assert!(text.contains("response.failed"));
+        assert!(!text.contains("response.completed"));
+    }
+
+    #[test]
     fn gemini_router_tail_preserves_framing_at_every_split() {
         let prefix = "id: a\r\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"text\":\"中\"}]}}]}\r\n\r\n";
         let tail = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\"}]}\n\ndata: {\"usageMetadata\":{\"candidatesTokenCount\":2}}\n\n";
@@ -7784,6 +7850,8 @@ mod tests {
             )),
             chat_compat: None,
             bridged_chat_terminal: None,
+            context_rejected: false,
+            normalize_context: false,
             copilot_items: None,
             gemini_terminal: None,
             gemini_router_tail: None,
@@ -9882,6 +9950,8 @@ mod tests {
             )),
             chat_compat: None,
             bridged_chat_terminal: None,
+            context_rejected: false,
+            normalize_context: false,
             copilot_items: None,
             gemini_terminal: None,
             gemini_router_tail: None,

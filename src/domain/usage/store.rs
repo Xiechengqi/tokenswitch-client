@@ -456,6 +456,9 @@ pub struct UsageLog {
     pub outcome: UsageOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<String>,
+    /// Keep first-party non-execution evidence independent of the displayed rejection reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upstream_declared_rejection: bool,
     /// A consumer can disconnect after the provider has already billed a
     /// completed generation. Keep delivery evidence separate from metering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1193,6 +1196,7 @@ pub struct UsageLogContext {
     pub upstream_duration_ms: Option<u128>,
     pub attempt_count: Option<u32>,
     pub outcome: Option<UsageOutcome>,
+    pub context_length_exceeded: bool,
     pub failure_kind: Option<String>,
 }
 
@@ -2096,6 +2100,7 @@ impl UsageLog {
             status_code,
             outcome,
             failure_kind: None,
+            upstream_declared_rejection: false,
             delivery_failure: None,
             share_counter_tokens: None,
             prior_generation_tokens: None,
@@ -2227,7 +2232,15 @@ impl UsageLog {
         }
         self.upstream_duration_ms = context.upstream_duration_ms.unwrap_or(self.duration_ms);
         self.attempt_count = context.attempt_count.unwrap_or(1).max(1);
-        self.failure_kind = context.failure_kind;
+        self.upstream_declared_rejection = context.context_length_exceeded
+            && context.failure_kind.as_deref() == Some("upstream_declared_rejection");
+        self.failure_kind = if context.context_length_exceeded
+            && context.failure_kind.as_deref() != Some("upstream_outcome_unknown")
+        {
+            Some("context_length_exceeded".into())
+        } else {
+            context.failure_kind
+        };
         self.outcome = context.outcome.unwrap_or_else(|| {
             if self.usage_state == UsageState::Pending {
                 UsageOutcome::Pending

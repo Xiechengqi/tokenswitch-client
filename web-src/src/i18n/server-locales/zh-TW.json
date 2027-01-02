@@ -3622,6 +3622,7 @@
     "modelUnavailable": "模型無法使用",
     "tokenTotal": "合計",
     "bundleId": "服務群組 ID",
+    "contextLengthExceeded": "對話太長，超過了這個模型能接收的長度",
     "serverRestarted": "因 Client 重新啟動而中斷",
     "resultWithLimit": "{{reason}}：{{limit}}",
     "requestAdvice": {
@@ -3629,6 +3630,7 @@
       "rejected": "請呼叫端檢查請求內容或模型。",
       "unknown": "先到診斷裡再測一次。如果仍然失敗，請將請求 ID 和時間提供給對方服務的客服。",
       "blocked": "請檢查分享的授權名單、額度和有效期限。",
+      "contextLengthExceeded": "在 Codex 或 Claude Code 裡輸入 /compact 壓縮對話，或換一個能接收更長內容的模型",
       "serverRestarted": "請呼叫端重試。",
       "timeout": "請稍後再試，若經常逾時，請換個模型或檢查對方服務。",
       "blockAction": "{{action}}。"

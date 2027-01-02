@@ -999,6 +999,45 @@ fn failed_usage_route() -> crate::domain::usage::store::UsageRoute {
 }
 
 #[tokio::test]
+async fn context_length_rejection_survives_http_finalization() {
+    for streaming in [false, true] {
+        let state = test_state();
+        let mut initial = router_share_usage_log("req_context_overflow", "context-share");
+        initial.is_streaming = streaming;
+        initial.stream_status = streaming.then(|| "client_error".into());
+        initial.status_code = 400;
+        initial.outcome = UsageOutcome::ClientError;
+        initial.failure_kind = Some("context_length_exceeded".into());
+        state.push_usage_log(initial.clone()).await.unwrap();
+        state
+            .finalize_usage_request_lifecycle(
+                initial.app,
+                initial.request_id.clone(),
+                initial.share_id.clone(),
+                initial.user_email.clone(),
+                400,
+                initial.started_at_ms,
+                initial.completed_at_ms + 50,
+                1,
+                false,
+                Some("tokenswitch_invalid_request".into()),
+                None,
+                None,
+            )
+            .await;
+        let log = state
+            .usage_snapshot()
+            .await
+            .find_request(&initial.request_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(log.failure_kind, initial.failure_kind);
+        assert_eq!(log.outcome, UsageOutcome::ClientError);
+        assert_eq!(log.stream_status, initial.stream_status);
+    }
+}
+
+#[tokio::test]
 async fn completed_usage_finalizes_identically_with_or_without_failed_route() {
     let mut initial = router_share_usage_log("req_completed_502", "completed-share");
     initial.acknowledge_router_revision(initial.completed_at_ms);

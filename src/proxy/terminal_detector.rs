@@ -37,6 +37,7 @@ pub(super) struct UpstreamTerminalDetector {
     terminal: Option<UpstreamTerminal>,
     evidence: ResponseEvidence,
     chat_failure: Option<&'static str>,
+    pub(super) context_rejected: bool,
     chat_length: bool,
     chat_has_output: bool,
     gemini_candidates: Option<super::gemini_semantics::GeminiTerminal>,
@@ -59,6 +60,7 @@ impl UpstreamTerminalDetector {
             terminal: None,
             evidence: ResponseEvidence::default(),
             chat_failure: None,
+            context_rejected: false,
             chat_length: false,
             chat_has_output: false,
             gemini_candidates: None,
@@ -199,6 +201,11 @@ impl UpstreamTerminalDetector {
                         &super::response_semantics::classify_value(&value),
                     );
                 }
+                if super::context_length::event(&value).is_some() {
+                    self.context_rejected = true;
+                    self.terminal = Some(UpstreamTerminal::Failed);
+                    break;
+                }
                 if let Some(terminal) = declared_event
                     .as_deref()
                     .and_then(|event| declared_event_terminal(self.format, event))
@@ -308,12 +315,15 @@ fn event_terminal(
     if let Some(terminal) =
         declared_event.and_then(|event| declared_event_terminal(detector.format, event))
     {
-        if terminal == UpstreamTerminal::Failed && !detector.evidence.started {
+        if terminal == UpstreamTerminal::Failed {
             if let Some(value) = payload
                 .as_deref()
                 .and_then(|p| serde_json::from_str::<Value>(p).ok())
             {
-                detector.evidence.observe(&value, declared_event);
+                detector.context_rejected = super::context_length::event(&value).is_some();
+                if !detector.evidence.started {
+                    detector.evidence.observe(&value, declared_event);
+                }
             }
         }
         return Some(terminal);
@@ -364,6 +374,10 @@ fn payload_terminal(
         return None;
     };
     detector.evidence.observe(&value, declared_event);
+    if super::context_length::event(&value).is_some() {
+        detector.context_rejected = true;
+        return Some(UpstreamTerminal::Failed);
+    }
     if format == UpstreamFormat::OpenAiChat {
         detector.chat_failure = detector
             .chat_failure

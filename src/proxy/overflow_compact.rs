@@ -149,42 +149,6 @@ pub(super) fn prepare(body: &[u8]) -> Option<OverflowCompactPlan> {
     })
 }
 
-pub(super) fn is_context_length_exceeded_body(body: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    if super::policy::Signal::document(&value).is_some()
-        || super::policy::Signal::from_envelope(&value).is_some()
-    {
-        return false;
-    }
-    [
-        "/error/code",
-        "/error/type",
-        "/code",
-        "/detail/code",
-        "/response/error/code",
-        "/response/error/type",
-    ]
-    .into_iter()
-    .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-    .any(context_code_matches)
-        || [
-            "/error/message",
-            "/message",
-            "/detail",
-            "/response/error/message",
-        ]
-        .into_iter()
-        .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_str))
-        .any(context_message_matches)
-}
-
-pub(super) fn is_context_length_failure(code: &str, message: &str) -> bool {
-    super::policy::Signal::failure(code).is_none()
-        && (context_code_matches(code) || context_message_matches(message))
-}
-
 pub(super) fn extract_summary_output(body: &[u8]) -> Option<String> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
         return output_text_from_value(&value);
@@ -229,22 +193,6 @@ fn enabled_value(value: Option<&str>) -> bool {
                 "0" | "false" | "off" | "no" | "disabled"
             )
         })
-}
-
-fn context_code_matches(value: &str) -> bool {
-    value
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .contains("context_length")
-}
-
-fn context_message_matches(value: &str) -> bool {
-    let value = value.trim().to_ascii_lowercase();
-    value.contains("exceeds the context window")
-        || value.contains("context length")
-        || value.contains("maximum context")
-        || value.contains("context window is too long")
 }
 
 fn flatten_transcript(items: &[Value], cap_bytes: usize) -> String {
@@ -521,19 +469,6 @@ mod tests {
         assert!(!enabled_value(Some("0")));
         assert!(enabled_value(Some("true")));
         assert!(enabled_value(Some("1")));
-    }
-
-    #[test]
-    fn detects_structured_and_message_context_overflow_errors() {
-        assert!(is_context_length_exceeded_body(
-            br#"{"error":{"code":"context_length_exceeded"}}"#
-        ));
-        assert!(is_context_length_exceeded_body(
-            br#"{"response":{"error":{"message":"Input exceeds the context window"}}}"#
-        ));
-        assert!(!is_context_length_exceeded_body(
-            br#"{"error":{"code":"invalid_tool"}}"#
-        ));
     }
 
     #[test]

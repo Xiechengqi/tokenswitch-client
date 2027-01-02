@@ -21,6 +21,7 @@ use openai_ws::Submission;
 mod openai_steering;
 mod openai_streams;
 pub(super) mod sealed_reasoning;
+use super::context_length;
 use super::execution::transport::ResponsesClient;
 use super::sse_transport::replace_first_sse_data_payload;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -5551,6 +5552,7 @@ async fn forward_with_attempt_inner(
                 && codex::catalog_rejection(&original_decoded.body).is_none()
                 && super::policy::Signal::http_error(status, &original_decoded.body).is_none()
                 && !crate::state::token_market::active()
+                && context_length::http(status, &original_decoded.body).is_none()
                 && codex_image_tool_rejection_body(&original_decoded.body)
             {
                 if let Some(retry_body) =
@@ -5833,7 +5835,7 @@ async fn forward_with_attempt_inner(
             buffered_upstream_body = Some(decoded);
         }
 
-        if status == StatusCode::BAD_REQUEST
+        if matches!(status.as_u16(), 400 | 413 | 422)
             && request_context.failure_kind.as_deref() != Some("upstream_model_rejected")
             && codex_overflow_compact_eligible(route, &execution, &attempt_context)
         {
@@ -5866,7 +5868,7 @@ async fn forward_with_attempt_inner(
                 &mut request_context,
             )
             .await;
-            if super::overflow_compact::is_context_length_exceeded_body(&decoded.body) {
+            if context_length::http(status, &decoded.body).is_some() {
                 if let Some(next_attempt) = next_codex_overflow_attempt(
                     &state,
                     route,
@@ -6223,12 +6225,10 @@ async fn forward_with_attempt_inner(
                         }
                     }
                     if !failure.saw_business_output
-                        && failure.semantic_failure.as_ref().is_some_and(|failure| {
-                            super::overflow_compact::is_context_length_failure(
-                                &failure.code,
-                                &failure.message,
-                            )
-                        })
+                        && failure
+                            .semantic_failure
+                            .as_ref()
+                            .is_some_and(|failure| failure.code == context_length::CODE)
                     {
                         if let Some(next_attempt) = next_codex_overflow_attempt(
                             &state,
@@ -6251,6 +6251,42 @@ async fn forward_with_attempt_inner(
                             settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                             continue 'attempt;
                         }
+                    }
+                    if let Some(rejection) = failure
+                        .semantic_failure
+                        .as_ref()
+                        .filter(|f| f.code == context_length::CODE)
+                    {
+                        request_context.context_length_exceeded = true;
+                        record_openai_responses_aggregation_failure(
+                            &state,
+                            &stored,
+                            &adapter_request,
+                            &request_context,
+                            started,
+                            &failure,
+                        )
+                        .await;
+                        let body = retain_request_bytes(
+                            Bytes::from(
+                                json!({"error":context_length::error(&rejection.message)})
+                                    .to_string(),
+                            ),
+                            attempt_context.request_memory(),
+                            RequestMemoryComponent::NormalizedEvent,
+                        )?;
+                        let mut response = (
+                            StatusCode::BAD_REQUEST,
+                            [(CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                            .into_response();
+                        copy_safe_upstream_response_headers(&response_headers, &mut response);
+                        attempt_context.history.annotate(&mut response);
+                        return Ok(super::value_metering::response(
+                            response,
+                            value_attempt_guard,
+                        ));
                     }
                     if let Some(shed) = failure
                         .semantic_failure
@@ -7127,7 +7163,9 @@ async fn forward_with_attempt_inner(
                         });
                         // Absence of output does not prove generation was free.
                         // Unknown protocol/transport outcomes retain the reservation.
-                        if version_gate {
+                        if terminal_detector.context_rejected {
+                            sse_error_outcome_recorded = true;
+                        } else if version_gate {
                             // This is a deterministic rejection, even if the error type
                             // is api_error and would otherwise allow transport recovery.
                             sse_error_outcome_recorded = true;
@@ -7258,10 +7296,7 @@ async fn forward_with_attempt_inner(
                                 }
                             }
                             if !pending_chunk_saw_business_output
-                                && super::overflow_compact::is_context_length_failure(
-                                    &failure.code,
-                                    &failure.message,
-                                )
+                                && failure.code == context_length::CODE
                             {
                                 if let Some(next_attempt) = next_codex_overflow_attempt(
                                     &state,
@@ -7619,7 +7654,10 @@ async fn forward_with_attempt_inner(
                 codex_pending_function_call_patcher: CodexPendingFunctionCallPatcher::new(
                     &stored, route,
                 ),
-                codex_custom_tool_stream_patcher: CodexCustomToolStreamPatcher::default(),
+                downstream_patcher: DownstreamSsePatcher {
+                    route: Some(route),
+                    ..Default::default()
+                },
                 grok_responses_sse,
                 grok_search_identity,
                 grok_search_observed: false,
@@ -8053,7 +8091,7 @@ async fn forward_with_attempt_inner(
                                             observation.metric_kind(),
                                         );
                                         if let AnthropicObservation::Error(error) = observation {
-                                            if !stream_state.sse_error_outcome_recorded {
+                                            if !stream_state.sse_error_outcome_recorded && !stream_state.terminal_detector.context_rejected {
                                                 if let Some(outcome) = claude_sse_error_outcome(
                                                     &error.error_type,
                                                     error.message.as_deref(),
@@ -8082,7 +8120,7 @@ async fn forward_with_attempt_inner(
                                 saw_business_output || committed_output,
                             );
                             stream_state.observe_image_upstream_chunk();
-                            if !chunk_already_inspected && !stream_state.sse_error_outcome_recorded
+                            if !chunk_already_inspected && !stream_state.sse_error_outcome_recorded && !stream_state.terminal_detector.context_rejected
                             {
                                 if let Err(error) =
                                     stream_state.preflight_claude_stream_growth(chunk.len())
@@ -8150,7 +8188,7 @@ async fn forward_with_attempt_inner(
                                     }
                                 };
                             let transformed = stream_state
-                                .codex_custom_tool_stream_patcher
+                                .downstream_patcher
                                 .push(transformed);
                             if let Err(error) = stream_state.resize_tool_argument_memory() {
                                 return stream_state.terminate_transform_error(error).await;
@@ -8376,7 +8414,7 @@ async fn forward_with_attempt_inner(
                                     }
                                 };
                                 let transformed = stream_state
-                                    .codex_custom_tool_stream_patcher
+                                    .downstream_patcher
                                     .push(transformed);
                                 if let Err(error) = stream_state.resize_tool_argument_memory() {
                                     return stream_state.terminate_transform_error(error).await;
@@ -8481,11 +8519,11 @@ async fn forward_with_attempt_inner(
                             };
                             let claude_tail = join_bytes(claude_tail, claude_finish);
                             let transformed_tail = stream_state
-                                .codex_custom_tool_stream_patcher
+                                .downstream_patcher
                                 .push(claude_tail);
                             let custom_tail = join_bytes(
                                 transformed_tail,
-                                stream_state.codex_custom_tool_stream_patcher.finish(),
+                                stream_state.downstream_patcher.finish(),
                             );
                             if let Err(error) = stream_state.resize_tool_argument_memory() {
                                 return stream_state.terminate_transform_error(error).await;
@@ -8770,8 +8808,14 @@ async fn forward_with_attempt_inner(
             &mut request_context,
         )
         .await;
+        let rejection = policy_signal
+            .is_none()
+            .then(|| context_length::http(status, &decoded.body))
+            .flatten();
+        let mut context_rejected = rejection.is_some();
         if sealed_responses
             && policy_signal.is_none()
+            && !context_rejected
             && sealed_reasoning::http_rejection(wire_status_code, &decoded.body)
         {
             if let Some(next) = attempt_context
@@ -8787,7 +8831,7 @@ async fn forward_with_attempt_inner(
                 continue 'attempt;
             }
         }
-        if !status.is_success() && policy_signal.is_none() {
+        if !status.is_success() && policy_signal.is_none() && !context_rejected {
             state.observe_openai_api(
                 &execution.plan,
                 final_model.as_deref(),
@@ -8809,6 +8853,7 @@ async fn forward_with_attempt_inner(
                 status,
                 StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
             ) && policy_signal.is_none()
+                && !context_rejected
                 && !version_gate_rewritten
         }) {
             let rejected = chat_http::rejected(&bytes, &adapter_request.body);
@@ -8834,6 +8879,7 @@ async fn forward_with_attempt_inner(
         if sent_key_beta
             && status == StatusCode::BAD_REQUEST
             && policy_signal.is_none()
+            && !context_rejected
             && claude_key::bare_rejection(&bytes)
         {
             if let Some(mut next) = attempt_context.next(
@@ -8853,6 +8899,7 @@ async fn forward_with_attempt_inner(
         }
         if sent_gzip
             && policy_signal.is_none()
+            && !context_rejected
             && !version_gate_rewritten
             && claude_request_gzip::explicit_rejection(status, &bytes)
         {
@@ -8869,6 +8916,7 @@ async fn forward_with_attempt_inner(
             }
         }
         let next_body_retry_stage = if policy_signal.is_none()
+            && !context_rejected
             && !version_gate_rewritten
             && route == ProxyRoute::ClaudeMessages
             && execution.driver_is("oauth.claude_messages")
@@ -8909,12 +8957,8 @@ async fn forward_with_attempt_inner(
         {
             let class = super::classify_grok_error(status, &response_headers, &bytes);
             if let super::GrokError::Context(limit) = class {
-                let error = json!({"error": {
-                    "message": class.message(),
-                    "type": "invalid_request_error",
-                    "code": "context_length_exceeded",
-                    "param": "input"
-                }});
+                context_rejected = true;
+                let error = json!({"error":context_length::error(class.message().unwrap())});
                 bytes = Bytes::from(error.to_string());
                 preserve_content_encoding = false;
                 content_type = Some("application/json".into());
@@ -8973,6 +9017,19 @@ async fn forward_with_attempt_inner(
             bytes = super::bedrock::http_error_body();
             preserve_content_encoding = false;
             content_type = Some("application/json".to_string());
+        }
+        // Keep the original envelope through metering and Bedrock redaction.
+        // Only Responses needs the HTTP status mapped to 400.
+        let mut context_body = None;
+        if let Some(rejection) = rejection {
+            if matches!(
+                route,
+                ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact
+            ) {
+                status = StatusCode::BAD_REQUEST;
+                status_code = status.as_u16();
+            }
+            context_body = rejection.rewrite(route);
         }
         let semantic_upstream_format =
             adapters::upstream_format_for_route(&stored, Some(route), &adapter_request.body)
@@ -9142,10 +9199,7 @@ async fn forward_with_attempt_inner(
                 }
                 policy_signal = super::policy::Signal::failure(&failure.code);
                 state.observe_openai_terminal(&stored, Some(&failure.code));
-                if super::overflow_compact::is_context_length_failure(
-                    &failure.code,
-                    &failure.message,
-                ) {
+                if failure.code == context_length::CODE {
                     if let Some(next_attempt) = next_codex_overflow_attempt(
                         &state,
                         route,
@@ -9331,6 +9385,14 @@ async fn forward_with_attempt_inner(
                 }
             })
         };
+        if context_rejected {
+            request_context.context_length_exceeded = true;
+            if let Some(body) = context_body {
+                bytes = body;
+                preserve_content_encoding = false;
+                content_type = Some("application/json".into());
+            }
+        }
         if muse_preserve_outcome && !status.is_success() {
             // The ledger otherwise treats a mapped 401 with no usage as an
             // HTTP authentication rejection, even though execution is unknown.
@@ -9600,7 +9662,7 @@ async fn forward_with_attempt_inner(
             attempt_context.history.success();
         }
         match anthropic_json_observation {
-            _ if policy_signal.is_some() => {}
+            _ if policy_signal.is_some() || context_rejected => {}
             Some(AnthropicJsonObservation::Error(error)) => {
                 let outcome = claude_sse_error_outcome(&error.error_type, error.message.as_deref())
                     .unwrap_or(ProviderOutcome::Failure { status_code: 502 });
@@ -16299,6 +16361,9 @@ impl ResponsesWebsocketUsageTurn {
         match terminal {
             SemanticTerminal::Success => self.finish(200, "completed", None).await,
             SemanticTerminal::Incomplete => self.finish(200, "incomplete", None).await,
+            SemanticTerminal::Failure(failure) if failure.code == context_length::CODE => {
+                self.finish(400, context_length::CODE, None).await;
+            }
             SemanticTerminal::Failure(failure) => {
                 let status = match failure.origin {
                     FailureOrigin::Client => 400,
@@ -19012,7 +19077,8 @@ async fn bridge_responses_websocket_inner(
                         if sealed_retry.is_none() && codex_ws_turn::before_output() {
                             if let Some(SemanticObservation::Failure(failure) | SemanticObservation::ErrorFrame(failure)) = &semantic_observation {
                                 if let Some(error) = codex_ws_turn::failure(state, &execution, active_usage_turn.as_ref(), failure, &message).await {
-                                    finish_active_websocket_usage(&mut active_usage_turn, error.status.as_u16(), "failed", Some(failure.display_message())).await;
+                                    let terminal = if failure.code == context_length::CODE { context_length::CODE } else {"failed"};
+                                    finish_active_websocket_usage(&mut active_usage_turn, error.status.as_u16(), terminal, Some(failure.display_message())).await;
                                     return Err(error);
                                 }
                             }
@@ -21147,6 +21213,22 @@ fn run_codex_websocket_http_fallback<'a>(
                         .await;
                     }
                 };
+                if let Some(error) = codex_ws_turn::context_error(status, &response_headers, &body)
+                {
+                    return terminate_codex_http_fallback_with_error(
+                        downstream,
+                        state,
+                        execution,
+                        output_patcher,
+                        source,
+                        Vec::new(),
+                        error,
+                        context_length::CODE,
+                        None,
+                        active_usage_turn,
+                    )
+                    .await;
+                }
                 if !sent_body.is_empty() && sealed_reasoning::http_rejection(status, &body) {
                     match attempt_context
                         .retry_sealed_fallback(execution, active_usage_turn, &sent_body)
@@ -21896,7 +21978,9 @@ async fn terminate_codex_http_fallback_with_error(
     if let Some(metric_kind) = metric_kind {
         crate::metrics::record_proxy_semantic_guard("websocket_http_fallback", metric_kind);
     }
-    let usage_status = if error.status.is_client_error() && metric_kind != Some("capacity") {
+    let usage_status = if error_code == context_length::CODE {
+        context_length::CODE
+    } else if error.status.is_client_error() && metric_kind != Some("capacity") {
         "client_error"
     } else {
         match metric_kind {
@@ -23954,6 +24038,7 @@ fn classify_responses_websocket_message_with_timing(
         timing.observe_responses_value(&value, None, &observation);
     }
     if !response_semantics::semantic_guard_enabled()
+        && !matches!(&observation, SemanticObservation::Failure(f) if f.code == context_length::CODE)
         && !matches!(
             observation,
             SemanticObservation::Metadata | SemanticObservation::Control
@@ -24049,6 +24134,13 @@ async fn send_responses_websocket_message(
     {
         output_patcher.patch_messages(message)
     } else {
+        if matches!(mode, ResponsesWebsocketMode::OpenAiKey { .. }) {
+            if let Some(mut value) = websocket_message_payload(&message)
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            {
+                output_patcher.patch_context_error(&mut message, &mut value);
+            }
+        }
         vec![message]
     };
     if let Some(reservation) = tool_argument_memory {
@@ -24160,7 +24252,9 @@ fn terminate_responses_websocket_with_error<'a>(
         if let Some(outcome) = provider_outcome {
             record_provider_outcome(state, &execution.runtime_stored_view(), outcome).await;
         }
-        let stream_status = if error.is_request_memory_exhausted() {
+        let stream_status = if error.error_code() == context_length::CODE {
+            context_length::CODE
+        } else if error.is_request_memory_exhausted() {
             "memory_capacity"
         } else if error.is_protocol_incompatible() {
             "protocol_incompatible"
@@ -24196,6 +24290,14 @@ fn terminate_responses_websocket_with_error<'a>(
         }
         // Pending lifecycle frames can become visible during the drain above.
         let error_body = match error_body {
+            _ if error.error_code() == context_length::CODE => {
+                let mut value = Value::Null;
+                context_length::failed_event(&mut value, error.client_message());
+                if let Some(identity) = &output_patcher.delivered_response {
+                    identity.attach(&mut value["response"]);
+                }
+                value.to_string()
+            }
             WebsocketErrorFrame::Body(body) => body,
             WebsocketErrorFrame::MissingTerminal => {
                 websocket_missing_terminal_error_body(output_patcher.delivered_response.as_ref())
@@ -24262,6 +24364,9 @@ async fn responses_websocket_connect_error(
             websocket_connect_message(error)
         ));
     };
+    if let Some(error) = codex_ws_turn::context_error(status, &headers, &body) {
+        return error;
+    }
     let limit = maybe_mark_upstream_rate_limited(
         state, execution, status, &headers, &body, share_id, model,
     )
@@ -24427,6 +24532,27 @@ impl CodexWebsocketOutputPatcher {
             .collect()
     }
 
+    fn patch_context_error(&self, message: &mut TungsteniteMessage, value: &mut Value) {
+        if let Some(text) = context_length::event(value) {
+            if value["type"] != "response.failed"
+                || value["response"]["error"]["code"] != context_length::CODE
+            {
+                context_length::failed_event(value, &text);
+                if value["response"]["id"].is_null() {
+                    if let Some(identity) = &self.delivered_response {
+                        identity.attach(&mut value["response"]);
+                    }
+                }
+                *message = match message {
+                    TungsteniteMessage::Binary(_) => {
+                        TungsteniteMessage::Binary(value.to_string().into_bytes())
+                    }
+                    _ => TungsteniteMessage::Text(value.to_string()),
+                };
+            }
+        }
+    }
+
     fn patch_message(&mut self, message: &mut TungsteniteMessage) {
         let text = match message {
             TungsteniteMessage::Text(text) => Some(text.to_string()),
@@ -24441,6 +24567,7 @@ impl CodexWebsocketOutputPatcher {
         let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
             return;
         };
+        self.patch_context_error(message, &mut value);
         match value.get("type").and_then(Value::as_str) {
             Some("response.output_item.done") => self.collect(&value),
             Some("response.completed") => {
@@ -35457,13 +35584,14 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
                 }
             }
             Err(failure) => {
+                let context = failure.semantic_failure.as_ref().filter(|f| f.code == context_length::CODE);
                 lifecycle
                     .finish(
                         failure.error.status.as_u16(),
                         failure.usage,
                         failure.usage_state == UsageState::ParseError,
-                        failure.stream_status,
-                        Some(failure.error.client_message()),
+                        if context.is_some() { context_length::CODE } else { failure.stream_status },
+                        Some(context.map_or_else(|| failure.error.client_message(), |f| f.message.as_str())),
                         failure.provider_outcome,
                     )
                     .await;
@@ -35484,6 +35612,13 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
 }
 
 fn responses_image_json_error_body(failure: &OpenAiResponsesAggregationFailure) -> Bytes {
+    if let Some(rejection) = failure
+        .semantic_failure
+        .as_ref()
+        .filter(|f| f.code == context_length::CODE)
+    {
+        return Bytes::from(json!({"error":context_length::error(&rejection.message)}).to_string());
+    }
     let code = if failure.error.is_request_memory_exhausted() {
         failure.error.error_code()
     } else {
@@ -35999,6 +36134,9 @@ async fn aggregate_openai_responses_upstream(
         if let Some(failure) = semantics
             .terminal()
             .and_then(|terminal| match terminal {
+                SemanticTerminal::Failure(failure) if failure.code == context_length::CODE => {
+                    Some(failure)
+                }
                 SemanticTerminal::Failure(_) => semantics.synthesized_failure_from_error_frame(),
                 SemanticTerminal::Success | SemanticTerminal::Incomplete => None,
             })
@@ -37453,7 +37591,7 @@ struct StreamForwardState {
     usage: StreamUsageAccumulator,
     codex_completed_output_patcher: CodexCompletedOutputPatcher,
     codex_pending_function_call_patcher: CodexPendingFunctionCallPatcher,
-    codex_custom_tool_stream_patcher: CodexCustomToolStreamPatcher,
+    downstream_patcher: DownstreamSsePatcher,
     grok_responses_sse: Option<Box<super::grok::GrokResponsesSseInspector>>,
     grok_search_identity: Option<(String, crate::state::GrokWireCredential)>,
     grok_search_observed: bool,
@@ -37829,10 +37967,7 @@ impl StreamForwardState {
                 self.codex_pending_function_call_patcher
                     .retained_tool_argument_bytes(),
             )
-            .saturating_add(
-                self.codex_custom_tool_stream_patcher
-                    .retained_tool_argument_bytes(),
-            );
+            .saturating_add(self.downstream_patcher.retained_tool_argument_bytes());
         if let Some(reservation) = self.tool_argument_memory.as_ref() {
             reservation
                 .resize(retained)
@@ -38238,6 +38373,17 @@ impl StreamForwardState {
             .as_ref()
             .and_then(AnthropicSseInspector::terminal)
             .cloned();
+        if self.terminal_detector.context_rejected
+            || matches!(&semantic_terminal, Some(SemanticTerminal::Failure(f)) if f.code == context_length::CODE)
+        {
+            if let Some(timing) = self.terminal_detector.timing() {
+                timing.observe_terminal(TimingResult::Failed);
+            }
+            self.finish_usage(400, context_length::CODE, reported_model, None)
+                .await;
+            self.terminal_frame_sent = true;
+            return Ok(true);
+        }
         let detected_terminal = self.terminal_detector.terminal();
         let has_semantic_inspector =
             self.responses_semantics.is_some() || self.anthropic_semantics.is_some();
@@ -38961,7 +39107,8 @@ impl CodexPendingFunctionCallPatcher {
 }
 
 #[derive(Debug, Default)]
-struct CodexCustomToolStreamPatcher {
+struct DownstreamSsePatcher {
+    route: Option<ProxyRoute>,
     buffer: Vec<u8>,
     calls: BTreeMap<i64, PendingCustomToolCall>,
 }
@@ -38974,7 +39121,7 @@ struct PendingCustomToolCall {
     arguments: String,
 }
 
-impl CodexCustomToolStreamPatcher {
+impl DownstreamSsePatcher {
     fn push(&mut self, chunk: Bytes) -> Bytes {
         if chunk.is_empty() {
             return chunk;
@@ -39005,6 +39152,26 @@ impl CodexCustomToolStreamPatcher {
         let Ok(mut value) = serde_json::from_str::<Value>(&payload) else {
             return event.to_string();
         };
+        // This is also the event boundary for native passthrough streams.
+        if let Some(message) = context_length::event(&value) {
+            match self.route {
+                Some(ProxyRoute::CodexResponses | ProxyRoute::CodexResponsesCompact)
+                    if value["type"] != "response.failed"
+                        || value["response"]["error"]["code"] != context_length::CODE =>
+                {
+                    self.calls.clear();
+                    context_length::failed_event(&mut value, &message);
+                    return format!("event: response.failed\ndata: {value}");
+                }
+                Some(ProxyRoute::CodexChatCompletions)
+                    if value["error"]["code"] != context_length::CODE =>
+                {
+                    context_length::chat_error(&mut value, &message);
+                    return replace_first_sse_data_payload(event, &value.to_string());
+                }
+                _ => {}
+            }
+        }
         match value.get("type").and_then(Value::as_str) {
             Some("response.output_item.added") => {
                 let bridged = value
@@ -40144,6 +40311,7 @@ pub(crate) mod tests {
     include!("forwarder/claude_r5_tests.rs");
     include!("forwarder/claude_key_tests.rs");
     include!("forwarder/chat_http_tests.rs");
+    include!("forwarder/context_length_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
     include!("forwarder/grok_r4_tests.rs");
@@ -51266,7 +51434,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn codex_http_overflow_compacts_once_on_same_provider_and_logs_summary_usage() {
         let upstream = spawn_test_overflow_upstream(vec![
-            context_overflow_reply(),
+            TestOverflowReply {
+                body: json!({"error":{"code":"1261","message":"Prompt exceeds max length"}})
+                    .to_string(),
+                ..context_overflow_reply()
+            },
             summary_success_reply(),
             TestOverflowReply {
                 status: StatusCode::OK,
@@ -55605,10 +55777,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             assert_eq!(failure.origin, FailureOrigin::Client);
             assert!(!is_openai_rate_limit_failure(&failure));
             assert!(!is_openai_capacity_shed_failure(&failure));
-            assert!(!super::super::overflow_compact::is_context_length_failure(
-                &failure.code,
-                "maximum context length exceeded"
-            ));
+            assert_ne!(failure.code, context_length::CODE);
         }
     }
 
@@ -66898,7 +67067,7 @@ data: {"type":"response.completed","response":{"id":"resp-hydrate","output":[{"i
 
     #[test]
     fn custom_tool_stream_bridge_restores_freeform_events_and_completed_output() {
-        let mut patcher = CodexCustomToolStreamPatcher::default();
+        let mut patcher = DownstreamSsePatcher::default();
         let chunk = Bytes::from_static(
             br#"event: response.output_item.added
 data: {"type":"response.output_item.added","output_index":0,"item":{"id":"ctc_call_1","type":"custom_tool_call","status":"in_progress","input":"","call_id":"call_1","name":"exec","tokenswitch_custom_bridge":true}}
@@ -66939,7 +67108,7 @@ data: [DONE]
         );
         let transformed = transformer.push(upstream).unwrap();
         let transformed = join_bytes(transformed, transformer.finish().unwrap());
-        let mut patcher = CodexCustomToolStreamPatcher::default();
+        let mut patcher = DownstreamSsePatcher::default();
         let output = join_bytes(patcher.push(transformed), patcher.finish());
         let output = String::from_utf8(output.to_vec()).unwrap();
         let events = output

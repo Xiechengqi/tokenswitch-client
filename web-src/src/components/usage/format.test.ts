@@ -152,3 +152,19 @@ it.each([
     models: [...caller.models, { model: "b", count: 1 }, { model: "c", count: 1 }, missing] }))
     .toBe(`gpt-5.4 × 2 · b × 1 · c × 1 · ${more} · ${translation.usage.modelUnrecorded} × 5`);
 });
+
+it("explains input overflow in each locale without relabeling old rejections", () => {
+  const row = { outcome: "client_error", failureClass: "rejected", statusCode: 400 } as UsageRequest;
+  expect(outcomeLabelKey(row)).toBe("usage.failureClass.rejected");
+  const overflow = { ...row, failureKind: "context_length_exceeded" };
+  expect(outcomeLabelKey(overflow)).toBe("usage.contextLengthExceeded");
+  expect(outcomeLabelKey({ ...overflow, failureClass: "stopped" })).toBe("usage.failureClass.stopped");
+  for (const { usage } of [zh, tw, en, ja]) {
+    expect(usage.contextLengthExceeded).toBeTruthy();
+    for (const term of ["Codex", "Claude Code", "/compact"]) {
+      expect(usage.requestAdvice.contextLengthExceeded).toContain(term);
+    }
+  }
+  expect(zh.usage.contextLengthExceeded).toBe("对话太长，超过了这个模型能接收的长度");
+  expect(zh.usage.requestAdvice.contextLengthExceeded).toBe("在 Codex 或 Claude Code 里输入 /compact 压缩对话，或换一个能接收更长内容的模型");
+});
