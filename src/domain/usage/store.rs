@@ -2441,7 +2441,7 @@ impl CacheCreationDetails {
             } => (thirty_minutes, twelve_hours),
         }
     }
-    fn total(self) -> Option<u64> {
+    pub(crate) fn total(self) -> Option<u64> {
         let (short, long) = self.buckets();
         short.checked_add(long)
     }

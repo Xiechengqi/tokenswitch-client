@@ -1057,9 +1057,14 @@ pub(super) fn merge_usage(
     }
     if next.cache_creation_tokens.is_some() {
         target.cache_creation_tokens = next.cache_creation_tokens;
-        // A new aggregate without matching TTL details must not retain stale
-        // detail from an earlier stream frame.
-        target.cache_creation_details = next.cache_creation_details;
+        // Anthropic's message_delta repeats the total without its TTL split. The
+        // split still holds while it adds up to that total; otherwise it
+        // described an earlier count.
+        target.cache_creation_details = next.cache_creation_details.or_else(|| {
+            target
+                .cache_creation_details
+                .filter(|details| details.total() == next.cache_creation_tokens)
+        });
     } else if next.cache_creation_details.is_some() {
         target.cache_creation_details = next.cache_creation_details;
     }
@@ -1095,6 +1100,7 @@ pub(super) fn merge_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::usage::store::CacheCreationDetails;
 
     #[test]
     fn value_quota_stream_model_evidence_survives_fragmentation_and_conflicting_frames() {
@@ -1633,6 +1639,146 @@ data: {"type":"message_delta","usage":{"input_tokens":140,"output_tokens":8,"cac
         assert_eq!(usage.cache_creation_tokens, Some(4));
         assert_eq!(usage.raw_input_tokens, Some(234));
         assert_eq!(usage.total_tokens, Some(242));
+    }
+
+    fn claude_stream_usage(start_usage: Value, delta_usages: &[Value]) -> TokenUsage {
+        let start = serde_json::json!({
+            "type": "message_start",
+            "message": { "usage": start_usage },
+        });
+        let mut stream = format!("event: message_start\ndata: {start}\n\n");
+        for usage in delta_usages {
+            let delta = serde_json::json!({
+                "type": "message_delta",
+                "usage": usage,
+            });
+            stream.push_str(&format!("event: message_delta\ndata: {delta}\n\n"));
+        }
+        let mut parser = StreamUsageAccumulator::new(InputTokenSemantics::Exclusive);
+        parser.push(stream.as_bytes());
+        parser.finish()
+    }
+
+    fn claude_cache_start(five_minutes: u64, one_hour: u64) -> Value {
+        serde_json::json!({
+            "input_tokens": 3,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 30,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": five_minutes,
+                "ephemeral_1h_input_tokens": one_hour,
+            },
+            "output_tokens": 1,
+        })
+    }
+
+    fn claude_cache_delta(cache_creation_input_tokens: u64) -> Value {
+        serde_json::json!({
+            "input_tokens": 3,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": cache_creation_input_tokens,
+            "output_tokens": 9,
+        })
+    }
+
+    #[test]
+    fn claude_stream_keeps_the_cache_ttl_split_when_the_delta_repeats_the_total() {
+        for (five_minutes, one_hour) in [(30, 0), (0, 30), (10, 20)] {
+            let usage = claude_stream_usage(
+                claude_cache_start(five_minutes, one_hour),
+                &[claude_cache_delta(30)],
+            );
+
+            assert_eq!(
+                usage.cache_creation_details,
+                Some(CacheCreationDetails::Anthropic {
+                    five_minutes,
+                    one_hour,
+                })
+            );
+            assert_eq!(
+                CacheCreationDetails::pricing(usage.cache_creation_details, 30),
+                Some((five_minutes, one_hour, 0))
+            );
+            assert_eq!(usage.cache_creation_tokens, Some(30));
+            assert_eq!(usage.output_tokens, Some(9));
+            assert_eq!(usage.raw_input_tokens, Some(44));
+            assert_eq!(usage.total_tokens, Some(53));
+        }
+    }
+
+    #[test]
+    fn claude_stream_drops_a_cache_ttl_split_that_no_longer_matches() {
+        let usage = claude_stream_usage(claude_cache_start(10, 20), &[claude_cache_delta(40)]);
+        assert_eq!(usage.cache_creation_details, None);
+        assert_eq!(usage.cache_creation_tokens, Some(40));
+        assert_eq!(
+            CacheCreationDetails::pricing(usage.cache_creation_details, 40),
+            Some((0, 0, 40))
+        );
+
+        let usage = claude_stream_usage(claude_cache_start(10, 10), &[claude_cache_delta(30)]);
+        assert_eq!(usage.cache_creation_details, None);
+        assert_eq!(usage.cache_creation_tokens, Some(30));
+    }
+
+    #[test]
+    fn claude_stream_uses_the_newest_cache_ttl_split() {
+        let delta = serde_json::json!({
+            "input_tokens": 3,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 40,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 40,
+                "ephemeral_1h_input_tokens": 0,
+            },
+            "output_tokens": 9,
+        });
+        let usage = claude_stream_usage(claude_cache_start(30, 0), &[delta]);
+
+        assert_eq!(
+            usage.cache_creation_details,
+            Some(CacheCreationDetails::Anthropic {
+                five_minutes: 40,
+                one_hour: 0,
+            })
+        );
+        assert_eq!(usage.cache_creation_tokens, Some(40));
+    }
+
+    #[test]
+    fn claude_stream_without_a_cache_ttl_split_stays_unknown() {
+        let start = serde_json::json!({
+            "input_tokens": 3,
+            "cache_read_input_tokens": 11,
+            "cache_creation_input_tokens": 30,
+            "output_tokens": 1,
+        });
+        let usage = claude_stream_usage(start, &[claude_cache_delta(30)]);
+
+        assert_eq!(usage.cache_creation_details, None);
+        assert_eq!(usage.cache_creation_tokens, Some(30));
+    }
+
+    #[test]
+    fn claude_output_only_deltas_keep_the_cache_ttl_split() {
+        let usage = claude_stream_usage(
+            claude_cache_start(30, 0),
+            &[
+                serde_json::json!({ "output_tokens": 4 }),
+                serde_json::json!({ "output_tokens": 9 }),
+            ],
+        );
+
+        assert_eq!(
+            usage.cache_creation_details,
+            Some(CacheCreationDetails::Anthropic {
+                five_minutes: 30,
+                one_hour: 0,
+            })
+        );
+        assert_eq!(usage.cache_creation_tokens, Some(30));
+        assert_eq!(usage.output_tokens, Some(9));
     }
 
     #[test]
