@@ -117,6 +117,7 @@ pub(crate) struct OpenAiChatStreamCanonicalizer {
     frozen_created: Option<i64>,
     path: &'static str,
     terminal: Option<ChatStreamTerminal>,
+    hide_usage_tail: bool,
 }
 
 impl OpenAiChatStreamCanonicalizer {
@@ -139,7 +140,13 @@ impl OpenAiChatStreamCanonicalizer {
             frozen_created: None,
             path,
             terminal: None,
+            hide_usage_tail: false,
         }
+    }
+
+    pub(super) fn hide_usage_tail(mut self) -> Self {
+        self.hide_usage_tail = true;
+        self
     }
 
     pub(crate) fn require_terminal(mut self) -> Self {
@@ -202,6 +209,15 @@ impl OpenAiChatStreamCanonicalizer {
         }
         if !looks_like_chat_stream_chunk(&value) {
             return Ok(event);
+        }
+
+        // The upstream accumulator already observed this event. Never drop a
+        // token delta or finish_reason when usage shares its chunk.
+        if self.hide_usage_tail
+            && value["usage"].is_object()
+            && value["choices"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Ok(Vec::new());
         }
 
         let field_present = value.get("created").is_some();

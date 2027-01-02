@@ -4099,51 +4099,76 @@ pub fn gemini_stream_to_openai_chat(input: &Value) -> Vec<StreamFrame> {
 }
 
 pub fn anthropic_to_openai_chat(input: &Value) -> Result<Value, TransformError> {
-    anthropic_to_openai_chat_with_history(input, AnthropicChatHistory::Standard)
+    anthropic_chat_request(input, ChatDialect::Standard)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnthropicChatHistory {
+enum ChatDialect {
     Standard,
-    ToolResultsFirst,
-    ToolResultsAndThinking,
+    OpenRouter,
+    Product { replay_plain_thinking: bool },
+    Preserved { replay_plain_thinking: bool },
 }
 
+pub(super) fn anthropic_to_openrouter_chat(input: &Value) -> Result<Value, TransformError> {
+    anthropic_chat_request(input, ChatDialect::OpenRouter)
+}
+
+// Dedicated adapters own their controls and preamble normalization.
+pub(super) fn anthropic_to_product_chat(
+    input: &Value,
+    replay_plain_thinking: bool,
+) -> Result<Value, TransformError> {
+    anthropic_chat_request(
+        input,
+        ChatDialect::Product {
+            replay_plain_thinking,
+        },
+    )
+}
+
+// Keep the reviewed history shape for the separate Zen bridge.
 pub(super) fn anthropic_to_openai_chat_preserving_history(
     input: &Value,
     replay_plain_thinking: bool,
 ) -> Result<Value, TransformError> {
-    let history = if replay_plain_thinking {
-        AnthropicChatHistory::ToolResultsAndThinking
-    } else {
-        AnthropicChatHistory::ToolResultsFirst
-    };
-    anthropic_to_openai_chat_with_history(input, history)
+    anthropic_chat_request(
+        input,
+        ChatDialect::Preserved {
+            replay_plain_thinking,
+        },
+    )
 }
 
-fn anthropic_to_openai_chat_with_history(
-    input: &Value,
-    history: AnthropicChatHistory,
-) -> Result<Value, TransformError> {
+fn anthropic_chat_request(input: &Value, dialect: ChatDialect) -> Result<Value, TransformError> {
     let messages = input
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("anthropic messages must be an array"))?;
     let mut output_messages = Vec::new();
-    if let Some(system) = anthropic_system_to_openai_chat(input.get("system")) {
+    let generic = matches!(dialect, ChatDialect::Standard | ChatDialect::OpenRouter);
+    if let Some(system) = anthropic_system_to_openai_chat(input.get("system"), generic) {
         output_messages.push(system);
     }
     for message in messages {
-        output_messages.extend(anthropic_message_to_openai_chat(message, history));
+        output_messages.extend(anthropic_message_to_openai_chat(message, dialect));
     }
 
     let mut output = Map::new();
     copy_string(input, &mut output, "model");
     output.insert("messages".to_string(), Value::Array(output_messages));
     copy_bool(input, &mut output, "stream");
-    copy_object(input, &mut output, "metadata");
-    if let Some(reasoning) = anthropic_reasoning_to_openai(input) {
-        output.insert("reasoning".to_string(), reasoning);
+    if !generic {
+        copy_object(input, &mut output, "metadata");
+    }
+    if let Some(reasoning) = anthropic_reasoning_to_openai(input, generic) {
+        if dialect == ChatDialect::Standard {
+            if let Some(effort) = reasoning.get("effort") {
+                output.insert("reasoning_effort".into(), effort.clone());
+            }
+        } else {
+            output.insert("reasoning".into(), reasoning);
+        }
     }
     if let Some(tools) = anthropic_tools_to_openai_chat(input.get("tools")) {
         output.insert("tools".to_string(), tools);
@@ -4190,7 +4215,7 @@ fn anthropic_responses_request(
     copy_string(input, &mut output, "model");
     copy_bool(input, &mut output, "stream");
     copy_object(input, &mut output, "metadata");
-    if let Some(reasoning) = anthropic_reasoning_to_openai(input) {
+    if let Some(reasoning) = anthropic_reasoning_to_openai(input, true) {
         output.insert("reasoning".to_string(), reasoning);
     }
     apply_anthropic_request_controls_to_openai_responses(input, &mut output);
@@ -6319,13 +6344,16 @@ fn gemini_contents_to_anthropic(contents: &[Value]) -> Result<Vec<Value>, Transf
         .collect())
 }
 
-fn anthropic_system_to_openai_chat(system: Option<&Value>) -> Option<Value> {
+fn anthropic_system_to_openai_chat(system: Option<&Value>, filter_billing: bool) -> Option<Value> {
+    let keep = |text: &str| {
+        !filter_billing || (!text.is_empty() && !is_anthropic_billing_metadata_block(text))
+    };
     match system? {
-        Value::String(text) => Some(json!({"role": "system", "content": text})),
+        Value::String(text) => keep(text).then(|| json!({"role": "system", "content": text})),
         Value::Array(blocks) => {
             let content = blocks
                 .iter()
-                .filter(|block| anthropic_text_from_block(block).is_some())
+                .filter(|block| anthropic_text_from_block(block).is_some_and(keep))
                 .map(anthropic_block_to_openai_chat_content)
                 .collect::<Vec<_>>();
             (!content.is_empty()).then(|| json!({"role": "system", "content": content}))
@@ -6677,7 +6705,17 @@ pub(super) fn plain_anthropic_thinking(block: &Value) -> Option<&str> {
     block.get("thinking").and_then(Value::as_str)
 }
 
-fn anthropic_message_to_openai_chat(message: &Value, history: AnthropicChatHistory) -> Vec<Value> {
+fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Vec<Value> {
+    let preserved = matches!(dialect, ChatDialect::Preserved { .. });
+    let replay = match dialect {
+        ChatDialect::Standard | ChatDialect::OpenRouter => true,
+        ChatDialect::Product {
+            replay_plain_thinking,
+        }
+        | ChatDialect::Preserved {
+            replay_plain_thinking,
+        } => replay_plain_thinking,
+    };
     let role = message
         .get("role")
         .and_then(Value::as_str)
@@ -6705,17 +6743,23 @@ fn anthropic_message_to_openai_chat(message: &Value, history: AnthropicChatHisto
                     .as_ref()
                     .map(|value| json!(sanitized_tool_text(&value.sanitized)))
                     .unwrap_or(output);
-                let content =
-                    if history != AnthropicChatHistory::Standard && block["is_error"] == true {
-                        // Chat's tool message has no failure flag. Preserve the
-                        // status in the same text form used by Responses.
-                        responses_tool_output_with_error(
-                            Value::String(sanitized_tool_text(&content)),
-                            block.get("is_error"),
-                        )
-                    } else {
-                        content
-                    };
+                let content = if !preserved
+                    && (content.is_null() || content.as_array().is_some_and(Vec::is_empty))
+                {
+                    Value::String(String::new())
+                } else {
+                    content
+                };
+                let content = if block["is_error"] == true {
+                    // Chat's tool message has no failure flag. Preserve the
+                    // status in the same text form used by Responses.
+                    responses_tool_output_with_error(
+                        Value::String(sanitized_tool_text(&content)),
+                        block.get("is_error"),
+                    )
+                } else {
+                    content
+                };
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
@@ -6725,20 +6769,19 @@ fn anthropic_message_to_openai_chat(message: &Value, history: AnthropicChatHisto
                     queue_chat_media(&mut pending_media, call_id, &extraction.media);
                 }
             }
-            Some("thinking")
-                if role == "assistant"
-                    && history == AnthropicChatHistory::ToolResultsAndThinking =>
-            {
+            Some("thinking") if role == "assistant" && replay => {
                 if let Some(text) = plain_anthropic_thinking(block) {
                     thinking.push_str(text);
                 }
             }
             Some("thinking" | "redacted_thinking") => {}
+            _ if !preserved
+                && (block.is_null() || anthropic_text_from_block(block) == Some("")) => {}
             _ => content_items.push(anthropic_block_to_openai_chat_content(block)),
         }
     }
 
-    if !content_items.is_empty() || !tool_calls.is_empty() || !thinking.is_empty() {
+    if !content_items.is_empty() || !tool_calls.is_empty() || (preserved && !thinking.is_empty()) {
         let mut base = Map::new();
         base.insert(
             "role".to_string(),
@@ -6748,20 +6791,20 @@ fn anthropic_message_to_openai_chat(message: &Value, history: AnthropicChatHisto
                 "user".to_string()
             }),
         );
-        base.insert("content".to_string(), Value::Array(content_items));
+        let content = if !preserved && content_items.is_empty() {
+            Value::Null
+        } else {
+            Value::Array(content_items)
+        };
+        base.insert("content".to_string(), content);
         if !tool_calls.is_empty() {
             base.insert("tool_calls".to_string(), Value::Array(tool_calls));
         }
         if !thinking.is_empty() {
             base.insert("reasoning_content".to_string(), Value::String(thinking));
         }
-        if history == AnthropicChatHistory::Standard {
-            messages.insert(0, Value::Object(base));
-        } else {
-            // A Chat tool result must directly follow the assistant call,
-            // even when a Claude user turn also carries a text block.
-            messages.push(Value::Object(base));
-        }
+        // Keep every result adjacent to the preceding tool calls.
+        messages.push(Value::Object(base));
     }
     flush_chat_media(&mut messages, &mut pending_media);
     messages
@@ -8121,7 +8164,10 @@ fn reasoning_explicitly_disabled(effort: &str) -> bool {
     )
 }
 
-fn anthropic_reasoning_to_openai(input: &Value) -> Option<Value> {
+fn anthropic_reasoning_to_openai(input: &Value, standard_controls: bool) -> Option<Value> {
+    if standard_controls && input["thinking"]["type"] == "disabled" {
+        return None;
+    }
     let explicit_effort = input
         .pointer("/output_config/effort")
         .and_then(Value::as_str)
@@ -8136,11 +8182,7 @@ fn anthropic_reasoning_to_openai(input: &Value) -> Option<Value> {
     if let Some(effort) = explicit_effort {
         return Some(json!({"effort": effort}));
     }
-    anthropic_thinking_to_openai(input.get("thinking"))
-}
-
-fn anthropic_thinking_to_openai(thinking: Option<&Value>) -> Option<Value> {
-    let thinking = thinking?;
+    let thinking = input.get("thinking")?;
     let mut output = Map::new();
     if let Some(effort) = thinking.get("effort").and_then(Value::as_str) {
         output.insert("effort".to_string(), Value::String(effort.to_string()));
@@ -8148,7 +8190,11 @@ fn anthropic_thinking_to_openai(thinking: Option<&Value>) -> Option<Value> {
     if let Some(summary) = thinking.get("summary").and_then(Value::as_str) {
         output.insert("summary".to_string(), Value::String(summary.to_string()));
     }
-    if output.is_empty() {
+    if output.is_empty()
+        || (standard_controls
+            && !output.contains_key("effort")
+            && matches!(thinking["type"].as_str(), Some("enabled" | "adaptive")))
+    {
         output.insert("effort".to_string(), Value::String("medium".to_string()));
     }
     Some(Value::Object(output))
@@ -10354,10 +10400,7 @@ mod tests {
         assert_eq!(chat["top_p"], json!(0.8));
         assert_eq!(chat["stop"], json!(["END", "STOP"]));
         assert_eq!(chat["tool_choice"]["function"]["name"], "lookup");
-        assert_eq!(
-            chat.pointer("/metadata/geminiGenerationConfig/topK"),
-            Some(&json!(40))
-        );
+        assert!(chat.get("metadata").is_none());
 
         let responses = anthropic_to_openai_responses(&anthropic).unwrap();
         assert_eq!(responses["model"], "gemini-2.5-pro");
@@ -10618,6 +10661,118 @@ mod tests {
         assert_eq!(native["is_error"], true);
     }
 
+    fn check_standard_chat(chat: &Value) {
+        for key in chat.as_object().unwrap().keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "model"
+                        | "messages"
+                        | "max_tokens"
+                        | "temperature"
+                        | "top_p"
+                        | "stream"
+                        | "stream_options"
+                        | "stop"
+                        | "tools"
+                        | "tool_choice"
+                        | "parallel_tool_calls"
+                        | "reasoning_effort"
+                ),
+                "{key}"
+            );
+        }
+        let mut pending = std::collections::HashSet::new();
+        for msg in chat["messages"].as_array().unwrap() {
+            assert!(!msg["content"].as_array().is_some_and(Vec::is_empty));
+            if msg["role"] == "tool" {
+                assert!(pending.remove(msg["tool_call_id"].as_str().unwrap()));
+            } else {
+                assert!(pending.is_empty());
+                for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                    assert!(pending.insert(call["id"].as_str().unwrap()));
+                }
+            }
+        }
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn standard_chat_tool_history_is_contiguous_and_private() {
+        let billing = "x-anthropic-billing-header: cc_version=fixture;";
+        let input = json!({"metadata":{"user_id":"private"},
+        "system":[{"type":"text","text":billing},{"type":"text","text":"keep"}],
+        "messages":[
+            {"role":"user","content":[]},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"hidden","signature":"signed"},
+                {"type":"thinking","thinking":"replay"},
+                {"type":"tool_use","id":"a","name":"first","input":{}},
+                {"type":"tool_use","id":"b","name":"second","input":{}}]},
+            {"role":"user","content":[
+                {"type":"text","text":"interrupted"},
+                {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"oops"},
+                {"type":"tool_result","tool_use_id":"a","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"last","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[]},{"type":"text","text":"continue"}]}
+        ]});
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        check_standard_chat(&chat);
+        let m = &chat["messages"];
+        assert_eq!(m[0]["content"], json!([{"type":"text","text":"keep"}]));
+        assert_eq!(m[1].get("content"), Some(&Value::Null));
+        assert_eq!(m[1]["reasoning_content"], "replay");
+        assert_eq!(m[2]["tool_call_id"], "b");
+        assert_eq!(m[2]["content"], "[Tool execution failed]\noops");
+        assert_eq!(m[3]["tool_call_id"], "a");
+        assert_eq!(m[4]["content"][0]["text"], "interrupted");
+        assert_eq!(
+            m[5]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AA=="
+        );
+        assert_eq!(m[6].get("content"), Some(&Value::Null));
+        assert_eq!(m[7]["content"], "");
+        assert_eq!(m[8]["content"][0]["text"], "continue");
+        assert_eq!(m.as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn standard_chat_reasoning_controls_and_billing() {
+        let mut input = json!({"system":"x-anthropic-billing-header: fixture","messages":[{"role":"user","content":"hi"}]});
+        for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            input["output_config"] = json!({"effort":effort});
+            let chat = anthropic_to_openai_chat(&input).unwrap();
+            check_standard_chat(&chat);
+            assert_eq!(chat["reasoning_effort"], effort);
+            assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+        }
+        input["output_config"] = Value::Null;
+        for kind in ["enabled", "adaptive", "disabled"] {
+            input["thinking"] = json!({"type":kind});
+            let chat = anthropic_to_openai_chat(&input).unwrap();
+            check_standard_chat(&chat);
+            if kind == "disabled" {
+                assert!(chat.get("reasoning_effort").is_none());
+                assert!(anthropic_to_openai_responses(&input)
+                    .unwrap()
+                    .get("reasoning")
+                    .is_none());
+            } else {
+                assert_eq!(chat["reasoning_effort"], "medium");
+            }
+        }
+        input["thinking"] = json!({"type":"adaptive","summary":"auto"});
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        check_standard_chat(&chat);
+        assert_eq!(chat["reasoning_effort"], "medium");
+        input["metadata"] =
+            json!({"geminiGenerationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}});
+        input.as_object_mut().unwrap().remove("thinking");
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        check_standard_chat(&chat);
+        assert_eq!(chat["reasoning_effort"], "high");
+    }
+
     #[test]
     fn anthropic_to_openai_chat_and_responses_preserve_tool_cache_and_image() {
         let input = json!({
@@ -10659,7 +10814,7 @@ mod tests {
             Some("tool")
         );
         assert_eq!(
-            chat.pointer("/reasoning/effort").and_then(Value::as_str),
+            chat.get("reasoning_effort").and_then(Value::as_str),
             Some("high")
         );
 

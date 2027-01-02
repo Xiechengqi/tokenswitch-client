@@ -63,7 +63,7 @@ pub(crate) fn transform_buddy_claude_request(input: &Value) -> Result<Value, Tra
             ));
         }
     }
-    let mut chat = transforms::anthropic_to_openai_chat_preserving_history(input, false)?;
+    let mut chat = transforms::anthropic_to_product_chat(input, false)?;
     if input.get("tool_choice").is_some_and(|v| !v.is_null()) && chat.get("tool_choice").is_none() {
         return Err(TransformError::new(
             "Buddy tool_choice requires auto, none, any or a named tool",
@@ -296,9 +296,14 @@ mod tests {
             (json!([{"type":"text","text":billing}]), json!([])),
         ] {
             let input = source(json!({"system":system}));
-            let mut generic = transforms::anthropic_to_openai_chat(&input).unwrap();
-            generic["messages"][0]["content"] = expected;
-            assert_eq!(transform_buddy_claude_request(&input).unwrap(), generic);
+            assert_eq!(
+                transform_buddy_claude_request(&input).unwrap(),
+                json!({
+                    "model":"claude-opus-5-5",
+                    "messages":[{"role":"system","content":expected},
+                        {"role":"user","content":[{"type":"text","text":"ping"}]}]
+                })
+            );
         }
     }
 
@@ -318,8 +323,9 @@ mod tests {
                 {"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{"query":billing}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":billing}]}
             ]}));
-            assert_eq!(transform_buddy_claude_request(&input).unwrap(),
-                transforms::anthropic_to_openai_chat(&input).unwrap());
+            let buddy = transform_buddy_claude_request(&input).unwrap();
+            assert_eq!(buddy["messages"][0]["content"], system);
+            assert_eq!(buddy, transforms::anthropic_to_product_chat(&input, false).unwrap());
         }
     }
 }

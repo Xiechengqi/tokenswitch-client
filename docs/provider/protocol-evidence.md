@@ -8,6 +8,10 @@
 
 只读核对 Router `origin/master` 的 `05c0fef4921d3f8966fb81bbc58678fd17966da6`。在 `src/proxy/model_list.rs` 中，`ModelList::parse` 忽略未知查询参数，`cache_variant` 按合法的 Codex 版本选择兼容组。常规带版本的目录请求命中缓存时，`ModelList::catalog` 直接返回缓存正文和 ETag。测试环境的对照请求在添加未知参数前后得到相同的 ETag，均未返回 gzip 或 `context_window`。`src/store/catalog.rs` 将单份目录限制为 2 MiB，网页摘要从 `context_window` 或 `contextWindow` 读取窗口，不读取 `max_context_window`。验收应区分 Router 缓存和直连 Client 的响应。
 
+## 2027-01-01 · 通用 Chat 请求与流式用量
+
+模拟上游记录显示，Claude Code 2.1.355 和 Codex 0.177.3 经 Chat 转发时，严格校验会拒绝非标准推理字段、空内容数组及被用户文字隔开的工具结果。上游只在请求 `stream_options.include_usage` 后报告流式用量。由此确定[通用 Chat 转换与兼容重试规则](api-key-coding-plans.md#通用-chat-上游)。仓库内 `standard_chat_` 夹具覆盖转换、用量尾帧、累计值和字段拒绝。模拟记录不能证明具体中转服务或模型支持这些字段，真实 CLI 联调仍需单独验收。
+
 ## 2027-01-01 · Claude Code 经密钥服务转发功能声明
 
 本日核对 Anthropic 官方 [Claude Code gateway compatibility guide](https://code.claude.com/docs/en/llm-gateway-protocol) 与 [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing) 的离线副本。Messages 网关应把 `anthropic-version` 和开放的 `anthropic-beta` 列表与请求字段一起转发。漏掉声明会使上游拒绝 `context_management` 或 `safeguards`。Claude Code 根据点名的错误正文自行重试，并读取 `retry-after` 与 `x-should-retry`。单独的 `invalid beta flag` 无法定位被拒的值。
