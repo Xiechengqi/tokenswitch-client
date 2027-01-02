@@ -125,6 +125,7 @@ export function disabledTools(t: TFunction, operations?: import("@/lib/share-cap
 
 export function outcomeLabelKey(row: RecentShareRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
+  if (row.failureKind === "context_length_exceeded" && row.failureClass !== "stopped") return "usage.contextLengthExceeded";
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
   if (row.failureKind === "SHARE_CAPABILITY_DISABLED" && !row.shareBlock) return "usage.builtInDisabled";
   if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";

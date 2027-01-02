@@ -152,6 +152,25 @@ pub(super) fn upstream_error(
     });
 }
 
+/// The POST bridge still owns the HTTP status until it publishes its first frame.
+pub(super) fn context_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Option<ProxyError> {
+    let rejection = context_length::http(status, body)?;
+    let error = ProxyError::context_length(&rejection.message);
+    if before_output() {
+        let mut headers = headers.clone();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let bytes = rejection
+            .rewrite(ProxyRoute::CodexResponses)
+            .unwrap_or_else(|| Bytes::copy_from_slice(body));
+        upstream_error(StatusCode::BAD_REQUEST, headers, bytes, None);
+    }
+    Some(error)
+}
+
 /// A failure that the HTTP path reports with a status. Every other failure
 /// stays in-band, so its code and payload reach the client unchanged.
 pub(super) async fn failure(
@@ -191,6 +210,9 @@ pub(super) async fn failure(
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         let body = json!({"error": value["error"]}).to_string();
+        if failure.code == context_length::CODE {
+            return context_error(status, &headers, body.as_bytes());
+        }
         upstream_error(status, headers, Bytes::from(body), None);
         ProxyError {
             status,

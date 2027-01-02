@@ -13,12 +13,28 @@ mod chat_http_tests {
         Arc<StdMutex<Vec<Value>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        protocol_fixture_for_error(route, UpstreamProtocol::OpenAiChat, move |body| {
+            reply(scenario, body)
+        })
+        .await
+    }
+
+    async fn protocol_fixture_for_error(
+        route: ProxyRoute,
+        upstream_protocol: UpstreamProtocol,
+        response: impl Fn(&Value) -> Response + Clone + Send + Sync + 'static,
+    ) -> (
+        ServerState,
+        Arc<StdMutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let requests = seen.clone();
         let upstream = axum::Router::new().fallback(axum::routing::post(
             move |axum::Json(body): axum::Json<Value>| {
                 requests.lock().unwrap().push(body.clone());
-                async move { reply(scenario, &body) }
+                let response = response.clone();
+                async move { response(&body) }
             },
         ));
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -45,7 +61,7 @@ mod chat_http_tests {
             },
             profile_id: Some(ProfileId::parse(profile).unwrap()),
             custom_binding: Some(CustomBindingInput {
-                upstream_protocol: UpstreamProtocol::OpenAiChat,
+                upstream_protocol,
                 auth_scheme: AuthScheme::Bearer,
             }),
             expected_revision: None,
@@ -142,6 +158,83 @@ mod chat_http_tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn context_length_http_retains_chat_fields_and_other_app_bytes() {
+        for route in [
+            ProxyRoute::ClaudeMessages,
+            ProxyRoute::Gemini,
+            ProxyRoute::CodexChatCompletions,
+        ] {
+            let wire = r#" { "error": { "type": "invalid_request_error", "code":"1261", "message":"Prompt exceeds max length","extra":true }, "id":"trace" } "#;
+            let (state, seen, server) =
+                protocol_fixture_for_error(route, UpstreamProtocol::OpenAiChat, move |_| {
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        [(CONTENT_TYPE, "application/json")],
+                        wire,
+                    )
+                        .into_response()
+                })
+                .await;
+            let (path, body) = r5_timing_input(route, "fixture-model", true);
+            let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = collect_response_body(response).await;
+            if route == ProxyRoute::CodexChatCompletions {
+                let mut expected: Value = serde_json::from_str(wire).unwrap();
+                expected["error"]["code"] = json!(context_length::CODE);
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+            } else {
+                assert_eq!(bytes, wire.as_bytes());
+            }
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            assert_context_usage(&state, None).await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn context_length_stream_bridges_and_native_messages_passthrough() {
+        use ProxyRoute::*;
+        use UpstreamProtocol::*;
+        for (route, protocol) in [
+            (CodexResponses, OpenAiChat),
+            (CodexResponses, AnthropicMessages),
+            (CodexChatCompletions, OpenAiChat),
+            (ClaudeMessages, AnthropicMessages),
+        ] {
+            let wire = if protocol == OpenAiChat {
+                "data: {\"error\":{\"message\":\"prompt is too long: 21 tokens > 20 maximum\",\"extra\":true}}\n\ndata: [DONE]\n\n"
+            } else {
+                "event: error\r\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 21 tokens > 20 maximum\"}}\r\n\r\n"
+            };
+            let (state, seen, server) = protocol_fixture_for_error(route, protocol, move |_| {
+                ([(CONTENT_TYPE, "text/event-stream")], wire).into_response()
+            })
+            .await;
+            let (path, body) = r5_timing_input(route, "fixture-model", true);
+            let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = collect_response_body(response).await;
+            if route == ClaudeMessages {
+                assert_eq!(bytes, wire.as_bytes());
+            } else {
+                let events = r8_sse_payloads(&bytes);
+                let last = events.last().unwrap();
+                if route == CodexResponses {
+                    assert_eq!(last["type"], "response.failed");
+                    assert_eq!(last["response"]["error"]["code"], context_length::CODE);
+                } else {
+                    assert_eq!(last["error"]["code"], context_length::CODE);
+                    assert_eq!(last["error"]["extra"], true);
+                }
+            }
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            assert_context_usage(&state, None).await;
+            server.abort();
+        }
     }
 
     #[tokio::test]

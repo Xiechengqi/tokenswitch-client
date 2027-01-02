@@ -1704,6 +1704,21 @@ describe("Usage failure diagnostics", () => {
     expect(detail.textContent).not.toContain(i18n.t("usage.openService"));
   });
 
+  it("explains a context rejection and suggests /compact in the request detail", async () => {
+    const pages = await open();
+    const { data: [row] } = await pages.mock.results[0].value;
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: {
+      ...row, supportedApps: ["codex"], outcome: "client_error", statusCode: 400, failureClass: "rejected",
+      failureKind: "context_length_exceeded", serviceFailureReason: null,
+    } } as UsageResponse<UsageRequest>);
+    await act(async () => dialog().querySelector<HTMLTableRowElement>("tbody tr")!.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.querySelector("h3")?.textContent).toContain(i18n.t("usage.contextLengthExceeded"));
+    expect(detail.textContent).toContain(i18n.t("usage.requestAdvice.contextLengthExceeded"));
+    expect(detail.textContent).not.toContain(i18n.t("usage.requestAdvice.rejected"));
+  });
+
   it.each([
     ["server_restarted", "unknown", "usage.serverRestarted", "usage.requestAdvice.serverRestarted"],
     ["client_cancelled", "stopped", "usage.failureClass.stopped", "usage.requestAdvice.stopped"],

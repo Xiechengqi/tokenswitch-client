@@ -1,5 +1,35 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 输入超出模型上下文
+
+只读核对 Codex [终态错误解析](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/error.rs)、[流式测试](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/sse/responses.rs)和[压缩实现](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/core/src/compact.rs)。HTTP 400 或无 HTTP 状态的流式失败含 `error.code=context_length_exceeded` 时，Codex 进入上下文超限分支。压缩请求本身超限时可移除旧内容再试。流式样本还包含 `Your input exceeds the context window of this model`。
+
+本轮提供的 Codex 0.177.3 对照记录覆盖 DeepSeek 的 `maximum context length is … tokens … you requested`、GLM 的 `1261` 与 `Prompt exceeds max length`、Kimi 的 `Your request exceeded model token limit`、千问的 `Range of input length should be [1, …]`、Anthropic 的 `prompt is too long`。另按本轮提供的 Gemini `The input token count (…) exceeds the maximum number of tokens allowed` 和 Bedrock `Input is too long for requested model` 样本做离线验证。仓库 `src/proxy/grok/errors.rs` 保留 Grok 专用标记和窗口头，`src/proxy/opencode_zen/errors.rs` 已记录 `context_window_exceeded` 这个错误码。未修改 Zen 驱动。上述证据不代表各家实号验证。
+
+只读错误信封。沿用 `src/proxy/response_semantics.rs` 的 `nested_non_null_error` 和 `src/proxy/providers/codex/mod.rs` 中的 `body.error`、`status_details.error` 包装。HTTP 限 400、413、422，413 还需明确的上下文或 token 证据。输出参数错误、限流、余额、内容策略、字段和正文大小拒绝均不触发压缩。已有 [Messages 停止原因](api-key-coding-plans.md) `model_context_window_exceeded` 和 Chat `finish_reason=length` 仍表示生成截断。已核对生成的 [Provider 覆盖表](coverage.md)，本次不改变 Profile、Driver 或入口。
+
+### 返工 1 · 没有标准错误码时的文案
+
+2027-01-02 只读核对 [badlogic/pi-mono 的 overflow.ts](https://github.com/badlogic/pi-mono/blob/main/packages/ai/src/utils/overflow.ts) 中的供应商示例和 `OVERFLOW_PATTERNS`。下表记录本轮采纳的错误文案，按大小写不敏感匹配。数字用 `N` 表示，方括号表示可选文字。
+
+| 来源 | 文案证据 |
+| --- | --- |
+| OpenAI、OpenRouter、vLLM 等 | `maximum context length is N tokens`，数字可以有千位逗号。后面可能是 `your messages resulted in` 或 `you requested`，也可能没有后半句 |
+| LiteLLM | `exceeds [the ][model's ]maximum context length`、`context window exceeded`，包括报错中的 `ContextWindowExceededError` |
+| OpenAI | `exceeds the context window`，主语不限于 input |
+| Anthropic、智谱 | `prompt too long` |
+| Ollama | `prompt too long; exceeded [max ]context length` |
+| xAI | `maximum prompt length is N` |
+| Groq | `reduce the length of the messages` |
+| OpenRouter、Poolside | `exceeds [the ]maximum allowed input length of N tokens` |
+| Together | `input (N tokens) is longer than the model's context length (N tokens)` |
+| llama.cpp | `exceeds the available context size` |
+| LM Studio | `greater than the context length` |
+| MiniMax | `context window exceeds limit` |
+| Mistral | `too large for model with N maximum context length` |
+
+本轮提供的 DeepSeek 原文把输入和输出明细并列为 `136012 in the messages, 4000 in the completion`，随后建议缩短 `messages or completion`。这两处 completion 仍允许匹配，明确的 `max_tokens` 等输出参数错误优先排除。单独的 `too many tokens`、`token limit exceeded`、`exceeds the limit of N` 或 HTTP 413 都不足以判定输入超长。未采用静默截断推断。已复核 [Provider 覆盖表](coverage.md)，入口不变。
+
 ## 2027-01-01 · Codex CLI 陌生模型的默认能力
 
 只读核对 OpenAI Codex 提交 `f8cc658d4616a071489aa0d2d67a04b57cb20412` 的 [model_info_from_slug](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/src/model_info.rs) 和 [ModelInfo](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)。陌生模型使用 UnifiedExec、272000 上下文、文字和图片输入，`shell_command` 是 UnifiedExec 的兼容别名。`ModelInfo::resolved_context_window()` 优先取 `context_window`，缺省时取 `max_context_window`。上游报告上下文过长时，`Session::set_total_tokens_full` 需要有效窗口才能将用量标满，让下一轮先压缩对话。单独指定压缩阈值无法触发这一步。合成的 Router 目录在窗口未知时沿用 Codex 对陌生模型的 `max_context_window: 272000`。默认工作说明的原文和许可见[第三方登记](../legal/third-party-notices.md)。

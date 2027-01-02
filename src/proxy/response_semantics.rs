@@ -581,7 +581,12 @@ pub(super) fn classify_value(value: &Value) -> SemanticObservation {
     }
 
     if event_type == "error" {
-        return SemanticObservation::ErrorFrame(failure_from_value(value, response, status));
+        let failure = failure_from_value(value, response, status);
+        return if failure.code == super::context_length::CODE {
+            SemanticObservation::Failure(failure)
+        } else {
+            SemanticObservation::ErrorFrame(failure)
+        };
     }
     if matches!(status, Some("failed" | "cancelled"))
         || nested_non_null_error(response).is_some()
@@ -807,6 +812,16 @@ fn is_empty_startup_part(part: &Value) -> bool {
 }
 
 fn failure_from_value(value: &Value, response: &Value, status: Option<&str>) -> SemanticFailure {
+    if let Some(message) = super::context_length::event(value) {
+        return SemanticFailure {
+            sealed_rejection: false,
+            origin: FailureOrigin::Client,
+            code: super::context_length::CODE.into(),
+            message,
+            retry_after_ms: None,
+            account_reset_at_ms: None,
+        };
+    }
     let error = nested_non_null_error(response)
         .or_else(|| nested_non_null_error(value))
         .unwrap_or(response);
@@ -822,6 +837,13 @@ fn failure_from_value(value: &Value, response: &Value, status: Option<&str>) -> 
     let code = super::policy::Signal::from_envelope(error)
         .map(|signal| signal.reason().to_owned())
         .unwrap_or(code);
+    // Only the classifier above can authorize a compact retry. A contradictory
+    // status or output parameter must not reintroduce this code through fallback.
+    let code = if code == super::context_length::CODE {
+        "invalid_request_error".to_owned()
+    } else {
+        code
+    };
     let message = error
         .get("message")
         .and_then(Value::as_str)

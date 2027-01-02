@@ -757,7 +757,16 @@ fn apply_stream_usage_fields(
         router_visible_changed |= log.credit_usage != Some(credit_usage);
         log.credit_usage = Some(credit_usage);
     }
+    // The terminal owner supplies the precise reason. Keep the existing
+    // client_error stream state for health, accounting and legacy readers.
     let next_stream_status = stream_status
+        .map(|status| {
+            if status == super::context_length::CODE {
+                "client_error"
+            } else {
+                status
+            }
+        })
         .map(str::to_string)
         .or_else(|| log.stream_status.clone());
     let same_terminal = log.completed_at_ms > 0

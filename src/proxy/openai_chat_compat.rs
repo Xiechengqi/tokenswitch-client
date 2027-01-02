@@ -204,6 +204,10 @@ impl OpenAiChatStreamCanonicalizer {
                 return Ok(event);
             }
         };
+        // A terminal rejection has no choices or per-choice finish_reason.
+        if self.terminal.is_some() && super::context_length::event(&value).is_some() {
+            self.terminal = None;
+        }
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.observe(&value, true)?;
         }

@@ -58,6 +58,8 @@ export function FailureAction({ request, onClose }: { request: UsageRequest; onC
   } else if (block) {
     const action = t(`usage.blockAction.${block.reason}`, "");
     advice = action ? t("usage.requestAdvice.blockAction", { action }) : t("usage.requestAdvice.blocked");
+  } else if (request.failureKind === "context_length_exceeded") {
+    advice = t("usage.requestAdvice.contextLengthExceeded");
   } else if (reason === "timeout") {
     advice = t("usage.requestAdvice.timeout");
   } else if (reason) {
