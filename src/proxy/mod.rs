@@ -6,6 +6,7 @@ mod agent_client;
 mod anthropic_cache_control;
 mod anthropic_dateline;
 mod anthropic_semantics;
+mod anthropic_tool_wire;
 mod bedrock;
 mod buddy_schema;
 mod buddy_wire;

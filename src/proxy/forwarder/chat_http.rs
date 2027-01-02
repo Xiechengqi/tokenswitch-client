@@ -1,8 +1,9 @@
 //! Negotiate what a generic HTTP upstream accepts: optional fields on Chat
-//! requests, and image or file input on Chat, Messages and Responses requests.
+//! requests, image or file input on Chat, Messages and Responses requests, and
+//! newer Claude Code input on Messages requests.
 use super::{
-    adapters, file_input, image_input, Bytes, ProviderExecution, ProxyError, ProxyRoute,
-    StatusCode, Value,
+    adapters, file_input, image_input, message_input, AppKind, Bytes, ProviderExecution,
+    ProxyError, ProxyRoute, StatusCode, Value,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ pub(super) enum Field {
     CacheControl,
     Image,
     File,
+    ToolReference,
+    SystemMessage,
 }
 pub(super) type Fields = BTreeSet<Field>;
 type Key = [u8; 32];
@@ -27,6 +30,7 @@ pub(super) struct Scope {
     pub(super) images: bool,
     pub(super) files: bool,
     pub(super) kimi_file_errors: bool,
+    pub(super) messages: bool,
 }
 
 pub(super) struct Refusal {
@@ -44,9 +48,8 @@ pub(super) fn scope(
     model: Option<&str>,
 ) -> Option<Scope> {
     let chat = execution.driver_is("http.openai_chat");
-    let generic_driver = chat
-        || execution.driver_is("http.anthropic_messages")
-        || execution.driver_is("http.openai_responses");
+    let messages = execution.driver_is("http.anthropic_messages");
+    let generic_driver = chat || messages || execution.driver_is("http.openai_responses");
     let generic = generic_driver && adapters::generic_chat_provider(&execution.stored);
     let kimi = execution.driver_is("oauth.kimi_code");
     if !generic && !kimi {
@@ -71,6 +74,8 @@ pub(super) fn scope(
         images: generic,
         files: true,
         kimi_file_errors: kimi,
+        // Kimi takes Messages from Claude clients and Chat from the others.
+        messages: messages || (kimi && execution.plan.provider_key.app == AppKind::Claude),
     })
 }
 
@@ -79,7 +84,8 @@ pub(super) fn cached(scope: Scope) -> Fields {
         return Fields::new();
     };
     entries
-        .range((scope.key, Field::StreamOptions)..=(scope.key, Field::File))
+        .range((scope.key, Field::StreamOptions)..)
+        .take_while(|((key, _), _)| *key == scope.key)
         .filter_map(|((_, field), at)| (at.elapsed() < TTL).then_some(*field))
         .collect()
 }
@@ -263,6 +269,9 @@ pub(super) fn refused(scope: Scope, status: StatusCode, error: &[u8], wire: &Byt
                 }
             }
         }
+        if scope.messages {
+            fields.extend(message_input::rejected(status, &error_value, wire));
+        }
     }
     if fields.is_empty()
         && scope.chat_fields
@@ -360,6 +369,8 @@ fn remove_field(body: &mut Value, field: Field) -> bool {
         }
         Field::Image => image_input::replace(body),
         Field::File => file_input::replace(body),
+        Field::ToolReference => message_input::replace_tool_references(body).any(),
+        Field::SystemMessage => message_input::replace_system_messages(body),
     }
 }
 
@@ -369,6 +380,12 @@ pub(super) fn omit(wire: &mut Bytes, mut fields: Fields) -> Result<(), ProxyErro
     }
     if fields.contains(&Field::File) && !file_input::may_contain(wire) {
         fields.remove(&Field::File);
+    }
+    if fields.contains(&Field::ToolReference) && !message_input::may_contain_tool_references(wire) {
+        fields.remove(&Field::ToolReference);
+    }
+    if fields.contains(&Field::SystemMessage) && !message_input::may_contain_system_message(wire) {
+        fields.remove(&Field::SystemMessage);
     }
     if fields.is_empty() {
         return Ok(());

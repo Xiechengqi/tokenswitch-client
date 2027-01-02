@@ -73,6 +73,7 @@ enum QoderGenerationReply {
     },
     Success,
     ToolCall,
+    SplitObservedToolCall,
     WriteToolCall,
     TextToolEcho,
     InvalidToolArguments,
@@ -361,6 +362,41 @@ fn tool_call_stream(name: &str) -> Response {
         .unwrap()
 }
 
+fn split_observed_tool_call_stream(name: &str) -> Response {
+    let call = json!({
+        "id": "chat-qoder-split-tool",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": MODEL_KEY,
+        "choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call_split",
+                "type": "function",
+                "function": {"name": name, "arguments": "{\"part\":1}"}
+            }]},
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+    });
+    let frame = qoder_wrapper(json!("OK"), call);
+    let split = frame
+        .windows(name.len())
+        .position(|window| window == name.as_bytes())
+        .map(|position| position + name.len() / 2)
+        .unwrap_or(frame.len() / 2);
+    let chunks = vec![
+        Ok::<_, std::convert::Infallible>(frame.slice(..split)),
+        Ok(frame.slice(split..)),
+    ];
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+        .unwrap()
+}
+
 fn terminal_then_unauthorized_stream() -> Response {
     let chunks = vec![
         Ok::<_, std::convert::Infallible>(qoder_wrapper(
@@ -568,6 +604,10 @@ async fn qoder_generation(
 ) -> Response {
     let decoded = qoder_decode(std::str::from_utf8(&body).unwrap()).unwrap();
     let decoded: Value = serde_json::from_slice(&decoded).unwrap();
+    let forced_tool_name = decoded
+        .pointer("/tools/0/function/name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     record_observation(&state, uri, &headers, Some(decoded));
     let request = state.generation_requests.fetch_add(1, Ordering::SeqCst);
     let reply = state
@@ -606,6 +646,9 @@ async fn qoder_generation(
         }
         QoderGenerationReply::Success => success_stream(),
         QoderGenerationReply::ToolCall => tool_call_stream("lookup"),
+        QoderGenerationReply::SplitObservedToolCall => split_observed_tool_call_stream(
+            forced_tool_name.as_deref().unwrap_or("lookup"),
+        ),
         QoderGenerationReply::WriteToolCall => tool_call_stream("write"),
         QoderGenerationReply::TextToolEcho => Response::builder()
             .header(CONTENT_TYPE, "text/event-stream")
@@ -1792,6 +1835,78 @@ fn qoder_responses_concurrent_followups_claim_one_alias_once() {
         };
         assert_eq!(failure.status, StatusCode::CONFLICT);
         assert_eq!(fixture.count(&fixture.generation_requests), 2);
+        server.abort();
+    });
+}
+
+#[test]
+fn qoder_claude_long_tool_stream_restores_original_when_upstream_sse_frame_splits() {
+    run_qoder_async_test(async {
+        let original = format!("mcp__{}__split_lookup", "q".repeat(71));
+        assert_eq!(original.chars().count(), 90);
+        let name = "qoder-claude-split-long-tool";
+        let (address, fixture, server) = spawn_qoder_upstream(
+            QoderFixtureRail::GlobalOauth,
+            vec![QoderGenerationReply::SplitObservedToolCall],
+        )
+        .await;
+        let state = qoder_test_state(name);
+        let (provider_id, _) = install_qoder_provider(
+            &state,
+            name,
+            AppKind::Claude,
+            QoderFixtureRail::GlobalOauth,
+            &format!("http://{address}"),
+        )
+        .await;
+        install_qoder_share(
+            &state,
+            "split-share",
+            AppKind::Claude,
+            &provider_id,
+            "owner@example.com",
+        )
+        .await;
+        let request = json!({
+            "model": MODEL_KEY,
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role":"user","content":"run the long tool"}],
+            "tools": [{"name":original,"input_schema":{"type":"object","properties":{"part":{"type":"integer"}}}}],
+            "tool_choice": {"type":"tool","name":original}
+        });
+        let response = super::forward_for_test_surface(
+            state,
+            ProxyRoute::ClaudeMessages,
+            provider_id,
+            None,
+            qoder_headers("split-share", "owner@example.com", "split-session"),
+            Bytes::from(request.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(collect(response).await).unwrap();
+        let events = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        let names = events
+            .iter()
+            .filter(|event| event["type"] == "content_block_start")
+            .filter(|event| event["content_block"]["type"] == "tool_use")
+            .map(|event| event["content_block"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![original.as_str()], "{body}");
+
+        let generations = fixture.generation_observations();
+        assert_eq!(generations.len(), 1);
+        let upstream = generations[0].decoded_body.as_ref().unwrap();
+        let wire = upstream["tools"][0]["function"]["name"].as_str().unwrap();
+        assert_ne!(wire, original);
+        assert!(wire.chars().count() <= 64, "{wire}");
+        assert!(!body.contains(wire), "{body}");
         server.abort();
     });
 }

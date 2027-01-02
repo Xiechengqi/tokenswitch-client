@@ -46,7 +46,7 @@ pub(super) fn rejection(status: StatusCode, message: &str) -> Option<Rejection> 
 
 /// Reject a qualified claim, such as "image input larger than 20MB". Volcano
 /// Ark appends its request ID without punctuation.
-fn ends_claim(message: &str, claim: &str) -> bool {
+pub(super) fn ends_claim(message: &str, claim: &str) -> bool {
     message.match_indices(claim).any(|(at, _)| {
         let rest = &message[at + claim.len()..];
         let rest = rest.strip_prefix('s').unwrap_or(rest).trim_start();

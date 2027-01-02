@@ -16,6 +16,10 @@
 - 服务配置的 `models` 或 `modelCatalog` 明确声明该模型只收文字时，首次请求就使用说明。空列表和价格字段不算声明，也不按模型名推断。
 - 流式回答开始后不重试。市场调用不在服务内重试，但会记住结果供后续请求使用。Ollama、Bedrock、原生 Gemini 和专用产品沿用各自的图片规则。
 
+## Messages 上游的新写法
+
+通用服务或 Kimi Code 使用 Messages 格式时，上游在回答前[点名拒绝](protocol-evidence.md#messages-上游不认的新写法) `tool_reference`、`defer_loading` 或 `messages` 里的 `role: "system"`，服务会换成旧写法再发送同一请求。记忆时间、请求次数上限和用量记录与图片改写相同，`count_tokens` 同样适用。
+
 ## Claude Messages 功能声明
 
 Claude API Key、自定义 Claude 格式及兼容服务使用 `http.anthropic_messages` 驱动时，来自 Claude Messages 和 `count_tokens` 的请求沿用调用方有效的 `anthropic-version`，缺失或无效时用 `2023-06-01`。站长配置的同名请求头优先。服务不复制调用方的工作区、客户端身份或 SDK 头。

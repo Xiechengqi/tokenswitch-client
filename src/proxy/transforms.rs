@@ -4233,7 +4233,10 @@ fn anthropic_chat_request(input: &Value, dialect: ChatDialect) -> Result<Value, 
             output.insert("reasoning".into(), reasoning);
         }
     }
-    if let Some(tools) = anthropic_tools_to_openai_chat(input.get("tools")) {
+    if let Some(tools) = anthropic_tools_to_openai_chat(
+        input.get("tools"),
+        !matches!(dialect, ChatDialect::Preserved { .. }),
+    ) {
         output.insert("tools".to_string(), tools);
     }
     apply_anthropic_request_controls_to_openai_chat(input, &mut output);
@@ -4255,20 +4258,27 @@ fn anthropic_to_openai_responses_with_system_mode(
     input: &Value,
     system_as_instructions: bool,
 ) -> Result<Value, TransformError> {
-    anthropic_responses_request(input, system_as_instructions, None)
+    anthropic_responses_request(input, system_as_instructions, None, false)
+}
+
+pub(super) fn anthropic_to_openai_responses_preserving_tool_wire(
+    input: &Value,
+) -> Result<Value, TransformError> {
+    anthropic_responses_request(input, false, None, true)
 }
 
 pub(crate) fn anthropic_to_codex_oauth_responses(
     input: &Value,
     context: &mut ResponsesToolContext,
 ) -> Result<Value, TransformError> {
-    anthropic_responses_request(input, true, Some(context))
+    anthropic_responses_request(input, true, Some(context), false)
 }
 
 fn anthropic_responses_request(
     input: &Value,
     system_as_instructions: bool,
     codex: Option<&mut ResponsesToolContext>,
+    preserve_legacy_tool_wire: bool,
 ) -> Result<Value, TransformError> {
     let messages = input
         .get("messages")
@@ -4295,7 +4305,9 @@ fn anthropic_responses_request(
                 json!({"format":openai_wire::messages_response_format(format)?}),
             );
         }
-    } else if let Some(tools) = anthropic_tools_to_openai_responses(input.get("tools")) {
+    } else if let Some(tools) =
+        anthropic_tools_to_openai_responses(input.get("tools"), !preserve_legacy_tool_wire)
+    {
         output.insert("tools".to_string(), tools);
     }
     let mut response_input = Vec::new();
@@ -4306,11 +4318,9 @@ fn anthropic_responses_request(
     } else if let Some(system) = anthropic_system_to_openai_responses(input.get("system")) {
         response_input.push(system);
     }
-    response_input.extend(
-        messages
-            .iter()
-            .flat_map(anthropic_message_to_openai_response_items),
-    );
+    response_input.extend(messages.iter().flat_map(|message| {
+        anthropic_message_to_openai_response_items(message, preserve_legacy_tool_wire)
+    }));
     output.insert("input".to_string(), Value::Array(response_input));
 
     Ok(Value::Object(output))
@@ -4549,8 +4559,6 @@ pub(super) fn normalize_responses_message_text_parts(item: &mut Value) {
 
 const RESPONSES_TOOL_EXECUTION_FAILED: &str = "[Tool execution failed]";
 
-// Responses has no top-level tool-result failure flag. Preserve explicit
-// failures in legal output content; nested business JSON remains opaque.
 fn responses_tool_output_with_error(output: Value, is_error: Option<&Value>) -> Value {
     if is_error.and_then(Value::as_bool) != Some(true) {
         return output;
@@ -6963,26 +6971,47 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
                     output
                 };
                 let extraction = extract_tool_media(&output, ToolMediaScope::ChatNative);
-                let content = extraction
+                let content_source = extraction
                     .as_ref()
-                    .map(|value| json!(sanitized_tool_text(&value.sanitized)))
-                    .unwrap_or(output);
-                let content = if !preserved
-                    && (content.is_null() || content.as_array().is_some_and(Vec::is_empty))
-                {
-                    Value::String(String::new())
+                    .map(|value| &value.sanitized)
+                    .unwrap_or(&output);
+                let content = if preserved {
+                    let content = extraction
+                        .as_ref()
+                        .map(|value| json!(sanitized_tool_text(&value.sanitized)))
+                        .unwrap_or_else(|| output.clone());
+                    if block["is_error"] == true {
+                        responses_tool_output_with_error(
+                            Value::String(sanitized_tool_text(&content)),
+                            block.get("is_error"),
+                        )
+                    } else {
+                        content
+                    }
+                } else if block["is_error"] == true {
+                    let empty = content_source.is_null()
+                        || content_source.as_array().is_some_and(Vec::is_empty);
+                    let text = if empty {
+                        String::new()
+                    } else {
+                        super::anthropic_tool_wire::responses_tool_result_text(content_source)
+                    };
+                    if text.is_empty() {
+                        Value::String(RESPONSES_TOOL_EXECUTION_FAILED.into())
+                    } else {
+                        Value::String(format!("{RESPONSES_TOOL_EXECUTION_FAILED}\n{text}"))
+                    }
+                } else if extraction.is_some() {
+                    Value::String(super::anthropic_tool_wire::responses_tool_result_text(
+                        content_source,
+                    ))
                 } else {
-                    content
-                };
-                let content = if block["is_error"] == true {
-                    // Chat's tool message has no failure flag. Preserve the
-                    // status in the same text form used by Responses.
-                    responses_tool_output_with_error(
-                        Value::String(sanitized_tool_text(&content)),
-                        block.get("is_error"),
-                    )
-                } else {
-                    content
+                    let content = super::anthropic_tool_wire::chat_tool_result_content(&output);
+                    if content.is_null() || content.as_array().is_some_and(Vec::is_empty) {
+                        Value::String(String::new())
+                    } else {
+                        content
+                    }
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -7032,7 +7061,10 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
     messages
 }
 
-fn anthropic_message_to_openai_response_items(message: &Value) -> Vec<Value> {
+fn anthropic_message_to_openai_response_items(
+    message: &Value,
+    preserve_legacy_tool_wire: bool,
+) -> Vec<Value> {
     let role = message
         .get("role")
         .and_then(Value::as_str)
@@ -7061,10 +7093,18 @@ fn anthropic_message_to_openai_response_items(message: &Value) -> Vec<Value> {
                     .unwrap_or("tool");
                 let output = block.get("content").cloned().unwrap_or(Value::Null);
                 let extraction = extract_tool_media(&output, ToolMediaScope::ResponsesNative);
-                let text = extraction
+                let text_source = extraction
                     .as_ref()
-                    .map(|value| sanitized_tool_text(&value.sanitized))
-                    .unwrap_or_else(|| sanitized_tool_text(&output));
+                    .map(|value| &value.sanitized)
+                    .unwrap_or(&output);
+                let text = if preserve_legacy_tool_wire {
+                    extraction
+                        .as_ref()
+                        .map(|value| sanitized_tool_text(&value.sanitized))
+                        .unwrap_or_else(|| sanitized_tool_text(&output))
+                } else {
+                    super::anthropic_tool_wire::responses_tool_result_text(text_source)
+                };
                 let result = if output.is_null()
                     && block.get("is_error").and_then(Value::as_bool) == Some(true)
                 {
@@ -7183,13 +7223,14 @@ fn anthropic_message_to_gemini_content(
         let output = block.get("content").cloned().unwrap_or(Value::Null);
         let output = expand_anthropic_tool_documents(&output, false);
         let extraction = extract_tool_media(&output, ToolMediaScope::GeminiNative);
+        let response_content = extraction
+            .as_ref()
+            .map(|value| &value.sanitized)
+            .unwrap_or(&output);
         let mut function_response = json!({
             "name": name,
             "id": call_id,
-            "response": extraction
-                .as_ref()
-                .map(|value| value.sanitized.clone())
-                .unwrap_or(output)
+            "response": super::anthropic_tool_wire::gemini_tool_result_content(response_content)
         });
         if let Some(is_error) = block.get("is_error") {
             function_response["isError"] = is_error.clone();
@@ -7771,10 +7812,16 @@ fn gemini_function_response_to_anthropic(
 }
 
 pub(super) fn anthropic_document_text(block: &Value) -> String {
-    let text = block
-        .pointer("/source/data")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    titled_document_text(
+        block,
+        block
+            .pointer("/source/data")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) fn titled_document_text(block: &Value, text: &str) -> String {
     match block
         .get("title")
         .and_then(Value::as_str)
@@ -8332,18 +8379,38 @@ fn gemini_tools_to_anthropic(
     Some(Value::Array(output))
 }
 
-fn anthropic_tools_to_openai_chat(tools: Option<&Value>) -> Option<Value> {
+fn normalize_openai_tool_parameters(parameters: Option<&Value>) -> Value {
+    let mut parameters = normalize_function_parameters(parameters);
+    if let Some(object) = parameters.as_object_mut() {
+        if object.get("type").and_then(Value::as_str) == Some("object")
+            && !object.contains_key("properties")
+        {
+            object.insert("properties".to_string(), json!({}));
+        }
+    }
+    parameters
+}
+
+fn anthropic_tools_to_openai_chat(
+    tools: Option<&Value>,
+    fill_empty_object_schema: bool,
+) -> Option<Value> {
     let tools = tools?.as_array()?;
     Some(Value::Array(
         tools
             .iter()
             .map(|tool| {
+                let parameters = if fill_empty_object_schema {
+                    normalize_openai_tool_parameters(tool.get("input_schema"))
+                } else {
+                    normalize_function_parameters(tool.get("input_schema"))
+                };
                 json!({
                     "type": "function",
                     "function": {
                         "name": tool.get("name").and_then(Value::as_str).unwrap_or("tool"),
                         "description": tool.get("description").cloned().unwrap_or(Value::String(String::new())),
-                        "parameters": normalize_function_parameters(tool.get("input_schema"))
+                        "parameters": parameters
                     }
                 })
             })
@@ -8351,7 +8418,10 @@ fn anthropic_tools_to_openai_chat(tools: Option<&Value>) -> Option<Value> {
     ))
 }
 
-fn anthropic_tools_to_openai_responses(tools: Option<&Value>) -> Option<Value> {
+fn anthropic_tools_to_openai_responses(
+    tools: Option<&Value>,
+    fill_empty_object_schema: bool,
+) -> Option<Value> {
     let tools = tools?.as_array()?;
     Some(Value::Array(
         tools
@@ -8360,13 +8430,20 @@ fn anthropic_tools_to_openai_responses(tools: Option<&Value>) -> Option<Value> {
                 if is_anthropic_web_search_tool(tool) {
                     return json!({"type": "web_search"});
                 }
-                anthropic_function_to_responses(tool)
+                anthropic_function_to_responses_with_schema_mode(tool, fill_empty_object_schema)
             })
             .collect(),
     ))
 }
 
 pub(super) fn anthropic_function_to_responses(tool: &Value) -> Value {
+    anthropic_function_to_responses_with_schema_mode(tool, true)
+}
+
+fn anthropic_function_to_responses_with_schema_mode(
+    tool: &Value,
+    fill_empty_object_schema: bool,
+) -> Value {
     let mut output = Map::new();
     output.insert("type".to_string(), json!("function"));
     output.insert(
@@ -8386,7 +8463,11 @@ pub(super) fn anthropic_function_to_responses(tool: &Value) -> Value {
     );
     output.insert(
         "parameters".to_string(),
-        normalize_function_parameters(tool.get("input_schema")),
+        if fill_empty_object_schema {
+            normalize_openai_tool_parameters(tool.get("input_schema"))
+        } else {
+            normalize_function_parameters(tool.get("input_schema"))
+        },
     );
     if let Some(strict) = tool.get("strict").and_then(Value::as_bool) {
         output.insert("strict".to_string(), Value::Bool(strict));
@@ -11004,7 +11085,11 @@ mod tests {
                     assert_eq!(output["call_id"], "call_1");
                     assert!(output.get("is_error").is_none(), "{output}");
                     let original = content.clone().unwrap_or(Value::Null);
-                    let text = sanitized_tool_text(&original);
+                    let text = if original.is_array() {
+                        "failed".to_string()
+                    } else {
+                        sanitized_tool_text(&original)
+                    };
                     let expected = if flag == Some(json!(true)) {
                         if original.is_null() || text.is_empty() {
                             "[Tool execution failed]".to_string()
@@ -14945,13 +15030,8 @@ mod tests {
             .find(|message| message["role"] == "tool")
             .and_then(|message| message["content"].as_str())
             .unwrap();
-        let parts: Vec<Value> = serde_json::from_str(tool_content).unwrap();
-        assert!(parts
-            .iter()
-            .any(|part| part["text"] == "File: notes.txt\ntool text"));
-        assert!(parts
-            .iter()
-            .any(|part| part["text"] == "[File link: https://example.com/a.pdf]"));
+        assert!(tool_content.contains("File: notes.txt\ntool text"));
+        assert!(tool_content.contains("[File link: https://example.com/a.pdf]"));
 
         let gemini = anthropic_to_gemini_native(&input).unwrap();
         assert!(!gemini.to_string().contains("\"type\":\"document\""));
@@ -15026,6 +15106,221 @@ mod tests {
         assert_eq!(
             chat.pointer("/messages/0/content"),
             Some(&json!("[File link: https://example.com/a.pdf]"))
+        );
+    }
+
+    #[test]
+    fn openai_chat_tool_results_keep_strings_and_text_parts_by_case() {
+        let input = json!({
+            "model":"claude",
+            "tools":[{"name":"mcp__docs__lookup","defer_loading":true,"input_schema":{"type":"object"}}],
+            "messages":[
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"mcp__docs__lookup","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+                    {"type":"text","text":"before"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}},
+                    {"type":"tool_reference","tool_name":"mcp__docs__lookup"},
+                    {"type":"search_result","source":"web","title":"result","content":[{"type":"text","text":"search text"}]},
+                    {"answer":2,"type":"unknown_future"}
+                ],"cache_control":{"type":"ephemeral"}}]}
+            ]
+        });
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        let tool_message = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        let text = tool_message["content"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "before\n[tokenswitch-client: tool result media moved to native content]\nTool loaded: mcp__docs__lookup\nresult\nweb\nsearch text\n{\"answer\":2,\"type\":\"unknown_future\"}"
+        );
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"]["properties"],
+            json!({})
+        );
+        assert!(chat["tools"][0]["function"].get("defer_loading").is_none());
+
+        let single = json!({
+            "model":"claude",
+            "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"tool_reference","tool_name":"mcp__docs__lookup"}]}]}]
+        });
+        let chat = anthropic_to_openai_chat(&single).unwrap();
+        assert_eq!(
+            chat.pointer("/messages/0/content/0"),
+            Some(&json!({"type":"text","text":"Tool loaded: mcp__docs__lookup"}))
+        );
+    }
+
+    #[test]
+    fn openai_responses_tool_results_are_readable_text_and_fill_empty_object_schema() {
+        let input = json!({
+            "model":"claude",
+            "tools":[{"name":"mcp__docs__lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+                {"type":"text","text":"before"},
+                {"type":"tool_reference","tool_name":"mcp__docs__lookup"},
+                {"answer":2,"type":"unknown_future"}
+            ]}]}]
+        });
+        let responses = anthropic_to_openai_responses(&input).unwrap();
+        let output = responses["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        let text = output["output"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "before\nTool loaded: mcp__docs__lookup\n{\"answer\":2,\"type\":\"unknown_future\"}"
+        );
+        assert_eq!(responses["tools"][0]["parameters"]["properties"], json!({}));
+        assert!(responses["tools"][0].get("defer_loading").is_none());
+    }
+
+    #[test]
+    fn pure_text_tool_results_remain_byte_identical_for_openai_targets() {
+        let input = json!({
+            "model":"claude",
+            "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}],
+            "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+                {"type":"text","text":"exact","cache_control":{"type":"ephemeral"}}
+            ]}]}]
+        });
+        for output in [
+            anthropic_to_openai_chat(&input).unwrap(),
+            anthropic_to_openai_responses(&input).unwrap(),
+        ] {
+            let encoded = serde_json::to_string(&output).unwrap();
+            assert!(encoded.contains("exact"));
+        }
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        assert_eq!(
+            chat.pointer("/messages/0/content/0"),
+            Some(&json!({"type":"text","text":"exact","cache_control":{"type":"ephemeral"}}))
+        );
+    }
+
+    #[test]
+    fn chat_error_and_media_extracted_tool_results_stay_strings() {
+        let input = json!({
+            "model":"claude",
+            "messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"error","is_error":true,"content":[
+                    {"type":"text","text":"first"},
+                    {"type":"text","text":"second"}
+                ]},
+                {"type":"tool_result","tool_use_id":"media","content":[
+                    {"type":"text","text":"readable"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
+                ]}
+            ]}]
+        });
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        let messages = chat["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[0]["content"],
+            "[Tool execution failed]\nfirst\nsecond"
+        );
+        assert_eq!(
+            messages[1]["content"],
+            "readable\n[tokenswitch-client: tool result media moved to native content]"
+        );
+        assert!(messages.iter().any(|message| message["role"] == "user"
+            && message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))));
+    }
+
+    #[test]
+    fn preserved_chat_dialect_locks_legacy_tool_result_and_schema_wire() {
+        let input = json!({
+            "model":"chat-free",
+            "tools":[{"name":"echo","input_schema":{"type":"object"}}],
+            "messages":[
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"a","name":"echo","input":{}},
+                    {"type":"tool_use","id":"b","name":"echo","input":{}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"a","is_error":true,"content":[
+                        {"type":"text","text":"failed"}
+                    ]},
+                    {"type":"tool_result","tool_use_id":"b","content":[
+                        {"type":"tool_reference","tool_name":"echo"}
+                    ]}
+                ]}
+            ]
+        });
+        let chat = anthropic_to_openai_chat_preserving_history(&input, false).unwrap();
+        assert_eq!(
+            chat["tools"][0]["function"]["parameters"],
+            json!({"type":"object"})
+        );
+        assert_eq!(
+            chat["messages"][1]["content"],
+            "[Tool execution failed]\n[{\"type\":\"text\",\"text\":\"failed\"}]"
+        );
+        assert_eq!(
+            chat["messages"][2]["content"],
+            json!([{"type":"tool_reference","tool_name":"echo"}])
+        );
+
+        let responses = anthropic_to_openai_responses_preserving_tool_wire(&input).unwrap();
+        assert_eq!(
+            responses["tools"][0]["parameters"],
+            json!({"type":"object"})
+        );
+        let outputs = responses["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| item["output"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outputs,
+            vec![
+                json!("[Tool execution failed]\n[{\"type\":\"text\",\"text\":\"failed\"}]"),
+                json!("[{\"type\":\"tool_reference\",\"tool_name\":\"echo\"}]")
+            ]
+        );
+    }
+
+    #[test]
+    fn upstream_short_tool_names_restore_to_original_claude_names() {
+        let aliases = BTreeMap::from([(
+            "short__0123456789".to_string(),
+            "mcp__server__a_very_long_original_tool_name".to_string(),
+        )]);
+        let chat = openai_chat_response_to_anthropic(&json!({
+            "choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"short__0123456789","arguments":"{}"}}]},"finish_reason":"tool_calls"}]
+        })).unwrap();
+        let restored = crate::proxy::claude_oauth::restore_claude_tool_names_in_response_bytes(
+            bytes::Bytes::from(serde_json::to_vec(&chat).unwrap()),
+            &aliases,
+        );
+        let restored: Value = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(
+            restored["content"][0]["name"],
+            "mcp__server__a_very_long_original_tool_name"
+        );
+
+        let responses = openai_responses_response_to_anthropic(&json!({
+            "output":[{"type":"function_call","call_id":"call_1","name":"short__0123456789","arguments":"{}"}],
+            "status":"completed"
+        })).unwrap();
+        let restored = crate::proxy::claude_oauth::restore_claude_tool_names_in_response_bytes(
+            bytes::Bytes::from(serde_json::to_vec(&responses).unwrap()),
+            &aliases,
+        );
+        let restored: Value = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(
+            restored["content"][0]["name"],
+            "mcp__server__a_very_long_original_tool_name"
         );
     }
 }

@@ -1130,7 +1130,9 @@ fn prepare_for_route_inner(
             bridge,
             admitted.is_some_and(claude::replay_chat_thinking),
         ),
-        (F::AnthropicMessages, F::OpenAiResponses) => t::anthropic_to_openai_responses(bridge),
+        (F::AnthropicMessages, F::OpenAiResponses) => {
+            t::anthropic_to_openai_responses_preserving_tool_wire(bridge)
+        }
         (F::OpenAiChat, F::AnthropicMessages) => t::openai_chat_to_anthropic(bridge),
         (F::OpenAiChat, F::OpenAiResponses) => t::openai_chat_to_responses(bridge),
         (F::OpenAiResponses, F::OpenAiChat) => t::openai_responses_to_chat_with_context(

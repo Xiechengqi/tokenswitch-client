@@ -1,5 +1,37 @@
 # Protocol evidence policy
 
+## 2027-01-02 · Claude 工具搜索、OpenAI 工具名上限与空 object schema
+
+本轮记录 Claude 入口转发到标准 Chat / Responses 上游时的兼容证据。依据为公开问题报告、公开 PR 和本地模拟上游验证；没有用真实账号验证。
+
+| 来源 | 证据 |
+| --- | --- |
+| [BerriAI/litellm#56672](https://github.com/BerriAI/litellm/issues/56672)、[NVIDIA/TensorRT-LLM#24377](https://github.com/NVIDIA/TensorRT-LLM/issues/24377)、[anthropics/claude-code#30912](https://github.com/anthropics/claude-code/issues/30912) | Claude Code 工具搜索会在工具结果中携带 `tool_reference`；标准 Chat 工具结果只接受字符串或 `text` 部件，原样转发会被上游拒绝 |
+| [anomalyco/opencode#3523](https://github.com/anomalyco/opencode/issues/3523)、[n8n-io/n8n#46490](https://github.com/n8n-io/n8n/issues/46490) | OpenAI 兼容上游限制函数名最多 64 个字符，而 MCP 组合名经常超过该长度 |
+| [cloudwego/eino-ext#1098](https://github.com/cloudwego/eino-ext/pull/1098)、[maximhq/bifrost#1131](https://github.com/maximhq/bifrost/pull/1131) | 部分 OpenAI 兼容上游要求根级 `type: "object"` 的函数参数 schema 必须存在 `properties` |
+
+Client 将 `tool_reference` 渲染为可读的 `Tool loaded: <上游名>` 文本；名字因上游限制改写时追加 `(listed as <原名>)`，同一结果中的其他块按顺序保留。`search_result` 保留标题、网址和正文，文本型 `document` 保留标题。`is_error` 结果和抽出图片或文件后的结果在 Chat 中继续保持字符串类型。
+
+Claude Messages 本身允许 128 字符工具名，因此改写只发生在 Claude 入口到 Chat / Responses 的通用路径。短名由原名、固定前缀和稳定哈希计算，不随工具集合或请求顺序变化；响应路径再还原为客户端原名。空 object schema 仅在缺失时补 `"properties": {}`，不重写嵌套 schema、布尔 schema 或其他类型。`defer_loading` 不进入 OpenAI 工具定义。
+
+本地模拟上游覆盖流式和非流式 Chat / Responses、并行工具调用、第二轮历史、历史未声明工具名、带点号名字、共享长前缀名字、纯文本结果保持和 Qoder SSE 帧中间切分。OpenCode Zen 继续使用原有兼容格式。Gemini 目标的函数名限制不同，本轮不套用该 64 字符策略。
+
+### Messages 上游不认的新写法
+
+上游本身使用 Messages 格式时，Client 原样转发 Claude Code 的请求。Claude Code 2.1.355 会发送两种较新的写法，部分兼容上游会拒绝。依据为下列公开编号，没有用真实账号验证。
+
+| 写法 | 来源 |
+| --- | --- |
+| 工具结果里的 `tool_reference` 块和工具定义上的 `defer_loading` | [1CatAI/1CatRT#2349](https://github.com/1CatAI/1CatRT/issues/2349)、[incoai/splash#337](https://github.com/incoai/splash/issues/337)、[anthropics/claude-code#28870](https://github.com/anthropics/claude-code/issues/28870)、[raine/claude-code-proxy#182](https://github.com/raine/claude-code-proxy/issues/182) |
+| `messages` 中间的 `role: "system"` 消息 | [BerriAI/litellm#30705](https://github.com/BerriAI/litellm/issues/30705)、[diegosouzapw/OmniRoute#2472](https://github.com/diegosouzapw/OmniRoute/issues/2472)、[CherryHQ/cherry-studio#28743](https://github.com/CherryHQ/cherry-studio/issues/28743)、[vllm-project/vllm#58647](https://github.com/vllm-project/vllm/issues/58647) |
+
+处理规则见 `src/proxy/forwarder/message_input.rs`，适用于使用 Messages 格式的通用服务和 Claude 入口的 Kimi Code。没有报错的上游收到的内容不变。
+
+- 只认 400、415、422 中点名这两种写法的错误，并且请求里确实有对应内容。`Tool reference 'x' not found in available tools`、`messages 参数非法` 和 `Invalid request Error` 不触发。
+- `tool_reference` 原位换成 `Tool loaded: <名字>` 文本，保留 `cache_control`，同时去掉工具定义上的 `defer_loading`。
+- `role: "system"` 换成带 `<system-reminder>` 的用户消息，并入相邻的用户消息，工具结果排在最前。它不移到顶层 `system`，避免改变提示词开头而丢失上游缓存。
+- 结果按服务、上游地址和模型记忆 30 分钟，与图片、文件改写共用最多 3 次请求的上限。`count_tokens` 使用同一规则和同一份记忆。
+
 ## 2027-01-02 · 不收文件的通用上游
 
 本轮核对的是公开报告，没有用真实账号验证。Claude Code 读 PDF 后会把 base64 `document` 块留在历史中；网关转成 Chat `file` 或 Messages `document` 后，若上游不收文件，每一轮都会重复同一个 400。

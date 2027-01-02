@@ -426,6 +426,7 @@ mod file_input_tests {
             images: false,
             files: true,
             kimi_file_errors: true,
+            messages: true,
         };
         let refusal = chat_http::refused(kimi, StatusCode::BAD_REQUEST, error, &wire);
         assert!(refusal.fields.contains(&chat_http::Field::File));

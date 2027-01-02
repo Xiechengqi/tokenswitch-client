@@ -289,35 +289,39 @@ impl GenericForwardingAdapter {
         } else {
             maybe_inject_downstream_prompt_cache(body, stored, route, &cache_config)?
         };
-        let (body, model, upstream_headers) = if stored.provider_type == ProviderType::GitHubCopilot
-        {
-            let prepared = match prepared_copilot {
-                Some(mut prepared) => {
-                    prepared.body = body;
-                    prepared
-                }
-                None => prepare_copilot_request(body, stored, route, copilot_metadata)?,
-            };
-            (
-                transform_body_for_upstream_with_context(
-                    prepared.body,
+        let (transformed, model, upstream_headers) =
+            if stored.provider_type == ProviderType::GitHubCopilot {
+                let prepared = match prepared_copilot {
+                    Some(mut prepared) => {
+                        prepared.body = body;
+                        prepared
+                    }
+                    None => prepare_copilot_request(body, stored, route, copilot_metadata)?,
+                };
+                (
+                    transform_body_for_upstream_detailed(
+                        prepared.body,
+                        stored,
+                        route,
+                        &mut responses_tool_context,
+                    )?,
+                    prepared.model,
+                    prepared.upstream_headers,
+                )
+            } else {
+                let (body, model) = apply_request_preprocessors(body, stored, route);
+                let transformed = transform_body_for_upstream_detailed(
+                    body,
                     stored,
                     route,
                     &mut responses_tool_context,
-                )?,
-                prepared.model,
-                prepared.upstream_headers,
-            )
-        } else {
-            let (body, model) = apply_request_preprocessors(body, stored, route);
-            let body = transform_body_for_upstream_with_context(
-                body,
-                stored,
-                route,
-                &mut responses_tool_context,
-            )?;
-            (body, model, Vec::new())
-        };
+                )?;
+                (transformed, model, Vec::new())
+            };
+        let UpstreamTransformedBody {
+            body,
+            claude_tool_name_map,
+        } = transformed;
         let body =
             maybe_apply_request_governance(body, stored, &request_governance_config(stored))?;
         let body = if oauth_count {
@@ -349,7 +353,7 @@ impl GenericForwardingAdapter {
             upstream_headers,
             custom_tool_names: responses_tool_context.custom_tool_names(),
             responses_tool_context,
-            claude_tool_name_map: Default::default(),
+            claude_tool_name_map,
         })
     }
 
@@ -1558,6 +1562,11 @@ enum ExplicitUpstreamFormat {
     Transform(UpstreamFormat),
 }
 
+struct UpstreamTransformedBody {
+    body: Bytes,
+    claude_tool_name_map: BTreeMap<String, String>,
+}
+
 #[cfg(test)]
 fn transform_body_for_upstream(
     body: Bytes,
@@ -1573,14 +1582,38 @@ fn transform_body_for_upstream_with_context(
     route: Option<ProxyRoute>,
     tool_context: &mut transforms::ResponsesToolContext,
 ) -> Result<Bytes, ProxyError> {
+    transform_body_for_upstream_detailed(body, stored, route, tool_context)
+        .map(|transformed| transformed.body)
+}
+
+fn transform_body_for_upstream_detailed(
+    body: Bytes,
+    stored: &StoredProvider,
+    route: Option<ProxyRoute>,
+    tool_context: &mut transforms::ResponsesToolContext,
+) -> Result<UpstreamTransformedBody, ProxyError> {
     let Some(upstream_format) = upstream_format_for_route(stored, route, &body) else {
-        return Ok(body);
+        return Ok(UpstreamTransformedBody {
+            body,
+            claude_tool_name_map: BTreeMap::new(),
+        });
     };
     let mut input = serde_json::from_slice::<Value>(&body).map_err(|error| {
         ProxyError::bad_request(format!(
             "request body must be valid json for transform: {error}"
         ))
     })?;
+    let claude_tool_name_map = if stored.app == AppKind::Claude
+        && matches!(
+            upstream_format,
+            UpstreamFormat::OpenAiChat | UpstreamFormat::OpenAiResponses
+        )
+        && stored.provider_type != ProviderType::OpenCodeZen
+    {
+        super::anthropic_tool_wire::rewrite_claude_tools_for_openai(&mut input)
+    } else {
+        BTreeMap::new()
+    };
     if stored.app == AppKind::Codex
         && upstream_format != UpstreamFormat::OpenAiResponses
         && input.get("messages").is_none()
@@ -1854,6 +1887,10 @@ fn transform_body_for_upstream_with_context(
 
     serde_json::to_vec(&output)
         .map(Bytes::from)
+        .map(|body| UpstreamTransformedBody {
+            body,
+            claude_tool_name_map,
+        })
         .map_err(|error| {
             ProxyError::bad_request(format!("request transform encode failed: {error}"))
         })
@@ -10137,4 +10174,127 @@ mod tests {
         assert_eq!(response, body);
     }
     include!("adapters/bedrock_r5_tests.rs");
+
+    #[test]
+    fn claude_openai_transform_rewrites_only_illegal_tool_names_deterministically() {
+        let legal64 = format!("n{}", "a".repeat(63));
+        let long65 = format!("mcp__{}__x", "b".repeat(57));
+        assert_eq!(long65.chars().count(), 65);
+        let long128 = format!("mcp__{}__y", "c".repeat(120));
+        assert_eq!(long128.chars().count(), 128);
+        let shared_a = format!("mcp__{}__first", "p".repeat(53));
+        let shared_b = format!("mcp__{}__second", "p".repeat(53));
+        assert_eq!(
+            shared_a.chars().take(60).collect::<String>(),
+            shared_b.chars().take(60).collect::<String>()
+        );
+        let dotted = "mcp__server.example__lookup";
+        let undeclared = format!("mcp__{}__history", "h".repeat(70));
+        let make_input = |extra_tool: Option<&str>| {
+            let mut tools = vec![
+                json!({"name":legal64,"input_schema":{"type":"object","properties":{}}}),
+                json!({"name":long65,"input_schema":{"type":"object"}}),
+                json!({"name":long128,"input_schema":{"type":"object"}}),
+                json!({"name":shared_a,"input_schema":{"type":"object"}}),
+                json!({"name":shared_b,"input_schema":{"type":"object"}}),
+                json!({"name":dotted,"input_schema":{"type":"object"}}),
+            ];
+            if let Some(extra) = extra_tool {
+                tools.push(json!({"name":extra,"input_schema":{"type":"object","properties":{}}}));
+            }
+            json!({
+                "model":"claude",
+                "tools":tools,
+                "tool_choice":{"type":"tool","name":long65},
+                "messages":[
+                    {"role":"assistant","content":[
+                        {"type":"tool_use","id":"call_1","name":long65,"input":{}},
+                        {"type":"tool_use","id":"call_2","name":undeclared,"input":{}}
+                    ]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+                        {"type":"tool_reference","tool_name":long65},
+                        {"type":"text","text":"plain"}
+                    ]}]}
+                ]
+            })
+        };
+        for provider in [ProviderType::Nvidia, ProviderType::MuseOAuth] {
+            let stored = stored_provider(AppKind::Claude, provider, json!({}));
+            let mut context = transforms::ResponsesToolContext::default();
+            let first = transform_body_for_upstream_detailed(
+                Bytes::from(make_input(None).to_string()),
+                &stored,
+                Some(ProxyRoute::ClaudeMessages),
+                &mut context,
+            )
+            .unwrap();
+            let body: Value = serde_json::from_slice(&first.body).unwrap();
+            let names = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| {
+                    if provider == ProviderType::Nvidia {
+                        tool["function"]["name"].as_str().unwrap().to_string()
+                    } else {
+                        tool["name"].as_str().unwrap().to_string()
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(names[0], legal64);
+            for wire in &names[1..] {
+                assert!(wire.chars().count() <= 64, "{wire}");
+                assert!(
+                    wire.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
+                    "{wire}"
+                );
+            }
+            assert_ne!(names[3], names[4]);
+            assert_eq!(first.claude_tool_name_map.len(), 6);
+            let wire65 = names[1].clone();
+            let tool_choice = if provider == ProviderType::Nvidia {
+                body["tool_choice"]["function"]["name"].as_str().unwrap()
+            } else {
+                body["tool_choice"]["name"].as_str().unwrap()
+            };
+            assert_eq!(tool_choice, wire65);
+            let history_key = if provider == ProviderType::Nvidia {
+                "messages"
+            } else {
+                "input"
+            };
+            let tool_reference_text = body[history_key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|message| serde_json::to_string(message).unwrap().into_bytes())
+                .map(char::from)
+                .collect::<String>();
+            assert!(tool_reference_text.contains("Tool loaded: "));
+            assert!(tool_reference_text.contains(&format!("(listed as {long65})")));
+            assert!(first
+                .claude_tool_name_map
+                .values()
+                .any(|name| name == &undeclared));
+
+            let mut second_context = transforms::ResponsesToolContext::default();
+            let second = transform_body_for_upstream_detailed(
+                Bytes::from(make_input(Some("extra_tool")).to_string()),
+                &stored,
+                Some(ProxyRoute::ClaudeMessages),
+                &mut second_context,
+            )
+            .unwrap();
+            let second_body: Value = serde_json::from_slice(&second.body).unwrap();
+            let second_wire65 = if provider == ProviderType::Nvidia {
+                second_body["tools"][1]["function"]["name"]
+                    .as_str()
+                    .unwrap()
+            } else {
+                second_body["tools"][1]["name"].as_str().unwrap()
+            };
+            assert_eq!(second_wire65, wire65);
+        }
+    }
 }

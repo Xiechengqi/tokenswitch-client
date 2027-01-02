@@ -13,6 +13,7 @@ mod grok_inline;
 pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
 mod image_input;
+mod message_input;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
 pub(crate) mod openai_background;
@@ -8957,6 +8958,10 @@ async fn forward_with_attempt_inner(
                             "file_input"
                         } else if rejected.contains(&chat_http::Field::Image) {
                             "image_input"
+                        } else if rejected.contains(&chat_http::Field::ToolReference) {
+                            "tool_reference"
+                        } else if rejected.contains(&chat_http::Field::SystemMessage) {
+                            "system_message"
                         } else {
                             "chat_optional_fields"
                         },
@@ -27288,6 +27293,9 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
         request_memory,
         runtime_memory,
     } = options;
+    let claude_tool_name_map = adapter_request.claude_tool_name_map.clone();
+    let mut claude_tool_name_patcher =
+        super::claude_oauth::ClaudeToolNameStreamPatcher::new(claude_tool_name_map);
     let timing = request_memory
         .as_ref()
         .and_then(RequestMemoryBudget::timing);
@@ -27320,6 +27328,7 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
         wire.decoder.is_terminal(),
         stream_retained_memory.as_ref(),
         request_memory.as_ref(),
+        &mut claude_tool_name_patcher,
     );
     wire.decoder.sync_value_usage(&mut initial_usage);
     let first_transformed = match first_transformed {
@@ -27473,6 +27482,7 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                         true,
                         stream_retained_memory.as_ref(),
                         request_memory.as_ref(),
+                        &mut claude_tool_name_patcher,
                     );
                     wire.decoder.sync_value_usage(&mut interrupt_guard.usage);
                     let transformed = match transformed {
@@ -27593,6 +27603,7 @@ async fn forward_codebuddy_stream(options: CodeBuddyStreamOptions) -> Result<Res
                 wire.decoder.is_terminal(),
                 stream_retained_memory.as_ref(),
                 request_memory.as_ref(),
+                &mut claude_tool_name_patcher,
             );
             wire.decoder.sync_value_usage(&mut interrupt_guard.usage);
             let transformed = match transformed {
@@ -30228,6 +30239,10 @@ async fn finish_qoder_nonstream(
             .await;
         }
     };
+    let response_bytes = super::claude_oauth::restore_claude_tool_names_in_response_bytes(
+        response_bytes,
+        &adapter_request.claude_tool_name_map,
+    );
     let response_bytes = if let Some(memory) = response_memory {
         if let Err(error) = memory.resize(response_bytes.len()) {
             return qoder_fail_before_commit(
@@ -30327,6 +30342,7 @@ fn transform_qoder_stream_chunk(
     finish: bool,
     retained_memory: Option<&RequestMemoryReservation>,
     request_memory: Option<&RequestMemoryBudget>,
+    claude_tool_name_patcher: &mut super::claude_oauth::ClaudeToolNameStreamPatcher,
 ) -> Result<Bytes, ProxyError> {
     if let Some(memory) = retained_memory {
         memory
@@ -30364,6 +30380,12 @@ fn transform_qoder_stream_chunk(
             )
             .map_err(|error| error.into_proxy_error())?;
     }
+    let patched = claude_tool_name_patcher.push(transformed);
+    let transformed = if finish {
+        join_bytes(patched, claude_tool_name_patcher.finish())
+    } else {
+        patched
+    };
     retain_request_bytes(
         transformed,
         request_memory,
@@ -30410,6 +30432,9 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
         request_memory,
         runtime_memory,
     } = options;
+    let claude_tool_name_map = adapter_request.claude_tool_name_map.clone();
+    let mut claude_tool_name_patcher =
+        super::claude_oauth::ClaudeToolNameStreamPatcher::new(claude_tool_name_map);
     let timing = request_memory
         .as_ref()
         .and_then(RequestMemoryBudget::timing);
@@ -30438,6 +30463,7 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
         wire.decoder.is_terminal(),
         stream_retained_memory.as_ref(),
         request_memory.as_ref(),
+        &mut claude_tool_name_patcher,
     ) {
         Ok(transformed) => transformed,
         Err(error) => {
@@ -30666,6 +30692,7 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
                         true,
                         stream_retained_memory.as_ref(),
                         request_memory.as_ref(),
+                        &mut claude_tool_name_patcher,
                     ) {
                         Ok(transformed) => transformed,
                         Err(error) => {
@@ -30849,6 +30876,7 @@ async fn forward_qoder_stream(options: QoderStreamOptions) -> Result<Response, P
                 wire.decoder.is_terminal(),
                 stream_retained_memory.as_ref(),
                 request_memory.as_ref(),
+                &mut claude_tool_name_patcher,
             ) {
                 Ok(transformed) => transformed,
                 Err(error) => {
@@ -40578,6 +40606,8 @@ pub(crate) mod tests {
     include!("forwarder/chat_http_tests.rs");
     include!("forwarder/image_input_tests.rs");
     include!("forwarder/file_input_tests.rs");
+    include!("forwarder/message_input_tests.rs");
+    include!("forwarder/claude_tool_name_wire_tests.rs");
     include!("forwarder/context_length_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
