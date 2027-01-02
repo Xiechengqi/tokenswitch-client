@@ -11,6 +11,7 @@ mod devin;
 mod grok_inline;
 pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
+mod image_input;
 pub(crate) mod muse_cli;
 pub(crate) mod muse_web;
 pub(crate) mod openai_background;
@@ -4959,7 +4960,15 @@ async fn forward_with_attempt_inner(
         if let Some(scope) = chat_scope {
             let mut omit = chat_http::cached(scope);
             omit.extend(&attempt_context.chat_rejected);
-            chat_http::omit(&mut adapter_request.body, &omit)?;
+            if final_model.as_deref().is_some_and(|model| {
+                super::request_governance::explicit_image_support_for_model(
+                    &stored.provider.settings_config,
+                    model,
+                ) == Some(false)
+            }) {
+                omit.insert(chat_http::Field::Image);
+            }
+            chat_http::omit(&mut adapter_request.body, omit)?;
         }
         if let Some(reservation) = normalized_body_memory.take() {
             reservation
@@ -8916,14 +8925,12 @@ async fn forward_with_attempt_inner(
             claude_cli.as_ref(),
         );
         if let Some(scope) = chat_scope.filter(|_| {
-            matches!(
-                status,
-                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-            ) && policy_signal.is_none()
+            !status.is_success()
+                && policy_signal.is_none()
                 && !context_rejected
                 && !version_gate_rewritten
         }) {
-            let rejected = chat_http::rejected(&bytes, &adapter_request.body);
+            let rejected = chat_http::refused(scope, status, &bytes, &adapter_request.body);
             if !rejected.is_empty() {
                 chat_http::remember(scope, &rejected);
                 if attempt_context.attempt() < 2 {
@@ -8931,7 +8938,11 @@ async fn forward_with_attempt_inner(
                         &execution,
                         claude_body_retry_stage,
                         "body",
-                        "chat_optional_fields",
+                        if rejected.contains(&chat_http::Field::Image) {
+                            "image_input"
+                        } else {
+                            "chat_optional_fields"
+                        },
                     ) {
                         next.chat_rejected.extend(rejected);
                         settle_value_attempt_before_retry(&mut value_attempt_guard).await;
@@ -40522,6 +40533,7 @@ pub(crate) mod tests {
     include!("forwarder/claude_r5_tests.rs");
     include!("forwarder/claude_key_tests.rs");
     include!("forwarder/chat_http_tests.rs");
+    include!("forwarder/image_input_tests.rs");
     include!("forwarder/context_length_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");

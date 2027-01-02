@@ -90,7 +90,15 @@ impl Entry {
         self.images = Some(if tools { combined } else { images });
         (self.context, self.output) = limits.unwrap_or_default();
     }
-    fn render(&self, slug: &str, devin: bool, view: CatalogView, default_images: bool) -> Value {
+    /// `default_images` applies to a model without a declaration. `None` leaves
+    /// the field out, so the CLI uses its own default and Router claims nothing.
+    fn render(
+        &self,
+        slug: &str,
+        devin: bool,
+        view: CatalogView,
+        default_images: Option<bool>,
+    ) -> Value {
         let shell = self.tools.unwrap_or(view != CatalogView::Zen);
         let efforts: Vec<_> = self
             .efforts
@@ -130,8 +138,14 @@ impl Entry {
             "shell_type": if shell { "shell_command" } else { "disabled" },
             "visibility": "list", "supported_in_api": true, "priority": 0, "support_verbosity": false,
             "truncation_policy": {"mode": "tokens", "limit": 10000}, "experimental_supported_tools": [],
-            "input_modalities": if self.images.unwrap_or(default_images) { &["text","image"][..] } else { &["text"][..] },
         });
+        if let Some(images) = self.images.or(default_images) {
+            row["input_modalities"] = if images {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            };
+        }
         if self.tools.is_none()
             && self.context.is_none()
             && self.efforts.is_empty()
@@ -154,11 +168,12 @@ impl Entry {
         if let Some(cap) = self.public {
             row["max_output_tokens"] = json!(cap.output);
             row["max_context_window"] = json!(self.context);
-            if cap.audio {
-                row["input_modalities"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("audio"));
+            if let Some(inputs) = row
+                .get_mut("input_modalities")
+                .and_then(Value::as_array_mut)
+                .filter(|_| cap.audio)
+            {
+                inputs.push(json!("audio"));
             }
             if cap.custom && self.tools == Some(true) {
                 row["apply_patch_tool_type"] = json!("freeform");
@@ -331,10 +346,10 @@ pub(in crate::api) async fn codex_share_manifest(
     if let Some(filter) = &filter {
         entries.retain(|id, _| filter.allows(id));
     }
+    let default_images = undeclared_images(view, direct_http, execution.stored.provider_type);
     let gzip = (view == CatalogView::Cli).then(|| crate::api::web::assets::accepts_gzip(&headers));
     // Serialization, hashing and deflate can process several MiB per request.
     tokio::task::spawn_blocking(move || {
-        let default_images = direct_http && view == CatalogView::Cli;
         let body = encode_manifest(entries, devin, source.as_deref(), view, default_images)?;
         proxy::codex_models::negotiated_manifest_response(body, filter.as_ref(), &headers, gzip)
             .map_err(ApiError::proxy)
@@ -343,12 +358,22 @@ pub(in crate::api) async fn codex_share_manifest(
     .map_err(ApiError::internal)?
 }
 
+/// What the menu says about image input when neither side declared it.
+fn undeclared_images(view: CatalogView, direct_http: bool, product: ProviderType) -> Option<bool> {
+    match view {
+        CatalogView::Cli if direct_http => Some(true),
+        // Ollama's own Chat contract has no image fallback. Keep its menu as is.
+        CatalogView::Router if direct_http && product != ProviderType::OllamaCloud => None,
+        _ => Some(false),
+    }
+}
+
 fn encode_manifest(
     entries: Entries,
     devin: bool,
     source: Option<&str>,
     view: CatalogView,
-    default_images: bool,
+    default_images: Option<bool>,
 ) -> Result<Vec<u8>, ApiError> {
     let mut body = b"{".to_vec();
     if let Some(source) = source {
@@ -766,6 +791,82 @@ mod tests {
     }
 
     #[test]
+    fn codex_share_catalog_omits_undeclared_modalities_only_for_router_http() {
+        use CatalogView::*;
+        let codex = ProviderType::Codex;
+        let text = || json!(["text"]);
+        let both = || json!(["text", "image"]);
+        for (raw, view, direct, product, expected) in [
+            (json!({}), Router, true, codex, None),
+            (json!({}), Cli, true, codex, Some(both())),
+            (json!({}), Router, false, codex, Some(text())),
+            (json!({}), Cli, false, codex, Some(text())),
+            (
+                json!({}),
+                Router,
+                true,
+                ProviderType::OllamaCloud,
+                Some(text()),
+            ),
+            (json!({}), Zen, false, codex, Some(text())),
+            (
+                json!({"input_modalities":["text","image"]}),
+                Router,
+                true,
+                codex,
+                Some(both()),
+            ),
+            (
+                json!({"input_modalities":["text","image"]}),
+                Cli,
+                true,
+                codex,
+                Some(both()),
+            ),
+            (
+                json!({"input_modalities":["text"]}),
+                Router,
+                true,
+                codex,
+                Some(text()),
+            ),
+            (
+                json!({"input_modalities":["text"]}),
+                Cli,
+                true,
+                codex,
+                Some(text()),
+            ),
+            (
+                json!({"architecture":{"modality":"text->text"}}),
+                Router,
+                true,
+                codex,
+                Some(text()),
+            ),
+        ] {
+            let model = FetchedProviderModel {
+                id: "relay-model".into(),
+                upstream_model: "relay-model".into(),
+                display_name: None,
+                raw,
+            };
+            let row = descriptor_entry(&model, None, None).render(
+                &model.id,
+                false,
+                view,
+                undeclared_images(view, direct, product),
+            );
+            assert_eq!(
+                row.get("input_modalities").cloned(),
+                expected,
+                "{view:?} {direct} {product:?} {}",
+                model.raw
+            );
+        }
+    }
+
+    #[test]
     fn codex_share_catalog_normalizes_amazon_q_modalities_within_channel_limits() {
         let mut model = FetchedProviderModel {
             id: "amazon-q-model".into(),
@@ -774,8 +875,12 @@ mod tests {
             raw: json!({"supported_input_types":["TEXT","IMAGE"]}),
         };
         let modalities = |model: &FetchedProviderModel| {
-            descriptor_entry(model, None, None).render(&model.id, false, CatalogView::Cli, false)
-                ["input_modalities"]
+            descriptor_entry(model, None, None).render(
+                &model.id,
+                false,
+                CatalogView::Cli,
+                Some(false),
+            )["input_modalities"]
                 .clone()
         };
         assert_eq!(modalities(&model), json!(["text", "image"]));
@@ -799,7 +904,7 @@ mod tests {
                 &model.id,
                 false,
                 CatalogView::Cli,
-                false,
+                Some(false),
             )
         };
         let declared = render(&model);
@@ -834,7 +939,7 @@ mod tests {
                 id,
                 false,
                 CatalogView::Cli,
-                true,
+                Some(true),
             )
         };
         let bare = json!({"id":id});
@@ -897,7 +1002,7 @@ mod tests {
                 context,
                 ..Default::default()
             };
-            let row = entry.render(id, false, CatalogView::Router, false);
+            let row = entry.render(id, false, CatalogView::Router, Some(false));
             assert!(row.get("auto_compact_token_limit").is_none());
             if context == Some(8192) {
                 assert_eq!(row["context_window"], 8192);
@@ -907,7 +1012,7 @@ mod tests {
                 assert_eq!(row["max_context_window"], 272000);
             }
         }
-        let zen = Entry::default().render(id, false, CatalogView::Zen, false);
+        let zen = Entry::default().render(id, false, CatalogView::Zen, Some(false));
         assert!(zen.get("max_context_window").is_none());
     }
 
@@ -917,9 +1022,14 @@ mod tests {
             let entries = (0..count)
                 .map(|i| (format!("text-model-{i:04}"), Entry::default()))
                 .collect();
-            let bytes =
-                encode_manifest(entries, false, Some("upstream"), CatalogView::Router, false)
-                    .unwrap();
+            let bytes = encode_manifest(
+                entries,
+                false,
+                Some("upstream"),
+                CatalogView::Router,
+                Some(false),
+            )
+            .unwrap();
             assert!(bytes.len() < 2 * 1024 * 1024);
             let catalog: Value = serde_json::from_slice(&bytes).unwrap();
             let rows = catalog["models"].as_array().unwrap();

@@ -8,6 +8,14 @@
 
 流式请求主动[索取用量](../architecture/usage-accounting.md)。上游在回答前以 HTTP 400 或 422 点名拒绝本次发送的 `stream_options`、`include_usage`、`reasoning_effort` 或 `cache_control` 时，服务在原重试预算内省略对应字段，最多重试两次。进程按服务、上游地址、模型和字段记忆 30 分钟。仅拒绝 `include_usage` 时保留其他流选项。未点名的错误直接返回。专用产品沿用各自的协议。
 
+## 通用上游的图片输入
+
+自定义 HTTP 和通用 API Key 使用 Chat、Messages 或 Responses 格式时，上游在回答前[明确表示模型不收图片](protocol-evidence.md#2027-01-02--不收图片的通用上游)，服务会把消息和工具结果中的图片换成一句英文说明，再发送同一请求。说明会提示模型请用户改用能看图的模型。工具调用配对和 `cache_control` 不变，工具参数与结构定义中的同名内容不受影响。
+
+- 结果按服务、上游地址和模型记忆 30 分钟，期间直接发送替换后的正文。更换模型或地址后重新判断。与上节的字段重试共用预算，合计最多 3 次请求。整次调用只记一条用量。
+- 服务配置的 `models` 或 `modelCatalog` 明确声明该模型只收文字时，首次请求就使用说明。空列表和价格字段不算声明，也不按模型名推断。
+- 流式回答开始后不重试。市场调用不在服务内重试，但会记住结果供后续请求使用。Ollama、Bedrock、原生 Gemini 和专用产品沿用各自的图片规则。
+
 ## Claude Messages 功能声明
 
 Claude API Key、自定义 Claude 格式及兼容服务使用 `http.anthropic_messages` 驱动时，来自 Claude Messages 和 `count_tokens` 的请求沿用调用方有效的 `anthropic-version`，缺失或无效时用 `2023-06-01`。站长配置的同名请求头优先。服务不复制调用方的工作区、客户端身份或 SDK 头。

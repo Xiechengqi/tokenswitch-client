@@ -1,5 +1,8 @@
-//! Negotiate optional fields only on generic HTTP Chat requests.
-use super::{adapters, Bytes, ProviderExecution, ProxyError, ProxyRoute, Value};
+//! Negotiate what a generic HTTP upstream accepts: optional fields on Chat
+//! requests, and image input on Chat, Messages and Responses requests.
+use super::{
+    adapters, image_input, Bytes, ProviderExecution, ProxyError, ProxyRoute, StatusCode, Value,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -11,27 +14,29 @@ pub(super) enum Field {
     IncludeUsage,
     ReasoningEffort,
     CacheControl,
+    Image,
 }
 pub(super) type Fields = BTreeSet<Field>;
-type Scope = [u8; 32];
+type Key = [u8; 32];
+#[derive(Clone, Copy)]
+pub(super) struct Scope {
+    key: Key,
+    chat_fields: bool,
+}
 const TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ENTRIES: usize = 512;
-static REJECTED: Mutex<BTreeMap<(Scope, Field), Instant>> = Mutex::new(BTreeMap::new());
+static REJECTED: Mutex<BTreeMap<(Key, Field), Instant>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn scope(
     execution: &ProviderExecution,
     route: ProxyRoute,
     model: Option<&str>,
 ) -> Option<Scope> {
-    if !execution.driver_is("http.openai_chat")
+    let chat = execution.driver_is("http.openai_chat");
+    if !(chat
+        || execution.driver_is("http.anthropic_messages")
+        || execution.driver_is("http.openai_responses"))
         || !adapters::generic_chat_provider(&execution.stored)
-        || !matches!(
-            route,
-            ProxyRoute::ClaudeMessages
-                | ProxyRoute::CodexResponses
-                | ProxyRoute::CodexChatCompletions
-                | ProxyRoute::Gemini
-        )
     {
         return None;
     }
@@ -40,7 +45,17 @@ pub(super) fn scope(
     let mut digest = Sha256::new();
     digest.update(execution.plan.runtime_fingerprint.as_bytes());
     digest.update(model.unwrap_or_default().as_bytes());
-    Some(digest.finalize().into())
+    Some(Scope {
+        key: digest.finalize().into(),
+        chat_fields: chat
+            && matches!(
+                route,
+                ProxyRoute::ClaudeMessages
+                    | ProxyRoute::CodexResponses
+                    | ProxyRoute::CodexChatCompletions
+                    | ProxyRoute::Gemini
+            ),
+    })
 }
 
 pub(super) fn cached(scope: Scope) -> Fields {
@@ -48,7 +63,7 @@ pub(super) fn cached(scope: Scope) -> Fields {
         return Fields::new();
     };
     entries
-        .range((scope, Field::StreamOptions)..=(scope, Field::CacheControl))
+        .range((scope.key, Field::StreamOptions)..=(scope.key, Field::Image))
         .filter_map(|((_, field), at)| (at.elapsed() < TTL).then_some(*field))
         .collect()
 }
@@ -60,7 +75,7 @@ pub(super) fn remember(scope: Scope, fields: &Fields) {
     let now = Instant::now();
     entries.retain(|_, at| now.duration_since(*at) < TTL);
     for field in fields {
-        entries.insert((scope, *field), now);
+        entries.insert((scope.key, *field), now);
     }
     while entries.len() > MAX_ENTRIES {
         if let Some(key) = entries
@@ -104,24 +119,66 @@ fn named_fields(error: &Value, fields: &mut Fields) {
     }
 }
 
-pub(super) fn rejected(error: &[u8], wire: &[u8]) -> Fields {
+/// The upstream's error, when it reports neither output nor usage.
+fn plain_error(error: &[u8]) -> Option<Value> {
     let error = error.trim_ascii();
-    let mut fields = Fields::new();
     match serde_json::from_slice::<Value>(error) {
         Ok(value)
             if value.is_string()
                 || crate::domain::usage::value_pricing::empty_http_error(400, error) =>
         {
-            named_fields(&value, &mut fields)
+            Some(value)
         }
-        Err(_) => {
-            if let Ok(text) = std::str::from_utf8(error) {
-                if !text.contains(['{', '}', '\n', '\r']) {
-                    named_fields(&Value::String(text.to_owned()), &mut fields);
-                }
-            }
-        }
-        _ => {}
+        Ok(_) => None,
+        Err(_) => std::str::from_utf8(error)
+            .ok()
+            .filter(|text| !text.contains(['{', '}', '\n', '\r']))
+            .map(|text| Value::String(text.to_owned())),
+    }
+}
+
+/// What this upstream just refused and the request actually carried.
+pub(super) fn refused(scope: Scope, status: StatusCode, error: &[u8], wire: &Bytes) -> Fields {
+    if image_rejected(status, error)
+        && image_input::may_contain(wire)
+        && serde_json::from_slice(wire).is_ok_and(|mut body| image_input::replace(&mut body))
+    {
+        return Fields::from([Field::Image]);
+    }
+    if scope.chat_fields
+        && matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    {
+        return rejected(error, wire);
+    }
+    Fields::new()
+}
+
+pub(super) fn image_rejected(status: StatusCode, error: &[u8]) -> bool {
+    plain_error(error).is_some_and(|error| text_only(status, &error))
+}
+
+fn text_only(status: StatusCode, error: &Value) -> bool {
+    match error {
+        Value::String(message) => image_input::text_only(status, message),
+        Value::Array(items) => items.iter().any(|item| text_only(status, item)),
+        // OpenRouter keeps the upstream body in `error.metadata.raw`.
+        Value::Object(map) => [
+            "error", "message", "detail", "msg", "errors", "metadata", "raw",
+        ]
+        .iter()
+        .filter_map(|key| map.get(*key))
+        .any(|value| text_only(status, value)),
+        _ => false,
+    }
+}
+
+pub(super) fn rejected(error: &[u8], wire: &[u8]) -> Fields {
+    let mut fields = Fields::new();
+    if let Some(error) = plain_error(error) {
+        named_fields(&error, &mut fields);
     }
     if fields.is_empty() {
         return fields;
@@ -193,17 +250,21 @@ fn remove_field(body: &mut Value, field: Field) -> bool {
             }
             removed
         }
+        Field::Image => image_input::replace(body),
     }
 }
 
-pub(super) fn omit(wire: &mut Bytes, fields: &Fields) -> Result<(), ProxyError> {
+pub(super) fn omit(wire: &mut Bytes, mut fields: Fields) -> Result<(), ProxyError> {
+    if fields.contains(&Field::Image) && !image_input::may_contain(wire) {
+        fields.remove(&Field::Image);
+    }
     if fields.is_empty() {
         return Ok(());
     }
     let mut body: Value = serde_json::from_slice(wire)?;
     let mut changed = false;
     for field in fields {
-        changed |= remove_field(&mut body, *field);
+        changed |= remove_field(&mut body, field);
     }
     if changed {
         *wire = Bytes::from(serde_json::to_vec(&body)?);

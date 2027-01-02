@@ -304,6 +304,23 @@ pub(crate) fn replace_media_with_text(
     strip_media(value, scope, &mut media, replacement, 0, &mut budget)
 }
 
+/// Keep the text type of the protocol and the cache breakpoint of the part.
+pub(crate) fn replace_part_with_text(part: &mut Value, replacement: &str) {
+    let text_type = if matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("input_image" | "input_file" | "input_audio")
+    ) {
+        "input_text"
+    } else {
+        "text"
+    };
+    let cache_control = part.get("cache_control").cloned();
+    *part = json!({"type": text_type, "text": replacement});
+    if let Some(cache_control) = cache_control {
+        part["cache_control"] = cache_control;
+    }
+}
+
 pub(crate) fn tool_output_contains_media(output: &Value, scope: ToolMediaScope) -> bool {
     let mut budget = MAX_TRAVERSAL_NODES;
     contains_media(output, scope, 0, &mut budget)
@@ -377,20 +394,8 @@ fn strip_media(
     }
     *budget -= 1;
     if let Some(part) = media_part(value).filter(|part| scope.allows(part)) {
-        let replacement_type = if matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("input_image" | "input_file" | "input_audio")
-        ) {
-            "input_text"
-        } else {
-            "text"
-        };
-        let cache_control = value.get("cache_control").cloned();
         media.push(part);
-        *value = json!({"type": replacement_type, "text": replacement});
-        if let Some(cache_control) = cache_control {
-            value["cache_control"] = cache_control;
-        }
+        replace_part_with_text(value, replacement);
         return 1;
     }
     match value {

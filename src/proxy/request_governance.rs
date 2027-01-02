@@ -316,7 +316,8 @@ fn replace_images_for_text_only_model(body: &mut Value, settings: &Value, allow_
     }
 }
 
-fn explicit_image_support_for_model(settings: &Value, model: &str) -> Option<bool> {
+/// Read the operator's own model list. It never guesses from a model name.
+pub(super) fn explicit_image_support_for_model(settings: &Value, model: &str) -> Option<bool> {
     let mut support = None;
     for source in [
         settings
@@ -399,13 +400,19 @@ fn image_support_from_model_entry(entry: &Value) -> Option<bool> {
     ]
     .into_iter()
     .flatten()
-    .next()
+    // `input` can also be a price, and an empty list declares nothing.
+    .find(|value| match value {
+        Value::String(item) => !item.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => false,
+    })
     .map(modality_value_contains_image)
 }
 
 fn modality_value_contains_image(value: &Value) -> bool {
     match value {
-        Value::String(item) => item.trim().eq_ignore_ascii_case("image"),
+        // Catalogues also write one string, such as `text+image`.
+        Value::String(item) => item.to_ascii_lowercase().contains("image"),
         Value::Array(items) => items.iter().any(modality_value_contains_image),
         Value::Object(object) => object.values().any(modality_value_contains_image),
         _ => false,
@@ -612,6 +619,39 @@ mod tests {
             media_sanitizer_enabled: true,
             media_heuristic_enabled: false,
             private_field_whitelist: vec!["_metadata".to_string()],
+        }
+    }
+
+    #[test]
+    fn declared_image_support_ignores_prices_empty_lists_and_model_names() {
+        for (entry, expected) in [
+            (json!({"input_modalities":["text"]}), Some(false)),
+            (json!({"inputModalities":["text", "image"]}), Some(true)),
+            (json!({"modalities":{"input":"text+image"}}), Some(true)),
+            (json!({"supportsImage":false}), Some(false)),
+            (json!({"input":["text"]}), Some(false)),
+            (json!({"input":0.27,"output":1.1}), None),
+            (json!({"input":{"cost":0.27}}), None),
+            (
+                json!({"input":0.27,"input_modalities":["text", "image"]}),
+                Some(true),
+            ),
+            (json!({"input_modalities":[]}), None),
+            (json!({}), None),
+        ] {
+            let mut row = entry.clone();
+            row["id"] = json!("deepseek-chat");
+            for settings in [
+                json!({"models":[row]}),
+                json!({"modelCatalog":{"models":[row]}}),
+            ] {
+                assert_eq!(
+                    explicit_image_support_for_model(&settings, "deepseek-chat"),
+                    expected,
+                    "{entry}"
+                );
+                assert_eq!(explicit_image_support_for_model(&settings, "other"), None);
+            }
         }
     }
 

@@ -324,7 +324,7 @@ async fn codex_share_catalog_large_cli_gzip_and_compact_router() {
             assert!(row.get("context_window").is_none());
             assert_eq!(row["max_context_window"], 272000);
             assert!(row.get("auto_compact_token_limit").is_none());
-            assert_eq!(row["input_modalities"], json!(["text"]));
+            assert!(row.get("input_modalities").is_none());
         }
     }
     server.abort();
@@ -393,6 +393,7 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
     assert_eq!(menu_slugs(&catalog), ["text-a"]);
     assert_eq!(catalog["models"][0]["base_instructions"], CODEX_PROMPT);
     assert_eq!(catalog["models"][0]["context_window"], 32768);
+    assert!(catalog["models"][0].get("input_modalities").is_none());
     assert!(catalog["models"][0].get("max_context_window").is_none());
     assert!(catalog["models"][0]
         .get("auto_compact_token_limit")

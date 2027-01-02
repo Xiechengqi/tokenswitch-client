@@ -1,5 +1,24 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 不收图片的通用上游
+
+本轮提供的 Claude Code 2.1.355 与 Codex 0.177.3 对照记录显示两种故障。仅收文字的模型遇到图片会返回 HTTP 错误，图片留在会话历史中，后续每轮都失败。Router 目录把未声明能力的模型写成 `input_modalities: ["text"]` 时，Codex 会在本机丢弃图片。
+
+只有明确说明模型不收图片的错误才触发替换，规则在 `src/proxy/forwarder/image_input.rs`。匹配不区分大小写。
+
+| 来源 | HTTP | 文案证据 |
+| --- | --- | --- |
+| DeepSeek | 400、415、422、501 | ``unknown variant `image_url`, expected `text` ``，可接受类型中含文字且不含图片 |
+| 智谱 GLM | 同上 | `content.type 参数非法，取值范围 ['text']` |
+| 火山方舟 | 同上 | `Model only support text input`，后面可以直接跟 `Request id` |
+| 兼容中转 | 同上 | `image_url is only supported by certain models`、`does not support image input` |
+| vLLM | 同上 | `is not a multimodal model`、`At most 0 image(s) may be provided` |
+| OpenRouter | 404 | `No endpoints found that support image input` |
+
+图片过大、格式损坏、非零的张数上限、下载失败、内容审核、图片生成、普通 404 和限流都保留原错误。文案后面带有限定，例如 `does not support image input larger than 20MB`，同样不匹配。错误正文含输出或用量时不重试。只读核对了参考项目 `media_sanitizer.rs` 的方舟请求编号与 GLM `['text','image_url']` 反例，没有采用它较宽的判断。
+
+只读核对 Router `origin/master`。`Capabilities::parse` 缺少 `input_modalities` 时不记录输入类型，Codex 菜单按图文处理，网页公开信息返回空列表。Codex 源码的 `default_input_modalities` 同为图文。处理规则见[通用上游的图片输入](api-key-coding-plans.md#通用上游的图片输入)。已核对 [Provider 覆盖表](coverage.md)，入口不变。上述文案来自模拟记录和公开样本，不代表各家实号验收。
+
 ## 2027-01-02 · 通用 Chat 的系统消息位置
 
 本轮提供的 Codex 0.177.3 严格模拟上游记录显示，自动压缩后，首条用户消息之后又出现约 4600 字的 `developer`。旧转换把它发成第二条 `system`，触发 HTTP 400 `System message must be at the beginning.`。[vLLM #41114](https://github.com/vllm-project/vllm/issues/41114) 记录了千问模板的首条位置限制，连续两条系统消息也会触发。按[通用 Chat 范围](api-key-coding-plans.md#通用-chat-上游)，Responses、Claude Messages 和 Gemini 转换时只合并开头的指令，后续非空指令沿用 Anthropic 桥的独立 `<system-reminder>` 用户消息，工具批次内的提醒排在整批结果后。Chat 直通和专用产品保持原规则。已核对 [Provider 覆盖表](coverage.md)，入口不变。模拟记录不代表真实服务验收。

@@ -115,45 +115,80 @@ async fn timing_protocol_fixture_with_ending(
     protocol_fixture(ending, None).await
 }
 
+/// One successful JSON body and the same answer as a stream.
+fn protocol_reply(path: &str) -> (Value, String) {
+    if path.ends_with("messages") {
+        (
+            json!({"id":"msg_timing","type":"message","role":"assistant","model":"fixture-model","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            format!("{CLAUDE_TIMING_CONTENT}{CLAUDE_TIMING_TERMINAL}"),
+        )
+    } else if path.ends_with("responses") {
+        let terminal = json!({"id":"resp_timing","object":"response","status":"completed","model":"fixture-model","output":[{"id":"msg_timing","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
+        let sse = format!("data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_timing\",\"status\":\"in_progress\"}}}}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{terminal}}}\n\n");
+        (terminal, sse)
+    } else if path.contains("GenerateContent") || path.contains("generateContent") {
+        let terminal = json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}});
+        let wire = if path.starts_with("/v1internal:") {
+            json!({"response":terminal})
+        } else {
+            terminal.clone()
+        };
+        (wire.clone(), format!("data: {wire}\n\n"))
+    } else {
+        assert!(
+            path.ends_with("chat/completions"),
+            "unexpected protocol fixture path: {path}"
+        );
+        (json!({"id":"chat_timing","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}), concat!(
+            "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        ).to_string())
+    }
+}
+
 async fn protocol_fixture(
     ending: SseTestEnding,
     capture: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
-    let app = axum::Router::new().fallback(axum::routing::post(move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
-        if let Some(tx) = &capture {
-            tx.send(body.clone()).unwrap();
-        }
-        let calls = observed.clone();
-        async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            if uri.path().ends_with("countTokens") { return axum::Json(json!({"totalTokens":0})).into_response(); }
-            if uri.path().ends_with("count_tokens") { return axum::Json(json!({"input_tokens":0})).into_response(); }
-            let streaming = body["stream"] == true || uri.path().contains("streamGenerateContent");
-            let (json, sse) = if uri.path().ends_with("messages") {
-                (json!({"id":"msg_timing","type":"message","role":"assistant","model":"fixture-model","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),format!("{CLAUDE_TIMING_CONTENT}{CLAUDE_TIMING_TERMINAL}"))
-            } else if uri.path().ends_with("responses") {
-                let terminal = json!({"id":"resp_timing","object":"response","status":"completed","model":"fixture-model","output":[{"id":"msg_timing","type":"message","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}});
-                let sse = format!("data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_timing\",\"status\":\"in_progress\"}}}}\n\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"hello\",\"output_index\":0,\"content_index\":0}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{terminal}}}\n\n");
-                (terminal, sse)
-            } else if uri.path().contains("GenerateContent") || uri.path().contains("generateContent") {
-                let terminal = json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}});
-                let wire = if uri.path().starts_with("/v1internal:") { json!({"response":terminal}) } else { terminal.clone() };
-                (wire.clone(), format!("data: {wire}\n\n"))
-            } else {
-                assert!(uri.path().ends_with("chat/completions"), "unexpected protocol fixture path: {uri}");
-                (json!({"id":"chat_timing","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}), concat!(
-                    "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-                    "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
-                    "data: {\"id\":\"chat_timing\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
-                    "data: [DONE]\n\n"
-                ).to_string())
-            };
-            Response::builder().header(CONTENT_TYPE, if streaming {"text/event-stream"} else {"application/json"})
-                .body(Body::from(if streaming {ending.encode(sse)} else {json.to_string()})).unwrap()
-        }
-    }));
+    let app = axum::Router::new().fallback(axum::routing::post(
+        move |uri: axum::http::Uri, axum::Json(body): axum::Json<Value>| {
+            if let Some(tx) = &capture {
+                tx.send(body.clone()).unwrap();
+            }
+            let calls = observed.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if uri.path().ends_with("countTokens") {
+                    return axum::Json(json!({"totalTokens":0})).into_response();
+                }
+                if uri.path().ends_with("count_tokens") {
+                    return axum::Json(json!({"input_tokens":0})).into_response();
+                }
+                let streaming =
+                    body["stream"] == true || uri.path().contains("streamGenerateContent");
+                let (json, sse) = protocol_reply(uri.path());
+                Response::builder()
+                    .header(
+                        CONTENT_TYPE,
+                        if streaming {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    )
+                    .body(Body::from(if streaming {
+                        ending.encode(sse)
+                    } else {
+                        json.to_string()
+                    }))
+                    .unwrap()
+            }
+        },
+    ));
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();

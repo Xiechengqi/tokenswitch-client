@@ -28,6 +28,20 @@ mod chat_http_tests {
         Arc<StdMutex<Vec<Value>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        protocol_fixture_with_models(route, upstream_protocol, json!(["fixture-model"]), response)
+            .await
+    }
+
+    pub(super) async fn protocol_fixture_with_models(
+        route: ProxyRoute,
+        upstream_protocol: UpstreamProtocol,
+        models: Value,
+        response: impl Fn(&Value) -> Response + Clone + Send + Sync + 'static,
+    ) -> (
+        ServerState,
+        Arc<StdMutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let requests = seen.clone();
         let upstream = axum::Router::new().fallback(axum::routing::post(
@@ -54,7 +68,7 @@ mod chat_http_tests {
             provider: Provider {
                 id: "chat-fixture".into(),
                 name: "Chat fixture".into(),
-                settings_config: json!({"env":{(base):endpoint},"models":["fixture-model"],"modelMapping":{"mode":"passthrough"}}),
+                settings_config: json!({"env":{(base):endpoint},"models":models,"modelMapping":{"mode":"passthrough"}}),
                 category: None,
                 meta: None,
                 extra: Default::default(),
@@ -147,7 +161,7 @@ mod chat_http_tests {
         ([(CONTENT_TYPE, "text/event-stream")], sse).into_response()
     }
 
-    async fn send(
+    pub(super) async fn send(
         state: &ServerState,
         route: ProxyRoute,
         body: Value,
@@ -721,7 +735,7 @@ fn standard_chat_rejection_is_scoped_to_wire_fields() {
     assert!(!chat_http::rejected(b"Unknown field stream_options\r\n", &wire).is_empty());
     let fields = chat_http::rejected(br#"{"detail":[{"loc":["body","messages",0,"content",0,"cache_control"],"msg":"extra inputs"}]}"#, &wire);
     assert!(!fields.is_empty());
-    chat_http::omit(&mut wire, &fields).unwrap();
+    chat_http::omit(&mut wire, fields).unwrap();
     let sent: Value = serde_json::from_slice(&wire).unwrap();
     assert!(sent
         .pointer("/messages/0/content/0/cache_control")
