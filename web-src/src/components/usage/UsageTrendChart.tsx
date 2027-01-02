@@ -19,20 +19,18 @@ interface UsageTrendChartProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
   rangeLabel: string;
-  refreshIntervalMs: number;
 }
 
 export function UsageTrendChart({
   range,
   filters,
   rangeLabel,
-  refreshIntervalMs,
 }: UsageTrendChartProps) {
   const { t, i18n } = useTranslation();
   const response = useUsageTrends({
     range,
     filters,
-    options: { refetchInterval: refreshIntervalMs || false },
+    options: { dashboard: true },
   });
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
   const data = (response.data?.data ?? []).map((point) => ({
@@ -58,7 +56,7 @@ export function UsageTrendChart({
       <div className="h-[300px] min-w-0">
         {response.isLoading ? (
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("common.loading", "加载中")}</div>
-        ) : response.isError ? (
+        ) : response.isError && !response.data ? (
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("usage.queryFailed", "读取失败")}</div>
         ) : data.length === 0 ? (
           <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{t("usage.noData", "暂无数据")}</div>

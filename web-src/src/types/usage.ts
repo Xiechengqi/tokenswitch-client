@@ -286,6 +286,7 @@ export interface UsageResponseMeta {
 }
 
 export interface UsageResponse<T> {
+  scanMs?: number;
   data: T;
   meta: UsageResponseMeta;
 }
@@ -295,8 +296,7 @@ export interface UsageRequestPageMeta extends UsageResponseMeta {
   nextCursor?: string | null;
 }
 
-export interface UsageRequestPage {
-  data: UsageRequest[];
+export interface UsageRequestPage extends UsageResponse<UsageRequest[]> {
   meta: UsageRequestPageMeta;
 }
 

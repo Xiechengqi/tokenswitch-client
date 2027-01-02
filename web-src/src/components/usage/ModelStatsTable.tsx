@@ -19,12 +19,11 @@ const APP_ICONS: Record<UsageApp, string> = { claude: "claude", codex: "openai",
 interface ModelStatsTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
-  refreshIntervalMs: number;
 }
 
-export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStatsTableProps) {
+export function ModelStatsTable({ range, filters }: ModelStatsTableProps) {
   const { t, i18n } = useTranslation();
-  const response = useModelUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
+  const response = useModelUsage({ range, filters, options: { dashboard: true } });
   const rows = response.data?.data ?? [];
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
 
@@ -44,7 +43,7 @@ export function ModelStatsTable({ range, filters, refreshIntervalMs }: ModelStat
         <TableBody>
           {response.isLoading ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
-          ) : response.isError ? (
+          ) : response.isError && !response.data ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>

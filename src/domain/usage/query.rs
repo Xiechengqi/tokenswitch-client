@@ -599,7 +599,12 @@ pub(crate) trait UsageReport: Send + 'static {
     }
     fn push(&mut self, log: &UsageLog) -> anyhow::Result<()>;
     fn finish(self, query: &UsageQuery, store: &UsageStore) -> anyhow::Result<Self::Output>;
-    fn observe(&mut self, query: &UsageQuery, log: &UsageLog) -> anyhow::Result<()> {
+    fn observe(
+        &mut self,
+        _: &UsageStore,
+        query: &UsageQuery,
+        log: &UsageLog,
+    ) -> anyhow::Result<()> {
         if (!Self::INFERENCE_ONLY || log.is_user_inference()) && query.matches(log) {
             self.push(log)?;
         }
@@ -621,7 +626,12 @@ impl UsageReport for OverviewReport {
     type Output = UsageOverview;
     const INFERENCE_ONLY: bool = false;
 
-    fn observe(&mut self, query: &UsageQuery, log: &UsageLog) -> anyhow::Result<()> {
+    fn observe(
+        &mut self,
+        _: &UsageStore,
+        query: &UsageQuery,
+        log: &UsageLog,
+    ) -> anyhow::Result<()> {
         if !query.matches_scope(log) {
             return Ok(());
         }
@@ -1241,59 +1251,33 @@ impl UsageReport for RequestsReport {
     }
 }
 
-impl UsageStore {
-    pub(crate) fn report_selection<'a>(
-        &self,
-        queries: impl IntoIterator<Item = &'a UsageQuery>,
-    ) -> anyhow::Result<super::history::UsageSelection> {
-        let Some(history) = self.history.as_ref().filter(|h| h.is_read_snapshot()) else {
-            return Ok(Default::default());
-        };
-        let mut from = u128::MAX;
-        let mut to = 0;
-        for query in queries {
-            let (Some(start), Some(end)) = (query.from_ms, query.to_ms) else {
-                return Ok(Default::default());
-            };
-            from = from.min(start);
-            to = to.max(end);
+#[derive(Default)]
+pub(crate) struct ProviderBundlesReport {
+    groups: BTreeMap<String, BundleAccumulator>,
+    budget: ReportBudget,
+    runtime: std::sync::Arc<ProviderRuntimeIndex>,
+    streaks: BTreeMap<(AppKind, String), traffic::Streak>,
+}
+
+impl ProviderBundlesReport {
+    pub(crate) fn new(runtime: std::sync::Arc<ProviderRuntimeIndex>) -> Self {
+        Self {
+            runtime,
+            ..Default::default()
         }
-        if from >= to {
-            return Ok(Default::default());
-        }
-        history.report_selection(from, to)
     }
+}
 
-    pub(crate) fn run_report<R: UsageReport>(
-        &self,
+impl UsageReport for ProviderBundlesReport {
+    type Output = Vec<ProviderBundleUsage>;
+    const INFERENCE_ONLY: bool = false;
+
+    fn observe(
+        &mut self,
+        store: &UsageStore,
         query: &UsageQuery,
-        mut report: R,
-    ) -> anyhow::Result<R::Output> {
-        if report.prepare(self, query) {
-            self.visit_logs(&self.report_selection([query])?, |log| {
-                report.observe(query, log)
-            })?;
-        }
-        report.finish(query, self)
-    }
-
-    pub fn query_overview(&self, query: &UsageQuery) -> anyhow::Result<UsageOverview> {
-        self.run_report(query, OverviewReport::default())
-    }
-
-    pub fn query_trends(
-        &self,
-        query: &UsageQuery,
-        window_ms: u128,
-    ) -> anyhow::Result<Vec<UsageTrendPoint>> {
-        self.run_report(query, TrendsReport::new(window_ms))
-    }
-
-    pub fn query_provider_bundles(
-        &self,
-        query: &UsageQuery,
-        runtime: &ProviderRuntimeIndex,
-    ) -> anyhow::Result<Vec<ProviderBundleUsage>> {
+        log: &UsageLog,
+    ) -> anyhow::Result<()> {
         let continuous = query.share_id.is_none()
             && query.user_email.is_none()
             && query.actual_model.is_none()
@@ -1301,96 +1285,101 @@ impl UsageStore {
             && query.failure.is_none()
             && query.usage_state.is_none()
             && query.client_family.is_none();
-        let mut streaks = BTreeMap::new();
-        let mut groups = BTreeMap::<String, BundleAccumulator>::new();
-        let mut budget = ReportBudget::default();
-        self.visit_logs(&self.report_selection([query])?, |log| {
-            // Admission blocks belong in request history and the blocked
-            // overview, never in the service's attempt totals or streaks.
-            if matches!(
-                log.failure_kind.as_deref(),
-                Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
-            ) || log
-                .share_block
-                .as_ref()
-                .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
-            {
-                return Ok(());
-            }
-            let matched = query.matches(log);
-            if continuous
-                && ((matched && log.is_user_inference())
-                    || (log.is_health_check
-                        && query.app.is_none_or(|app| log.app == app)
-                        && query.from_ms.is_none_or(|t| log.created_at_ms >= t)
-                        && query.to_ms.is_none_or(|t| log.created_at_ms < t)))
-            {
-                budget
-                    .entry(
-                        &mut streaks,
-                        (log.app, log.provider_id.clone()),
-                        log.provider_id.len() + 128,
-                    )?
-                    .or_insert_with(|| {
-                        traffic::Streak::new(
-                            self,
-                            runtime.get(log.app, &log.provider_id).as_deref(),
-                        )
-                    })
-                    .observe(log, &mut budget)?;
-            }
-            if !matched {
-                return Ok(());
-            }
-            let metadata = log.provider_name.len() + optional_len(&log.family_id);
-            let group = budget
+        // Admission blocks belong in request history and the blocked
+        // overview, never in the service's attempt totals or streaks.
+        if matches!(
+            log.failure_kind.as_deref(),
+            Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
+        ) || log
+            .share_block
+            .as_ref()
+            .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
+        {
+            return Ok(());
+        }
+        let matched = query.matches(log);
+        if continuous
+            && ((matched && log.is_user_inference())
+                || (log.is_health_check
+                    && query.app.is_none_or(|app| log.app == app)
+                    && query.from_ms.is_none_or(|t| log.created_at_ms >= t)
+                    && query.to_ms.is_none_or(|t| log.created_at_ms < t)))
+        {
+            self.budget
                 .entry(
-                    &mut groups,
-                    log.bundle_id.clone(),
-                    log.bundle_id.len() + metadata + 64,
+                    &mut self.streaks,
+                    (log.app, log.provider_id.clone()),
+                    log.provider_id.len() + 128,
                 )?
-                .or_insert_with(|| BundleAccumulator {
-                    provider_name: log.provider_name.clone(),
-                    family_id: log.family_id.clone(),
-                    metadata_at_ms: log.started_at_ms,
-                    supported_apps: log.supported_apps.iter().copied().collect(),
-                    metrics: MetricsAccumulator::default(),
-                    surfaces: BTreeMap::new(),
-                });
-            if log.started_at_ms >= group.metadata_at_ms {
-                budget.replace(
-                    group.provider_name.len() + optional_len(&group.family_id),
-                    metadata,
-                )?;
-                group.provider_name = log.provider_name.clone();
-                group.family_id = log.family_id.clone();
-                group.supported_apps = log.supported_apps.iter().copied().collect();
-                group.metadata_at_ms = log.started_at_ms;
-            }
-            group.metrics.push(log);
-            budget
-                .entry(&mut group.surfaces, log.app, log.provider_id.len())?
                 .or_insert_with(|| {
-                    (
-                        log.provider_id.clone(),
-                        log.provider_type,
-                        log.started_at_ms,
-                        MetricsAccumulator::default(),
+                    traffic::Streak::new(
+                        store,
+                        self.runtime.get(log.app, &log.provider_id).as_deref(),
                     )
                 })
-                .3
-                .push(log);
-            if let Some(surface) = group.surfaces.get_mut(&log.app) {
-                if log.started_at_ms >= surface.2 {
-                    budget.replace(surface.0.len(), log.provider_id.len())?;
-                    surface.0 = log.provider_id.clone();
-                    surface.1 = log.provider_type;
-                    surface.2 = log.started_at_ms;
-                }
+                .observe(log, &mut self.budget)?;
+        }
+        if !matched {
+            return Ok(());
+        }
+        self.push(log)
+    }
+
+    fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        let budget = &mut self.budget;
+        let metadata = log.provider_name.len() + optional_len(&log.family_id);
+        let group = budget
+            .entry(
+                &mut self.groups,
+                log.bundle_id.clone(),
+                log.bundle_id.len() + metadata + 64,
+            )?
+            .or_insert_with(|| BundleAccumulator {
+                provider_name: log.provider_name.clone(),
+                family_id: log.family_id.clone(),
+                metadata_at_ms: log.started_at_ms,
+                supported_apps: log.supported_apps.iter().copied().collect(),
+                metrics: MetricsAccumulator::default(),
+                surfaces: BTreeMap::new(),
+            });
+        if log.started_at_ms >= group.metadata_at_ms {
+            budget.replace(
+                group.provider_name.len() + optional_len(&group.family_id),
+                metadata,
+            )?;
+            group.provider_name = log.provider_name.clone();
+            group.family_id = log.family_id.clone();
+            group.supported_apps = log.supported_apps.iter().copied().collect();
+            group.metadata_at_ms = log.started_at_ms;
+        }
+        group.metrics.push(log);
+        budget
+            .entry(&mut group.surfaces, log.app, log.provider_id.len())?
+            .or_insert_with(|| {
+                (
+                    log.provider_id.clone(),
+                    log.provider_type,
+                    log.started_at_ms,
+                    MetricsAccumulator::default(),
+                )
+            })
+            .3
+            .push(log);
+        if let Some(surface) = group.surfaces.get_mut(&log.app) {
+            if log.started_at_ms >= surface.2 {
+                budget.replace(surface.0.len(), log.provider_id.len())?;
+                surface.0 = log.provider_id.clone();
+                surface.1 = log.provider_type;
+                surface.2 = log.started_at_ms;
             }
-            Ok(())
-        })?;
-        let mut result = groups
+        }
+        Ok(())
+    }
+
+    fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<Self::Output> {
+        let mut streaks = self.streaks;
+        let mut result = self
+            .groups
             .into_iter()
             .map(|(bundle_id, group)| ProviderBundleUsage {
                 bundle_id,
@@ -1425,28 +1414,39 @@ impl UsageStore {
         });
         Ok(result)
     }
+}
 
-    pub fn query_models(&self, query: &UsageQuery) -> anyhow::Result<Vec<ModelUsage>> {
-        let mut groups =
-            BTreeMap::<(AppKind, String), (BTreeSet<String>, MetricsAccumulator)>::new();
-        let mut budget = ReportBudget::default();
-        self.visit_query(query, false, |log| {
-            let key = (log.app, effective_model(log).to_string());
-            let retained = key.1.len();
-            let group = budget.entry(&mut groups, key, retained)?.or_default();
-            if let Some(requested_model) = log
-                .requested_model
-                .as_deref()
-                .filter(|value| !value.is_empty())
-            {
-                if group.0.insert(requested_model.to_string()) {
-                    budget.charge(128 + requested_model.len())?;
-                }
+#[derive(Default)]
+pub(crate) struct ModelsReport {
+    groups: BTreeMap<(AppKind, String), (BTreeSet<String>, MetricsAccumulator)>,
+    budget: ReportBudget,
+}
+
+impl UsageReport for ModelsReport {
+    type Output = Vec<ModelUsage>;
+    const INFERENCE_ONLY: bool = false;
+
+    fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        let budget = &mut self.budget;
+        let key = (log.app, effective_model(log).to_string());
+        let retained = key.1.len();
+        let group = budget.entry(&mut self.groups, key, retained)?.or_default();
+        if let Some(requested_model) = log
+            .requested_model
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            if group.0.insert(requested_model.to_string()) {
+                budget.charge(128 + requested_model.len())?;
             }
-            group.1.push(log);
-            Ok(())
-        })?;
-        let mut result = groups
+        }
+        group.1.push(log);
+        Ok(())
+    }
+
+    fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<Self::Output> {
+        let mut result = self
+            .groups
             .into_iter()
             .map(
                 |((app, actual_model), (requested_models, metrics))| ModelUsage {
@@ -1468,43 +1468,59 @@ impl UsageStore {
         });
         Ok(result)
     }
+}
 
-    pub fn query_shares(&self, query: &UsageQuery) -> anyhow::Result<Vec<ShareUsage>> {
-        let mut groups = BTreeMap::<String, ShareAccumulator>::new();
-        let mut budget = ReportBudget::default();
-        self.visit_query(query, false, |log| {
-            let Some(share_id) = log.share_id.as_deref() else {
-                return Ok(());
-            };
-            let metadata = optional_len(&log.share_name) + optional_len(&log.share_slug);
-            let group = budget
-                .entry(&mut groups, share_id.to_string(), share_id.len() + metadata)?
-                .or_insert_with(|| ShareAccumulator {
-                    share_name: log.share_name.clone(),
-                    share_slug: log.share_slug.clone(),
-                    metadata_at_ms: log.started_at_ms,
-                    metrics: MetricsAccumulator::default(),
-                    users: BTreeMap::new(),
-                });
-            if log.started_at_ms >= group.metadata_at_ms {
-                budget.replace(
-                    optional_len(&group.share_name) + optional_len(&group.share_slug),
-                    metadata,
-                )?;
-                group.share_name = log.share_name.clone();
-                group.share_slug = log.share_slug.clone();
-                group.metadata_at_ms = log.started_at_ms;
-            }
-            group.metrics.push(log);
-            if let Some(email) = log.user_email.as_deref() {
-                budget
-                    .entry(&mut group.users, email.to_string(), email.len())?
-                    .or_default()
-                    .push(log);
-            }
-            Ok(())
-        })?;
-        let mut result = groups
+#[derive(Default)]
+pub(crate) struct SharesReport {
+    groups: BTreeMap<String, ShareAccumulator>,
+    budget: ReportBudget,
+}
+
+impl UsageReport for SharesReport {
+    type Output = Vec<ShareUsage>;
+    const INFERENCE_ONLY: bool = false;
+
+    fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        let budget = &mut self.budget;
+        let Some(share_id) = log.share_id.as_deref() else {
+            return Ok(());
+        };
+        let metadata = optional_len(&log.share_name) + optional_len(&log.share_slug);
+        let group = budget
+            .entry(
+                &mut self.groups,
+                share_id.to_string(),
+                share_id.len() + metadata,
+            )?
+            .or_insert_with(|| ShareAccumulator {
+                share_name: log.share_name.clone(),
+                share_slug: log.share_slug.clone(),
+                metadata_at_ms: log.started_at_ms,
+                metrics: MetricsAccumulator::default(),
+                users: BTreeMap::new(),
+            });
+        if log.started_at_ms >= group.metadata_at_ms {
+            budget.replace(
+                optional_len(&group.share_name) + optional_len(&group.share_slug),
+                metadata,
+            )?;
+            group.share_name = log.share_name.clone();
+            group.share_slug = log.share_slug.clone();
+            group.metadata_at_ms = log.started_at_ms;
+        }
+        group.metrics.push(log);
+        if let Some(email) = log.user_email.as_deref() {
+            budget
+                .entry(&mut group.users, email.to_string(), email.len())?
+                .or_default()
+                .push(log);
+        }
+        Ok(())
+    }
+
+    fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<Self::Output> {
+        let mut result = self
+            .groups
             .into_iter()
             .map(|(share_id, group)| {
                 let mut users = group
@@ -1542,54 +1558,58 @@ impl UsageStore {
         });
         Ok(result)
     }
+}
 
-    pub fn query_facets(&self, query: &UsageQuery) -> anyhow::Result<UsageFacets> {
-        self.run_report(query, FacetsReport::default())
+#[derive(Default)]
+pub(crate) struct ClientsReport {
+    groups: BTreeMap<(String, Option<String>), ClientAccumulator>,
+    budget: ReportBudget,
+}
+
+impl UsageReport for ClientsReport {
+    type Output = Vec<ClientUsage>;
+    const INFERENCE_ONLY: bool = true;
+
+    fn push(&mut self, log: &UsageLog) -> anyhow::Result<()> {
+        let budget = &mut self.budget;
+        let key = (
+            client_family_key(log).to_string(),
+            log.client_version.clone().filter(|value| !value.is_empty()),
+        );
+        let retained = key.0.len() + optional_len(&key.1);
+        let group = budget.entry(&mut self.groups, key, retained)?.or_default();
+        group.metrics.push(log);
+        match log.outcome {
+            UsageOutcome::Pending => {}
+            UsageOutcome::Success => {
+                group.last_success_at_ms =
+                    Some(group.last_success_at_ms.unwrap_or(0).max(log.started_at_ms));
+            }
+            outcome => {
+                if let Traffic::Failure(reason) = classify(log) {
+                    *budget
+                        .entry(&mut group.service_failures, reason, 0)?
+                        .or_default() += 1;
+                }
+                *group
+                    .failure_outcomes
+                    .entry(outcome.as_str().to_string())
+                    .or_default() += 1;
+                if let Some(kind) = log.failure_kind.as_deref().filter(|kind| !kind.is_empty()) {
+                    *budget
+                        .entry(&mut group.failure_kinds, kind.to_string(), kind.len())?
+                        .or_default() += 1;
+                }
+                group.last_failure_at_ms =
+                    Some(group.last_failure_at_ms.unwrap_or(0).max(log.started_at_ms));
+            }
+        }
+        Ok(())
     }
 
-    /// User requests grouped by agent client family and version, busiest
-    /// first. Supplemental records are excluded: they carry no client and
-    /// would otherwise appear as an unrecorded client with no requests.
-    pub fn query_clients(&self, query: &UsageQuery) -> anyhow::Result<Vec<ClientUsage>> {
-        let mut groups = BTreeMap::<(String, Option<String>), ClientAccumulator>::new();
-        let mut budget = ReportBudget::default();
-        self.visit_query(query, true, |log| {
-            let key = (
-                client_family_key(log).to_string(),
-                log.client_version.clone().filter(|value| !value.is_empty()),
-            );
-            let retained = key.0.len() + optional_len(&key.1);
-            let group = budget.entry(&mut groups, key, retained)?.or_default();
-            group.metrics.push(log);
-            match log.outcome {
-                UsageOutcome::Pending => {}
-                UsageOutcome::Success => {
-                    group.last_success_at_ms =
-                        Some(group.last_success_at_ms.unwrap_or(0).max(log.started_at_ms));
-                }
-                outcome => {
-                    if let Traffic::Failure(reason) = classify(log) {
-                        *budget
-                            .entry(&mut group.service_failures, reason, 0)?
-                            .or_default() += 1;
-                    }
-                    *group
-                        .failure_outcomes
-                        .entry(outcome.as_str().to_string())
-                        .or_default() += 1;
-                    if let Some(kind) = log.failure_kind.as_deref().filter(|kind| !kind.is_empty())
-                    {
-                        *budget
-                            .entry(&mut group.failure_kinds, kind.to_string(), kind.len())?
-                            .or_default() += 1;
-                    }
-                    group.last_failure_at_ms =
-                        Some(group.last_failure_at_ms.unwrap_or(0).max(log.started_at_ms));
-                }
-            }
-            Ok(())
-        })?;
-        let mut result = groups
+    fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<Self::Output> {
+        let mut result = self
+            .groups
             .into_iter()
             .map(|((client_family, client_version), group)| {
                 let mut failure_kinds = ranked_facets(group.failure_kinds);
@@ -1622,6 +1642,85 @@ impl UsageStore {
                 .then(right.client_version.cmp(&left.client_version))
         });
         Ok(result)
+    }
+}
+
+impl UsageStore {
+    pub(crate) fn report_selection<'a>(
+        &self,
+        queries: impl IntoIterator<Item = &'a UsageQuery>,
+    ) -> anyhow::Result<super::history::UsageSelection> {
+        let Some(history) = self.history.as_ref().filter(|h| h.is_read_snapshot()) else {
+            return Ok(Default::default());
+        };
+        let mut from = u128::MAX;
+        let mut to = 0;
+        for query in queries {
+            let (Some(start), Some(end)) = (query.from_ms, query.to_ms) else {
+                return Ok(Default::default());
+            };
+            from = from.min(start);
+            to = to.max(end);
+        }
+        if from >= to {
+            return Ok(Default::default());
+        }
+        history.report_selection(from, to)
+    }
+
+    pub(crate) fn run_report<R: UsageReport>(
+        &self,
+        query: &UsageQuery,
+        mut report: R,
+    ) -> anyhow::Result<R::Output> {
+        if report.prepare(self, query) {
+            self.visit_logs(&self.report_selection([query])?, |log| {
+                report.observe(self, query, log)
+            })?;
+        }
+        report.finish(query, self)
+    }
+
+    pub fn query_overview(&self, query: &UsageQuery) -> anyhow::Result<UsageOverview> {
+        self.run_report(query, OverviewReport::default())
+    }
+
+    pub fn query_trends(
+        &self,
+        query: &UsageQuery,
+        window_ms: u128,
+    ) -> anyhow::Result<Vec<UsageTrendPoint>> {
+        self.run_report(query, TrendsReport::new(window_ms))
+    }
+
+    pub fn query_provider_bundles(
+        &self,
+        query: &UsageQuery,
+        runtime: &ProviderRuntimeIndex,
+    ) -> anyhow::Result<Vec<ProviderBundleUsage>> {
+        self.run_report(
+            query,
+            ProviderBundlesReport::new(std::sync::Arc::new(runtime.clone())),
+        )
+    }
+
+    pub fn query_models(&self, query: &UsageQuery) -> anyhow::Result<Vec<ModelUsage>> {
+        self.run_report(query, ModelsReport::default())
+    }
+
+    pub fn query_shares(&self, query: &UsageQuery) -> anyhow::Result<Vec<ShareUsage>> {
+        self.run_report(query, SharesReport::default())
+    }
+
+    pub fn query_facets(&self, query: &UsageQuery) -> anyhow::Result<UsageFacets> {
+        self.run_report(query, FacetsReport::default())
+    }
+
+    /// User requests grouped by agent client family and version, busiest
+    /// first. Supplemental records are excluded: they carry no client and
+    /// would otherwise appear as an unrecorded client with no requests.
+    pub fn query_clients(&self, query: &UsageQuery) -> anyhow::Result<Vec<ClientUsage>> {
+        self.run_report(query, ClientsReport::default())
     }
 
     fn visit_query(
@@ -1724,17 +1823,23 @@ mod tests {
         for at in [5, 7, 9, 11, 10, 8, 6, 4, 3, 2, 1] {
             let mut log = usage_log(AppKind::Codex, "test", at);
             log.share_id = Some("first".into());
-            report.observe(&query, &log).unwrap();
+            report
+                .observe(&UsageStore::default(), &query, &log)
+                .unwrap();
         }
         let mut other = usage_log(AppKind::Codex, "other", 1);
         other.share_id = Some("second".into());
-        report.observe(&query, &other).unwrap();
+        report
+            .observe(&UsageStore::default(), &query, &other)
+            .unwrap();
         let mut restarted = usage_log(AppKind::Codex, "restarted", 2);
         restarted.share_id = Some("second".into());
         restarted.failure_kind = Some("server_restarted".into());
         restarted.completed_at_ms = 77_484_856;
         restarted.end_to_end_duration_ms = 77_484_854;
-        report.observe(&query, &restarted).unwrap();
+        report
+            .observe(&UsageStore::default(), &query, &restarted)
+            .unwrap();
         let rows = report.finish(&query, &UsageStore::default()).unwrap();
         assert_eq!(rows["first"].len(), 10);
         assert_eq!(rows["first"][0].started_at_ms, 11);

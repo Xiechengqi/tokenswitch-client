@@ -11,6 +11,7 @@ import type {
 const DEFAULT_REFETCH_INTERVAL_MS = 30_000;
 
 export type UsageQueryOptions = {
+  dashboard?: boolean;
   refetchInterval?: number | false;
   refetchIntervalInBackground?: boolean;
 };
@@ -59,8 +60,20 @@ function filterKey(filters: UsageFilters = {}) {
   ] as const;
 }
 
-function queryOptions(options?: UsageQueryOptions) {
+function queryOptions(queryKey: readonly unknown[], options?: UsageQueryOptions) {
+  if (options?.dashboard) {
+    return {
+      queryKey: [...usageKeys.dashboard, ...queryKey],
+      enabled: () => document.visibilityState !== "hidden",
+      retry: false,
+      staleTime: 0,
+      refetchInterval: false as const,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+    };
+  }
   return {
+    queryKey,
     refetchInterval: options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS,
     refetchIntervalInBackground: options?.refetchIntervalInBackground ?? false,
   };
@@ -69,6 +82,7 @@ function queryOptions(options?: UsageQueryOptions) {
 export const usageKeys = {
   all: ["usage"] as const,
   home: ["home-usage"] as const,
+  dashboard: ["usage-dashboard"] as const,
   resource: (
     resource: string,
     range: UsageRangeSelection,
@@ -87,11 +101,10 @@ export const usageKeys = {
 
 export function useUsageOverview({ range, filters, options, home, enabled }: UsageQueryInput & { home?: boolean; enabled?: boolean }) {
   return useQuery({
-    queryKey: home ? [...usageKeys.home, "owner", "overview"] : usageKeys.resource("overview", range, filters),
     enabled,
+    ...queryOptions(home ? [...usageKeys.home, "owner", "overview"] : usageKeys.resource("overview", range, filters), options),
     ...(home && { retry: false, staleTime: 60_000, refetchOnWindowFocus: true }),
     queryFn: () => usageApi.overview(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
@@ -99,50 +112,44 @@ export function useUsageTrends({ range, filters, options }: UsageQueryInput) {
   const { startDate, endDate } = resolveUsageRange(range);
   const windowMs = endDate - startDate <= 24 * 60 * 60 ? 60 * 60 * 1_000 : 24 * 60 * 60 * 1_000;
   return useQuery({
-    queryKey: usageKeys.resource("trends", range, filters, [windowMs]),
+    ...queryOptions(usageKeys.resource("trends", range, filters, [windowMs]), options),
     queryFn: () => usageApi.trends(apiQuery(range, filters), windowMs),
-    ...queryOptions(options),
   });
 }
 
 export function useUsageFacets({ range, filters, options }: UsageQueryInput) {
   return useQuery({
-    queryKey: usageKeys.resource("facets", range, filters),
+    ...queryOptions(usageKeys.resource("facets", range, filters), options),
     queryFn: () => usageApi.facets(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
 export function useProviderBundles({ range, filters, options, homeScope }: UsageQueryInput & { homeScope?: string }) {
   return useQuery({
-    queryKey: homeScope ? [...usageKeys.home, homeScope] : usageKeys.resource("provider-bundles", range, filters),
+    ...queryOptions(homeScope ? [...usageKeys.home, homeScope] : usageKeys.resource("provider-bundles", range, filters), options),
     ...(homeScope && { retry: false, staleTime: 60_000, refetchOnWindowFocus: true }),
     queryFn: () => usageApi.providerBundles(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
 export function useModelUsage({ range, filters, options }: UsageQueryInput) {
   return useQuery({
-    queryKey: usageKeys.resource("models", range, filters),
+    ...queryOptions(usageKeys.resource("models", range, filters), options),
     queryFn: () => usageApi.models(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
 export function useShareUsage({ range, filters, options }: UsageQueryInput) {
   return useQuery({
-    queryKey: usageKeys.resource("shares", range, filters),
+    ...queryOptions(usageKeys.resource("shares", range, filters), options),
     queryFn: () => usageApi.shares(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
 export function useClientUsage({ range, filters, options }: UsageQueryInput) {
   return useQuery({
-    queryKey: usageKeys.resource("clients", range, filters),
+    ...queryOptions(usageKeys.resource("clients", range, filters), options),
     queryFn: () => usageApi.clients(apiQuery(range, filters)),
-    ...queryOptions(options),
   });
 }
 
@@ -162,11 +169,11 @@ export function useUsageRequests({
   refetchOnMount,
   options,
 }: UsageRequestsInput) {
+  const polling = useForegroundPolling(options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS);
+  const queryKey = usageKeys.resource("requests", range, filters, [cursor ?? null, limit]);
   return useQuery({
-    queryKey: usageKeys.resource("requests", range, filters, [cursor ?? null, limit]),
+    ...(options?.dashboard ? queryOptions(queryKey, options) : { queryKey, ...polling, refetchOnMount }),
     queryFn: () => usageApi.requests(apiQuery(range, filters), cursor, limit),
-    ...useForegroundPolling(options?.refetchInterval ?? DEFAULT_REFETCH_INTERVAL_MS),
-    refetchOnMount,
   });
 }
 

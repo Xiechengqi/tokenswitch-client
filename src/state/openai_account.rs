@@ -276,7 +276,7 @@ impl ServerStateInner {
             let scope = share_value_quota::scope(&*self.config.read().await, "", "").ok();
             let dir = self.config_dir.clone();
             let rows = self
-                .query_usage(move |usage| {
+                .query_usage_report(move |usage| {
                     let prices = scope.and_then(|scope| {
                         crate::repository::server_sqlite::value_quota::reporting_snapshot(
                             &dir, &scope,

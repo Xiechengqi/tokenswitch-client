@@ -17,7 +17,7 @@ import { successRate, fmtInt, getLocaleFromLanguage } from "./format";
 interface ClientStatsTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
-  refreshIntervalMs: number;
+  refreshIntervalMs?: number;
   /** Drops the timestamp columns for narrow containers such as the Provider editor. */
   compact?: boolean;
 }
@@ -29,7 +29,7 @@ interface ClientStatsTableProps {
  */
 export function ClientStatsTable({ range, filters, refreshIntervalMs, compact = false }: ClientStatsTableProps) {
   const { t, i18n } = useTranslation();
-  const response = useClientUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
+  const response = useClientUsage({ range, filters, options: compact ? { refetchInterval: refreshIntervalMs || false } : { dashboard: true } });
   const rows = response.data?.data ?? [];
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");
   const columns = compact ? 4 : 6;
@@ -55,7 +55,7 @@ export function ClientStatsTable({ range, filters, refreshIntervalMs, compact = 
         <TableBody>
           {response.isLoading ? (
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
-          ) : response.isError ? (
+          ) : response.isError && !response.data ? (
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={columns} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>

@@ -185,7 +185,7 @@ pub(crate) async fn service_statuses(state: &ServerState) -> anyhow::Result<Vec<
         .map_err(|_| anyhow::anyhow!("invalid service alert usage window"))?;
     let runtime = state.providers.read().await.runtime_index.clone();
     let rows = state
-        .query_usage(move |usage| usage.query_provider_bundles(&query, &runtime))
+        .query_usage_report(move |usage| usage.query_provider_bundles(&query, &runtime))
         .await?;
     let mut surfaces = rows
         .into_iter()

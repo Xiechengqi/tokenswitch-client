@@ -20,10 +20,9 @@ import type { UsageFilters, UsageRangeSelection } from "@/types/usage";
 interface RequestLogTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
-  refreshIntervalMs: number;
 }
 
-export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLogTableProps) {
+export function RequestLogTable({ range, filters }: RequestLogTableProps) {
   const { t } = useTranslation();
   const { select, detail } = useRequestDetail();
   const [page, setPage] = useState(0);
@@ -34,7 +33,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
     filters,
     cursor,
     limit: 50,
-    options: { refetchInterval: refreshIntervalMs || false },
+    options: { dashboard: true },
   });
   const rows = response.data?.data ?? [];
   const label = usageLabels(t, rows);
@@ -67,7 +66,7 @@ export function RequestLogTable({ range, filters, refreshIntervalMs }: RequestLo
           <TableBody className="max-sm:block">
             {response.isLoading ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
-            ) : response.isError ? (
+            ) : response.isError && !response.data ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
             ) : rows.length === 0 ? (
               <TableRow><TableCell colSpan={9} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>

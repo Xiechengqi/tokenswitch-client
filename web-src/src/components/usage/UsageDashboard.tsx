@@ -1,6 +1,6 @@
-import { type MutableRefObject, useEffect, useMemo, useRef, useState } from "react";
+import { type MutableRefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Activity, BarChart3, Bot, LayoutGrid, ListFilter, RefreshCw, Share2, SlidersHorizontal, X } from "lucide-react";
-import { useIsFetching, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { ProviderIcon } from "@/components/ProviderIcon";
@@ -62,7 +62,6 @@ export function UsageDashboard({ initial, selection }: {
 }) {
   const start = selection?.current ?? initial;
   const { t, i18n } = useTranslation();
-  const queryClient = useQueryClient();
   const [range, setRange] = useState<UsageRangeSelection>(selection?.current?.range ?? { preset: initial ? "1d" : "today" });
   const [app, setApp] = useState<UsageAppFilter>(start?.app ?? "all");
   const [bundleId, setBundleId] = useState(start?.bundleId);
@@ -78,7 +77,7 @@ export function UsageDashboard({ initial, selection }: {
   const [more, setMore] = useState(false);
   const [refreshIntervalMs, setRefreshIntervalMs] = useState(30_000);
 
-  useUsageEventBridge();
+  const { delay, failed, refresh } = useUsageEventBridge(refreshIntervalMs);
 
   const parsedModel = useMemo(() => {
     if (!modelKey) return undefined;
@@ -107,9 +106,9 @@ export function UsageDashboard({ initial, selection }: {
 
   const facets = useUsageFacets({
     range,
-    options: { refetchInterval: refreshIntervalMs || false },
+    options: { dashboard: true },
   }).data?.data;
-  const shares = useShareUsage({ range, filters, options: { refetchInterval: refreshIntervalMs || false } });
+  const shares = useShareUsage({ range, filters, options: { dashboard: true } });
   const grouped = useMemo(() => groupShareUsage(shares.data?.data ?? []), [shares.data]);
   const report = { ...grouped, isLoading: shares.isLoading, isError: shares.isError };
   const serviceLabel = usageLabels(t, facets?.bundles ?? []);
@@ -148,7 +147,7 @@ export function UsageDashboard({ initial, selection }: {
     if (usageState === "missing_on_success") setUsageState(undefined);
   };
 
-  const fetching = useIsFetching({ queryKey: usageKeys.all });
+  const fetching = useIsFetching({ queryKey: usageKeys.dashboard });
   useEffect(() => {
     // Wait for the selected page and the cards above it to settle.
     if (jumpKey.current === "next") jumpKey.current = requestTableKey;
@@ -196,7 +195,12 @@ export function UsageDashboard({ initial, selection }: {
     unrecorded: t("usage.clientUnrecorded"), other: t("usage.clientOther"),
   });
   const refreshLabel = (value: number) => value === 0 ? t("usage.refreshOff") : t("usage.refreshSeconds", { seconds: value / 1000 });
-  const refreshTitle = t("usage.filterValue", { label: t("usage.refreshInterval"), value: refreshLabel(refreshIntervalMs) });
+  const refreshValue = t("usage.filterValue", { label: t("usage.refreshInterval"), value: refreshLabel(refreshIntervalMs) });
+  const refreshHintId = useId();
+  const refreshHint = refreshIntervalMs && delay > refreshIntervalMs
+    ? t("usage.refreshSlower", { seconds: Math.ceil(delay / 1000) })
+    : "";
+  const refreshTitle = refreshHint ? `${refreshValue} · ${refreshHint}` : refreshValue;
   const results = [
     ...(["success", "pending"] as const).map(key => [key, t(`usage.outcomeValue.${key}`)]),
     ["failed", t("usage.allFailed")],
@@ -245,12 +249,16 @@ export function UsageDashboard({ initial, selection }: {
           className="flex h-9 items-center gap-2 rounded-md border px-3 text-sm hover:bg-muted aria-expanded:bg-muted">
           <SlidersHorizontal className="size-4" />{t("usage.moreFilters")}
         </button>
-        <Select value={String(refreshIntervalMs)} onValueChange={(value) => { setRefreshIntervalMs(Number(value)); void queryClient.invalidateQueries({ queryKey: usageKeys.all }); }}>
+        <Select value={String(refreshIntervalMs)} onValueChange={value => { setRefreshIntervalMs(Number(value)); refresh(); }}>
           <SelectTrigger className="h-9 w-fit gap-1 px-2" title={refreshTitle} aria-label={refreshTitle}>
             <RefreshCw className="size-4" aria-hidden />
           </SelectTrigger>
-          <SelectContent>{REFRESH_INTERVALS.map(value => <SelectItem key={value} value={String(value)}>{refreshLabel(value)}</SelectItem>)}</SelectContent>
+          <SelectContent aria-describedby={refreshHint ? refreshHintId : undefined}>
+            {REFRESH_INTERVALS.map(value => <SelectItem key={value} value={String(value)}>{refreshLabel(value)}</SelectItem>)}
+            {refreshHint && <p id={refreshHintId} className="max-w-[calc(100vw-2rem)] px-2 py-1.5 text-xs text-muted-foreground">{refreshHint}</p>}
+          </SelectContent>
         </Select>
+        {failed && <button type="button" className="text-sm text-primary hover:underline" disabled={!!fetching} onClick={refresh}>{t("common.retry")}</button>}
         {more && <div className="flex w-full flex-wrap gap-2">
           <FilterSelect value={encoded(shareId)} onChange={(value) => setShareId(decoded(value))} placeholder={t("usage.allShares", "所有分享")}>
             {shareId && !share && <SelectItem value={encoded(shareId)}>{shareId.slice(0, 8)}</SelectItem>}
@@ -293,10 +301,15 @@ export function UsageDashboard({ initial, selection }: {
         )}
       </header>
 
-      <UsageHero report={report} onUser={setUserEmail} onRecords={showRecords} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} />
-      <UsageTrendChart range={range} filters={filters} rangeLabel={rangeLabel} refreshIntervalMs={refreshIntervalMs} />
+      <UsageHero report={report} onUser={setUserEmail} onRecords={showRecords} range={range} filters={filters} />
+      <UsageTrendChart range={range} filters={filters} rangeLabel={rangeLabel} />
 
-      <Tabs ref={records} value={tab} onValueChange={value => { setTab(value); jumpKey.current = null; }}>
+      <Tabs ref={records} value={tab} onValueChange={value => {
+        setTab(value);
+        jumpKey.current = null;
+        // The ranking keeps this query mounted even when its tab is closed.
+        if (value === "shares") void shares.refetch({ cancelRefetch: false });
+      }}>
         <TabsList className="max-w-full flex-wrap justify-start [&>button]:min-w-0 [&>button]:shrink-0">
           <TabsTrigger value="requests" className="gap-2"><ListFilter className="h-4 w-4" />{t("usage.requestLogs", "请求记录")}</TabsTrigger>
           <TabsTrigger value="providers" className="gap-2"><Activity className="h-4 w-4" />{t("usage.providerStats", "服务")}</TabsTrigger>
@@ -304,11 +317,11 @@ export function UsageDashboard({ initial, selection }: {
           <TabsTrigger value="shares" className="gap-2"><Share2 className="h-4 w-4" />{t("usage.shareUsers", "分享和用户")}</TabsTrigger>
           <TabsTrigger value="clients" className="gap-2"><Bot className="h-4 w-4" />{t("usage.clientStats", "客户端")}</TabsTrigger>
         </TabsList>
-        <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
-        <TabsContent value="providers" className="mt-4"><ProviderStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
-        <TabsContent value="models" className="mt-4"><ModelStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
+        <TabsContent value="requests" className="mt-4"><RequestLogTable key={requestTableKey} range={range} filters={filters} /></TabsContent>
+        <TabsContent value="providers" className="mt-4"><ProviderStatsTable range={range} filters={filters} /></TabsContent>
+        <TabsContent value="models" className="mt-4"><ModelStatsTable range={range} filters={filters} /></TabsContent>
         <TabsContent value="shares" className="mt-4"><ShareUsageTable report={report} onRecords={showRecords} /></TabsContent>
-        <TabsContent value="clients" className="mt-4"><ClientStatsTable range={range} filters={filters} refreshIntervalMs={refreshIntervalMs} /></TabsContent>
+        <TabsContent value="clients" className="mt-4"><ClientStatsTable range={range} filters={filters} /></TabsContent>
       </Tabs>
 
     </div>

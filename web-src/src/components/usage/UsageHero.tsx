@@ -16,18 +16,17 @@ interface UsageHeroProps {
   onUser: (email?: string) => void;
   range: UsageRangeSelection;
   filters: UsageFilters;
-  refreshIntervalMs: number;
   onRecords: (filters: UsageFilters) => void;
 }
 
-export function UsageHero({ range, filters, refreshIntervalMs, onRecords, report, onUser }: UsageHeroProps) {
+export function UsageHero({ range, filters, onRecords, report, onUser }: UsageHeroProps) {
   const { t, i18n } = useTranslation();
   const response = useUsageOverview({
     range,
     filters,
-    options: { refetchInterval: refreshIntervalMs || false },
+    options: { dashboard: true },
   });
-  if (response.isError) return <p role="alert">{t("usage.queryFailed")}</p>;
+  if (response.isError && !response.data) return <p role="alert">{t("usage.queryFailed")}</p>;
   const overview = response.data?.data;
   const metrics = overview?.metrics;
   const locale = getLocaleFromLanguage(i18n.resolvedLanguage || i18n.language || "en");

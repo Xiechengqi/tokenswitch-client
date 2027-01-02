@@ -3433,6 +3433,7 @@
     "recordKind": "记录类型",
     "refreshInterval": "自动刷新间隔",
     "refreshOff": "关闭",
+    "refreshSlower": "记录较多，约 {{seconds}} 秒刷新一次",
     "refreshSeconds": "每 {{seconds}} 秒",
     "reportedTotal": "上游上报总量",
     "requestAgent": "请求客户端",

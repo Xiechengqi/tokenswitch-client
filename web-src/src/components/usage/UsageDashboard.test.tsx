@@ -25,10 +25,10 @@ const total = { ...counts(12, 150_000_000, 11, 3), supplementalTokens: 6000 };
 const report = vi.fn();
 const overview = vi.fn();
 const requests = vi.fn();
-vi.mock("@/hooks/useUsageEventBridge", () => ({ useUsageEventBridge: () => {} }));
+vi.mock("@/hooks/useUsageEventBridge", () => ({ useUsageEventBridge: () => ({ delay: 0 }) }));
 vi.mock("./RequestDetailPanel", () => ({ useRequestDetail: () => ({}) }));
 vi.mock("@/lib/query/usage", () => ({
-  usageKeys: { all: ["usage"] },
+  usageKeys: { dashboard: ["usage-dashboard"] },
   useUsageOverview: (input: unknown) => overview(input),
   useShareUsage: (input: unknown) => report(input),
   useUsageRequests: (input: unknown) => requests(input),
