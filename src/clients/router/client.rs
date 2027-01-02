@@ -1092,6 +1092,11 @@ impl RouterShareCapabilities {
     pub fn whole_share(&self) -> bool {
         self.capabilities.iter().any(|c| c == "wholeShareV1")
     }
+    /// The Router tells capacity figures that count each request once from
+    /// older ones.
+    pub fn account_meter(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "accountMeterV2")
+    }
     /// Share request logs may carry the recognised `clientFamily` and
     /// `clientVersion`.
     pub fn request_client_identity(&self) -> bool {

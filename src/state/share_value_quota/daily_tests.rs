@@ -62,6 +62,16 @@ mod daily_quota_tests {
         Json(json!({"items":answers}))
     }
 
+    async fn capacity(
+        AxumState(mock): AxumState<MockRouter>,
+        Json(request): Json<Value>,
+    ) -> Json<Value> {
+        assert!(request["signature"].as_str().is_some_and(|s| !s.is_empty()));
+        let items = request["items"].as_array().unwrap().clone();
+        mock.items.lock().await.extend(items);
+        Json(json!({"kept":1}))
+    }
+
     async fn setup(
         installation: &str,
     ) -> (
@@ -79,6 +89,7 @@ mod daily_quota_tests {
             .route("/v1/shares/daily-statements", post(statements))
             .route("/v1/shares/value-pricing/fetch", post(pricing))
             .route("/v1/shares/self-use", post(self_use))
+            .route("/v1/shares/daily-capacity", post(capacity))
             .with_state(mock.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let state = test_state();
@@ -336,6 +347,111 @@ mod daily_quota_tests {
         assert!(reading(&account(week(0.02, now + 3 * DAY), now), now).is_none());
         assert!(reading(&account(week(0.4, now - 1), now - 10), now).is_none());
         assert!(reading(&account(week(0.4, now + 3 * DAY), now - 5 * DAY), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_account_used_by_two_apps_is_metered_once_and_only_for_a_router_that_knows() {
+        let (state, mock, _, _, server) = setup("account-meter").await;
+        let now = now_ms_i64();
+        let account: crate::domain::accounts::store::Account = serde_json::from_value(json!({
+            "id":"a","providerType":"codex_oauth","authIdentityGeneration":1,
+            "accessToken":"managed-access-token","quotaRefreshedAt":now - 1000,
+            "quota":{"success":true,"tiers":[
+                {"name":"seven_day","utilization":40.0,"resetsAt":now + 3 * DAY}]}}))
+        .unwrap();
+        state
+            .replace_account_store_for_test(AccountStore {
+                accounts: vec![account],
+                ..Default::default()
+            })
+            .await;
+        let stored = |app: AppKind, id: &str| {
+            let mut provider = test_provider(id, id);
+            provider.meta = Some(ProviderMeta {
+                auth_binding: Some(AuthBinding {
+                    source: Some(MANAGED_ACCOUNT_AUTH_BINDING_SOURCE.to_string()),
+                    auth_provider: Some("codex_oauth".to_string()),
+                    account_id: Some("a".to_string()),
+                    auth_identity_generation: Some(1),
+                }),
+                ..Default::default()
+            });
+            StoredProvider {
+                app,
+                provider,
+                provider_type: ProviderType::CodexOAuth,
+                provider_type_id: "codex_oauth".to_string(),
+                resource: ProviderResourceMetadata::default(),
+            }
+        };
+        state
+            .replace_provider_store_for_test(ProviderStore {
+                providers: vec![
+                    stored(AppKind::Claude, "p"),
+                    stored(AppKind::Codex, "p"),
+                    stored(AppKind::Codex, "q"),
+                ],
+                ..Default::default()
+            })
+            .await;
+        let mut offered = share("metered", true, true, "active");
+        offered.provider_id = "p".into();
+        offered.provider_type = ProviderType::CodexOAuth;
+        state
+            .mutate_shares(|store| store.shares.push(offered))
+            .await;
+        for provider in ["p", "q"] {
+            let mut log = UsageLog::new(
+                AppKind::Codex,
+                provider.into(),
+                provider.into(),
+                ProviderType::CodexOAuth,
+                200,
+                1,
+                UsageModelMetadata {
+                    model: Some("text-model".into()),
+                    ..Default::default()
+                },
+                TokenUsage {
+                    raw_input_tokens: Some(1000),
+                    input_tokens: Some(1000),
+                    output_tokens: Some(100),
+                    total_tokens: Some(1100),
+                    ..Default::default()
+                },
+            );
+            log.request_id = format!("request-{provider}");
+            log.account_ref = Some(crate::logging::opaque_ref("account", "a"));
+            log.created_at_ms = (now - 60_000) as u128;
+            server_sqlite::upsert_test_usage_log(&state.config_dir, &log).unwrap();
+        }
+        // A Router that keeps the old figures would take the corrected one
+        // for private use of a rented account.
+        state.send_daily_capacity().await.unwrap();
+        assert!(mock.items.lock().await.is_empty());
+        let config = state.config_snapshot().await;
+        state
+            .record_router_quota_capability(
+                &config,
+                client::RouterShareCapabilities {
+                    share_contract_version: 13,
+                    capabilities: vec![
+                        "usdEquivalentQuotaV1".into(),
+                        "dailyQuotaV1".into(),
+                        "accountMeterV2".into(),
+                    ],
+                },
+            )
+            .await;
+        state.send_daily_capacity().await.unwrap();
+        let items = mock.items.lock().await.clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["shareId"], "metered");
+        assert_eq!(items[0]["meteredPicos"], "9000000000");
+        assert_eq!(items[0]["usedMilli"], 400);
+        assert_eq!(items[0]["windowDays"], 7);
+        assert_eq!(items[0]["meter"], 2);
+        server.abort();
     }
 
     #[tokio::test]

@@ -1266,7 +1266,7 @@ pub(crate) fn persist_reference_graph(
 }
 
 #[cfg(test)]
-fn upsert_test_usage_log(
+pub(crate) fn upsert_test_usage_log(
     config_dir: &Path,
     log: &UsageLog,
 ) -> anyhow::Result<(bool, crate::domain::usage::quota_ledger::QuotaUsageLedger)> {

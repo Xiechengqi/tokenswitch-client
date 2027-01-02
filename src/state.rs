@@ -1079,6 +1079,7 @@ struct NegotiatedShareCapabilities {
     watermark_batch: bool,
     daily_quota: bool,
     whole_share: bool,
+    account_meter: bool,
     unpriced_policy: bool,
     client_identity: bool,
     reported_model: bool,
@@ -22879,6 +22880,7 @@ impl ServerStateInner {
                         watermark_batch: capability.value_quota_watermark_batch(),
                         daily_quota: capability.daily_quota(),
                         whole_share: capability.whole_share(),
+                        account_meter: capability.account_meter(),
                         unpriced_policy: capability.value_quota_unpriced_policy(),
                         client_identity: capability.request_client_identity(),
                         reported_model: capability

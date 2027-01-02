@@ -43,7 +43,7 @@ pub(in crate::state) fn reading(account: &Account, now: i64) -> Option<Reading> 
 
 impl ServerStateInner {
     pub(crate) async fn send_daily_capacity(&self) -> anyhow::Result<()> {
-        if !self.daily_quota_router_negotiated().await
+        if !self.account_meter_router_negotiated().await
             || !server_sqlite::is_committed(&self.config_dir)?
         {
             return Ok(());
@@ -120,6 +120,9 @@ impl ServerStateInner {
                         "usedMilli": (reading.used * 1000.0).round() as i64,
                         "meteredPicos": metered.to_string(),
                         "observedMs": reading.observed_ms,
+                        // Counts each request once, however many apps the
+                        // Provider serves.
+                        "meter": 2,
                     }));
                 }
             }

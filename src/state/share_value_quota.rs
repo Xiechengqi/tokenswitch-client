@@ -1475,6 +1475,22 @@ impl ServerStateInner {
                         .is_some_and(|identity| identity.installation_id == *id)
             })
     }
+    /// The Router keeps capacity figures that count each request once.
+    pub(crate) async fn account_meter_router_negotiated(&self) -> bool {
+        let config = self.config_snapshot().await;
+        self.router_quota_capability
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|(base, id, at, supported)| {
+                supported.account_meter
+                    && at.elapsed() < Duration::from_secs(300)
+                    && config.router_api_base() == Some(base.as_str())
+                    && config
+                        .registered_router_identity()
+                        .is_some_and(|identity| identity.installation_id == *id)
+            })
+    }
     pub(crate) async fn resource_value_router_negotiated(&self) -> bool {
         let config = self.config_snapshot().await;
         self.router_quota_capability

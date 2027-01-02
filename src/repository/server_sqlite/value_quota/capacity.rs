@@ -17,13 +17,15 @@ pub(crate) fn metered(
     let Some(snapshot) = prices(dir, router)? else {
         return Ok(None);
     };
+    // A Provider is stored once per app, but its requests are only found once.
+    let providers: std::collections::BTreeSet<&String> = providers.iter().collect();
     let history = super::super::history::open(dir);
     let mut total = 0_i128;
     for provider in providers {
         let selection = UsageSelection {
             from_ms: Some(u128::try_from(from_ms)?),
             to_ms: Some(u128::try_from(until_ms)?),
-            provider_id: Some(provider.clone()),
+            provider_id: Some(provider.to_string()),
             ..Default::default()
         };
         history.visit(&selection, &mut |log| {
@@ -256,6 +258,12 @@ mod tests {
         }
         // Two requests of 1000 in at $3 and 100 out at $15 per million.
         assert_eq!(ask(), Some(2 * 4_500_000_000));
+        // `p` is stored under two apps.
+        let twice = ["p", "p", "q"].map(String::from);
+        assert_eq!(
+            metered(&dir, &scope, &twice, "account_a", window).unwrap(),
+            Some(2 * 4_500_000_000)
+        );
         // The same history, with the account rented out: `r1` was the renter,
         // `r2` the renter on another Share, `t1` a test by the seller.
         let mut logs = Vec::new();
