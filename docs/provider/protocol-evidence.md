@@ -1,5 +1,9 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 通用 Chat 的系统消息位置
+
+本轮提供的 Codex 0.177.3 严格模拟上游记录显示，自动压缩后，首条用户消息之后又出现约 4600 字的 `developer`。旧转换把它发成第二条 `system`，触发 HTTP 400 `System message must be at the beginning.`。[vLLM #41114](https://github.com/vllm-project/vllm/issues/41114) 记录了千问模板的首条位置限制，连续两条系统消息也会触发。按[通用 Chat 范围](api-key-coding-plans.md#通用-chat-上游)，Responses、Claude Messages 和 Gemini 转换时只合并开头的指令，后续非空指令沿用 Anthropic 桥的独立 `<system-reminder>` 用户消息，工具批次内的提醒排在整批结果后。Chat 直通和专用产品保持原规则。已核对 [Provider 覆盖表](coverage.md)，入口不变。模拟记录不代表真实服务验收。
+
 ## 2027-01-02 · 输入超出模型上下文
 
 只读核对 Codex [终态错误解析](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/error.rs)、[流式测试](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/sse/responses.rs)和[压缩实现](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/core/src/compact.rs)。HTTP 400 或无 HTTP 状态的流式失败含 `error.code=context_length_exceeded` 时，Codex 进入上下文超限分支。压缩请求本身超限时可移除旧内容再试。流式样本还包含 `Your input exceeds the context window of this model`。

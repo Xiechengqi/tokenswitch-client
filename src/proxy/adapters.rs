@@ -1749,6 +1749,7 @@ fn transform_body_for_upstream_with_context(
                 transforms::openai_responses_to_chat_with_reasoning_effort(
                     &input,
                     chat_reasoning_effort_mode(stored),
+                    generic_chat_provider(stored),
                 )
             }
         }
@@ -1786,13 +1787,14 @@ fn transform_body_for_upstream_with_context(
             })
         }
         (AppKind::Gemini, UpstreamFormat::OpenAiChat) => {
-            transforms::gemini_native_to_anthropic(&input).and_then(|value| {
-                if stored.provider_type == ProviderType::QoderCosy {
-                    super::qoder_runtime::claude_to_chat(&value)
-                } else {
-                    anthropic_chat_for_provider(&value, stored)
-                }
-            })
+            transforms::gemini_to_anthropic_with_system_roles(&input, generic_chat_provider(stored))
+                .and_then(|value| {
+                    if stored.provider_type == ProviderType::QoderCosy {
+                        super::qoder_runtime::claude_to_chat(&value)
+                    } else {
+                        anthropic_chat_for_provider(&value, stored)
+                    }
+                })
         }
         _ => Ok(input),
     }
@@ -8676,6 +8678,248 @@ mod tests {
             expected_model: Some("kimi-k2.7-code"),
             expected_stream: false,
         });
+    }
+
+    fn standard_chat_wire(app: AppKind, input: Value) -> Bytes {
+        let (provider, route) = match app {
+            AppKind::Codex => (ProviderType::Codex, ProxyRoute::CodexResponses),
+            AppKind::Claude => (ProviderType::ClaudeAuth, ProxyRoute::ClaudeMessages),
+            AppKind::Gemini => (ProviderType::Gemini, ProxyRoute::Gemini),
+        };
+        let stored = stored_provider(app, provider, json!({"apiFormat":"openai_chat"}));
+        let wire =
+            transform_body_for_upstream(Bytes::from(input.to_string()), &stored, Some(route))
+                .unwrap();
+        transforms::check_standard_chat(&serde_json::from_slice(&wire).unwrap());
+        wire
+    }
+
+    fn standard_chat_request(app: AppKind, input: Value) -> Value {
+        serde_json::from_slice(&standard_chat_wire(app, input)).unwrap()
+    }
+
+    #[test]
+    fn standard_chat_compaction_and_permission_changes_keep_the_cached_prefix() {
+        let policy = "p".repeat(4608);
+        let mut input = json!({"instructions":"base","input":[
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"summary"}]},
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":policy}]},
+            {"role":"user","content":"continue"},{"role":"user","content":"next"}
+        ]});
+        let first = standard_chat_request(AppKind::Codex, input.clone());
+        let prefix = first["messages"].as_array().unwrap();
+        assert_eq!(prefix.len(), 5);
+        assert_eq!(prefix[0]["content"], "base");
+        assert_eq!(
+            prefix[2],
+            json!({"role":"user","content":[{"type":"text",
+            "text":format!("<system-reminder>\n{policy}\n</system-reminder>")}]})
+        );
+        input["input"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"developer","content":[{"type":"input_text","text":"permissions"},{"type":"input_text","text":"read only"}]}),
+            json!({"role":"system","content":"model changed"}),
+            json!({"role":"user","content":"check"}),
+        ]);
+        let next = standard_chat_request(AppKind::Codex, input);
+        let messages = next["messages"].as_array().unwrap();
+        assert_eq!(&messages[..prefix.len()], prefix);
+        assert_eq!(messages.len(), 9);
+        assert_eq!(
+            messages[6]["content"][0]["text"],
+            "<system-reminder>\npermissions\n\nread only\n</system-reminder>"
+        );
+        assert_eq!(
+            messages[7]["content"][0]["text"],
+            "<system-reminder>\nmodel changed\n</system-reminder>"
+        );
+        assert_eq!(messages[8]["content"], "check");
+    }
+
+    #[test]
+    fn standard_chat_combines_only_leading_instructions_and_skips_blank_ones() {
+        let chat = standard_chat_request(
+            AppKind::Codex,
+            json!({
+            "instructions":["one",{"type":"input_text","text":"two"}],
+            "input":[
+                {"role":"developer","content":[{"type":"input_text","text":"three"},"four"]},
+                {"type":"message","role":"system","content":"five"},
+                {"role":"developer","content":"  "},
+                {"role":"user","content":"go"},
+                {"role":"developer","content":[{"type":"input_text","text":" \n "}]},
+                {"role":"system","content":[]},
+                {"type":"message","role":"system","content":null}
+            ]}),
+        );
+        assert_eq!(
+            chat["messages"],
+            json!([
+                {"role":"system","content":"one\n\ntwo\n\nthree\n\nfour\n\nfive"},
+                {"role":"user","content":"go"}
+            ])
+        );
+        let blank = standard_chat_request(
+            AppKind::Codex,
+            json!({"instructions":"  ","input":[
+            {"role":"system","content":"\t"},{"role":"user","content":"go"},
+            {"role":"developer","content":"later"}]}),
+        );
+        assert_eq!(blank["messages"][0]["role"], "user");
+        assert_eq!(
+            blank["messages"][1]["content"][0]["text"],
+            "<system-reminder>\nlater\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn standard_chat_parallel_results_precede_reminders_and_media() {
+        let chat = standard_chat_request(
+            AppKind::Codex,
+            json!({"input":[
+                {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
+                {"role":"developer","content":"one"},
+                {"type":"function_call","call_id":"b","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"b","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+                {"type":"message","role":"system","content":"two"},
+                {"type":"function_call_output","call_id":"a","output":"ok"},
+                {"role":"user","content":[{"type":"input_text","text":"next"},{"type":"input_image","image_url":"https://example.test/image.png"}]}
+            ]}),
+        );
+        let m = &chat["messages"];
+        assert_eq!(m[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(m[1]["tool_call_id"], "b");
+        assert_eq!(m[2]["tool_call_id"], "a");
+        assert_eq!(
+            m[3]["content"][0]["text"],
+            "<system-reminder>\none\n</system-reminder>"
+        );
+        assert_eq!(
+            m[4]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AA=="
+        );
+        assert_eq!(
+            m[5]["content"][0]["text"],
+            "<system-reminder>\ntwo\n</system-reminder>"
+        );
+        assert_eq!(
+            m[6]["content"][1]["image_url"]["url"],
+            "https://example.test/image.png"
+        );
+    }
+
+    #[test]
+    fn standard_chat_preserves_images_inside_a_reminder() {
+        let chat = standard_chat_request(
+            AppKind::Codex,
+            json!({"input":[
+                {"role":"user","content":"go"},
+                {"role":"developer","content":[{"type":"input_text","text":"see"},
+                    {"type":"input_image","image_url":"https://example.test/image.png","detail":"low"},
+                    {"type":"input_text","text":"end"}]}
+            ]}),
+        );
+        let message = &chat["messages"][1];
+        assert_eq!(message["role"], "user");
+        assert_eq!(
+            message["content"][2],
+            json!({"type":"image_url","image_url":{"url":"https://example.test/image.png","detail":"low"}})
+        );
+        assert_eq!(message["content"][0]["text"], "<system-reminder>");
+        assert_eq!(message["content"][1]["text"], "see");
+        assert_eq!(message["content"][3]["text"], "end");
+        assert_eq!(message["content"][4]["text"], "</system-reminder>");
+    }
+
+    #[test]
+    fn standard_chat_claude_and_gemini_keep_system_turns_out_of_tool_batches() {
+        let claude = standard_chat_request(
+            AppKind::Claude,
+            json!({"system":"base","messages":[
+            {"role":"system","content":[{"type":"text","text":"setup"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+            {"role":"system","content":"changed"},
+            {"role":"user","content":[{"type":"text","text":"go"},{"type":"tool_result","tool_use_id":"a","content":"done"}]}]}),
+        );
+        let gemini = standard_chat_request(
+            AppKind::Gemini,
+            json!({"systemInstruction":{"parts":[{"text":"base"}]},"contents":[
+            {"role":"developer","parts":[{"text":"setup"}]},
+            {"role":"model","parts":[{"functionCall":{"id":"a","name":"read","args":{}}}]},
+            {"role":"system","parts":[{"text":"changed"}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"a","name":"read","response":{"result":"done"}}},{"text":"go"}]}]}),
+        );
+        for chat in [claude, gemini] {
+            let m = &chat["messages"];
+            assert_eq!(m[0], json!({"role":"system","content":"base\n\nsetup"}));
+            assert_eq!(m[2]["tool_call_id"], "a");
+            assert_eq!(
+                m[3]["content"][0]["text"],
+                "<system-reminder>\nchanged\n</system-reminder>"
+            );
+            assert_eq!(m[4]["content"][0]["text"], "go");
+        }
+    }
+
+    #[test]
+    fn standard_chat_unchanged_histories_match_original_wire_bytes() {
+        for (app, request, expected) in [
+            (
+                AppKind::Codex,
+                json!({"instructions":"base","input":[{"role":"user","content":"go"}]}),
+                r#"{"messages":[{"role":"system","content":"base"},{"role":"user","content":"go"}]}"#,
+            ),
+            (
+                AppKind::Claude,
+                json!({"system":"base","messages":[{"role":"user","content":"go"}]}),
+                r#"{"messages":[{"role":"system","content":"base"},{"role":"user","content":[{"type":"text","text":"go"}]}]}"#,
+            ),
+            (
+                AppKind::Gemini,
+                json!({"systemInstruction":{"parts":[{"text":"base"}]},"contents":[{"role":"user","parts":[{"text":"go"}]}]}),
+                r#"{"messages":[{"role":"system","content":"base"},{"role":"user","content":[{"type":"text","text":"go"}]}],"max_tokens":8192}"#,
+            ),
+        ] {
+            let chat = standard_chat_wire(app, request);
+            assert_eq!(chat.as_ref(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn standard_chat_instructions_are_scoped_to_generic_conversions() {
+        let relay = stored_provider(AppKind::Codex, ProviderType::Nvidia, json!({}));
+        let direct =
+            json!({"messages":[{"role":"user","content":"go"},{"role":"system","content":"late"}]});
+        let wire = transform_body_for_upstream(
+            Bytes::from(direct.to_string()),
+            &relay,
+            Some(ProxyRoute::CodexChatCompletions),
+        )
+        .unwrap();
+        assert_eq!(wire.as_ref(), direct.to_string().as_bytes());
+        let responses =
+            json!({"input":[{"role":"user","content":"go"},{"role":"developer","content":"late"}]});
+        for provider in [
+            ProviderType::Nvidia,
+            ProviderType::OllamaCloud,
+            ProviderType::CodeBuddyOAuth,
+            ProviderType::GitHubCopilot,
+        ] {
+            let stored = stored_provider(AppKind::Codex, provider, json!({}));
+            let wire = transform_body_for_upstream(
+                Bytes::from(responses.to_string()),
+                &stored,
+                Some(ProxyRoute::CodexResponses),
+            )
+            .unwrap();
+            let chat: Value = serde_json::from_slice(&wire).unwrap();
+            if provider == ProviderType::Nvidia {
+                transforms::check_standard_chat(&chat);
+                assert_eq!(chat["messages"][1]["role"], "user");
+            } else {
+                assert_eq!(chat["messages"], direct["messages"], "{provider:?}");
+            }
+        }
     }
 
     #[test]

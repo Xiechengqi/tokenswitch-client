@@ -2070,21 +2070,32 @@ fn bounded_codex_call_id(raw: &str) -> String {
 }
 
 pub fn openai_responses_to_chat(input: &Value) -> Result<Value, TransformError> {
-    openai_responses_to_chat_with_reasoning_effort(input, ReasoningEffortMode::Passthrough)
+    openai_responses_to_chat_with_reasoning_effort(input, ReasoningEffortMode::Passthrough, true)
 }
 
 pub(crate) fn openai_responses_to_chat_with_reasoning_effort(
     input: &Value,
     effort_mode: ReasoningEffortMode,
+    generic: bool,
 ) -> Result<Value, TransformError> {
     let tool_context = responses_tool_context(input);
-    openai_responses_to_chat_with_context(input, effort_mode, &tool_context)
+    responses_chat_request(input, effort_mode, &tool_context, generic)
 }
 
+// Devin and Zen supply their own context and own their history format.
 pub(super) fn openai_responses_to_chat_with_context(
     input: &Value,
     effort_mode: ReasoningEffortMode,
     tool_context: &ResponsesToolContext,
+) -> Result<Value, TransformError> {
+    responses_chat_request(input, effort_mode, tool_context, false)
+}
+
+fn responses_chat_request(
+    input: &Value,
+    effort_mode: ReasoningEffortMode,
+    tool_context: &ResponsesToolContext,
+    generic: bool,
 ) -> Result<Value, TransformError> {
     validate_response_tool_type_collisions(input)?;
     super::responses_phase::observe_items(input, "input", "chat", "request");
@@ -2103,8 +2114,48 @@ pub(super) fn openai_responses_to_chat_with_context(
         Some(Value::String(text)) => {
             messages.push(json!({"role": "user", "content": text}));
         }
-        Some(Value::Array(items)) => {
-            for item in items {
+        Some(Value::Array(_) | Value::Object(_)) => {
+            let mut pending_instructions = Vec::new();
+            for item in response_input_items(input) {
+                if generic
+                    && matches!(item["role"].as_str(), Some("system" | "developer"))
+                    && matches!(item["type"].as_str(), None | Some("message"))
+                {
+                    let content = standard_chat_instruction_content(&item["content"]);
+                    if blank_chat_instruction(&content) {
+                        continue;
+                    }
+                    flush_chat_media(&mut messages, &mut pending_media);
+                    attach_pending_reasoning_to_previous_assistant(
+                        &mut messages,
+                        last_assistant_index.take(),
+                        &mut pending_reasoning,
+                    );
+                    latest_real_reasoning = None;
+                    let instruction = json!({"role":"system","content":content});
+                    // Keep parallel calls in one assistant message when a
+                    // developer note occurs between two call items.
+                    if messages.last().is_some_and(|m| m["tool_calls"].is_array()) {
+                        pending_instructions.push(instruction);
+                    } else {
+                        messages.push(instruction);
+                    }
+                    continue;
+                }
+                if !pending_instructions.is_empty()
+                    && !matches!(
+                        item["type"].as_str(),
+                        Some(
+                            "function_call"
+                                | "custom_tool_call"
+                                | "tool_search_call"
+                                | "reasoning"
+                                | "additional_tools"
+                        )
+                    )
+                {
+                    messages.append(&mut pending_instructions);
+                }
                 append_response_input_item_to_chat_messages(
                     item,
                     tool_context,
@@ -2115,16 +2166,8 @@ pub(super) fn openai_responses_to_chat_with_context(
                     &mut last_assistant_index,
                 );
             }
+            messages.append(&mut pending_instructions);
         }
-        Some(value @ Value::Object(_)) => append_response_input_item_to_chat_messages(
-            value,
-            tool_context,
-            &mut messages,
-            &mut pending_media,
-            &mut pending_reasoning,
-            &mut latest_real_reasoning,
-            &mut last_assistant_index,
-        ),
         _ => return Err(TransformError::new("openai responses input is required")),
     }
     flush_chat_media(&mut messages, &mut pending_media);
@@ -2133,6 +2176,10 @@ pub(super) fn openai_responses_to_chat_with_context(
         last_assistant_index,
         &mut pending_reasoning,
     );
+
+    if generic {
+        normalize_standard_chat(&mut messages);
+    }
 
     let mut output = Map::new();
     copy_value(input, &mut output, "model");
@@ -2214,11 +2261,18 @@ fn map_chat_reasoning_effort(effort: &Value, effort_mode: ReasoningEffortMode) -
 }
 
 pub fn gemini_native_to_anthropic(input: &Value) -> Result<Value, TransformError> {
+    gemini_to_anthropic_with_system_roles(input, false)
+}
+
+pub(super) fn gemini_to_anthropic_with_system_roles(
+    input: &Value,
+    preserve_system_roles: bool,
+) -> Result<Value, TransformError> {
     let contents = input
         .get("contents")
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("gemini contents must be an array"))?;
-    let messages = gemini_contents_to_anthropic(contents)?;
+    let messages = gemini_contents_to_anthropic(contents, preserve_system_roles)?;
     let mut output = Map::new();
     copy_string(input, &mut output, "model");
 
@@ -4110,6 +4164,12 @@ enum ChatDialect {
     Preserved { replay_plain_thinking: bool },
 }
 
+impl ChatDialect {
+    fn is_generic(self) -> bool {
+        matches!(self, Self::Standard | Self::OpenRouter)
+    }
+}
+
 pub(super) fn anthropic_to_openrouter_chat(input: &Value) -> Result<Value, TransformError> {
     anthropic_chat_request(input, ChatDialect::OpenRouter)
 }
@@ -4146,12 +4206,15 @@ fn anthropic_chat_request(input: &Value, dialect: ChatDialect) -> Result<Value, 
         .and_then(Value::as_array)
         .ok_or_else(|| TransformError::new("anthropic messages must be an array"))?;
     let mut output_messages = Vec::new();
-    let generic = matches!(dialect, ChatDialect::Standard | ChatDialect::OpenRouter);
+    let generic = dialect.is_generic();
     if let Some(system) = anthropic_system_to_openai_chat(input.get("system"), generic) {
         output_messages.push(system);
     }
     for message in messages {
         output_messages.extend(anthropic_message_to_openai_chat(message, dialect));
+    }
+    if generic {
+        normalize_standard_chat(&mut output_messages);
     }
 
     let mut output = Map::new();
@@ -5957,6 +6020,127 @@ fn append_response_system_text(value: Option<&Value>, output: &mut Vec<String>) 
     }
 }
 
+fn standard_chat_instruction_content(content: &Value) -> Value {
+    // Some Responses clients mix bare strings with typed input_text blocks.
+    if let Some(parts) = content.as_array() {
+        if parts.iter().any(|p| p.get("type").is_none()) {
+            return Value::Array(
+                parts
+                    .iter()
+                    .filter_map(|part| {
+                        response_content_part_to_chat_part("system", part).or_else(|| {
+                            anthropic_text_from_block(part)
+                                .map(|text| json!({"type":"text","text":text}))
+                        })
+                    })
+                    .collect(),
+            );
+        }
+    }
+    response_content_to_chat_content("system", Some(content))
+}
+
+// Only generic Chat conversions use this policy. Product drivers and native
+// Chat clients own their history, even when they use the same tool bridge.
+fn normalize_standard_chat(messages: &mut Vec<Value>) {
+    merge_leading_chat_instructions(messages);
+    if !messages.iter().skip(1).any(|m| m["role"] == "system") {
+        return;
+    }
+
+    // Converting a tool result can also emit a user message with images.
+    // Delay those and reminders together, preserving their relative order.
+    let mut deferred = Vec::new();
+    let mut remaining = 0usize;
+    let mut history = Vec::with_capacity(messages.len());
+    for (index, mut message) in messages.drain(..).enumerate() {
+        if index != 0 && message["role"] == "system" {
+            let Some(reminder) = chat_system_reminder(message) else {
+                continue;
+            };
+            message = reminder;
+        }
+        if message["role"] == "assistant" {
+            history.append(&mut deferred);
+            remaining = message["tool_calls"].as_array().map_or(0, Vec::len);
+        } else if remaining > 0 {
+            if message["role"] == "user" {
+                deferred.push(message);
+                continue;
+            }
+            if message["role"] == "tool" {
+                remaining -= 1;
+            }
+        }
+        history.push(message);
+        if remaining == 0 {
+            history.append(&mut deferred);
+        }
+    }
+    history.append(&mut deferred);
+    *messages = history;
+}
+
+fn chat_system_reminder(mut message: Value) -> Option<Value> {
+    // The text-only helper would discard images and files.
+    let content = &mut message["content"];
+    if let Some(parts) = content
+        .as_array_mut()
+        .filter(|parts| parts.iter().any(|part| part["type"] != "text"))
+    {
+        parts.insert(0, json!({"type":"text","text":"<system-reminder>"}));
+        parts.push(json!({"type":"text","text":"</system-reminder>"}));
+        message["role"] = json!("user");
+        return Some(message);
+    }
+    demoted_system_message(Some(content))
+}
+
+fn merge_leading_chat_instructions(messages: &mut Vec<Value>) {
+    let leading = messages
+        .iter()
+        .take_while(|m| m["role"] == "system")
+        .count();
+    if leading > 1 {
+        let mut parts = Vec::new();
+        for mut message in messages.drain(..leading) {
+            match message["content"].take() {
+                Value::String(text) if !text.trim().is_empty() => {
+                    parts.push(json!({"type":"text","text":text}));
+                }
+                Value::Array(blocks) => parts.extend(
+                    blocks
+                        .into_iter()
+                        .filter(|b| b["text"].as_str().is_none_or(|s| !s.trim().is_empty())),
+                ),
+                _ => {}
+            }
+        }
+        // Keep cache markers and media attached to their original blocks.
+        let plain = parts
+            .iter()
+            .all(|p| p["type"] == "text" && p.get("cache_control").is_none());
+        let content = Value::Array(parts);
+        if !plain {
+            messages.insert(0, json!({"role":"system","content":content}));
+        } else if let Some(text) = response_instruction_text(&content) {
+            messages.insert(0, json!({"role":"system","content":text}));
+        }
+    } else if leading == 1 && blank_chat_instruction(&messages[0]["content"]) {
+        messages.remove(0);
+    }
+}
+
+fn blank_chat_instruction(content: &Value) -> bool {
+    match content {
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(parts) => parts
+            .iter()
+            .all(|p| p["text"].as_str().is_some_and(|s| s.trim().is_empty())),
+        _ => true,
+    }
+}
+
 fn demoted_system_message(content: Option<&Value>) -> Option<Value> {
     let text = content.and_then(response_instruction_text)?;
     if text.trim().is_empty() {
@@ -6310,7 +6494,10 @@ fn anthropic_tool_result_block(
     block
 }
 
-fn gemini_contents_to_anthropic(contents: &[Value]) -> Result<Vec<Value>, TransformError> {
+fn gemini_contents_to_anthropic(
+    contents: &[Value],
+    preserve_system_roles: bool,
+) -> Result<Vec<Value>, TransformError> {
     let tool_ids = gemini_history_tool_ids(contents)?;
     Ok(contents
         .iter()
@@ -6318,6 +6505,7 @@ fn gemini_contents_to_anthropic(contents: &[Value]) -> Result<Vec<Value>, Transf
         .map(|(content_index, content)| {
             let role = match content.get("role").and_then(Value::as_str) {
                 Some("model") => "assistant",
+                Some("system" | "developer") if preserve_system_roles => "system",
                 _ => "user",
             };
             let parts = content
@@ -6783,14 +6971,12 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
 
     if !content_items.is_empty() || !tool_calls.is_empty() || (preserved && !thinking.is_empty()) {
         let mut base = Map::new();
-        base.insert(
-            "role".to_string(),
-            Value::String(if role == "assistant" {
-                "assistant".to_string()
-            } else {
-                "user".to_string()
-            }),
-        );
+        let chat_role = match role {
+            "assistant" => "assistant",
+            "system" | "developer" if dialect.is_generic() => "system",
+            _ => "user",
+        };
+        base.insert("role".to_string(), Value::String(chat_role.to_string()));
         let content = if !preserved && content_items.is_empty() {
             Value::Null
         } else {
@@ -8902,6 +9088,9 @@ fn usage_number(usage: Option<&Value>, paths: &[&[&str]]) -> Option<i64> {
 }
 
 #[cfg(test)]
+pub(super) use tests::check_standard_chat;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn public_chat_bridge_preserves_tool_contract_and_usage_details() {
@@ -10661,7 +10850,7 @@ mod tests {
         assert_eq!(native["is_error"], true);
     }
 
-    fn check_standard_chat(chat: &Value) {
+    pub(in crate::proxy) fn check_standard_chat(chat: &Value) {
         for key in chat.as_object().unwrap().keys() {
             assert!(
                 matches!(
@@ -10683,7 +10872,9 @@ mod tests {
             );
         }
         let mut pending = std::collections::HashSet::new();
-        for msg in chat["messages"].as_array().unwrap() {
+        for (index, msg) in chat["messages"].as_array().unwrap().iter().enumerate() {
+            assert!(index == 0 || msg["role"] != "system", "system at {index}");
+            assert_ne!(msg["role"], "developer");
             assert!(!msg["content"].as_array().is_some_and(Vec::is_empty));
             if msg["role"] == "tool" {
                 assert!(pending.remove(msg["tool_call_id"].as_str().unwrap()));
