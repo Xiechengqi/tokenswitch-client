@@ -14,16 +14,29 @@ use crate::domain::providers::{
 };
 use crate::proxy::{self, codex_models::openai_api, provider_ops::ProviderExecution};
 use crate::state::ServerState;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+
+const DEFAULT_CONTEXT_WINDOW: i64 = 272_000;
+const SHORT_PROMPT: &str = "You are a coding assistant.";
+const CODEX_PROMPT: &str = include_str!("../../../assets/third-party/codex-prompt.md");
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api) enum CatalogView {
+    #[default]
+    Cli,
+    Router,
+    Zen,
+}
 
 #[derive(Default)]
 struct Entry {
     name: Option<String>,
     efforts: Vec<String>,
     default_effort: Option<String>,
-    images: bool,
+    images: Option<bool>,
     tools: Option<bool>,
     context: Option<u64>,
     output: Option<u64>,
@@ -41,7 +54,7 @@ impl From<OpenAiModel> for Entry {
                 .or(row.route_details.upstream_default_reasoning_effort),
             images: row
                 .input_modalities
-                .is_some_and(|m| m.iter().any(|v| v.eq_ignore_ascii_case("image"))),
+                .map(|m| m.iter().any(|v| v.eq_ignore_ascii_case("image"))),
             tools: row.supports_tools,
             context: row.context_window,
             output: row.max_output_tokens,
@@ -74,10 +87,11 @@ impl Entry {
             });
         }
         self.tools = Some(tools);
-        self.images = if tools { combined } else { images };
+        self.images = Some(if tools { combined } else { images });
         (self.context, self.output) = limits.unwrap_or_default();
     }
-    fn render(self, slug: String, devin: bool) -> Value {
+    fn render(&self, slug: &str, devin: bool, view: CatalogView, default_images: bool) -> Value {
+        let shell = self.tools.unwrap_or(view != CatalogView::Zen);
         let efforts: Vec<_> = self
             .efforts
             .iter()
@@ -109,20 +123,20 @@ impl Entry {
             });
         let mut row = json!({
             "slug": slug,
-            "display_name": self.name.as_deref().unwrap_or(&slug),
-            "base_instructions": if devin { "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task." } else { "You are a coding assistant." },
+            "display_name": self.name.as_deref().unwrap_or(slug),
+            "base_instructions": if devin { "You are a coding assistant. Use the available tools to inspect the repository and complete the user's task." } else { SHORT_PROMPT },
             "default_reasoning_level": default,
             "supported_reasoning_levels": efforts.iter().map(|effort| json!({"effort": effort, "description": effort})).collect::<Vec<_>>(),
-            "shell_type": if self.tools == Some(true) { "shell_command" } else { "disabled" },
+            "shell_type": if shell { "shell_command" } else { "disabled" },
             "visibility": "list", "supported_in_api": true, "priority": 0, "support_verbosity": false,
             "truncation_policy": {"mode": "tokens", "limit": 10000}, "experimental_supported_tools": [],
-            "input_modalities": if self.images { &["text","image"][..] } else { &["text"][..] },
+            "input_modalities": if self.images.unwrap_or(default_images) { &["text","image"][..] } else { &["text"][..] },
         });
         if self.tools.is_none()
             && self.context.is_none()
             && self.efforts.is_empty()
             && self.public.is_none()
-            && !self.images
+            && self.images != Some(true)
         {
             row["description"] = json!("Model ID only. Capabilities unverified.");
         }
@@ -130,6 +144,7 @@ impl Entry {
             .context
             .and_then(|v| i64::try_from(v).ok())
             .filter(|v| *v > 0)
+            .or_else(|| (view == CatalogView::Cli).then_some(DEFAULT_CONTEXT_WINDOW))
         {
             row["context_window"] = json!(context);
         }
@@ -156,6 +171,11 @@ impl Entry {
                 tiers.push(json!({"id":"ultrafast","name":"Ultrafast","description":"Ultrafast processing at a higher token price"}));
             }
             row["service_tiers"] = json!(tiers);
+        }
+        if view == CatalogView::Router && row.get("context_window").is_none() {
+            // Codex needs a resolved window to recover from context overflow.
+            // Router only publishes context_window, so keep the fallback separate.
+            row["max_context_window"] = json!(DEFAULT_CONTEXT_WINDOW);
         }
         if devin {
             row["use_responses_lite"] = json!(true);
@@ -188,7 +208,9 @@ fn share_catalog_profile(execution: &ProviderExecution) -> Option<&'static Profi
 pub(in crate::api) async fn codex_share_manifest(
     state: &ServerState,
     execution: &ProviderExecution,
-) -> Result<Vec<u8>, ApiError> {
+    view: CatalogView,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     share_catalog_profile(execution)
         .ok_or_else(|| ApiError::bad_request("This Provider Surface has no Codex CLI catalog"))?;
     let fixed = match &execution.plan.model_policy {
@@ -196,6 +218,13 @@ pub(in crate::api) async fn codex_share_manifest(
         RuntimeModelPolicy::Passthrough { .. } => None,
     };
     let devin = execution.driver_is("special.devin_oauth");
+    let view = if execution.stored.provider_type == ProviderType::OpenCodeZen {
+        CatalogView::Zen
+    } else {
+        view
+    };
+    let direct_http = execution.plan.coding_plan.is_none()
+        && execution.plan.driver_id.as_str().starts_with("http.");
     let (mut entries, source) =
         if proxy::web_session::is_web_session_driver(execution.plan.driver_id.as_str()) {
             // The reviewed Web Session transport rejects Codex's ordinary tool definitions.
@@ -280,30 +309,47 @@ pub(in crate::api) async fn codex_share_manifest(
                 kimi_share_rows(&execution.stored, &execution.plan.model_policy, &models)
                     .into_iter()
                     .filter(|m| fixed.is_none() || wire == Some(m.id.as_str()))
-                    .map(|m| (m.id.clone(), Entry::from(m)))
+                    .map(|m| {
+                        let id = m.id.clone();
+                        let mut entry = Entry::from(m);
+                        if proxy::kimi::resolve_catalog_row(&id, &models).is_some_and(|m| {
+                            shell_disabled(&m.raw) || descriptor_tools(&m.raw) == Some(false)
+                        }) {
+                            entry.tools = Some(false);
+                        }
+                        (id, entry)
+                    })
                     .collect()
-            } else if execution.plan.coding_plan.is_none()
-                && execution.plan.driver_id.as_str().starts_with("http.")
-            {
+            } else if direct_http {
                 http::entries(execution, &catalog.models, fixed)
             } else {
                 catalog_entries(execution, &catalog.models, fixed)
             };
             (entries, catalog.source)
         };
-    if let Some(filter) = execution.plan.model_policy.request_filter() {
+    let filter = execution.plan.model_policy.request_filter().cloned();
+    if let Some(filter) = &filter {
         entries.retain(|id, _| filter.allows(id));
     }
-    encode_manifest(entries, devin, source.as_deref())
+    let gzip = (view == CatalogView::Cli).then(|| crate::api::web::assets::accepts_gzip(&headers));
+    // Serialization, hashing and deflate can process several MiB per request.
+    tokio::task::spawn_blocking(move || {
+        let default_images = direct_http && view == CatalogView::Cli;
+        let body = encode_manifest(entries, devin, source.as_deref(), view, default_images)?;
+        proxy::codex_models::negotiated_manifest_response(body, filter.as_ref(), &headers, gzip)
+            .map_err(ApiError::proxy)
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 fn encode_manifest(
     entries: Entries,
     devin: bool,
     source: Option<&str>,
+    view: CatalogView,
+    default_images: bool,
 ) -> Result<Vec<u8>, ApiError> {
-    // Explicit catalog URLs support larger catalogs than the implicit 1 MiB
-    // gateway read. Emit complete rows up to the upstream catalog budget.
     let mut body = b"{".to_vec();
     if let Some(source) = source {
         body.extend_from_slice(br#""source":"#);
@@ -311,13 +357,48 @@ fn encode_manifest(
         body.push(b',');
     }
     body.extend_from_slice(br#""models":["#);
+    // Reserve the entire compact catalog first, including separators. Count
+    // JSON-escaped bytes so the short tail fits even with long model names.
+    let budget: usize = match view {
+        CatalogView::Cli => 7 * 1024 * 1024,
+        CatalogView::Router => 1536 * 1024,
+        CatalogView::Zen => 0,
+    };
+    let mut full_prompts = 0;
+    if !devin && budget > 0 && !entries.is_empty() {
+        let mut remaining = budget.saturating_sub(body.len() + entries.len() - 1 + 2);
+        let mut scratch = Vec::new();
+        for (slug, entry) in &entries {
+            scratch.clear();
+            serde_json::to_writer(
+                &mut scratch,
+                &entry.render(slug, devin, view, default_images),
+            )
+            .map_err(ApiError::bad_gateway)?;
+            remaining = remaining.saturating_sub(scratch.len());
+            if remaining == 0 {
+                break;
+            }
+        }
+        let encoded_len = |text: &str| {
+            serde_json::to_vec(text)
+                .map(|bytes| bytes.len())
+                .map_err(ApiError::bad_gateway)
+        };
+        let extra = encoded_len(CODEX_PROMPT)? - encoded_len(SHORT_PROMPT)?;
+        full_prompts = remaining / extra;
+    }
     for (i, (slug, entry)) in entries.into_iter().enumerate() {
         if i > 0 {
             body.push(b',');
         }
-        serde_json::to_writer(&mut body, &entry.render(slug, devin))
-            .map_err(ApiError::bad_gateway)?;
-        if body.len() + 2 > 8 * 1024 * 1024 {
+        let mut row = entry.render(&slug, devin, view, default_images);
+        if full_prompts > 0 && row["shell_type"] != "disabled" {
+            row["base_instructions"] = json!(CODEX_PROMPT);
+            full_prompts -= 1;
+        }
+        serde_json::to_writer(&mut body, &row).map_err(ApiError::bad_gateway)?;
+        if view == CatalogView::Zen && body.len() + 2 > 8 * 1024 * 1024 {
             return Err(ApiError::bad_gateway("Codex model catalog exceeds 8 MiB"));
         }
     }
@@ -348,7 +429,7 @@ fn devin_entries(
                         .map(|v| vec![v.to_owned()])
                         .unwrap_or_else(|| model.reasoning_efforts()),
                     default_effort: effort.or_else(|| model.default_effort()).map(str::to_owned),
-                    images: model.images,
+                    images: Some(model.images),
                     context: model.context_window,
                     output: None,
                     tools: Some(true),
@@ -448,12 +529,13 @@ fn catalog_entries(
         }
         if matches!(product, ProviderType::TraeRaw | ProviderType::TraeIntl) {
             row.tools = Some(
-                execution
-                    .plan
-                    .driver_options
-                    .get("traeToolSimulationEnabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                row.tools != Some(false)
+                    && execution
+                        .plan
+                        .driver_options
+                        .get("traeToolSimulationEnabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
             );
         }
         rows.insert(m.id.clone(), row);
@@ -505,17 +587,7 @@ fn descriptor_images(raw: &Value) -> Option<bool> {
     flags.chain(modalities).reduce(|a, b| a && b)
 }
 
-fn descriptor_tools(raw: &Value) -> Option<bool> {
-    ["/capabilities/tools", "/supports_tools", "/supportsTools"]
-        .into_iter()
-        .filter_map(|key| raw.pointer(key)?.as_bool())
-        .chain(
-            raw["supported_parameters"]
-                .as_array()
-                .map(|parameters| parameters.iter().any(|name| name == "tools")),
-        )
-        .reduce(|a, b| a && b)
-}
+use proxy::codex_models::{descriptor_tools, shell_disabled};
 
 fn function_tool_support<'a>(
     sources: impl Iterator<Item = &'a Value>,
@@ -619,6 +691,24 @@ pub(super) fn apply_http_capabilities(
     }
 }
 
+// Some relays only publish the combined input->output modality. Keep
+// explicit text-only restrictions even when image support defaults to on.
+fn cli_descriptor_images(raw: &Value) -> Option<bool> {
+    let text_only = raw
+        .pointer("/architecture/modality")
+        .and_then(Value::as_str)
+        .and_then(|m| m.split_once("->"))
+        .is_some_and(|(input, _)| {
+            !input
+                .split('+')
+                .any(|v| v.trim().eq_ignore_ascii_case("image"))
+        });
+    if text_only || raw["supports_images"] == false || raw["supportsImages"] == false {
+        return Some(false);
+    }
+    descriptor_images(raw)
+}
+
 fn descriptor_entry(
     model: &FetchedProviderModel,
     configured: Option<&Value>,
@@ -628,11 +718,7 @@ fn descriptor_entry(
     let (allowed, default_effort) = descriptor_efforts(sources.clone(), public_model);
     let public = public_model.and_then(|_| public_limits(&model.upstream_model, sources.clone()));
     // A model may support function calls while shell access is explicitly off.
-    let tools = if public_model.is_some()
-        && sources
-            .clone()
-            .any(|row| row["shell_type"] == "disabled" || row["shellType"] == "disabled")
-    {
+    let tools = if sources.clone().any(shell_disabled) {
         Some(false)
     } else {
         function_tool_support(sources.clone(), public_model)
@@ -647,10 +733,9 @@ fn descriptor_entry(
         default_effort,
         images: sources
             .clone()
-            .filter_map(descriptor_images)
+            .filter_map(cli_descriptor_images)
             .chain(public.map(|_| true))
-            .reduce(|a, b| a && b)
-            == Some(true),
+            .reduce(|a, b| a && b),
         tools,
         output: None,
         context: public
@@ -674,10 +759,10 @@ mod tests {
         row.apply_buddy_auto(catalog.capabilities.values());
         assert_eq!(
             (row.tools, row.images, row.output),
-            (Some(true), false, Some(3500))
+            (Some(true), Some(false), Some(3500))
         );
         row.apply_buddy_auto(catalog.capabilities.values().filter(|m| m.supports_images));
-        assert_eq!((row.tools, row.images), (Some(false), true));
+        assert_eq!((row.tools, row.images), (Some(false), Some(true)));
     }
 
     #[test]
@@ -689,7 +774,8 @@ mod tests {
             raw: json!({"supported_input_types":["TEXT","IMAGE"]}),
         };
         let modalities = |model: &FetchedProviderModel| {
-            descriptor_entry(model, None, None).render(model.id.clone(), false)["input_modalities"]
+            descriptor_entry(model, None, None).render(&model.id, false, CatalogView::Cli, false)
+                ["input_modalities"]
                 .clone()
         };
         assert_eq!(modalities(&model), json!(["text", "image"]));
@@ -709,7 +795,12 @@ mod tests {
             raw: json!({"id":"custom"}),
         };
         let render = |model: &FetchedProviderModel| {
-            descriptor_entry(model, Some(&local), None).render(model.id.clone(), false)
+            descriptor_entry(model, Some(&local), None).render(
+                &model.id,
+                false,
+                CatalogView::Cli,
+                false,
+            )
         };
         let declared = render(&model);
         assert_eq!(declared["input_modalities"], json!(["text", "image"]));
@@ -739,8 +830,12 @@ mod tests {
                 display_name: None,
                 raw,
             };
-            descriptor_entry(&model, Some(&configured), openai_api::lookup(id))
-                .render(id.into(), false)
+            descriptor_entry(&model, Some(&configured), openai_api::lookup(id)).render(
+                id,
+                false,
+                CatalogView::Cli,
+                true,
+            )
         };
         let bare = json!({"id":id});
         let allow = json!({"capabilities":{"tools":true}});
@@ -793,15 +888,51 @@ mod tests {
     }
 
     #[test]
-    fn large_manifests_keep_complete_rows_for_explicit_and_implicit_catalog_urls() {
-        for (count, implicit) in [(1500, true), (3500, false)] {
+    fn codex_share_catalog_router_fallback_overrides_invalid_public_max_window() {
+        let id = "gpt-6.3-astra";
+        let public = openai_api::features(id).unwrap();
+        for context in [None, Some(0), Some(u64::MAX), Some(8192)] {
+            let entry = Entry {
+                public: Some(public),
+                context,
+                ..Default::default()
+            };
+            let row = entry.render(id, false, CatalogView::Router, false);
+            assert!(row.get("auto_compact_token_limit").is_none());
+            if context == Some(8192) {
+                assert_eq!(row["context_window"], 8192);
+                assert_eq!(row["max_context_window"], 8192);
+            } else {
+                assert!(row.get("context_window").is_none());
+                assert_eq!(row["max_context_window"], 272000);
+            }
+        }
+        let zen = Entry::default().render(id, false, CatalogView::Zen, false);
+        assert!(zen.get("max_context_window").is_none());
+    }
+
+    #[test]
+    fn large_manifests_keep_complete_rows_for_compact_catalogs() {
+        for count in [1500, 3500] {
             let entries = (0..count)
                 .map(|i| (format!("text-model-{i:04}"), Entry::default()))
                 .collect();
-            let bytes = encode_manifest(entries, false, Some("upstream")).unwrap();
-            assert_eq!(bytes.len() <= 1024 * 1024, implicit);
+            let bytes =
+                encode_manifest(entries, false, Some("upstream"), CatalogView::Router, false)
+                    .unwrap();
+            assert!(bytes.len() < 2 * 1024 * 1024);
             let catalog: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(catalog["models"].as_array().unwrap().len(), count);
+            let rows = catalog["models"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            if count == 1500 {
+                assert!(bytes.len() <= 1536 * 1024);
+                assert_eq!(rows[0]["base_instructions"], CODEX_PROMPT);
+            } else {
+                // Compact rows alone can exceed the prompt budget.
+                assert!(rows
+                    .iter()
+                    .all(|r| r["base_instructions"] == "You are a coding assistant."));
+            }
         }
     }
 }

@@ -64,6 +64,18 @@ pub(super) async fn catalog_scope(state: &ServerState, id: &str) -> Result<Strin
     ))
     .map_err(ApiError::internal)?;
     let mut digest = Sha256::new().chain_update(bytes);
+    // Invalidate synthesized menus missing the fallback context window. Keep
+    // unrelated catalogs, including native and Zen menus, on their old scope.
+    if share.bindings.iter().any(|b| {
+        use crate::domain::providers::model::ProviderType;
+        b.app == AppKind::Codex
+            && !matches!(
+                b.provider_type,
+                ProviderType::CodexOAuth | ProviderType::OpenCodeZen
+            )
+    }) {
+        digest.update(b"codex-shell-default-v4");
+    }
     if !buddy_updates.is_empty() {
         digest.update(serde_json::to_vec(&buddy_updates).map_err(ApiError::internal)?);
     }
@@ -155,6 +167,7 @@ pub(crate) async fn share_router_catalog(
         State(state.clone()),
         h,
         Query(ModelsDispatchQuery {
+            view: crate::api::models::codex::CatalogView::Router,
             app: Some(q.app),
             client_version: q.version,
             expected_share_id: Some(q.share_id.clone()),

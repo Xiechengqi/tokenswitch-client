@@ -1,5 +1,13 @@
 # Protocol evidence policy
 
+## 2027-01-01 · Codex CLI 陌生模型的默认能力
+
+只读核对 OpenAI Codex 提交 `f8cc658d4616a071489aa0d2d67a04b57cb20412` 的 [model_info_from_slug](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/src/model_info.rs) 和 [ModelInfo](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)。陌生模型使用 UnifiedExec、272000 上下文、文字和图片输入，`shell_command` 是 UnifiedExec 的兼容别名。`ModelInfo::resolved_context_window()` 优先取 `context_window`，缺省时取 `max_context_window`。上游报告上下文过长时，`Session::set_total_tokens_full` 需要有效窗口才能将用量标满，让下一轮先压缩对话。单独指定压缩阈值无法触发这一步。合成的 Router 目录在窗口未知时沿用 Codex 对陌生模型的 `max_context_window: 272000`。默认工作说明的原文和许可见[第三方登记](../legal/third-party-notices.md)。
+
+在 Codex CLI 0.177.3 中，给仅有 ID 的模型下发 `disabled` 会使本机命令工具消失。默认值只描述 CLI 行为，不能证明具体供应商有相应能力。Codex 会在目录地址后追加 `client_version`，见 [catalog_request_url](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/endpoint/models.rs)。
+
+只读核对 Router `origin/master` 的 `05c0fef4921d3f8966fb81bbc58678fd17966da6`。在 `src/proxy/model_list.rs` 中，`ModelList::parse` 忽略未知查询参数，`cache_variant` 按合法的 Codex 版本选择兼容组。常规带版本的目录请求命中缓存时，`ModelList::catalog` 直接返回缓存正文和 ETag。测试环境的对照请求在添加未知参数前后得到相同的 ETag，均未返回 gzip 或 `context_window`。`src/store/catalog.rs` 将单份目录限制为 2 MiB，网页摘要从 `context_window` 或 `contextWindow` 读取窗口，不读取 `max_context_window`。验收应区分 Router 缓存和直连 Client 的响应。
+
 ## 2027-01-01 · Claude Code 经密钥服务转发功能声明
 
 本日核对 Anthropic 官方 [Claude Code gateway compatibility guide](https://code.claude.com/docs/en/llm-gateway-protocol) 与 [Auto mode classifier request charges](https://code.claude.com/docs/en/auto-mode-classifier-billing) 的离线副本。Messages 网关应把 `anthropic-version` 和开放的 `anthropic-beta` 列表与请求字段一起转发。漏掉声明会使上游拒绝 `context_management` 或 `safeguards`。Claude Code 根据点名的错误正文自行重试，并读取 `retry-after` 与 `x-should-retry`。单独的 `invalid beta flag` 无法定位被拒的值。
@@ -10,7 +18,7 @@
 
 ## 2026-12-29 · OpenRouter 模型名
 
-本轮提供的公开目录和 `/api/v1/models/{id}/endpoints` 实测显示，`gpt-5.4` 和 `claude-sonnet-5-5` 返回 404，`openai/gpt-5.4`、`openai/gpt-6.2-sol`、`anthropic/claude-sonnet-5.5` 和 `anthropic/claude-sonnet-5-5` 返回 200。`anthropic/claude-haiku-4-5-20251001` 返回 404，`anthropic/claude-haiku-4.5` 返回 200。
+公开目录和 `/api/v1/models/{id}/endpoints` 实测显示，`gpt-5.4` 和 `claude-sonnet-5-5` 返回 404，`openai/gpt-5.4`、`openai/gpt-6.2-sol`、`anthropic/claude-sonnet-5.5` 和 `anthropic/claude-sonnet-5-5` 返回 200。`anthropic/claude-haiku-4-5-20251001` 返回 404，`anthropic/claude-haiku-4.5` 返回 200。
 
 转发和健康检测按最终选定的模型补全厂商名。已有路径的名称保持原样。公开目录无法证明推理接口是否接受裸名，未用真实密钥验证推理、权限或费用。
 

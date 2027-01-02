@@ -2911,6 +2911,9 @@ fn kimi_share_rows(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelsDispatchQuery {
+    // Only the signed control handler selects the compact catalog.
+    #[serde(skip)]
+    view: models::codex::CatalogView,
     #[serde(default)]
     app: Option<AppKind>,
     #[serde(default, rename = "client_version")]
@@ -2945,7 +2948,7 @@ async fn proxy_models_or_manifest(
                 expected_share_id: query.expected_share_id,
                 expected_provider_id: query.expected_provider_id,
             },
-            true,
+            Some(query.view),
         )
         .await;
     }
@@ -3046,14 +3049,14 @@ async fn proxy_codex_models_manifest(
     headers: HeaderMap,
     Query(query): Query<CodexModelsManifestQuery>,
 ) -> Result<Response, InferenceApiError> {
-    serve_codex_models_manifest(state, headers, query, false).await
+    serve_codex_models_manifest(state, headers, query, None).await
 }
 
 async fn serve_codex_models_manifest(
     state: ServerState,
     headers: HeaderMap,
     query: CodexModelsManifestQuery,
-    allow_share_catalog: bool,
+    share_view: Option<models::codex::CatalogView>,
 ) -> Result<Response, InferenceApiError> {
     let request_id = inference_request_id(&headers);
     let surface = InferenceSurface::OpenAi;
@@ -3066,29 +3069,26 @@ async fn serve_codex_models_manifest(
     )
     .await
     .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
-    if allow_share_catalog && !execution.driver_is("oauth.openai_codex") {
+    if let Some(view) = share_view.filter(|_| !execution.driver_is("oauth.openai_codex")) {
         let timeout = execution.request_timeout().min(Duration::from_secs(15));
-        let manifest =
-            tokio::time::timeout(timeout, models::codex_share_manifest(&state, &execution))
-                .await
-                .map_err(|_| {
-                    InferenceApiError::api(
-                        surface,
-                        request_id.clone(),
-                        ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Share model catalog timed out"),
-                    )
-                })?
-                .map_err(|error| InferenceApiError::api(surface, request_id.clone(), error))?;
+        let manifest = tokio::time::timeout(
+            timeout,
+            models::codex_share_manifest(&state, &execution, view, headers),
+        )
+        .await
+        .map_err(|_| {
+            InferenceApiError::api(
+                surface,
+                request_id.clone(),
+                ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Share model catalog timed out"),
+            )
+        })?
+        .map_err(|error| InferenceApiError::api(surface, request_id.clone(), error))?;
         access
             .revalidate(&state, &execution)
             .await
             .map_err(|error| InferenceApiError::proxy(surface, request_id.clone(), error))?;
-        return proxy::codex_models::projected_manifest_response(
-            manifest,
-            execution.plan.model_policy.request_filter(),
-            &headers,
-        )
-        .map_err(|error| InferenceApiError::proxy(surface, request_id, error));
+        return Ok(manifest);
     }
     proxy::forward_codex_models_manifest(
         state,
@@ -3630,9 +3630,18 @@ mod grok_catalog_provider_tests {
         request: Request,
         expected: StatusCode,
     ) -> Value {
+        let limit = if request
+            .uri()
+            .query()
+            .is_some_and(|q| q.contains("client_version="))
+        {
+            8 * 1024 * 1024
+        } else {
+            128 * 1024
+        };
         let response = app_router(state.clone()).oneshot(request).await.unwrap();
         let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        let body = axum::body::to_bytes(response.into_body(), limit)
             .await
             .unwrap();
         assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));

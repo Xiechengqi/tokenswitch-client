@@ -208,6 +208,11 @@ Run the checks manually at:
 - [ ] 在 Claude Code 选 `relay-model`，核对「一直生效」和「只用这一次」里的主模型、Haiku、Opus、Sonnet、Fable 都指向它。用四语、深浅色在 320 和 390 像素宽度检查子任务提示可换行。逐一切换 `/model` 的 Default、Opus、Sonnet、Fable，再派发指定 sonnet、opus 的子任务。核对上游只收到 `relay-model`，统计里没有额外的 `claude-*` 失败。
 - [ ] 切回 `claude-opus-5-6`，核对只设置主模型和 Haiku，提示改为后台小任务。OpenRouter 的 `anthropic/claude-sonnet-5.5`、Copilot 和 Kiro 的 `claude-opus-4.8` 也应如此。普通透传服务使用这些带前缀或点号的名称时，或服务设了允许名单时，四档都跟随所选模型。选择工具默认或使用固定模型时，配置里没有模型变量。
 - [ ] 用隔离的主目录、测试密钥和本机模拟上游，分别按步骤保存 Claude 的 settings.json、Codex 的 config.toml 和 .env、Gemini 的 settings.json 和 .env。核对合并提示，保留已有无关项。新开终端直接启动三个工具，核对请求地址、密钥和可选模型。Gemini 首次启动及 `gemini -p` 无需选择登录方式。另测项目 .env 和信任提示。按说明换回原账号，确认 Codex 不再要求分享密钥。
+- [ ] 在 macOS / Linux 和 Windows PowerShell 下，检查 Codex 的保存配置、一次性命令和复制文本中的 `model_catalog_url` 均为 `<base>/models`。启动后确认请求自动追加 `?client_version=…`。分别连接只返回模型 ID 的 Chat、Anthropic 和 Responses 测试服务。用全新会话在临时目录运行命令、读取结果、写入文件，再追问文件内容。确认 CLI 注册 `exec_command` 和 `write_stdin`，小目录中的模型收到完整工作说明。
+- [ ] 分别从上游和本地关闭工具、声明不含 `tools` 的参数列表、设置 `shell_type: "disabled"`，确认 CLI 不提供命令工具。检查仅文字、已声明窗口和推理档位、固定模型、名单和别名。普通 `GET /v1/models`、页面能力标签、Claude Code 和 Gemini CLI 保持原状。
+- [ ] 预热 Router 缓存后，检查 300 和 600 个仅含 ID 的模型无遗漏。前部模型使用完整说明，尾部用短说明，目录控制在 1.5 MiB 内且小于 Router 的 2 MiB 上限。确认合成条目有 `max_context_window: 272000`，无 `context_window` 和 `auto_compact_token_limit`。网页不显示默认窗口或图片能力。已声明的窗口和输入类型仍保留。
+- [ ] 在命中 Router 缓存的会话中，确认长对话会自动压缩。另让模拟上游在达到压缩点之前返回一次上下文过长错误，检查 CLI 将用量标满，下一轮先压缩再继续对话。
+- [ ] 直连 Client 检查仅含 ID 的自定义 HTTP 模型有 272000 窗口和图文输入。300 个模型均使用完整说明，600 个模型均可选，7 MiB 预算以外使用短说明。检查 gzip 解压与原文一致、ETag 复用和 304。对比原生 Codex 账号、Zen、固定模型分享的菜单和选模结果，确认原生目录的窗口和压缩阈值原样保留。
 - [ ] 在 macOS / Linux 和 Windows PowerShell 下切到「只用这一次」，只显示终端步骤。检查 Claude 的文件优先提示和 Gemini 登录说明。Codex 用 `TOKENSWITCH_ONCE_KEY` 和 `-c`，在空目录中不生成 config.toml，已有配置时也不改写。
 - [ ] 逐步复制，只有对应按钮显示成功，普通步骤不取密钥。含密钥的步骤复制后页面仍为圆点，未登录 Router 时分别检查占位和粘贴。切换应用、关闭窗口或退出登录后密钥不残留，迟到的响应不能写入剪贴板。
 - [ ] 在简体中文、繁体中文、英文和日文下，用 390 和 1360 像素宽度、浅色和深色主题检查分享总上限、添加或编辑用户和批量编辑。Tab 顺序与画面一致，读屏能读出输入框标签、写法、换算及提醒，快捷按钮可用键盘操作、自动换行，页面和弹窗不横向滚动。

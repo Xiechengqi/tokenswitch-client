@@ -1012,10 +1012,37 @@ fn strip_structured_string_lengths(schema: &mut Value) {
     }
 }
 
+pub(crate) fn shell_disabled(raw: &Value) -> bool {
+    raw["shell_type"] == "disabled" || raw["shellType"] == "disabled"
+}
+
+pub(crate) fn descriptor_tools(raw: &Value) -> Option<bool> {
+    ["/capabilities/tools", "/supports_tools", "/supportsTools"]
+        .into_iter()
+        .filter_map(|key| raw.pointer(key)?.as_bool())
+        .chain(
+            raw["supported_parameters"]
+                .as_array()
+                .map(|parameters| parameters.iter().any(|name| name == "tools")),
+        )
+        .reduce(|a, b| a && b)
+}
+
 pub(crate) fn projected_manifest_response(
     body: Vec<u8>,
     policy: Option<&crate::domain::providers::request_filter::RequestModelFilter>,
     headers: &axum::http::HeaderMap,
+) -> Result<axum::response::Response, super::ProxyError> {
+    negotiated_manifest_response(body, policy, headers, None)
+}
+
+/// Only synthetic CLI menus opt into encoding negotiation. A weak validator
+/// identifies the same catalog across gzip and identity representations.
+pub(crate) fn negotiated_manifest_response(
+    body: Vec<u8>,
+    policy: Option<&crate::domain::providers::request_filter::RequestModelFilter>,
+    headers: &axum::http::HeaderMap,
+    gzip: Option<bool>,
 ) -> Result<axum::response::Response, super::ProxyError> {
     use axum::{
         body::Body,
@@ -1039,20 +1066,35 @@ pub(crate) fn projected_manifest_response(
         .any(|candidate| {
             candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
         });
-    Response::builder()
-        .status(if unchanged {
-            StatusCode::NOT_MODIFIED
-        } else {
-            StatusCode::OK
-        })
-        .header(header::ETAG, etag)
+    let mut response = Response::builder()
         .header(header::CACHE_CONTROL, "private, no-cache")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(if unchanged {
-            Body::empty()
-        } else {
-            Body::from(body)
-        })
+        .header(header::CONTENT_TYPE, "application/json");
+    if gzip.is_some() {
+        response = response
+            .header(header::VARY, "Accept-Encoding")
+            .header(header::ETAG, format!("W/{etag}"));
+    } else {
+        response = response.header(header::ETAG, etag);
+    }
+    if unchanged {
+        return response
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .map_err(super::ProxyError::bad_gateway);
+    }
+    let body = if gzip == Some(true) {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&body)
+            .map_err(super::ProxyError::bad_gateway)?;
+        response = response.header(header::CONTENT_ENCODING, "gzip");
+        encoder.finish().map_err(super::ProxyError::bad_gateway)?
+    } else {
+        body
+    };
+    response
+        .body(Body::from(body))
         .map_err(super::ProxyError::bad_gateway)
 }
 

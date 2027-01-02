@@ -4098,6 +4098,12 @@ async fn fetch_provider_catalog_inner(
                     .iter()
                     .map(|row| {
                         let known = contract.models.iter().find(|m| m.id == row.id);
+                        let mut raw = known
+                            .and_then(|m| serde_json::to_value(m).ok())
+                            .unwrap_or_else(|| json!({"id":row.id}));
+                        if share && row.codex_shell_disabled {
+                            raw["shell_type"] = json!("disabled");
+                        }
                         FetchedProviderModel {
                             id: row.id.clone(),
                             upstream_model: row.upstream_model.clone(),
@@ -4105,9 +4111,7 @@ async fn fetch_provider_catalog_inner(
                                 .display_name
                                 .clone()
                                 .or_else(|| known.map(|m| m.display_name.clone())),
-                            raw: known
-                                .and_then(|m| serde_json::to_value(m).ok())
-                                .unwrap_or_else(|| json!({"id":row.id})),
+                            raw,
                         }
                     })
                     .collect();

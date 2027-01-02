@@ -15,7 +15,7 @@ use axum::response::Response;
 
 // Only send precompressed bytes when the client explicitly accepts gzip.
 // Fall back to identity on malformed, zero or conflicting quality values.
-pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(in crate::api) fn accepts_gzip(headers: &HeaderMap) -> bool {
     let mut accepted = false;
     for line in headers.get_all(header::ACCEPT_ENCODING) {
         let Ok(line) = line.to_str() else {

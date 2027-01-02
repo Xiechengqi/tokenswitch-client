@@ -76,7 +76,20 @@ async fn conditional_menu_at(
     etag: Option<&str>,
     path: &str,
 ) -> Response {
+    menu_with_encoding(state, share, etag, path, None).await
+}
+
+async fn menu_with_encoding(
+    state: &ServerState,
+    share: &str,
+    etag: Option<&str>,
+    path: &str,
+    encoding: Option<&str>,
+) -> Response {
     let mut request = Request::builder().uri(path);
+    if let Some(encoding) = encoding {
+        request = request.header("accept-encoding", encoding);
+    }
     if let Some(etag) = etag {
         request = request.header("if-none-match", etag);
     }
@@ -107,6 +120,214 @@ async fn control_catalog_get(state: &ServerState, path: &str) -> Response {
         .unwrap();
     let signed = router_ingress_request(req, "catalog-control", Some("catalog-share")).await;
     app_router(state.clone()).oneshot(signed).await.unwrap()
+}
+
+const CODEX_PROMPT: &str = include_str!("../../assets/third-party/codex-prompt.md");
+const SHORT_PROMPT: &str = "You are a coding assistant.";
+
+#[tokio::test]
+async fn codex_share_catalog_http_restrictions_override_defaults_and_follow_aliases() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({"data":[
+                {"id":"opaque"},
+                {"id":"no-tools","supports_tools":false},
+                {"id":"no-params","supported_parameters":["temperature"]},
+                {"id":"no-shell","supports_tools":true,"shell_type":"disabled"},
+                {"id":"no-image","architecture":{"modality":"text->text"}},
+                {"id":"vision-off","supports_images":false},
+                {"id":"text-only","input_modalities":["text"],"context_window":8192,
+                 "capabilities":{"reasoningEfforts":["low","high"],"reasoningDefault":"high"}}
+            ]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = custom_catalog_with_policy(&origin, json!({"mode":"passthrough"})).await;
+    // Explicit passthrough deliberately ignores stale legacy mappings. Exercise
+    // the compatibility reader with a legacy settings snapshot on the same plan.
+    let store = state.providers_snapshot().await;
+    let stored = store
+        .providers
+        .iter()
+        .find(|p| p.provider.id == "custom-menu")
+        .unwrap()
+        .clone();
+    let mut execution = proxy::provider_ops::ProviderExecution::from_store(&store, stored).unwrap();
+    execution.stored.provider.settings_config["modelMapping"] =
+        json!({"mappings":{"alias":"opaque","restricted":"no-shell"}});
+    let response = models::codex_share_manifest(
+        &state,
+        &execution,
+        models::codex::CatalogView::Cli,
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let menu: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let find = |id: &str| {
+        menu["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["slug"] == id)
+            .unwrap()
+    };
+    for id in ["opaque", "alias"] {
+        assert_eq!(find(id)["shell_type"], "shell_command");
+        assert_eq!(find(id)["context_window"], 272000);
+        assert_eq!(find(id)["input_modalities"], json!(["text", "image"]));
+        assert_eq!(find(id)["base_instructions"], CODEX_PROMPT);
+    }
+    for id in ["no-tools", "no-params", "no-shell", "restricted"] {
+        assert_eq!(find(id)["shell_type"], "disabled");
+        assert_eq!(find(id)["base_instructions"], SHORT_PROMPT);
+    }
+    for id in ["no-image", "vision-off"] {
+        assert_eq!(find(id)["input_modalities"], json!(["text"]));
+    }
+    let text = find("text-only");
+    assert_eq!(text["input_modalities"], json!(["text"]));
+    assert_eq!(text["context_window"], 8192);
+    assert_eq!(text["default_reasoning_level"], "high");
+    assert_eq!(text["supported_reasoning_levels"][0]["effort"], "low");
+    assert_eq!(text["base_instructions"], CODEX_PROMPT);
+    let sdk = signed_catalog_get(&state, "catalog-share", "/v1/models", StatusCode::OK).await;
+    let opaque = sdk["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "opaque")
+        .unwrap();
+    for key in [
+        "supportsTools",
+        "inputModalities",
+        "contextWindow",
+        "base_instructions",
+    ] {
+        assert!(opaque[key].is_null());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn codex_share_catalog_large_cli_gzip_and_compact_router() {
+    use std::io::Read;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(600));
+    let current = count.clone();
+    let upstream = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let count = current.load(Ordering::SeqCst);
+            async move {
+                let models = (0..count)
+                    .map(|i| json!({"id":format!("model-{i:03}")}))
+                    .collect::<Vec<_>>();
+                Json(json!({"data":models}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let state = custom_catalog_with_policy(&origin, json!({"mode":"passthrough"})).await;
+    let share = "catalog-share";
+    let plain = conditional_menu_at(&state, share, None, SHARE_MENU_PATH).await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert!(plain.headers().get("content-encoding").is_none());
+    assert_eq!(plain.headers()["vary"], "Accept-Encoding");
+    let tag = plain.headers()["etag"].to_str().unwrap().to_owned();
+    let bytes = axum::body::to_bytes(plain.into_body(), 7 * 1024 * 1024)
+        .await
+        .unwrap();
+    let menu: Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = menu["models"].as_array().unwrap();
+    assert_eq!(rows.len(), 600);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["slug"], format!("model-{i:03}"));
+        assert_eq!(row["shell_type"], "shell_command");
+        assert_eq!(row["context_window"], 272000);
+        assert!(row.get("max_context_window").is_none());
+        assert!(row.get("auto_compact_token_limit").is_none());
+        assert_eq!(row["input_modalities"], json!(["text", "image"]));
+    }
+    let full = rows
+        .iter()
+        .take_while(|r| r["base_instructions"] == CODEX_PROMPT)
+        .count();
+    assert!((300..600).contains(&full));
+    assert!(rows[full..]
+        .iter()
+        .all(|r| r["base_instructions"] == SHORT_PROMPT));
+    drop(menu);
+    let gzip = Some("zstd,gzip");
+    let encoded = menu_with_encoding(&state, share, None, SHARE_MENU_PATH, gzip).await;
+    assert_eq!(encoded.status(), StatusCode::OK);
+    assert_eq!(encoded.headers()["content-encoding"], "gzip");
+    assert_eq!(encoded.headers()["vary"], "Accept-Encoding");
+    assert_eq!(encoded.headers()["etag"], tag.as_str());
+    let compressed = axum::body::to_bytes(encoded.into_body(), 128 * 1024)
+        .await
+        .unwrap();
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(&compressed[..])
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded.as_slice(), bytes.as_ref());
+    let cached = menu_with_encoding(&state, share, Some(&tag), SHARE_MENU_PATH, gzip).await;
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()["vary"], "Accept-Encoding");
+    assert_eq!(cached.headers()["etag"], tag.as_str());
+    assert!(axum::body::to_bytes(cached.into_body(), 0)
+        .await
+        .unwrap()
+        .is_empty());
+    let identity = menu_with_encoding(&state, share, None, SHARE_MENU_PATH, Some("gzip;q=0")).await;
+    assert!(identity.headers().get("content-encoding").is_none());
+    assert_eq!(identity.headers()["etag"], tag.as_str());
+    drop(identity);
+    let runtime =
+        control_catalog_get(&state, "/_share-router/share-runtime?shareId=catalog-share").await;
+    let scope = runtime.headers()["x-tokenswitch-catalog-scope"]
+        .to_str()
+        .unwrap();
+    let path = format!("/_share-router/model-catalog?shareId=catalog-share&app=codex&providerId=custom-menu&version=0.177.0&scope={scope}");
+    for size in [300, 600] {
+        count.store(size, Ordering::SeqCst);
+        let control = control_catalog_get(&state, &path).await;
+        assert_eq!(control.status(), StatusCode::OK);
+        let data = axum::body::to_bytes(control.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(data.len() <= 1536 * 1024);
+        let compact: Value = serde_json::from_slice(&data).unwrap();
+        let rows = compact["models"].as_array().unwrap();
+        assert_eq!(rows.len(), size);
+        let full = rows
+            .iter()
+            .take_while(|r| r["base_instructions"] == CODEX_PROMPT)
+            .count();
+        assert!((1..size).contains(&full));
+        assert!(rows[full..]
+            .iter()
+            .all(|r| r["base_instructions"] == SHORT_PROMPT));
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["slug"], format!("model-{i:03}"));
+            assert_eq!(row["shell_type"], "shell_command");
+            assert!(row.get("context_window").is_none());
+            assert_eq!(row["max_context_window"], 272000);
+            assert!(row.get("auto_compact_token_limit").is_none());
+            assert_eq!(row["input_modalities"], json!(["text"]));
+        }
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -170,6 +391,12 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
     )
     .unwrap();
     assert_eq!(menu_slugs(&catalog), ["text-a"]);
+    assert_eq!(catalog["models"][0]["base_instructions"], CODEX_PROMPT);
+    assert_eq!(catalog["models"][0]["context_window"], 32768);
+    assert!(catalog["models"][0].get("max_context_window").is_none());
+    assert!(catalog["models"][0]
+        .get("auto_compact_token_limit")
+        .is_none());
     assert_eq!(
         control_catalog_get(&state, &path.replace(scope, "obsolete"))
             .await
@@ -187,8 +414,11 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
     .unwrap();
     assert_eq!(menu_slugs(&body), ["text-a"]);
     assert_eq!(body["models"][0]["context_window"], 32768);
-    assert_eq!(body["models"][0]["input_modalities"], json!(["text"]));
-    assert_eq!(body["models"][0]["shell_type"], "disabled");
+    assert_eq!(
+        body["models"][0]["input_modalities"],
+        json!(["text", "image"])
+    );
+    assert_eq!(body["models"][0]["shell_type"], "shell_command");
     assert!(body["models"][0].get("use_responses_lite").is_none());
     assert_eq!(
         conditional_menu(&state, "catalog-share", Some(&tag))
@@ -200,7 +430,7 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
     let fresh = conditional_menu(&state, "catalog-share", Some(&tag)).await;
     assert_eq!(fresh.status(), StatusCode::OK);
     let menu: Value = serde_json::from_slice(
-        &axum::body::to_bytes(fresh.into_body(), 65536)
+        &axum::body::to_bytes(fresh.into_body(), 128 * 1024)
             .await
             .unwrap(),
     )
@@ -214,8 +444,17 @@ async fn codex_share_catalog_tracks_policy_pagination_and_real_responses_target(
             .find(|r| r["slug"] == id)
             .unwrap()
     };
-    assert_eq!(by_slug("opaque-unknown")["shell_type"], "disabled");
+    assert_eq!(by_slug("opaque-unknown")["shell_type"], "shell_command");
+    assert_eq!(
+        by_slug("opaque-unknown")["description"],
+        "Model ID only. Capabilities unverified."
+    );
+    assert_eq!(by_slug("opaque-unknown")["context_window"], 272000);
     assert_eq!(by_slug("text-b")["shell_type"], "shell_command");
+    for row in menu["models"].as_array().unwrap() {
+        assert_eq!(row["input_modalities"], json!(["text", "image"]));
+        assert_eq!(row["base_instructions"], CODEX_PROMPT);
+    }
     assert_eq!(
         by_slug("text-b")["input_modalities"],
         json!(["text", "image"])
@@ -494,7 +733,10 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
             }
             assert_eq!(find("gpt-4o")["shell_type"], "shell_command");
             for id in ["gpt-6.3-astra-preview", "gpt-6.2-astra-healthcare"] {
-                assert_eq!(find(id)["shell_type"], "disabled");
+                assert_eq!(find(id)["shell_type"], "shell_command");
+                assert_eq!(find(id)["base_instructions"], CODEX_PROMPT);
+                assert_eq!(find(id)["input_modalities"], json!(["text", "image"]));
+                assert_eq!(find(id)["context_window"], 272000);
             }
             for id in [
                 "gpt-4o",
@@ -518,7 +760,7 @@ async fn codex_share_catalog_openai_api_picker_uses_the_public_responses_contrac
         .find(|row| row["slug"] == "gpt-6.3-astra")
         .unwrap();
     assert_eq!(astra["supported_reasoning_levels"], json!([]));
-    assert_eq!(astra["shell_type"], "disabled");
+    assert_eq!(astra["shell_type"], "shell_command");
     assert!(astra["default_reasoning_level"].is_null());
     assert!(menu_slugs(&menu).contains(&"gpt-5-search-api"));
     server.abort();
@@ -974,13 +1216,14 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
             }
             ([("etag","\"upstream\"")],Json(json!({"extra":{"version":7},"models":[
                 {"slug":format!("private-{account}"),"visibility":"list","new_capability":{"arbitrary":true},
+                 "max_context_window":65536,"auto_compact_token_limit":12345,
                  "supported_reasoning_levels":[{"effort":"medium"},{"effort":"persistent"}],
                  "model_messages":{"persistent_instructions":"test","persistent_turn_budget":{"budget_seconds":60}}},
                 {"slug":"shared","visibility":"hide","new_capability":"preserved"}]}))).into_response()
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    for id in ["alpha", "beta", "filtered"] {
+    for id in ["alpha", "beta", "filtered", "catalog-share"] {
         let policy = if id == "filtered" {
             catalog_allowlist(&["shared"])
         } else {
@@ -988,6 +1231,27 @@ async fn codex_share_catalog_native_preserves_rows_scopes_and_conditional_respon
         };
         bind_oauth_catalog(&state, AppKind::Codex, id, &url, policy).await;
     }
+    let runtime =
+        control_catalog_get(&state, "/_share-router/share-runtime?shareId=catalog-share").await;
+    let scope = runtime.headers()["x-tokenswitch-catalog-scope"]
+        .to_str()
+        .unwrap();
+    let path = format!("/_share-router/model-catalog?shareId=catalog-share&app=codex&providerId=native-catalog-share&version=0.177.0&scope={scope}");
+    let control = control_catalog_get(&state, &path).await;
+    assert_eq!(control.status(), StatusCode::OK);
+    let catalog: Value = serde_json::from_slice(
+        &axum::body::to_bytes(control.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(catalog["models"][0]["max_context_window"], 65536);
+    assert_eq!(catalog["models"][0]["auto_compact_token_limit"], 12345);
+    assert!(catalog["models"][0].get("context_window").is_none());
+    assert_eq!(
+        catalog["models"][1],
+        json!({"slug":"shared","visibility":"hide","new_capability":"preserved"})
+    );
     for id in ["alpha", "beta"] {
         let native = conditional_menu(&state, id, None).await;
         let (parts, body) = native.into_parts();
@@ -1293,7 +1557,7 @@ async fn exercise_released_codex_cli(public_api: bool) {
     let calls = selected.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "text-b");
-    assert!(!calls[0].2);
+    assert!(calls[0].2);
     proxy.abort();
     upstream.abort();
 }
@@ -1313,7 +1577,7 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
             async move {
                 match index {
                     0 => StatusCode::NOT_FOUND.into_response(),
-                    1 => Json(json!({"data":[{"id":"Next-V2"},{"id":"revoked","disabled":true}]}))
+                    1 => Json(json!({"data":[{"id":"Next-V2","supports_tool_use":false},{"id":"revoked","disabled":true}]}))
                         .into_response(),
                     2 => Json(json!({"data":[]})).into_response(),
                     3 => StatusCode::FORBIDDEN.into_response(),
@@ -1403,6 +1667,10 @@ async fn codex_share_catalog_coding_plans_publish_only_their_regional_contracts(
         let menu = signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::OK).await;
         assert_eq!(menu["source"], "upstream_coding_plan");
         assert_eq!(menu_slugs(&menu), expected.into_iter().collect::<Vec<_>>());
+        if expected.is_some() {
+            assert_eq!(menu["models"][0]["shell_type"], "disabled");
+            assert_eq!(menu["models"][0]["base_instructions"], SHORT_PROMPT);
+        }
     }
     state.provider_model_menus.clear().await;
     signed_catalog_get(&state, share, SHARE_MENU_PATH, StatusCode::FORBIDDEN).await;
