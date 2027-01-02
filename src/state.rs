@@ -1230,6 +1230,8 @@ pub struct ServerStateInner {
     usage_finalizers: usage_finalizers::UsageFinalizers,
     accounting: accounting::Accounting,
     pub(crate) usage: RwLock<UsageStore>,
+    #[cfg(test)]
+    pub(crate) test_usage_query_units: Option<u32>,
     pub(crate) usage_dashboard: crate::api::usage::DashboardQueue,
     shares_persistence: StorePersistenceCoordinator,
     pub(crate) shares: RwLock<ShareStore>,
@@ -1583,6 +1585,35 @@ pub(crate) struct PreparedDevinAccount {
 }
 
 pub type ServerState = Arc<ServerStateInner>;
+
+#[cfg(test)]
+pub(crate) fn usage_test_state() -> ServerState {
+    use crate::repository::server_sqlite;
+    let state = tests::test_state();
+    let dir = state.config_dir.clone();
+    drop(state);
+    server_sqlite::activate_authority(&dir).unwrap();
+    tests::test_state_at(dir)
+}
+
+enum UsageLane {
+    Query,
+    Report,
+}
+
+pub(crate) struct UsageRead {
+    snapshot: UsageStore,
+    permit: (Instant, tokio::sync::OwnedSemaphorePermit),
+}
+
+impl UsageRead {
+    pub(crate) async fn run<T: Send + 'static>(
+        self,
+        query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        ServerStateInner::run_usage_query(self.snapshot, query, self.permit).await
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GrokBearerDigest([u8; 32]);
@@ -8456,6 +8487,8 @@ impl ServerStateInner {
             usage_finalizers: usage_finalizers::UsageFinalizers::default(),
             accounting: accounting::Accounting::default(),
             usage: RwLock::new(usage),
+            #[cfg(test)]
+            test_usage_query_units: None,
             usage_dashboard: Default::default(),
             shares_persistence: StorePersistenceCoordinator::default(),
             shares: RwLock::new(shares),
@@ -15212,33 +15245,65 @@ impl ServerStateInner {
         &self,
         query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        // Never wait for the query slot under a read lock, or wait for a
-        // writer while owning a slot the writer may need. Snapshot only
-        // when both resources are available together.
-        let (snapshot, permit) = loop {
-            let permit = Self::usage_query_permit().await?;
+        self.begin_usage_read(UsageLane::Query)
+            .await?
+            .run(query)
+            .await
+    }
+
+    pub(crate) async fn query_usage_report<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        self.begin_usage_report().await?.run(query).await
+    }
+
+    pub(crate) async fn begin_usage_report(&self) -> anyhow::Result<UsageRead> {
+        self.begin_usage_read(UsageLane::Report).await
+    }
+
+    async fn begin_usage_read(&self, lane: UsageLane) -> anyhow::Result<UsageRead> {
+        // Never wait for a slot under a read lock or for a writer while
+        // owning a slot the writer may need.
+        loop {
+            let permit = match lane {
+                UsageLane::Query => {
+                    let units = Self::usage_query_units();
+                    #[cfg(test)]
+                    let units = self.test_usage_query_units.unwrap_or(units);
+                    Self::usage_query_permit(units).await?
+                }
+                UsageLane::Report => {
+                    // Even under pressure, one scan must leave accounting free.
+                    static REPORT_SLOT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                        std::sync::OnceLock::new();
+                    let queued = Instant::now();
+                    let permit = REPORT_SLOT
+                        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .context("Usage report slot closed")?;
+                    (queued, permit)
+                }
+            };
             if let Ok(usage) = self.usage.try_read() {
-                break (usage.read_snapshot(), permit);
+                return Ok(UsageRead {
+                    snapshot: usage.read_snapshot(),
+                    permit,
+                });
             }
             drop(permit);
             drop(self.usage.read().await);
-        };
-        Self::run_usage_query(snapshot, query, permit).await
+        }
     }
 
-    async fn usage_query_permit() -> anyhow::Result<(Instant, tokio::sync::OwnedSemaphorePermit)> {
+    async fn usage_query_permit(
+        units: u32,
+    ) -> anyhow::Result<(Instant, tokio::sync::OwnedSemaphorePermit)> {
         static QUERY_SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let queued = Instant::now();
-        // A query owns both slots on one CPU or during memory pressure.
-        // The FIFO semaphore also drains existing parallel reads safely.
-        let units = if crate::infra::resources::current().workers == 1
-            || crate::infra::resources::constrained()
-        {
-            2
-        } else {
-            1
-        };
         let permit = QUERY_SLOTS
             .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
             .clone()
@@ -15248,11 +15313,27 @@ impl ServerStateInner {
         Ok((queued, permit))
     }
 
+    fn usage_query_units() -> u32 {
+        // A query owns both slots on one CPU or during memory pressure.
+        // The FIFO semaphore also drains existing parallel reads safely.
+        if crate::infra::resources::current().workers == 1 || crate::infra::resources::constrained()
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     pub(crate) async fn query_usage_snapshot<T: Send + 'static>(
         snapshot: UsageStore,
         query: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        Self::run_usage_query(snapshot, query, Self::usage_query_permit().await?).await
+        Self::run_usage_query(
+            snapshot,
+            query,
+            Self::usage_query_permit(Self::usage_query_units()).await?,
+        )
+        .await
     }
 
     async fn run_usage_query<T: Send + 'static>(

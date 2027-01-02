@@ -77,7 +77,13 @@ Codex Share 的 `GET /v1/models?client_version=…` 和 `/models?client_version=
 
 原生 Codex OAuth 使用 Client 配置的出站 Codex 身份版本查询上游目录。透传保留上游清单及 ETag，固定模式保留匹配条目的原始字段。合成清单和裁剪后的原生清单按最终响应生成 ETag。Devin 使用 Responses Lite，其余合成条目使用标准 Responses。Buddy 使用当前账号模型的上游默认推理档位，Trae 国际 raw 只发布同账号和 App 有成功生成回执的目录项。隐藏的 Web Session 仅接受无工具的文本请求，CLI 菜单为空。
 
-上游提供完整空集时返回空菜单。Custom HTTP 仅在目录首请求返回 404、405 或 501 时使用已配置目标。签名 Share 保留上游认证失败和限流的状态码，以及可用的 `Retry-After`。不完整分页返回错误。管理员读取 HTTP 目录时，上游 Key 失效返回 502，保留管理员登录会话。仅有 ID 的混合目录需要模型类型、路由能力或显式配置支持文本推理。CLI 的 `model_catalog_url` 填与推理同源的完整 `…/v1/models` 地址，兼容 0.170.0 和 0.175.0。0.175.0 的隐式 HTTPS 网关发现限读 1 MiB，大目录使用显式地址。CLI 会复用本地新鲜快照，策略变更在下一次在线刷新时可见。
+上游提供完整空集时返回空菜单。Custom HTTP 仅在目录首请求返回 404、405 或 501 时使用已配置目标。签名 Share 保留上游认证失败和限流的状态码，以及可用的 `Retry-After`。不完整分页返回错误。管理员读取 HTTP 目录时，上游 Key 失效返回 502，保留管理员登录会话。混合目录保留只有 ID 的陌生文本候选，仍剔除明确不可用的模型和可识别的非对话产品。「连接」生成的 `model_catalog_url` 为 `<base>/models`，其中 `<base>` 与推理的 `base_url` 一致。Codex 追加 `?client_version=…` 后，Router 按版本选择目录缓存，忽略未知查询参数。0.175.0 的隐式 HTTPS 网关发现限读 1 MiB，大目录使用显式地址。CLI 会复用本地新鲜快照，策略变更在下一次在线刷新时可见。
+
+Client 直接返回的合成 CLI 菜单沿用 [Codex 本机 Shell 默认值](../provider/codex-oauth.md#codex-cli-本机-shell)。缺少工具声明时允许本机命令，明确关闭时使用短说明并禁用命令。未声明的窗口按 272000 计算，直通 HTTP 的未知输入类型按图文处理。已声明的限制优先，管理员页面和普通 SDK 列表不补这些默认值。Devin 的说明、Zen 菜单与原生 OAuth 转发各自保持原协议。
+
+合成菜单先计算所有模型使用短说明时的 JSON 字节数，再用剩余空间按顺序给可用工具的模型补完整说明。CLI 直接请求的预算是 7 MiB，签名控制面 `/_share-router/model-catalog` 的预算是 1.5 MiB。短说明的目录本身超过预算时仍保留全部行。直连 Client 且接受 gzip 的 CLI 请求返回压缩正文，原文与 gzip 共用按未压缩内容和模型策略计算的弱 ETag。两种响应和 304 均带 `Vary: Accept-Encoding`。
+
+Router 命中缓存时直接返回控制面目录，单份读取上限为 2 MiB。网页也从这份目录读取窗口和输入类型。合成条目缺少有效窗口时只补 `max_context_window: 272000`。Codex 用它自动压缩对话，并在上下文超限时将用量标满。网页只读 `context_window` 或 `contextWindow`，不会把这个默认值当作真实窗口。已知窗口时保留原值。控制面不补默认图片能力，原生 Codex 目录和 Zen 菜单保持原有行为。
 
 ### 接口与模型
 

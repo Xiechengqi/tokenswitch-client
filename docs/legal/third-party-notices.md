@@ -67,3 +67,11 @@ the reference checkout is not an input to builds or runtime. The separately
 downloaded official Bun 1.4.4 runtime retains its own MIT and bundled third-party
 licenses; its fixed artifacts and checksums are recorded in
 `assets/contract/opencode-zen-runtime.json`.
+
+The fallback instructions in `assets/third-party/codex-prompt.md` are an
+unmodified copy of the [OpenAI Codex prompt](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/models-manager/prompt.md)
+at commit `f8cc658d4616a071489aa0d2d67a04b57cb20412`, Copyright 2025 OpenAI.
+The [Apache License 2.0](../../assets/third-party/codex-prompt.LICENSE)
+and [upstream NOTICE](../../assets/third-party/codex-prompt.NOTICE) accompany
+the snapshot. The Client embeds this local text in synthetic Codex CLI model
+catalogs. Its SHA-256 is recorded in `SOURCE_PROVENANCE.json`.

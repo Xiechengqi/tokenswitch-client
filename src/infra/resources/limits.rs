@@ -109,7 +109,8 @@ impl Limits {
             background: (1 + spare / 192).min(workers).min(8),
             password_workers: (1 + spare / 128).min(workers).min(8),
             report_bytes: (1 + spare / 64).min(64) * MIB,
-            reports: (control * 2).min(32),
+            // One dashboard plus the two home reports can share a single scan.
+            reports: (control * 2).clamp(8, 32),
         }
     }
     // Do not reserve an entire request budget for every tiny prompt. The
@@ -244,6 +245,7 @@ mod tests {
         observed.memory = Some(100 * MIB as u64);
         let low = base.current(observed);
         assert_eq!((low.workers, low.inflight, low.transient), (1, 1, 20));
+        assert_eq!(low.reports, 8);
         observed.memory = Some(8192 * MIB as u64);
         observed.cpus = Some(32);
         let back = base.current(observed);

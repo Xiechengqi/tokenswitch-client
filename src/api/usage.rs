@@ -4,8 +4,9 @@ use crate::domain::accounts::store::{
 };
 use crate::domain::providers::runtime::authoritative_managed_account;
 use crate::domain::usage::query::{
-    FacetsReport, OverviewReport, RecentSharesReport, RequestsReport, TrendsReport, UsageOverview,
-    UsageQuery, UsageReport, UsageReportLimit,
+    ClientsReport, FacetsReport, ModelsReport, OverviewReport, ProviderBundlesReport,
+    RecentSharesReport, RequestsReport, SharesReport, TrendsReport, UsageOverview, UsageQuery,
+    UsageReport, UsageReportLimit,
 };
 use crate::domain::usage::store::{UsageLog, UsageStore};
 use crate::infra::{resident_memory, resources};
@@ -47,14 +48,14 @@ trait DashboardTask: Send {
     fn query(&self) -> &UsageQuery;
     fn closed(&self) -> bool;
     fn prepare(&mut self, usage: &UsageStore) -> bool;
-    fn observe(&mut self, log: &UsageLog);
-    fn complete(self: Box<Self>, usage: &UsageStore);
+    fn observe(&mut self, usage: &UsageStore, log: &UsageLog);
+    fn complete(self: Box<Self>, usage: &UsageStore, scan_ms: u128);
 }
 
 struct DashboardItem<R: UsageReport> {
     query: UsageQuery,
     report: R,
-    sender: oneshot::Sender<anyhow::Result<R::Output>>,
+    sender: oneshot::Sender<anyhow::Result<(R::Output, u128)>>,
     error: Option<anyhow::Error>,
     _slot: Arc<OwnedSemaphorePermit>,
 }
@@ -72,19 +73,19 @@ impl<R: UsageReport> DashboardTask for DashboardItem<R> {
         self.report.prepare(usage, &self.query)
     }
 
-    fn observe(&mut self, log: &UsageLog) {
+    fn observe(&mut self, usage: &UsageStore, log: &UsageLog) {
         if self.error.is_none() {
-            self.error = self.report.observe(&self.query, log).err();
+            self.error = self.report.observe(usage, &self.query, log).err();
         }
     }
 
-    fn complete(self: Box<Self>, usage: &UsageStore) {
+    fn complete(self: Box<Self>, usage: &UsageStore, scan_ms: u128) {
         if !self.closed() {
             let result = match self.error {
                 Some(error) => Err(error),
                 None => self.report.finish(&self.query, usage),
             };
-            let _ = self.sender.send(result);
+            let _ = self.sender.send(result.map(|data| (data, scan_ms)));
         }
     }
 }
@@ -130,40 +131,59 @@ impl DashboardQueue {
         if tasks.is_empty() {
             return Ok(());
         }
+        // Time the shared read after admission, before individual replies are built.
+        let started = std::time::Instant::now();
         let mut needs_scan = false;
         for task in &mut tasks {
             needs_scan |= task.prepare(usage);
         }
         if needs_scan {
             let bounds = usage.report_selection(tasks.iter().map(|task| task.query()))?;
-            usage.visit_logs(&bounds, |log| {
+            #[derive(Debug, thiserror::Error)]
+            #[error("all dashboard receivers disconnected")]
+            struct Disconnected;
+            let result = usage.visit_logs(&bounds, |log| {
+                tasks.retain(|task| !task.closed());
                 for task in &mut tasks {
-                    task.observe(log);
+                    task.observe(usage, log);
                 }
+                anyhow::ensure!(!tasks.is_empty(), Disconnected);
                 Ok(())
-            })?;
+            });
+            if let Err(error) = result {
+                if error.is::<Disconnected>() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
+        let scan_ms = started.elapsed().as_millis();
         for task in tasks {
-            task.complete(usage);
+            task.complete(usage, scan_ms);
         }
         Ok(())
     }
 
     async fn collect(state: ServerState, permit: resources::Permit) {
-        tokio::time::sleep(Duration::from_millis(
-            8 / resources::current().workers.min(8) as u64,
-        ))
-        .await;
+        // Concurrent browser requests can arrive on separate tunnel streams
+        // a few milliseconds apart even on a many-core host.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Err(error) = Self::collect_ready(&state, permit).await {
+            tracing::error!(%error, "read Usage dashboard failed");
+        }
+    }
+
+    async fn collect_ready(state: &ServerState, permit: resources::Permit) -> anyhow::Result<()> {
+        // Keep the batch open while a previous scan owns the reader. Drain
+        // even on acquisition failure so no caller is left without a worker.
+        let read = state.begin_usage_report().await;
         let tasks = std::mem::take(&mut *state.usage_dashboard.pending.lock().await);
-        if let Err(error) = state
-            .query_usage(move |usage| {
+        read?
+            .run(move |usage| {
                 let _permit = permit;
                 Self::scan(usage, tasks)
             })
             .await
-        {
-            tracing::error!(%error, "read Usage dashboard failed");
-        }
     }
 }
 
@@ -215,7 +235,7 @@ async fn dashboard_report<R: UsageReport>(
     state: &ServerState,
     query: UsageQuery,
     report: R,
-) -> Result<DashboardReply<R::Output>, ApiError> {
+) -> Result<(R::Output, u128, Arc<OwnedSemaphorePermit>), ApiError> {
     let queue = &state.usage_dashboard;
     let slot = queue.slot()?;
     let (sender, receiver) = oneshot::channel();
@@ -239,22 +259,7 @@ async fn dashboard_report<R: UsageReport>(
     receiver
         .await
         .map_err(|_| ApiError::internal("Usage history is unavailable"))?
-        .map(|data| DashboardReply(data, slot))
-        .map_err(dashboard_error)
-}
-
-async fn other_dashboard_report<T: Send + 'static>(
-    state: &ServerState,
-    report: impl FnOnce(&UsageStore) -> anyhow::Result<T> + Send + 'static,
-) -> Result<DashboardReply<T>, ApiError> {
-    let slot = state.usage_dashboard.slot()?;
-    let permit = resources::start(resources::Work::Dashboard).map_err(|_| dashboard_busy())?;
-    state
-        .query_usage(move |usage| {
-            let _permit = permit;
-            report(usage).map(|data| DashboardReply(data, slot))
-        })
-        .await
+        .map(|(data, scan_ms)| (data, scan_ms, slot))
         .map_err(dashboard_error)
 }
 
@@ -338,7 +343,7 @@ pub(in crate::api) async fn usage_overview(
 ) -> Result<DashboardReply<UsageOverviewResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(mut data, slot) =
+    let (mut data, scan_ms, slot) =
         dashboard_report(&state, query, OverviewReport::default()).await?;
     if !data.blocked_callers.is_empty() {
         resolve_blocked_callers(&mut data, &state, now_ms() as i64).await;
@@ -352,7 +357,10 @@ pub(in crate::api) async fn usage_overview(
         }
     })
     .await;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(crate) async fn resolve_blocked_callers(
@@ -538,9 +546,12 @@ pub(in crate::api) async fn usage_trends(
             "windowMs produces more than 2000 trend points for this range",
         ));
     }
-    let DashboardReply(data, slot) =
+    let (data, scan_ms, slot) =
         dashboard_report(&state, query, TrendsReport::new(window_ms)).await?;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(in crate::api) async fn usage_facets(
@@ -550,7 +561,7 @@ pub(in crate::api) async fn usage_facets(
 ) -> Result<DashboardReply<UsageFacetsResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(mut data, slot) =
+    let (mut data, scan_ms, slot) =
         dashboard_report(&state, query, FacetsReport::default()).await?;
     resolve_usage_names(&state, |names| {
         for row in &mut data.bundles {
@@ -561,7 +572,10 @@ pub(in crate::api) async fn usage_facets(
         }
     })
     .await;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(in crate::api) async fn usage_provider_bundles(
@@ -572,17 +586,18 @@ pub(in crate::api) async fn usage_provider_bundles(
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
     let runtime = state.providers.read().await.runtime_index.clone();
-    let DashboardReply(mut data, slot) = other_dashboard_report(&state, move |usage| {
-        usage.query_provider_bundles(&query, &runtime)
-    })
-    .await?;
+    let (mut data, scan_ms, slot) =
+        dashboard_report(&state, query, ProviderBundlesReport::new(runtime)).await?;
     resolve_usage_names(&state, |names| {
         for row in &mut data {
             names.bundle(&row.bundle_id, &mut row.provider_name);
         }
     })
     .await;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(in crate::api) async fn usage_models(
@@ -592,9 +607,11 @@ pub(in crate::api) async fn usage_models(
 ) -> Result<DashboardReply<UsageModelsResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
-        other_dashboard_report(&state, move |usage| usage.query_models(&query)).await?;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    let (data, scan_ms, slot) = dashboard_report(&state, query, ModelsReport::default()).await?;
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(in crate::api) async fn usage_clients(
@@ -604,9 +621,11 @@ pub(in crate::api) async fn usage_clients(
 ) -> Result<DashboardReply<UsageClientsResponse>, ApiError> {
     require_session(&state, &headers).await?;
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(data, slot) =
-        other_dashboard_report(&state, move |usage| usage.query_clients(&query)).await?;
-    Ok(DashboardReply(UsageDataResponse { data, meta }, slot))
+    let (data, scan_ms, slot) = dashboard_report(&state, query, ClientsReport::default()).await?;
+    Ok(DashboardReply(
+        UsageDataResponse::report(data, meta, scan_ms),
+        slot,
+    ))
 }
 
 pub(in crate::api) async fn usage_shares(
@@ -618,19 +637,27 @@ pub(in crate::api) async fn usage_shares(
     let recent = params.recent;
     let (query, meta) = usage_query(params)?;
     if recent {
-        let DashboardReply(data, slot) =
+        let (data, _, slot) =
             dashboard_report(&state, query, RecentSharesReport::default()).await?;
-        return Ok(DashboardReply(UsageDataResponse { data, meta }, slot).into_response());
+        return Ok(DashboardReply(
+            UsageDataResponse {
+                data,
+                meta,
+                scan_ms: None,
+            },
+            slot,
+        )
+        .into_response());
     }
-    let DashboardReply(mut data, slot) =
-        other_dashboard_report(&state, move |usage| usage.query_shares(&query)).await?;
+    let (mut data, scan_ms, slot) =
+        dashboard_report(&state, query, SharesReport::default()).await?;
     resolve_usage_names(&state, |names| {
         for row in &mut data {
             names.share(&row.share_id, &mut row.share_name);
         }
     })
     .await;
-    Ok(DashboardReply(UsageSharesResponse { data, meta }, slot).into_response())
+    Ok(DashboardReply(UsageSharesResponse::report(data, meta, scan_ms), slot).into_response())
 }
 
 pub(in crate::api) async fn usage_requests(
@@ -645,7 +672,7 @@ pub(in crate::api) async fn usage_requests(
         .unwrap_or(DEFAULT_USAGE_REQUEST_LIMIT)
         .clamp(1, MAX_USAGE_REQUEST_LIMIT);
     let (query, meta) = usage_query(params)?;
-    let DashboardReply(page, slot) =
+    let (page, scan_ms, slot) =
         dashboard_report(&state, query, RequestsReport::new(cursor, limit)).await?;
     let (mut data, next_cursor, total) = page.map_err(|error| match error {
         crate::domain::usage::query::UsageCursorError::NotFound => ApiError::bad_request(
@@ -663,6 +690,7 @@ pub(in crate::api) async fn usage_requests(
     .await;
     Ok(DashboardReply(
         UsageRequestPageResponse {
+            scan_ms,
             data: data.into_iter().map(Into::into).collect(),
             meta: UsageRequestPageMeta {
                 from_ms: meta.from_ms,
@@ -682,20 +710,24 @@ pub(in crate::api) async fn usage_request_detail(
     Path(id): Path<String>,
 ) -> Result<DashboardReply<UsageRequestDetailResponse>, ApiError> {
     require_session(&state, &headers).await?;
-    let DashboardReply(log, slot) = other_dashboard_report(&state, move |usage| {
-        Ok(usage.find_request(&id)?.filter(|log| {
-            log.is_user_inference()
-                && log.created_at_ms
-                    >= now_ms()
-                        .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS)
-        }))
-    })
-    .await?;
+    let slot = state.usage_dashboard.slot()?;
+    let log = state
+        .query_usage(move |usage| {
+            Ok(usage.find_request(&id)?.filter(|log| {
+                log.is_user_inference()
+                    && log.created_at_ms
+                        >= now_ms()
+                            .saturating_sub(crate::domain::usage::store::USAGE_DETAIL_RETENTION_MS)
+            }))
+        })
+        .await
+        .map_err(dashboard_error)?;
     let mut log = log.ok_or_else(|| ApiError::not_found("usage request not found"))?;
     resolve_usage_names(&state, |names| names.request(&mut log)).await;
     let generated_at_ms = now_ms();
     Ok(DashboardReply(
         UsageDataResponse {
+            scan_ms: None,
             meta: UsageResponseMeta {
                 from_ms: log.started_at_ms,
                 to_ms: log.completed_at_ms.max(log.started_at_ms).saturating_add(1),
@@ -1151,16 +1183,16 @@ mod dashboard_tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct TestHistory {
         logs: Vec<UsageLog>,
-        visits: AtomicUsize,
+        visits: Arc<AtomicUsize>,
         corrupt: bool,
     }
 
     impl UsageHistory for TestHistory {
         fn snapshot(&self) -> anyhow::Result<Arc<dyn UsageHistory>> {
-            unreachable!("scan receives the existing snapshot")
+            Ok(Arc::new(self.clone()))
         }
 
         fn visit(
@@ -1225,14 +1257,13 @@ mod dashboard_tests {
         assert_eq!(view(old)["endToEndDurationMs"], 23);
     }
 
+    type ReportReceiver<T> = oneshot::Receiver<anyhow::Result<(T, u128)>>;
+
     fn job<R: UsageReport>(
         queue: &DashboardQueue,
         query: UsageQuery,
         report: R,
-    ) -> (
-        Box<dyn DashboardTask>,
-        oneshot::Receiver<anyhow::Result<R::Output>>,
-    ) {
+    ) -> (Box<dyn DashboardTask>, ReportReceiver<R::Output>) {
         let (sender, receiver) = oneshot::channel();
         let item = DashboardItem {
             query,
@@ -1260,7 +1291,7 @@ mod dashboard_tests {
                 extra,
                 row("a", "alice", 100),
             ],
-            visits: AtomicUsize::new(0),
+            visits: Default::default(),
             corrupt: false,
         });
         let usage = UsageStore {
@@ -1294,7 +1325,7 @@ mod dashboard_tests {
         assert_eq!(error.retryable, Some(true));
         DashboardQueue::scan(&usage, vec![overview, trends, facets, requests]).unwrap();
         assert_eq!(history.visits.load(Ordering::Relaxed), 1);
-        let metrics = totals.blocking_recv().unwrap().unwrap().metrics;
+        let metrics = totals.blocking_recv().unwrap().unwrap().0.metrics;
         assert_eq!(
             (
                 metrics.request_count,
@@ -1303,7 +1334,7 @@ mod dashboard_tests {
             ),
             (3, 8, 2)
         );
-        let points = series.blocking_recv().unwrap().unwrap();
+        let points = series.blocking_recv().unwrap().unwrap().0;
         assert_eq!(
             points
                 .iter()
@@ -1311,10 +1342,10 @@ mod dashboard_tests {
                 .collect::<Vec<_>>(),
             [0, 1]
         );
-        let facets = values.blocking_recv().unwrap().unwrap();
+        let facets = values.blocking_recv().unwrap().unwrap().0;
         assert_eq!(facets.users.len(), 1);
         assert_eq!(facets.users[0].user_email, "bob");
-        let (items, next, total) = page.blocking_recv().unwrap().unwrap().unwrap();
+        let (items, next, total) = page.blocking_recv().unwrap().unwrap().0.unwrap();
         assert_eq!(items[0].request_id, "b");
         assert_eq!(next.as_deref(), Some("b"));
         assert_eq!(total, 3);
@@ -1324,7 +1355,7 @@ mod dashboard_tests {
         let (overview, totals) = job(&queue, UsageQuery::default(), OverviewReport::default());
         DashboardQueue::scan(&usage, vec![requests, overview]).unwrap();
         assert_eq!(
-            bad_cursor.blocking_recv().unwrap().unwrap().unwrap_err(),
+            bad_cursor.blocking_recv().unwrap().unwrap().0.unwrap_err(),
             UsageCursorError::NotFound
         );
         assert_eq!(
@@ -1332,6 +1363,7 @@ mod dashboard_tests {
                 .blocking_recv()
                 .unwrap()
                 .unwrap()
+                .0
                 .metrics
                 .request_count,
             5
@@ -1371,7 +1403,7 @@ mod dashboard_tests {
     fn cancellation_cannot_free_capacity_early_or_publish_partial_results() {
         let history = Arc::new(TestHistory {
             logs: vec![row("one", "alice", 100)],
-            visits: AtomicUsize::new(0),
+            visits: Default::default(),
             corrupt: true,
         });
         let usage = UsageStore {
@@ -1398,5 +1430,374 @@ mod dashboard_tests {
         drop(receiver);
         DashboardQueue::scan(&usage, vec![cancelled]).unwrap();
         assert_eq!(history.visits.load(Ordering::Relaxed), 1);
+    }
+    #[tokio::test]
+    async fn blocked_report_never_holds_accounting_slots_even_when_cancelled() {
+        for units in [1, 2] {
+            let state = crate::state::ServerStateInner::configure_test_state(
+                crate::state::usage_test_state(),
+                |s| s.test_usage_query_units = Some(units),
+            );
+            let (entered, started) = oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let scan = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    state
+                        .query_usage_report(move |_| {
+                            entered.send(()).unwrap();
+                            let _ = blocked.recv();
+                            Ok(())
+                        })
+                        .await
+                }
+            });
+            started.await.unwrap();
+            scan.abort();
+            let _ = scan.await;
+            let mut next = std::pin::pin!(state.begin_usage_report());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                state
+                    .push_usage_log(row("live", "alice", now_ms()))
+                    .await
+                    .unwrap();
+                let saved = state.query_usage(|u| u.find_request("live")).await.unwrap();
+                assert_eq!(saved.unwrap().request_id, "live");
+            })
+            .await
+            .expect("accounting queued behind the scan");
+            assert!(futures_util::poll!(&mut next).is_pending());
+            release.send(()).unwrap();
+            drop(next.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn eight_reports_arriving_while_waiting_share_one_scan() {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let state = crate::state::ServerStateInner::configure_test_state(
+            crate::state::usage_test_state(),
+            |s| {
+                s.usage.get_mut().history = Some(Arc::new(TestHistory {
+                    logs: vec![row("first", "alice", 100)],
+                    visits: visits.clone(),
+                    corrupt: false,
+                }));
+            },
+        );
+        let held = state.begin_usage_report().await.unwrap();
+        let queue = &state.usage_dashboard;
+        let mut replies = Vec::new();
+        for _ in 0..4 {
+            let (task, reply) = job(queue, UsageQuery::default(), OverviewReport::default());
+            queue.pending.lock().await.push(task);
+            replies.push(reply);
+        }
+        let mut collecting = std::pin::pin!(DashboardQueue::collect_ready(
+            &state,
+            resources::start(resources::Work::Dashboard).unwrap()
+        ));
+        assert!(futures_util::poll!(&mut collecting).is_pending());
+        assert_eq!(queue.pending.lock().await.len(), 4);
+        for _ in 0..4 {
+            let (task, reply) = job(queue, UsageQuery::default(), OverviewReport::default());
+            queue.pending.lock().await.push(task);
+            replies.push(reply);
+        }
+        drop(held);
+        collecting.await.unwrap();
+        for reply in replies {
+            assert_eq!(reply.await.unwrap().unwrap().0.metrics.request_count, 1);
+        }
+        assert_eq!(visits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn dashboard_reports_share_scan_ms_in_json() {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let state = crate::state::ServerStateInner::configure_test_state(
+            crate::state::usage_test_state(),
+            |s| {
+                s.usage.get_mut().history = Some(Arc::new(TestHistory {
+                    logs: vec![],
+                    visits: visits.clone(),
+                    corrupt: false,
+                }));
+            },
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tokenswitch-web-user-email",
+            "owner@example.com".parse().unwrap(),
+        );
+        macro_rules! report {
+            ($handler:ident) => {
+                async {
+                    let response = $handler(
+                        State(state.clone()),
+                        headers.clone(),
+                        Query(UsageQueryParams::default()),
+                    )
+                    .await
+                    .unwrap()
+                    .into_response();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+                        .await
+                        .unwrap();
+                    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    json["scanMs"].as_u64().expect("integer scanMs")
+                }
+            };
+        }
+        let (a, b, c, d, e, f, g, h) = tokio::join!(
+            report!(usage_overview),
+            report!(usage_trends),
+            report!(usage_facets),
+            report!(usage_requests),
+            report!(usage_shares),
+            report!(usage_models),
+            report!(usage_clients),
+            report!(usage_provider_bundles),
+        );
+        assert_eq!(visits.load(Ordering::Relaxed), 1);
+        assert_eq!([b, c, d, e, f, g, h], [a; 7]);
+    }
+
+    struct StopReport {
+        calls: Arc<AtomicUsize>,
+        disconnect: Option<ReportReceiver<()>>,
+    }
+    impl UsageReport for StopReport {
+        type Output = ();
+        const INFERENCE_ONLY: bool = false;
+        fn push(&mut self, _: &UsageLog) -> anyhow::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.disconnect.take().is_none() {
+                return Err(UsageReportLimit.into());
+            }
+            Ok(())
+        }
+        fn finish(self, _: &UsageQuery, _: &UsageStore) -> anyhow::Result<()> {
+            panic!("no partial result")
+        }
+    }
+
+    #[test]
+    fn report_limits_are_local_and_last_disconnect_stops_the_reader() {
+        let queue = DashboardQueue::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let logs = vec![row("one", "alice", 100), row("two", "alice", 101)];
+        let usage = UsageStore {
+            logs: logs.clone(),
+            ..Default::default()
+        };
+        let (bad, error) = job(
+            &queue,
+            UsageQuery::default(),
+            StopReport {
+                calls: calls.clone(),
+                disconnect: None,
+            },
+        );
+        let (ok, reply) = job(&queue, UsageQuery::default(), OverviewReport::default());
+        DashboardQueue::scan(&usage, vec![bad, ok]).unwrap();
+        assert!(error
+            .blocking_recv()
+            .unwrap()
+            .unwrap_err()
+            .is::<UsageReportLimit>());
+        assert_eq!(
+            reply
+                .blocking_recv()
+                .unwrap()
+                .unwrap()
+                .0
+                .metrics
+                .request_count,
+            2
+        );
+
+        // A final digest error proves whether the reader walked to the end.
+        let usage = UsageStore {
+            history: Some(Arc::new(TestHistory {
+                logs,
+                visits: Default::default(),
+                corrupt: true,
+            })),
+            ..Default::default()
+        };
+        let before = queue.slots.available_permits();
+        let (sender, receiver) = oneshot::channel();
+        let item = DashboardItem {
+            query: UsageQuery::default(),
+            report: StopReport {
+                calls: calls.clone(),
+                disconnect: Some(receiver),
+            },
+            sender,
+            error: None,
+            _slot: queue.slot().unwrap(),
+        };
+        DashboardQueue::scan(&usage, vec![Box::new(item)]).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(queue.slots.available_permits(), before);
+    }
+
+    #[tokio::test]
+    async fn merged_reports_match_individual_queries_across_archive_and_probe_boundaries() {
+        use crate::domain::providers::{
+            model::Provider, runtime::ProviderRuntimeIndex, store::ProviderStore,
+        };
+        use crate::domain::usage::{
+            query::OutcomeFilter,
+            store::{UsageOutcome, UsageProviderHealthResult, UsageState},
+        };
+        use crate::repository::server_sqlite;
+        let state = crate::state::usage_test_state();
+        let mut providers = ProviderStore::default();
+        providers.upsert(
+            AppKind::Codex,
+            Provider {
+                id: "provider".into(),
+                name: "Provider".into(),
+                settings_config: json!({
+                    "env": {"OPENAI_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_API_KEY": "fixture"}
+                }),
+                category: None,
+                meta: None,
+                extra: Default::default(),
+            },
+        );
+        let runtime =
+            Arc::new(ProviderRuntimeIndex::compile(&providers, &Default::default()).unwrap());
+        let plan = runtime.get(AppKind::Codex, "provider").unwrap();
+        let base = now_ms() - 10 * DEFAULT_USAGE_RANGE_MS;
+        let make = |id, start: u128, created: u128| {
+            let mut log = row(id, "alice", base + start);
+            log.created_at_ms = base + created;
+            log.completed_at_ms = log.started_at_ms + 1;
+            log.actual_model = Some("model".into());
+            log.client_family = Some("cli".into());
+            log.share_id = Some("team".into());
+            log
+        };
+        let mut probe = make("probe", 90, 150);
+        probe.record_kind = UsageRecordKind::HealthProbe;
+        probe.is_health_check = true;
+        probe.requested_model = Some("model".into());
+        probe.data_source = Some("tokenswitch-manual".into());
+        probe.provider_health_fingerprint = Some(plan.health_fingerprint());
+        probe.provider_health_result = Some(UsageProviderHealthResult {
+            status: "operational".into(),
+            retry_at_s: None,
+            http_status: Some(200),
+        });
+        let mut outside = probe.clone();
+        outside.request_id = "outside-probe".into();
+        outside.started_at_ms = base + 170;
+        outside.created_at_ms = base + 210;
+        let mut blocked = make("blocked", 130, 130);
+        blocked.failure_kind = Some("provider_requested_model_filtered".into());
+        blocked.status_code = 403;
+        blocked.outcome = UsageOutcome::ClientError;
+        let mut stopped = make("stopped", 140, 140);
+        stopped.status_code = 499;
+        stopped.outcome = UsageOutcome::Interrupted;
+        let mut pending = make("pending", 160, 160);
+        pending.outcome = UsageOutcome::Pending;
+        pending.usage_state = UsageState::Pending;
+        pending.completed_at_ms = 0;
+        let logs = vec![
+            make("in", 110, 80),
+            make("out", 99, 120),
+            probe,
+            outside,
+            blocked,
+            stopped,
+            pending,
+        ];
+        server_sqlite::replace_usage_records(
+            &state.config_dir,
+            &UsageStore {
+                logs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(server_sqlite::archive::archive_for_test(&state.config_dir) > 0);
+        let store = server_sqlite::read_runtime_usage(&state.config_dir).unwrap();
+        let usage = UsageStore {
+            history: Some(store.history.unwrap().snapshot().unwrap()),
+            ..Default::default()
+        };
+        let all = UsageQuery {
+            from_ms: Some(base + 100),
+            to_ms: Some(base + 200),
+            ..Default::default()
+        };
+        let scoped = UsageQuery {
+            app: Some(AppKind::Codex),
+            share_id: Some("team".into()),
+            user_email: Some("ALICE".into()),
+            actual_model: Some("model".into()),
+            client_family: Some("cli".into()),
+            ..all.clone()
+        };
+        let failed = UsageQuery {
+            outcome: Some(OutcomeFilter::Failed),
+            ..scoped.clone()
+        };
+        let queue = DashboardQueue {
+            slots: Arc::new(Semaphore::new(8)),
+            ..Default::default()
+        };
+        let (a, overview) = job(&queue, all.clone(), OverviewReport::default());
+        let (b, trends) = job(&queue, scoped.clone(), TrendsReport::new(50));
+        let (c, facets) = job(&queue, all.clone(), FacetsReport::default());
+        let (d, requests) = job(&queue, failed.clone(), RequestsReport::new(None, 1));
+        let (e, shares) = job(&queue, scoped.clone(), SharesReport::default());
+        let (f, models) = job(&queue, failed.clone(), ModelsReport::default());
+        let (g, clients) = job(&queue, scoped.clone(), ClientsReport::default());
+        let (h, bundles) = job(
+            &queue,
+            all.clone(),
+            ProviderBundlesReport::new(runtime.clone()),
+        );
+        DashboardQueue::scan(&usage, vec![a, b, c, d, e, f, g, h]).unwrap();
+        let totals = overview.await.unwrap().unwrap().0;
+        assert_eq!(totals.metrics.request_count, 4);
+        assert_eq!(json!(totals), json!(usage.query_overview(&all).unwrap()));
+        assert_eq!(
+            json!(trends.await.unwrap().unwrap().0),
+            json!(usage.query_trends(&scoped, 50).unwrap())
+        );
+        assert_eq!(
+            json!(facets.await.unwrap().unwrap().0),
+            json!(usage.query_facets(&all).unwrap())
+        );
+        assert_eq!(
+            json!(requests.await.unwrap().unwrap().0.unwrap()),
+            json!(usage.query_requests(&failed, None, 1).unwrap())
+        );
+        assert_eq!(
+            json!(shares.await.unwrap().unwrap().0),
+            json!(usage.query_shares(&scoped).unwrap())
+        );
+        assert_eq!(
+            json!(models.await.unwrap().unwrap().0),
+            json!(usage.query_models(&failed).unwrap())
+        );
+        assert_eq!(
+            json!(clients.await.unwrap().unwrap().0),
+            json!(usage.query_clients(&scoped).unwrap())
+        );
+        let services = bundles.await.unwrap().unwrap().0;
+        assert_eq!(services[0].surfaces[0].last_good_ms, Some(base + 150));
+        assert_eq!(
+            json!(services),
+            json!(usage.query_provider_bundles(&all, &runtime).unwrap())
+        );
     }
 }

@@ -3431,6 +3431,7 @@
     "recordKind": "記錄類型",
     "refreshInterval": "自動重新整理間隔",
     "refreshOff": "關閉",
+    "refreshSlower": "記錄較多，約每 {{seconds}} 秒重新整理一次",
     "refreshSeconds": "每 {{seconds}} 秒",
     "reportedTotal": "上游回報總量",
     "requestAgent": "請求用戶端",

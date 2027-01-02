@@ -16,7 +16,7 @@ pub(crate) fn claude_to_chat(input: &Value) -> Result<Value, TransformError> {
             .collect(),
     );
     header["messages"] = json!([]);
-    let mut output = transforms::anthropic_to_openai_chat(&header)?;
+    let mut output = transforms::anthropic_to_product_chat(&header, false)?;
     let mut messages = match std::mem::take(&mut output["messages"]) {
         Value::Array(messages) => messages,
         _ => Vec::new(),
@@ -25,7 +25,8 @@ pub(crate) fn claude_to_chat(input: &Value) -> Result<Value, TransformError> {
         .as_array()
         .ok_or_else(|| TransformError::new("Qoder messages must be an array"))?
     {
-        let mut converted = transforms::anthropic_to_openai_chat(&json!({"messages":[source]}))?;
+        let mut converted =
+            transforms::anthropic_to_product_chat(&json!({"messages":[source]}), false)?;
         let mut converted = match std::mem::take(&mut converted["messages"]) {
             Value::Array(messages) => messages,
             _ => Vec::new(),

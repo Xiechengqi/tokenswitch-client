@@ -55,6 +55,18 @@ pub(in crate::api) struct UsageResponseMeta {
 pub(in crate::api) struct UsageDataResponse<T> {
     pub(in crate::api) data: T,
     pub(in crate::api) meta: UsageResponseMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::api) scan_ms: Option<u128>,
+}
+
+impl<T> UsageDataResponse<T> {
+    pub(in crate::api) fn report(data: T, meta: UsageResponseMeta, scan_ms: u128) -> Self {
+        Self {
+            data,
+            meta,
+            scan_ms: Some(scan_ms),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -106,6 +118,7 @@ impl From<UsageLog> for UsageRequestView {
 pub(in crate::api) struct UsageRequestPageResponse {
     pub(in crate::api) data: Vec<UsageRequestView>,
     pub(in crate::api) meta: UsageRequestPageMeta,
+    pub(in crate::api) scan_ms: u128,
 }
 
 pub(in crate::api) type UsageOverviewResponse = UsageDataResponse<UsageOverview>;

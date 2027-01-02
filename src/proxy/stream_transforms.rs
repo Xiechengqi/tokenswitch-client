@@ -296,6 +296,11 @@ impl StreamEventTransformer {
                 super::openai_chat_compat::OpenAiChatStreamCanonicalizer::new(chat_compat_path);
             if strict_chat {
                 canonicalizer.require_terminal()
+            } else if upstream == Some(UpstreamFormat::OpenAiChat)
+                && super::adapters::generic_chat_provider(stored)
+                && !downstream_include_usage
+            {
+                canonicalizer.hide_usage_tail()
             } else {
                 canonicalizer
             }

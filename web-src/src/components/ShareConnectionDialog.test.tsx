@@ -247,6 +247,7 @@ it("shows local setup and only inserts a pasted key on copy", async () => {
   expect(copy).toHaveBeenLastCalledWith(`curl.exe -fsS '${base}/v1/models' -H 'Authorization: Bearer ${value}'`);
   await act(async () => commandButton(0).click());
   expect(copy).toHaveBeenLastCalledWith(document.querySelector("pre")!.textContent);
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining(`model_catalog_url = "${base}/v1/models"`));
   expect(document.body.innerHTML).not.toContain(value);
   expect(location.href).not.toContain(value);
   expect(fetch).not.toHaveBeenCalled();
@@ -303,6 +304,7 @@ it("keeps setup choices across apps and systems only while the dialog is open", 
   expect(document.querySelectorAll("pre")).toHaveLength(2); // Includes Other tools.
   await act(async () => commandButton(0).click());
   expect(copy).toHaveBeenLastCalledWith(expect.stringContaining("export TOKENSWITCH_ONCE_KEY='example-local'"));
+  expect(copy).toHaveBeenLastCalledWith(expect.stringContaining(`model_providers.tokenswitch.model_catalog_url=${base}/v1/models'`));
   await act(async () => {
     const select = document.querySelector("select")!;
     select.value = "windows";

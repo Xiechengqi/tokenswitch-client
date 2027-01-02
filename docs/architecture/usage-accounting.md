@@ -38,6 +38,8 @@ Codex OAuth Images 在同一 usage log 额外记录独立的输出元数据，�
 - Codex/OpenAI：支持 `response.usage`、OpenAI Chat `stream_options.include_usage` 末尾 `usage`、`input_tokens_details` / `prompt_tokens_details` 下的 cached、cache creation、`cache_write_tokens` / `cached_creation_tokens` 别名；显式零值会保留。
 - Gemini：支持非流式和流式 `usageMetadata`；流式场景按上游累计块覆盖，最终保留最新累计值。
 
+通用 Chat 上游的流式请求统一带 `stream_options.include_usage=true`，覆盖 Claude Messages、Gemini、Codex Responses 和 Chat 直通。先从上游原始流记账，再按调用方协议输出。累计用量按字段取最新值，和结束原因同帧或单独到达都只结算一次。Chat 调用方未明确请求用量时，隐藏仅含用量的 `choices: []` 帧，保留正常结束帧。上游始终不给用量时仍记为缺失，不估算 Token。
+
 会话关联：
 
 - `sessionId` 会写入本地 usage log，并在 Router Share request log sync 时传给 router。

@@ -3431,6 +3431,7 @@
     "recordKind": "レコード種別",
     "refreshInterval": "自動更新間隔",
     "refreshOff": "オフ",
+    "refreshSlower": "記録が多いため、約{{seconds}}秒ごとに更新します",
     "refreshSeconds": "{{seconds}}秒ごと",
     "reportedTotal": "上流報告合計",
     "requestAgent": "リクエストクライアント",

@@ -361,5 +361,18 @@ pub(crate) fn maintain(dir: &Path, cursor: &mut Cursor) -> anyhow::Result<Report
 }
 
 #[cfg(test)]
+pub(crate) fn archive_for_test(dir: &Path) -> usize {
+    let mut db = open_unpooled(&database_path(dir), false).unwrap();
+    let policy = Policy {
+        days: 7,
+        rows: MAX_ROWS,
+        bytes: MAX_BYTES as u64,
+    };
+    page(&mut db, &mut Cursor::default(), now_ms(), &policy)
+        .unwrap()
+        .archived
+}
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

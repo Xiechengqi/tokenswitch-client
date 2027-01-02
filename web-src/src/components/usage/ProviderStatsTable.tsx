@@ -23,15 +23,14 @@ const APP_ICONS: Record<UsageApp, string> = {
 interface ProviderStatsTableProps {
   range: UsageRangeSelection;
   filters: UsageFilters;
-  refreshIntervalMs: number;
 }
 
-export function ProviderStatsTable({ range, filters, refreshIntervalMs }: ProviderStatsTableProps) {
+export function ProviderStatsTable({ range, filters }: ProviderStatsTableProps) {
   const { t, i18n } = useTranslation();
   const response = useProviderBundles({
     range,
     filters,
-    options: { refetchInterval: refreshIntervalMs || false },
+    options: { dashboard: true },
   });
   const rows = response.data?.data ?? [];
   const label = usageLabels(t, rows);
@@ -53,7 +52,7 @@ export function ProviderStatsTable({ range, filters, refreshIntervalMs }: Provid
         <TableBody>
           {response.isLoading ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("common.loading", "加载中")}</TableCell></TableRow>
-          ) : response.isError ? (
+          ) : response.isError && !response.data ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.queryFailed", "读取失败")}</TableCell></TableRow>
           ) : rows.length === 0 ? (
             <TableRow><TableCell colSpan={6} className="h-28 text-center text-muted-foreground">{t("usage.noData", "暂无数据")}</TableCell></TableRow>

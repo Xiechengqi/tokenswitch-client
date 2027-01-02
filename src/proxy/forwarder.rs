@@ -1,3 +1,4 @@
+mod chat_http;
 mod claude_compression;
 mod claude_key;
 mod claude_request_gzip;
@@ -982,6 +983,7 @@ struct ForwardAttemptContext {
     body_retry_stage: Option<ClaudeBodyRetryStage>,
     claude_request_gzip_rejected: bool,
     claude_key_beta_rejected: bool,
+    chat_rejected: chat_http::Fields,
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
@@ -1023,6 +1025,7 @@ impl Default for ForwardAttemptContext {
             body_retry_stage: None,
             claude_request_gzip_rejected: false,
             claude_key_beta_rejected: false,
+            chat_rejected: Default::default(),
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
@@ -4937,6 +4940,12 @@ async fn forward_with_attempt_inner(
                 &mut adapter_request.body,
             )?;
         }
+        let chat_scope = chat_http::scope(&execution, route, final_model.as_deref());
+        if let Some(scope) = chat_scope {
+            let mut omit = chat_http::cached(scope);
+            omit.extend(&attempt_context.chat_rejected);
+            chat_http::omit(&mut adapter_request.body, &omit)?;
+        }
         if let Some(reservation) = normalized_body_memory.take() {
             reservation
                 .resize(
@@ -8795,6 +8804,33 @@ async fn forward_with_attempt_inner(
             decoded.body,
             claude_cli.as_ref(),
         );
+        if let Some(scope) = chat_scope.filter(|_| {
+            matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ) && policy_signal.is_none()
+                && !version_gate_rewritten
+        }) {
+            let rejected = chat_http::rejected(&bytes, &adapter_request.body);
+            if !rejected.is_empty() {
+                chat_http::remember(scope, &rejected);
+                if attempt_context.attempt() < 2 {
+                    if let Some(mut next) = attempt_context.next(
+                        &execution,
+                        claude_body_retry_stage,
+                        "body",
+                        "chat_optional_fields",
+                    ) {
+                        next.chat_rejected.extend(rejected);
+                        settle_value_attempt_before_retry(&mut value_attempt_guard).await;
+                        attempt_context = next;
+                        drop(account_in_flight_guard);
+                        drop(share_invocation_guard);
+                        continue 'attempt;
+                    }
+                }
+            }
+        }
         if sent_key_beta
             && status == StatusCode::BAD_REQUEST
             && policy_signal.is_none()
@@ -40107,6 +40143,7 @@ pub(crate) mod tests {
     include!("forwarder/deepseek_codex_tests.rs");
     include!("forwarder/claude_r5_tests.rs");
     include!("forwarder/claude_key_tests.rs");
+    include!("forwarder/chat_http_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
     include!("forwarder/grok_r4_tests.rs");

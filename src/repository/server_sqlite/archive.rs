@@ -9,6 +9,8 @@ use serde_json::value::RawValue;
 use std::io::Write;
 
 mod maintenance;
+#[cfg(test)]
+pub(crate) use maintenance::archive_for_test;
 pub(super) use maintenance::{eligible, unpinned};
 pub(crate) use maintenance::{maintain, Cursor};
 

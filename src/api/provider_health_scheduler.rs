@@ -461,7 +461,7 @@ async fn recheck_streaks(
     let due = {
         let _background = crate::infra::resources::background().await;
         state
-            .query_usage(move |usage| {
+            .query_usage_report(move |usage| {
                 let now = now_ms();
                 let mut due = BTreeMap::new();
                 for row in usage.query_provider_bundles(&query, &runtime)? {

@@ -32,6 +32,8 @@ pub(crate) struct ModelMenuItem {
     pub note: Option<&'static str>,
     pub upstream_default: bool,
     #[serde(skip)]
+    pub codex_shell_disabled: bool,
+    #[serde(skip)]
     pub apps: Option<Vec<AppKind>>,
     #[serde(skip)]
     pub codex: Option<Box<crate::proxy::codex_models::ResolvedCodexModelCapability>>,
@@ -45,6 +47,7 @@ impl ModelMenuItem {
             display_name,
             note: None,
             upstream_default: false,
+            codex_shell_disabled: false,
             apps: None,
             codex: None,
             kiro: None,

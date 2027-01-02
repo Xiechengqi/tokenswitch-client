@@ -69,7 +69,19 @@ Chat Completions 转换支持函数和自定义工具、工具选择、历史调
 
 ### Codex CLI 本机 Shell
 
-公开模型目录常常只返回模型 ID 等基础信息。上表涵盖的 39 个精确 ID（含快照）均有函数调用依据。固定 OpenAI API Key 的 Share 在没有更严格声明时为这些模型返回 `shell_type: "shell_command"`。上游或本地配置明确关闭工具、声明的 `supported_parameters` 不含 `tools`，或明确设置 `shell_type: "disabled"` 时，CLI 菜单保持禁用。未知型号不根据名字推断能力。该补充规则不应用于自定义兼容供应商或 ChatGPT OAuth。
+「连接」窗口生成的保存配置和一次性命令都使用 `<base>/models`。例如，分享的 `base_url` 为 `https://share.example/v1` 时，配置写在对应的 Provider 段内。
+
+```toml
+model_catalog_url = "https://share.example/v1/models"
+```
+
+Codex 会自动追加 `?client_version=…`，无需手填。Client 为 Codex CLI 合成模型菜单时，即使上游只给出 ID，也按 Codex 对陌生模型的默认值返回 `shell_type: "shell_command"` 和[完整工作说明](../../assets/third-party/codex-prompt.md)。仅有 ID 的条目保留 `Capabilities unverified` 提示。
+
+上游或本地配置明确关闭工具、声明的 `supported_parameters` 不含 `tools`，或指定 `shell_type: "disabled"` 时，菜单禁用本机命令并使用短说明。声明仅文字输入的模型仍限文字。固定模型和别名遵循目标模型的限制。上表 39 个精确 ID 的能力补充仍限固定 OpenAI API Key，兼容中转站不会因名称相同而获得对应的推理档位。产品驱动保留各自的工具限制，例如 Trae raw 需要启用工具模拟。Devin 保留专用说明，OpenCode Zen 和原生 ChatGPT OAuth 维持原有菜单。
+
+Router 命中缓存时，CLI 收到控制通道目录。合成条目若缺少真实窗口，Client 只设置 `max_context_window: 272000`，不写 `context_window` 或 `auto_compact_token_limit`。Codex 用这个窗口计算压缩点。上游报告上下文过长时，CLI 还能把用量标满，在下一轮先压缩对话。网页仍显示窗口未知。已知窗口时保留实际值。控制通道不补默认图片能力，完整说明的目录预算为 1.5 MiB。
+
+直连 Client 时，合成菜单的预算为 7 MiB，缺少窗口时使用 `context_window: 272000`。自定义 HTTP 和直通 API Key 未声明输入类型时按图文处理。实际窗口和图片能力仍取决于上游。两种菜单都为超出预算的后续模型保留短说明。详见[菜单路径和缓存](../architecture/overview.md#23-codex-cli-的-share-模型菜单)。
 
 Codex CLI 0.177.3 将 `shell_command` 解析为 `unified_exec`。CLI 根据本机设置注册命令工具，由本机执行并将结果回传。客户端的 `features.shell_tool` 开关、沙箱和审批规则继续生效。无需启用供应商代码执行或 Server 远程终端。更新后若旧会话仍缺少命令工具，可刷新 Share 模型目录，待本机模型缓存更新后新建会话。
 

@@ -134,7 +134,16 @@ impl ProviderExecution {
                     .models
                     .into_iter()
                     .map(|m| {
-                        ModelMenuItem::new(m.id, m.raw["display_name"].as_str().map(str::to_owned))
+                        use crate::proxy::codex_models::{descriptor_tools, shell_disabled};
+                        ModelMenuItem {
+                            codex_shell_disabled: shell_disabled(&m.raw)
+                                || descriptor_tools(&m.raw) == Some(false)
+                                || m.raw["supports_tool_use"] == false,
+                            ..ModelMenuItem::new(
+                                m.id,
+                                m.raw["display_name"].as_str().map(str::to_owned),
+                            )
+                        }
                     })
                     .collect();
                 ModelMenuCatalog::observed(items, "upstream_coding_plan")

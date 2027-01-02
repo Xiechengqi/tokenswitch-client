@@ -1712,10 +1712,8 @@ fn transform_body_for_upstream_with_context(
                 super::codebuddy_runtime::transform_buddy_claude_request(&input)
             } else if stored.provider_type == ProviderType::QoderCosy {
                 super::qoder_runtime::claude_to_chat(&input)
-            } else if ollama_chat {
-                transforms::anthropic_to_openai_chat_preserving_history(&input, true)
             } else {
-                transforms::anthropic_to_openai_chat(&input)
+                anthropic_chat_for_provider(&input, stored)
             }
         }
         (AppKind::Claude, UpstreamFormat::GeminiNative) => {
@@ -1792,7 +1790,7 @@ fn transform_body_for_upstream_with_context(
                 if stored.provider_type == ProviderType::QoderCosy {
                     super::qoder_runtime::claude_to_chat(&value)
                 } else {
-                    transforms::anthropic_to_openai_chat(&value)
+                    anthropic_chat_for_provider(&value, stored)
                 }
             })
         }
@@ -1842,11 +1840,79 @@ fn transform_body_for_upstream_with_context(
         output["reasoning_effort"] = Value::String(effort);
     }
 
+    if upstream_format == UpstreamFormat::OpenAiChat && generic_chat_provider(stored) {
+        if let Some(map) = output.as_object_mut() {
+            if map.get("stream") == Some(&Value::Bool(true)) {
+                request_stream_usage(map);
+            } else {
+                map.remove("stream_options");
+            }
+        }
+    }
+
     serde_json::to_vec(&output)
         .map(Bytes::from)
         .map_err(|error| {
             ProxyError::bad_request(format!("request transform encode failed: {error}"))
         })
+}
+
+// Dedicated drivers own their request controls even when their intermediate
+// representation is Chat. This also excludes Ollama's custom Chat contract.
+pub(super) fn generic_chat_provider(stored: &StoredProvider) -> bool {
+    matches!(
+        stored.provider_type,
+        ProviderType::Claude
+            | ProviderType::ClaudeAuth
+            | ProviderType::Codex
+            | ProviderType::Gemini
+            | ProviderType::OpenRouter
+            | ProviderType::Nvidia
+            | ProviderType::DeepSeekApi
+    )
+}
+
+fn anthropic_chat_for_provider(
+    input: &Value,
+    stored: &StoredProvider,
+) -> Result<Value, transforms::TransformError> {
+    if !generic_chat_provider(stored) {
+        return transforms::anthropic_to_product_chat(
+            input,
+            stored.provider_type == ProviderType::OllamaCloud,
+        );
+    }
+    use crate::domain::providers::registry::{profile_by_id, EndpointPolicy};
+    let fixed = stored
+        .resource
+        .profile_id
+        .as_ref()
+        .and_then(|id| profile_by_id(id.as_str()))
+        .is_some_and(|profile| profile.endpoint_policy == EndpointPolicy::Fixed);
+    let base = if fixed {
+        default_base_url(stored.provider_type)
+    } else {
+        base_url_for_upstream(UpstreamFormat::OpenAiChat, stored).ok()
+    };
+    let router = base
+        .and_then(|base| url::Url::parse(&base).ok())
+        .is_some_and(|url| url.host_str() == Some("openrouter.ai"));
+    if router {
+        transforms::anthropic_to_openrouter_chat(input)
+    } else {
+        transforms::anthropic_to_openai_chat(input)
+    }
+}
+
+fn request_stream_usage(map: &mut serde_json::Map<String, Value>) {
+    match map.get_mut("stream_options") {
+        Some(Value::Object(options)) => {
+            options.insert("include_usage".into(), Value::Bool(true));
+        }
+        _ => {
+            map.insert("stream_options".into(), json!({"include_usage":true}));
+        }
+    }
 }
 
 fn chat_reasoning_effort_mode(stored: &StoredProvider) -> transforms::ReasoningEffortMode {
@@ -5065,16 +5131,7 @@ fn ensure_stream_enabled(
         upstream_format,
         UpstreamFormat::OpenAiChat | UpstreamFormat::OpenAiResponses
     ) {
-        let mut stream_options = serde_json::Map::new();
-        stream_options.insert("include_usage".to_string(), Value::Bool(true));
-        match map.get_mut("stream_options") {
-            Some(Value::Object(options)) => {
-                options.insert("include_usage".to_string(), Value::Bool(true));
-            }
-            _ => {
-                map.insert("stream_options".to_string(), Value::Object(stream_options));
-            }
-        }
+        request_stream_usage(map);
     }
     serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -6639,10 +6696,7 @@ mod tests {
                         body.pointer("/tool_choice/function/name"),
                         Some(&json!("lookup"))
                     );
-                    assert_eq!(
-                        body.pointer("/metadata/geminiGenerationConfig/topK"),
-                        Some(&json!(32))
-                    );
+                    assert!(body.get("metadata").is_none());
                     assert!(body.get("top_k").is_none());
                 }
                 _ => unreachable!(),
@@ -8622,6 +8676,69 @@ mod tests {
             expected_model: Some("kimi-k2.7-code"),
             expected_stream: false,
         });
+    }
+
+    #[test]
+    fn standard_chat_selects_openrouter_by_host_only() {
+        for (base, router) in [
+            ("https://OpenRouter.ai/api", true),
+            ("https://openrouter.ai.example/api", false),
+            ("https://example.test/openrouter.ai", false),
+        ] {
+            let stored = stored_provider(
+                AppKind::Claude,
+                ProviderType::ClaudeAuth,
+                json!({"apiFormat":"openai_chat","env":{"ANTHROPIC_BASE_URL":base}}),
+            );
+            let body = json!({"model":"fixture","stream":true,"metadata":{"user_id":"private"},
+                "output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]});
+            let wire = transform_body_for_upstream(
+                Bytes::from(body.to_string()),
+                &stored,
+                Some(ProxyRoute::ClaudeMessages),
+            )
+            .unwrap();
+            let wire: Value = serde_json::from_slice(&wire).unwrap();
+            assert!(wire.get("metadata").is_none());
+            assert_eq!(wire["stream_options"]["include_usage"], true);
+            if router {
+                assert_eq!(wire["reasoning"], json!({"effort":"max"}));
+                assert!(wire.get("reasoning_effort").is_none());
+            } else {
+                assert_eq!(wire["reasoning_effort"], "max");
+                assert!(wire.get("reasoning").is_none());
+            }
+        }
+        // Fixed registry endpoints ignore obsolete endpoint overrides.
+        let mut stored = stored_provider(
+            AppKind::Gemini,
+            ProviderType::OpenRouter,
+            json!({"env":{"GOOGLE_GEMINI_BASE_URL":"https://example.test"}}),
+        );
+        stored.resource.profile_id = Some(
+            crate::domain::providers::registry::ProfileId::parse("gemini.openrouter").unwrap(),
+        );
+        let input = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+            "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}});
+        let wire = transform_body_for_upstream(
+            Bytes::from(input.to_string()),
+            &stored,
+            Some(ProxyRoute::Gemini),
+        )
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(wire["reasoning"], json!({"effort":"high"}));
+        assert!(wire.get("metadata").is_none());
+        let stored = stored_provider(AppKind::Codex, ProviderType::Nvidia, json!({}));
+        for body in [
+            json!({"messages":[],"stream":false,"stream_options":{"include_usage":true}}),
+            json!({"input":"hello","stream_options":{"include_usage":true}}),
+        ] {
+            let wire =
+                transform_body_for_upstream(Bytes::from(body.to_string()), &stored, None).unwrap();
+            let wire: Value = serde_json::from_slice(&wire).unwrap();
+            assert!(wire.get("stream_options").is_none());
+        }
     }
 
     #[test]

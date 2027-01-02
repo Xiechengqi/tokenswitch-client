@@ -2,6 +2,12 @@
 
 本文定义 tokenswitch-client 的 Provider-owned Coding Plan API Key 和 Ollama Cloud 边界。静态 Key 属于一个 Provider Bundle 的 credential generation，不创建可被推理选择的 Account；Server 不实现账号池、轮询、权重、quota/cooldown/concurrency 选号或跨 Provider、Account、region、Surface、credential rail fallback。
 
+## 通用 Chat 上游
+
+自定义 HTTP 和通用 API Key 使用 Chat 格式时，Claude 和 Gemini 的工具结果按原顺序紧跟工具调用，补充文字和图片随后发送。仅有工具调用的助手消息使用 `content: null`，失败结果保留失败提示，历史思考只回传无签名文本。会话信息和 Gemini 配置从原请求提取，Chat 请求省略这些 `metadata` 和独立的 Claude 计费标记。推理强度使用 `reasoning_effort`，主机为 `openrouter.ai` 时沿用 `reasoning` 对象。显式关闭思考时，Chat 和 Responses 均不补默认档位。
+
+流式请求主动[索取用量](../architecture/usage-accounting.md)。上游在回答前以 HTTP 400 或 422 点名拒绝本次发送的 `stream_options`、`include_usage`、`reasoning_effort` 或 `cache_control` 时，服务在原重试预算内省略对应字段，最多重试两次。进程按服务、上游地址、模型和字段记忆 30 分钟。仅拒绝 `include_usage` 时保留其他流选项。未点名的错误直接返回。专用产品沿用各自的协议。
+
 ## Claude Messages 功能声明
 
 Claude API Key、自定义 Claude 格式及兼容服务使用 `http.anthropic_messages` 驱动时，来自 Claude Messages 和 `count_tokens` 的请求沿用调用方有效的 `anthropic-version`，缺失或无效时用 `2023-06-01`。站长配置的同名请求头优先。服务不复制调用方的工作区、客户端身份或 SDK 头。
