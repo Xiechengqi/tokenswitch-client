@@ -2649,11 +2649,23 @@ fn in_progress_log(log: &crate::domain::usage::store::UsageLog) -> bool {
         || (log.is_streaming
             && matches!(log.stream_status.as_deref(), Some("pending" | "streaming")))
 }
+// Present the original token-less receipt at the USD boundary. The Token
+// evidence column and counter digest still use the full persisted log.
+fn usd_receipt(log: &UsageLog) -> std::borrow::Cow<'_, UsageLog> {
+    if !log.content_estimate() {
+        return std::borrow::Cow::Borrowed(log);
+    }
+    let mut receipt = log.clone();
+    receipt.clear_content_estimate();
+    std::borrow::Cow::Owned(receipt)
+}
+
 /// Lenient partial usage (an interrupted stream may lack output or input).
 fn partial_tokens(
     log: &crate::domain::usage::store::UsageLog,
     meta: Option<&AttemptMeta>,
 ) -> ValueTokens {
+    let log = &*usd_receipt(log);
     let cache = log.cache_creation_tokens.unwrap_or(0);
     let (cache_write5m, cache_write1h, cache_write_unknown) =
         crate::domain::usage::store::CacheCreationDetails::pricing(
@@ -2719,6 +2731,7 @@ fn classify_log(
     force_terminal: bool,
 ) -> (ObservedOutcome, Option<ValueTokens>, Option<&'static str>) {
     use crate::domain::usage::store::RequestKind;
+    let log = &*usd_receipt(log);
     // A Zen continuation's public log sums both generations. Price only the
     // attempt selected by attempt_count; prior attempts retain their facts.
     let generation = log
@@ -2976,6 +2989,7 @@ fn settle_log_in_tx(
         crate::domain::usage::store::ResponseFailure::from_code(log.failure_kind.as_deref())
             .is_some();
     let log = &*log.settlement_view();
+    let log = &*usd_receipt(log);
     if log.operation == crate::domain::usage::store::InferenceOperation::VideoStatus {
         return resource_tasks::observe_task_in_tx(tx, log);
     }
@@ -6357,6 +6371,86 @@ mod tests {
         });
         log
     }
+    #[test]
+    fn content_estimates_leave_usd_classification_and_amounts_unchanged() {
+        for (status, terminal, failure, bytes) in [
+            (200, "client_cancelled", None, None),
+            (499, "interrupted", None, Some(30)),
+            (504, "timeout", None, Some(9)),
+            (200, "completed", None, None),
+            (
+                503,
+                "upstream_error",
+                Some("upstream_error_no_output"),
+                None,
+            ),
+            (401, "client_error", Some("upstream_auth_rejected"), None),
+        ] {
+            let settle = |estimated: bool| {
+                let (mut conn, scope, window, quota, revision) = setup();
+                let tx = conn.transaction().unwrap();
+                let admission = Admission {
+                    attribution: None,
+                    resource_plan: None,
+                    enforce: true,
+                    scope: &scope,
+                    window: &window,
+                    policy_epoch: "epoch",
+                    quota: &quota,
+                    pricing_revision: &revision,
+                    request_id: "cut",
+                    attempt_id: "1",
+                    effective_model: "model",
+                    effective_tier: "standard",
+                    started_at_ms: 1,
+                    estimate: RiskEstimate {
+                        input_tokens: 10,
+                        output_tokens: 10,
+                    },
+                    parallel_limit: Some(4),
+                };
+                admit_in_tx(&tx, &admission).unwrap();
+                let mut log = log_for(&scope, "cut");
+                log.status_code = status;
+                log.is_streaming = true;
+                log.stream_status = Some(terminal.into());
+                log.failure_kind = failure.map(str::to_owned);
+                log.value_streamed_text_bytes = bytes;
+                log.usage_state = if terminal == "completed" {
+                    crate::domain::usage::store::UsageState::Missing
+                } else {
+                    crate::domain::usage::store::UsageState::Interrupted
+                };
+                log.usage_estimated = estimated;
+                log.raw_input_tokens = estimated.then_some(50_000);
+                log.input_tokens = log.raw_input_tokens;
+                log.output_tokens = estimated.then_some(120);
+                log.total_tokens = estimated.then_some(50_120);
+                let outcomes = [false, true].map(|evidence_only| {
+                    let meta = AttemptMeta {
+                        evidence_only,
+                        input_tokens: 10,
+                        output_tokens: 10,
+                        ..Default::default()
+                    };
+                    (
+                        classify_log(&log, "model", "standard", Some(&meta), false),
+                        partial_tokens(&log, Some(&meta)),
+                    )
+                });
+                settle_usage_log(&tx, &log).unwrap();
+                let view = status_in_tx(&tx, &scope, &window).unwrap();
+                (
+                    outcomes,
+                    view.used_picos,
+                    view.pending_risk_picos,
+                    view.metering_status,
+                )
+            };
+            assert_eq!(settle(false), settle(true), "{terminal} {status}");
+        }
+    }
+
     #[test]
     fn value_quota_log_outcomes_classify_errors_interruptions_and_retries() {
         let (_, scope, _, _, _) = setup();

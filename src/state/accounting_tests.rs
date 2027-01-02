@@ -661,3 +661,34 @@ async fn accounting_missing_cost_evidence_is_reviewed_only_in_its_own_window() {
         state.usage_recovery.diagnostics(LIMITED_SHARE)
     );
 }
+
+#[tokio::test]
+async fn accounting_identifies_token_market_buyers_before_generation() {
+    let state = capability_test_state().await;
+    for market in [false, true] {
+        if market {
+            state
+                .mutate_shares_immediate(|store| {
+                    let share = store
+                        .shares
+                        .iter_mut()
+                        .find(|s| s.id == "cap-share")
+                        .unwrap();
+                    let grant = share.user_grants.get_mut("owner@example.com").unwrap();
+                    grant.role = "token_market".into();
+                })
+                .await
+                .unwrap();
+        }
+        let mut context = UsageLogContext {
+            share_id: Some("cap-share".into()),
+            user_email: Some("owner@example.com".into()),
+            ..Default::default()
+        };
+        state
+            .begin_share_quota_usage(AppKind::Codex, &mut context)
+            .await
+            .unwrap();
+        assert_eq!(context.market_managed, market);
+    }
+}

@@ -128,6 +128,7 @@ mod stream_transforms;
 mod streaming;
 mod terminal_detector;
 mod thinking;
+mod token_estimate;
 mod tool_media;
 mod tool_schema;
 pub(crate) mod trae;
@@ -481,11 +482,34 @@ impl ProxyError {
         Self::bad_gateway(error.without_url())
     }
 
+    const BAD_GATEWAY_PREFIX: &'static str = "proxy upstream request failed: ";
+
     pub(super) fn bad_gateway(error: impl std::fmt::Display) -> Self {
         Self {
             status: axum::http::StatusCode::BAD_GATEWAY,
-            message: format!("proxy upstream request failed: {error}"),
+            message: format!("{}{error}", Self::BAD_GATEWAY_PREFIX),
         }
+    }
+
+    /// The upstream stream closed before its terminal event. These are fixed
+    /// local diagnostics; malformed frames and identity errors never match.
+    fn is_early_stream_end(&self) -> bool {
+        self.message
+            .strip_prefix(Self::BAD_GATEWAY_PREFIX)
+            .is_some_and(|detail| {
+                [
+                    "upstream stream ended before ",
+                    "OpenAI Chat stream ended before ",
+                    "Chat stream ended before ",
+                    "OpenAI Responses stream ended before ",
+                    "Anthropic stream ended before ",
+                    "Gemini stream ended before ",
+                    "Gemini stream ended without generated output",
+                    "Ollama Cloud stream ended before ",
+                ]
+                .iter()
+                .any(|prefix| detail.starts_with(prefix))
+            })
     }
 
     pub(super) fn upstream_capacity_shed(retry_after_seconds: u64) -> Self {
@@ -1257,6 +1281,38 @@ mod tests {
     use crate::proxy::adapters::ProviderAdapter;
 
     use super::*;
+
+    #[test]
+    fn early_stream_end_is_recognized_behind_the_gateway_prefix() {
+        for detail in [
+            "upstream stream ended before a terminal event",
+            "upstream stream ended before the Gemini bridge completed",
+            "OpenAI Chat stream ended before choices[0].finish_reason",
+            "Chat stream ended before [DONE]",
+            "OpenAI Responses stream ended before a terminal response event",
+            "Anthropic stream ended before message_start",
+            "Anthropic stream ended before message_stop",
+            "Anthropic stream ended before message_delta.stop_reason",
+            "Gemini stream ended before candidate.finishReason",
+            "Gemini stream ended before the downstream bridge completed",
+            "Gemini stream ended without generated output and terminal candidate finishReason values or blocked prompt feedback",
+            "Ollama Cloud stream ended before [DONE]",
+        ] {
+            assert!(ProxyError::bad_gateway(detail).is_early_stream_end(), "{detail}");
+        }
+        for detail in [
+            "upstream stream sent DONE before a terminal event",
+            "upstream SSE data is not valid JSON: expected value",
+            "Anthropic stream ended with open content blocks",
+            "Gemini function call has an invalid or unavailable tool identity",
+            "chat_response_id_changed",
+        ] {
+            assert!(
+                !ProxyError::bad_gateway(detail).is_early_stream_end(),
+                "{detail}"
+            );
+        }
+    }
 
     #[test]
     fn extracts_codex_base_url_from_toml_config() {

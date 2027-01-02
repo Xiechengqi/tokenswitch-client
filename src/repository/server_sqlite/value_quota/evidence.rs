@@ -258,6 +258,8 @@ pub(crate) fn capture_log(
     if log.is_health_check || log.record_kind == UsageRecordKind::HealthProbe {
         return Ok(());
     }
+    let generation_tokens = log.generation_tokens();
+    let log = &*usd_receipt(log);
     resource_tasks::capture_async_fact(tx, log)?;
     let attempt = log.attempt_count.max(1).to_string();
     let existing = read_fact(tx, &log.request_id, &attempt)?;
@@ -445,7 +447,7 @@ pub(crate) fn capture_log(
         request_count=excluded.request_count,account_key=excluded.account_key,fact_json=excluded.fact_json,fact_sha256=excluded.fact_sha256
         WHERE excluded.usage_revision>=quota_metering_facts.usage_revision AND scope=excluded.scope",
         params![identity.key()?,log.request_id,attempt,to_sql_u128(log.started_at_ms)?,to_sql_u128(log.created_at_ms)?,
-            to_sql_u64(log.usage_revision)?,to_sql_u64(if quota_record {log.generation_tokens()} else {0})?,
+            to_sql_u64(log.usage_revision)?,to_sql_u64(if quota_record {generation_tokens} else {0})?,
             i64::from(count_request),json,sha256_hex(json.as_bytes()),attribution_key(fact.attribution.as_ref())?])?;
     account_hours::after_fact(tx, before);
     Ok(())

@@ -185,13 +185,28 @@ impl ServerStateInner {
         context: &mut UsageLogContext,
     ) -> anyhow::Result<()> {
         context.quota_app = Some(app);
-        let (Some(share_id), Some(_)) = (context.share_id.clone(), context.user_email.as_ref())
+        let (Some(share_id), Some(email)) = (context.share_id.clone(), context.user_email.as_ref())
         else {
             return Ok(());
         };
         if context.is_health_check {
             return Ok(());
         }
+        // Keep this decision even if opening the durable receipt times out.
+        let email = email.trim().to_ascii_lowercase();
+        context.market_managed = self
+            .shares
+            .read()
+            .await
+            .get(&share_id)
+            .is_some_and(|share| {
+                share.user_grants.get(&email).is_some_and(|grant| {
+                    grant.active_market_grant() || grant.entitlement_id.is_some()
+                }) || context
+                    .request_id
+                    .as_ref()
+                    .is_some_and(|id| share.market_requests.contains_key(id))
+            });
         context.request_id.get_or_insert_with(|| {
             format!(
                 "market_{}",
@@ -402,7 +417,7 @@ impl ServerStateInner {
     pub(super) async fn needs_late_market_receipt(&self, log: &UsageLog) -> bool {
         if log.record_kind != UsageRecordKind::UserInference
             || log.is_health_check
-            || log.quota_tokens() == 0
+            || log.market_tokens() == 0
         {
             return false;
         }

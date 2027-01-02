@@ -49,6 +49,7 @@ impl SseLineBuffer {
 
 #[derive(Debug)]
 pub struct StreamUsageAccumulator {
+    pub(super) measurement: super::token_estimate::Measurement,
     decoder: JsonStreamEventDecoder,
     usage: TokenUsage,
     input_semantics: InputTokenSemantics,
@@ -63,6 +64,7 @@ pub struct StreamUsageAccumulator {
 
 #[derive(Debug, Clone)]
 pub struct StreamUsageResult {
+    pub(super) measurement: super::token_estimate::Measurement,
     pub usage: TokenUsage,
     pub parse_error: bool,
     pub usage_estimated: bool,
@@ -481,6 +483,7 @@ impl StreamUsageAccumulator {
 
     fn with_max_event_bytes(input_semantics: InputTokenSemantics, max_event_bytes: usize) -> Self {
         Self {
+            measurement: Default::default(),
             decoder: JsonStreamEventDecoder::new(max_event_bytes),
             usage: TokenUsage::default(),
             input_semantics,
@@ -542,6 +545,7 @@ impl StreamUsageAccumulator {
 
     pub(super) fn reported_snapshot(&self) -> StreamUsageResult {
         StreamUsageResult {
+            measurement: self.measurement,
             usage: self.usage,
             parse_error: self.parse_error,
             usage_estimated: self.usage_estimated,
@@ -665,6 +669,7 @@ impl StreamUsageAccumulator {
             }
         }
         StreamUsageResult {
+            measurement: self.measurement,
             usage: self.usage.with_derived_total(),
             parse_error: self.parse_error,
             usage_estimated: self.usage_estimated,
@@ -678,6 +683,8 @@ impl StreamUsageAccumulator {
 
     fn merge_events(&mut self, events: Vec<JsonStreamEvent>) {
         for event in events {
+            self.measurement
+                .observe(&event.value, event.event.as_deref());
             self.observe_json(&event.value);
         }
     }

@@ -45,7 +45,7 @@ function useTokenReference(bundleId?: string) {
     if (!bundleId || requested.current === bundleId) return;
     requested.current = bundleId;
     const toMs = Date.now();
-    void usageApi.overview({ bundleId, fromMs: toMs - 7 * 86400000, toMs }).then(({ data }) => {
+    void usageApi.overview({ bundleId, outcome: "success", usageState: "reported_tokens", fromMs: toMs - 7 * 86400000, toMs }).then(({ data }) => {
       if (requested.current !== bundleId) return;
       const { processedTokens, successCount } = data.metrics;
       setSnapshot({ bundleId, reference: successCount >= 20 && processedTokens > 0

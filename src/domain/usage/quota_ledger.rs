@@ -381,7 +381,7 @@ impl QuotaUsageLedger {
         if log.failure_kind.as_deref() == Some("server_restarted") {
             self.recovery_required
                 .insert(log.request_id.clone(), attribution.clone());
-        } else if log.usage_state == super::store::UsageState::Observed {
+        } else if log.usage_state == super::store::UsageState::Observed || log.content_estimate() {
             self.recovery_required.remove(&log.request_id);
         }
         let pending = log.usage_state == super::store::UsageState::Pending;
@@ -551,6 +551,31 @@ mod tests {
         });
         log
     }
+    #[test]
+    fn estimated_cancellation_counts_once_in_the_attributed_account_cycle() {
+        let mut ledger = QuotaUsageLedger::default();
+        ledger.begin_collection("opaque", 0);
+        let mut row = log("cancelled", 4_123, 50_120);
+        row.usage_estimated = true;
+        row.usage_state = super::super::store::UsageState::Interrupted;
+        row.input_tokens = Some(50_000);
+        row.raw_input_tokens = row.input_tokens;
+        row.output_tokens = Some(120);
+        assert!(ledger.record(&row).unwrap());
+        assert!(!ledger.record(&row).unwrap());
+        let mut saved: QuotaUsageLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        saved.recover_pending();
+        saved.validate().unwrap();
+        assert!(!saved.record(&row).unwrap());
+        assert_eq!(
+            saved
+                .query(&cycle(4_123), "share", "u@example.com", u64::MAX)
+                .unwrap(),
+            (50_120, 1)
+        );
+    }
+
     #[test]
     fn millisecond_boundary_and_late_completion_are_exact() {
         let mut ledger = QuotaUsageLedger::default();

@@ -311,7 +311,9 @@ pub fn record(
     if log.usage_state == crate::domain::usage::store::UsageState::Pending {
         return Ok(false);
     }
-    let tokens = log.quota_tokens();
+    // A late market receipt can be attached after the generation started.
+    // Preserve the original uncertainty and zero charge for missing usage.
+    let tokens = log.market_tokens();
     let revision = log.usage_revision.max(1);
     if revision < receipt.revision {
         return Ok(false);

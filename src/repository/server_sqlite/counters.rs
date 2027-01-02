@@ -202,11 +202,15 @@ pub(super) fn verified_tokens_in(
     ensure!(
         log.request_id == id
             && log.completed_at_ms > 0
-            && (log.usage_state == UsageState::Observed
-                || (interrupted
-                    && log.usage_state == UsageState::Interrupted
-                    && log.quota_tokens() > 0))
-            && !log.usage_estimated,
+            && ((!interrupted
+                && log.content_estimate()
+                && log.quota_tokens() > 0
+                && log.share_counter_tokens == Some(log.quota_tokens()))
+                || ((log.usage_state == UsageState::Observed
+                    || (interrupted
+                        && log.usage_state == UsageState::Interrupted
+                        && log.quota_tokens() > 0))
+                    && !log.usage_estimated)),
         "no observed terminal usage"
     );
     let ledger = quota::load_runtime(dir, tx)?;

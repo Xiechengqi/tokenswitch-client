@@ -95,7 +95,7 @@ pub(super) fn finalize_log_in(conn: &Connection, log: &UsageLog) -> anyhow::Resu
         );
         if revision == log.usage_revision.max(1) as i64 && state != "pending" {
             ensure!(
-                tokens == log.quota_tokens().to_string(),
+                tokens == log.market_tokens().to_string(),
                 "Market final usage quantity conflict"
             );
         }
@@ -107,7 +107,7 @@ pub(super) fn finalize_log_in(conn: &Connection, log: &UsageLog) -> anyhow::Resu
             log.request_id,
             state,
             log.usage_revision.max(1),
-            i64::from(log.status_code >= 400 && log.quota_tokens() == 0)
+            i64::from(log.status_code >= 400 && log.market_tokens() == 0)
         ],
     )?;
     Ok(())

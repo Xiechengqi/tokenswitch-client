@@ -1170,3 +1170,115 @@ async fn routed_failure_keeps_admission_receipt_and_cannot_replace_retry_success
         assert!(!state.usage_recovery.has_issues("cap-share"));
     }
 }
+
+#[tokio::test]
+async fn cancelled_estimates_reach_the_personal_limit_once_and_replay_after_restart() {
+    use crate::domain::sharing::router_contract::ShareTokenPeriod;
+    let state = capability_test_state().await;
+    let dir = state.config_dir.clone();
+    let email = "owner@example.com";
+    state
+        .mutate_shares_immediate(move |store| {
+            let share = store
+                .shares
+                .iter_mut()
+                .find(|s| s.id == "cap-share")
+                .unwrap();
+            share.tokens_used = 0;
+            let grant = share.user_grants.get_mut(email).unwrap();
+            grant.policy.token_period = ShareTokenPeriod::Day;
+            grant.policy.token_limit = Some(100_000);
+        })
+        .await
+        .unwrap();
+    for id in ["cancel-a", "cancel-b"] {
+        let (_, guard) = state
+            .validate_and_acquire_share_invocation(
+                "cap-share",
+                AppKind::Codex,
+                Some(email),
+                now_ms_i64(),
+            )
+            .await
+            .unwrap();
+        let mut log = metered_log(id);
+        log.started_at_ms = crate::infra::time::now_ms();
+        log.created_at_ms = log.started_at_ms;
+        log.completed_at_ms = log.started_at_ms + 1;
+        log.quota_attribution.as_mut().unwrap().started_at_ms = log.started_at_ms as i64;
+        log.usage_estimated = true;
+        log.input_tokens = Some(50_000);
+        log.raw_input_tokens = log.input_tokens;
+        log.output_tokens = Some(0);
+        log.total_tokens = log.input_tokens;
+        log.stream_status = Some("client_cancelled".into());
+        log.usage_state = UsageState::Interrupted;
+        log.outcome = UsageOutcome::Interrupted;
+        log.include_in_share_counters();
+        let wire = share_request_log_entry(&state, &log).await.unwrap();
+        assert!(wire.usage_estimated);
+        assert_eq!(wire.usage_state, "interrupted");
+        state.push_usage_log(log.clone()).await.unwrap();
+        let watermark = state.usage_snapshot().await.quota_ledger.watermark;
+        state.push_usage_log(log.clone()).await.unwrap();
+        assert_eq!(
+            state.usage_snapshot().await.quota_ledger.watermark,
+            watermark
+        );
+        drop(guard);
+    }
+    let mark = state.usage_snapshot().await.quota_ledger.watermark;
+    let check = async |state: &ServerState| {
+        let denial = state
+            .validate_and_acquire_share_invocation(
+                "cap-share",
+                AppKind::Codex,
+                Some(email),
+                now_ms_i64(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(denial.reason, ShareRejectReason::UserExhausted);
+        let shares = state.shares.read().await;
+        let share = shares.get("cap-share").unwrap();
+        assert_eq!((share.tokens_used, share.requests_count), (100_000, 2));
+        let usage = &share.user_grants[email].usage;
+        for bucket in [
+            &usage.day,
+            &usage.week,
+            &usage.calendar_month,
+            &usage.lifetime,
+        ] {
+            assert_eq!((bucket.tokens_used, bucket.requests_count), (100_000, 2));
+        }
+    };
+    check(&state).await;
+    drop(state);
+    let state = test_state_at(dir.clone());
+    for _ in 0..2 {
+        state.recover_usage(Some("cap-share")).await;
+    }
+    check(&state).await;
+    state.flush_share_counters().await;
+    assert!(!state.usage_recovery.has_issues("cap-share"));
+    assert_eq!(state.usage_snapshot().await.quota_ledger.watermark, mark);
+    let revision = state
+        .shares
+        .read()
+        .await
+        .get("cap-share")
+        .unwrap()
+        .config_revision;
+    let review = state
+        .review_share_counters("cap-share".into(), revision, None, email)
+        .await
+        .unwrap();
+    assert_eq!(review["status"], "matched", "{review}");
+    assert_eq!(review["deltaTokens"], 0);
+    for id in ["cancel-a", "cancel-b"] {
+        let saved =
+            crate::repository::server_sqlite::counters::verify_terminal(&dir, id, false).unwrap();
+        assert_eq!(saved.quota_tokens(), 50_000);
+    }
+}

@@ -79,7 +79,9 @@ fn estimate(log: &UsageLog, prices: &PricingSnapshot) -> Option<i128> {
 impl Period {
     fn add(&mut self, log: &UsageLog, cost: Option<i128>) {
         self.requests += u64::from(log.is_user_inference());
-        self.tokens = self.tokens.saturating_add(log.quota_tokens());
+        if !log.usage_estimated {
+            self.tokens = self.tokens.saturating_add(log.quota_tokens());
+        }
         if log.usage_state != UsageState::Observed || log.usage_estimated {
             self.missing_usage += 1;
         }
@@ -91,6 +93,18 @@ impl Period {
             self.unpriced_records += 1;
         }
     }
+}
+
+#[test]
+fn local_reference_ignores_estimated_tokens() {
+    let mut log = super::tests::usage_log(AppKind::Codex, "account", 1000);
+    let mut period = Period::default();
+    log.usage_estimated = true;
+    period.add(&log, None);
+    assert_eq!(
+        (period.requests, period.tokens, period.missing_usage),
+        (1, 0, 1)
+    );
 }
 
 impl UsageStore {

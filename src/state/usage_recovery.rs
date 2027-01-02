@@ -216,9 +216,10 @@ impl Problem {
             && self.opening_policy_digest.as_deref() == Some(Self::opening_policy(log)?.as_str())
             && self.tokens == Some(0)
             && self.revision.is_some_and(|v| log.usage_revision > v)
-            && log.served_by_upstream()
-            && log.stream_status.as_deref() == Some("completed")
-            && log.usage_state == UsageState::Observed
+            && (log.content_estimate()
+                || (log.served_by_upstream()
+                    && log.stream_status.as_deref() == Some("completed")
+                    && log.usage_state == UsageState::Observed))
             && log.quota_tokens() > 0
             && log.share_counter_tokens == Some(log.quota_tokens())
             && !log.reported_model_mismatch.unwrap_or(false)

@@ -518,7 +518,7 @@ describe("Provider editor disclosures", () => {
       expect(document.getElementById("share-user-token-reference")?.textContent).toBe(reference?.textContent);
       expect(mocks.overview).toHaveBeenCalledOnce();
       const query = mocks.overview.mock.calls[0][0];
-      expect(query.bundleId).toBe(bundle.id);
+      expect(query).toMatchObject({ bundleId: bundle.id, usageState: "reported_tokens", outcome: "success" });
       expect(query.toMs - query.fromMs).toBe(7 * 86400000);
     } finally { mocks.realGrants = false; await view.close(); }
   });

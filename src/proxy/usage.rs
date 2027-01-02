@@ -298,6 +298,7 @@ pub(super) async fn log_usage(
         .and_then(|meta| meta.auth_binding.as_ref())
         .and_then(|binding| binding.account_id.as_deref())
         .map(|account_id| opaque_ref("account", account_id));
+    let reported = !log.content_estimate();
     let audit_details = AuditRequestDetails {
         provider_type: Some(stored.provider_type.as_str().to_string()),
         provider_ref: Some(opaque_ref("provider", &stored.provider.id)),
@@ -314,9 +315,9 @@ pub(super) async fn log_usage(
         ),
         streaming: Some(log.is_streaming),
         stream_status: log.stream_status.clone(),
-        input_tokens: log.input_tokens,
-        output_tokens: log.output_tokens,
-        total_tokens: log.total_tokens,
+        input_tokens: log.input_tokens.filter(|_| reported),
+        output_tokens: log.output_tokens.filter(|_| reported),
+        total_tokens: log.total_tokens.filter(|_| reported),
         ..AuditRequestDetails::default()
     };
     state.enrich_audit_request(&request_id, audit_details.clone());
@@ -384,6 +385,7 @@ pub(super) async fn update_stream_usage(
         None,
         stream_status,
         None,
+        Default::default(),
     )
     .await;
 }
@@ -414,6 +416,7 @@ pub(super) async fn update_stream_usage_result(
         (result.streamed_text_bytes > 0).then_some(result.streamed_text_bytes),
         stream_status,
         result.invalid_response,
+        result.measurement,
     )
     .await
 }
@@ -434,6 +437,7 @@ async fn update_stream_usage_with_parse_status(
     streamed_text_bytes: Option<u64>,
     stream_status: Option<&str>,
     invalid_response: Option<super::adapters::ResponseFailure>,
+    measurement: super::token_estimate::Measurement,
 ) -> bool {
     // Bridge streams release their Drop guard before yielding here. Keep the
     // terminal evidence alive even during the initial lookup and gate wait.
@@ -464,7 +468,7 @@ async fn update_stream_usage_with_parse_status(
                 if streamed_text_bytes.is_some() {
                     log.value_streamed_text_bytes = streamed_text_bytes;
                 }
-                let router_visible_changed = apply_stream_usage_fields(
+                let mut router_visible_changed = apply_stream_usage_fields(
                     log,
                     status_code,
                     duration_ms,
@@ -474,6 +478,9 @@ async fn update_stream_usage_with_parse_status(
                     usage_estimated,
                     stream_status,
                 );
+                if invalid_response.is_none() && !usage_parse_error {
+                    router_visible_changed |= estimate_missing(log, measurement, usage);
+                }
                 if let Some(failure) = invalid_response
                     .filter(|_| log.failure_kind.as_deref() != Some("upstream_outcome_unknown"))
                 {
@@ -652,6 +659,12 @@ pub(super) async fn update_websocket_stream_usage(
                 log.value_resources = raw.resources.clone();
                 log.value_streamed_text_bytes = Some(raw.streamed_text_bytes);
             }
+            if let Some(raw) = raw
+                .as_ref()
+                .filter(|r| !r.parse_error && r.invalid_response.is_none())
+            {
+                router_visible_changed |= estimate_missing(log, raw.measurement, usage);
+            }
             if status_code == 403 && share_block.is_some() {
                 log.share_block = share_block;
             }
@@ -695,6 +708,44 @@ pub(super) async fn update_websocket_stream_usage(
     crate::state::notify_router_share_log_sync(state);
 }
 
+// Apply only after the ordinary terminal state has been derived from upstream
+// evidence. The terminal revision, audit and USD delivered bytes stay intact.
+fn estimate_missing(
+    log: &mut UsageLog,
+    measurement: super::token_estimate::Measurement,
+    usage: TokenUsage,
+) -> bool {
+    if log.usage_estimated {
+        return false;
+    }
+    let Some(estimate) = measurement.estimate(
+        usage,
+        log.status_code,
+        log.stream_status.as_deref().unwrap_or_default(),
+    ) else {
+        return false;
+    };
+    if [
+        log.input_tokens,
+        log.raw_input_tokens,
+        log.output_tokens,
+        log.total_tokens,
+        log.cache_creation_tokens,
+        log.cache_read_tokens,
+    ]
+    .iter()
+    .any(Option::is_some)
+    {
+        return false;
+    }
+    log.input_tokens = estimate.input_tokens;
+    log.raw_input_tokens = estimate.raw_input_tokens;
+    log.output_tokens = estimate.output_tokens;
+    log.total_tokens = estimate.total_tokens;
+    log.usage_estimated = true;
+    true
+}
+
 fn superseded_stream_update(log: &UsageLog, status: Option<&str>) -> bool {
     log.completed_at_ms > 0
         && !matches!(
@@ -721,6 +772,17 @@ fn apply_stream_usage_fields(
 ) -> bool {
     let mut router_visible_changed =
         log.status_code != status_code || log.duration_ms != duration_ms;
+    if log.content_estimate()
+        && !usage_estimated
+        && (TokenUsage {
+            credit_usage: None,
+            ..usage
+        })
+        .has_observation()
+    {
+        log.clear_content_estimate();
+        router_visible_changed = true;
+    }
     log.status_code = status_code;
     log.duration_ms = duration_ms;
 
@@ -1178,6 +1240,51 @@ mod tests {
         assert_eq!(interrupted.usage_state, UsageState::Interrupted);
         assert_eq!(interrupted.output_tokens, Some(4));
         assert_eq!(interrupted.usage_revision, 2);
+    }
+
+    #[test]
+    fn a_real_receipt_replaces_the_whole_estimate_even_if_partial() {
+        let mut log = pending_usage_log();
+        let mut measurement = super::super::token_estimate::Measurement::new(
+            &Default::default(),
+            ProviderType::Codex,
+            "test",
+            None,
+            br#"{"input":"Hello"}"#,
+        );
+        measurement.observe(&json!({"choices":[{"delta":{"content":"hello"}}]}), None);
+        apply_stream_usage_fields(
+            &mut log,
+            200,
+            10,
+            None,
+            TokenUsage::default(),
+            false,
+            false,
+            Some("completed"),
+        );
+        assert!(estimate_missing(&mut log, measurement, Default::default()));
+        assert_eq!(log.usage_state, UsageState::Missing);
+        assert!(!estimate_missing(&mut log, measurement, Default::default()));
+        apply_stream_usage_fields(
+            &mut log,
+            200,
+            11,
+            None,
+            TokenUsage {
+                input_tokens: Some(123),
+                ..Default::default()
+            },
+            false,
+            false,
+            Some("completed"),
+        );
+        assert_eq!(log.usage_state, UsageState::Observed);
+        assert!(!log.usage_estimated);
+        assert_eq!(
+            (log.input_tokens, log.output_tokens, log.total_tokens),
+            (Some(123), None, None)
+        );
     }
 
     #[test]

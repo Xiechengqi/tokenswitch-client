@@ -308,7 +308,7 @@ export interface UsageFilters {
   actualModel?: string;
   outcome?: UsageOutcome | "failed";
   failure?: FailureClass | ServiceFailureReason | BlockReason;
-  usageState?: UsageState | "missing_on_success";
+  usageState?: UsageState | "missing_on_success" | "reported_tokens";
   clientFamily?: string;
 }
 

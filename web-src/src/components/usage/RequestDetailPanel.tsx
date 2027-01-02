@@ -10,7 +10,7 @@ import { agentClientLabel, UNRECORDED_CLIENT } from "@/lib/agentClients";
 import { copyText } from "@/lib/clipboard";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, type UsageRequest } from "@/types/usage";
-import { formatDurationMs, getLocaleFromLanguage, isFailedRequest, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
+import { requestTokenAmount, formatDurationMs, getLocaleFromLanguage, isFailedRequest, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
 import { RequestOutcome } from "./RequestLogRow";
 import { RequestMeteringEvidencePanel } from "./RequestMeteringEvidencePanel";
 import { useFailureServices } from "./useFailureServices";
@@ -96,6 +96,7 @@ function Essentials({ request, locale }: { request: UsageRequest; locale: string
     formatDurationMs(requestDurationMs(request)),
     request.firstTokenMs != null && `${t("usage.firstToken")} ${request.firstTokenMs} ms`,
   ].filter(Boolean).join(" · ");
+  const amount = (value: number) => requestTokenAmount(t, value, locale, request.usageEstimated);
   const tokens = [
     [t("usage.freshInput"), request.inputTokens],
     [t("usage.output"), request.outputTokens],
@@ -122,9 +123,10 @@ function Essentials({ request, locale }: { request: UsageRequest; locale: string
         <div className="col-span-full space-y-1">
           <dt className="text-xs text-muted-foreground">{t("usage.processedTokens")}</dt>
           <dd className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
-            {tokens.map(([label, value]) => value != null && <span key={label}>{label} {value.toLocaleString(locale)}</span>)}
-            <strong>{t("usage.tokenTotal")} {requestProcessedTokens(request).toLocaleString(locale)}</strong>
+            {tokens.map(([label, value]) => value != null && <span key={label}>{label} {amount(value)}</span>)}
+            <strong>{t("usage.tokenTotal")} {amount(requestProcessedTokens(request))}</strong>
           </dd>
+          {request.usageEstimated && <dd className="text-xs text-muted-foreground">{t("usage.usageEstimated")}</dd>}
         </div>
       )}
     </dl>
@@ -167,7 +169,6 @@ function TechnicalDetails({ request, locale }: { request: UsageRequest; locale: 
         <Detail label={t("usage.errorMessage")} value={request.errorMessage} />
         <Detail label={t("usage.usageStateLabel")} value={request.usageState && t(`usage.usageState.${request.usageState}`, request.usageState)} />
         <Detail label={t("usage.usageRevision")} value={request.usageRevision} />
-        <Detail label={t("usage.usageEstimated")} value={yesNo(request.usageEstimated)} />
         <Detail label={t("usage.surface")} value={request.app} />
         <Detail label={t("usage.bundleId")} value={service.id} />
         <Detail label={t("usage.familyId")} value={request.familyId} />

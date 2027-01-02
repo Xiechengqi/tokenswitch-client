@@ -388,6 +388,7 @@ const RESPONSES_WEBSOCKET_READ_QUEUE_CAPACITY: usize = 128;
 struct ResponsesWebSocketWrite {
     message: TungsteniteMessage,
     completion: tokio::sync::oneshot::Sender<Result<(), TungsteniteError>>,
+    input_counter: Option<super::token_estimate::InputCounter>,
     _memory: Option<RequestMemoryReservation>,
     timing: Option<ForwardTiming>,
 }
@@ -533,7 +534,12 @@ impl ResponsesUpstreamWebSocket {
                 let wait = timing
                     .as_ref()
                     .map(|timing| timing.wait(WaitKind::UpstreamWrite));
-                let result = write_responses_websocket_message(&mut sink, write.message).await;
+                let result = write_responses_websocket_message(
+                    &mut sink,
+                    write.message,
+                    write.input_counter,
+                )
+                .await;
                 drop(wait);
                 if result.is_ok() {
                     if let Some(timing) = &timing {
@@ -572,6 +578,7 @@ impl ResponsesUpstreamWebSocket {
         &self,
         message: TungsteniteMessage,
         memory: Option<RequestMemoryReservation>,
+        input_counter: Option<super::token_estimate::InputCounter>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), TungsteniteError>>, TungsteniteError>
     {
         let timing = memory.as_ref().and_then(|memory| memory.budget().timing());
@@ -583,6 +590,7 @@ impl ResponsesUpstreamWebSocket {
             .send(ResponsesWebSocketWrite {
                 message,
                 completion,
+                input_counter,
                 _memory: memory,
                 timing,
             })
@@ -604,6 +612,7 @@ impl ResponsesUpstreamWebSocket {
         match self.writes.try_send(ResponsesWebSocketWrite {
             message,
             completion,
+            input_counter: None,
             _memory: memory,
             timing,
         }) {
@@ -618,7 +627,7 @@ impl ResponsesUpstreamWebSocket {
     }
 
     async fn send(&self, message: TungsteniteMessage) -> Result<(), TungsteniteError> {
-        self.start_send(message, None)
+        self.start_send(message, None, None)
             .await?
             .await
             .map_err(|_| responses_websocket_channel_closed("writer stopped before completion"))?
@@ -681,6 +690,7 @@ fn responses_websocket_channel_closed(message: &'static str) -> TungsteniteError
 async fn write_responses_websocket_message<S>(
     sink: &mut S,
     message: TungsteniteMessage,
+    mut input_counter: Option<super::token_estimate::InputCounter>,
 ) -> Result<(), TungsteniteError>
 where
     S: futures_util::Sink<TungsteniteMessage, Error = TungsteniteError> + Unpin,
@@ -705,11 +715,15 @@ where
         } else {
             FrameData::Continue
         };
-        let frame = Frame::message(
-            chunk.to_vec(),
-            OpCode::Data(opcode),
-            index.saturating_add(1) == total_chunks,
-        );
+        let last = index.saturating_add(1) == total_chunks;
+        if let Some(counter) = input_counter.as_mut() {
+            counter.push(chunk);
+        }
+        // Publish before the peer can answer the complete request.
+        if let Some(counter) = input_counter.take_if(|_| last) {
+            counter.finish();
+        }
+        let frame = Frame::message(chunk.to_vec(), OpCode::Data(opcode), last);
         sink.feed(TungsteniteMessage::Frame(frame)).await?;
         // The split read half must get a chance to consume Ping frames. Tungstenite
         // then flushes its automatic Pong ahead of the next data fragment.
@@ -6067,6 +6081,36 @@ async fn forward_with_attempt_inner(
             // The wrapper removes private calls before the response cache sees
             // them. Preserve ordinary caller tools for previous_response_id.
         }
+        let gemini_action = gemini_path_for_request
+            .as_deref()
+            .and_then(adapters::gemini_action);
+        let generation_request = request_context.request_kind == RequestKind::Text
+            && match route {
+                ProxyRoute::ClaudeMessages
+                | ProxyRoute::CodexChatCompletions
+                | ProxyRoute::CodexResponses => true,
+                ProxyRoute::Gemini => matches!(
+                    gemini_action,
+                    Some("generateContent" | "streamGenerateContent")
+                ),
+                ProxyRoute::ClaudeCountTokens | ProxyRoute::CodexResponsesCompact => false,
+            };
+        let mut measurement =
+            if generation_request && provider_status.is_success() && status.is_success() {
+                match super::token_estimate::Measurement::start(
+                    &request_context,
+                    stored.provider_type,
+                    &stored.provider.id,
+                    final_model.as_deref(),
+                ) {
+                    Some(measurement) => measurement.with_input(
+                        super::token_estimate::input_tokens_yielding(&adapter_request.body).await,
+                    ),
+                    None => Default::default(),
+                }
+            } else {
+                Default::default()
+            };
         if execution.driver_is("oauth.openai_codex")
             && adapter_request.upstream_stream_requested
             && !adapter_request.stream_requested
@@ -6142,6 +6186,7 @@ async fn forward_with_attempt_inner(
             } else {
                 ResponsesSseInspector::default()
             };
+            let mut progress = openai_drain::Progress::new(measurement);
             let result = if !request_context.is_health_check && openai_drain::enabled() {
                 let memory = attempt_context.request_memory().cloned();
                 let (response, result, leases) = Box::pin(openai_drain::Buffered::run(
@@ -6150,6 +6195,7 @@ async fn forward_with_attempt_inner(
                     started,
                     &request_context,
                     model_metadata(&adapter_request),
+                    Some(progress.share()),
                     (
                         value_attempt_guard.take(),
                         account_in_flight_guard.take(),
@@ -6163,11 +6209,12 @@ async fn forward_with_attempt_inner(
                             first,
                             memory.as_ref(),
                             inspector,
+                            &mut progress,
                         )
                         .await;
-                        (upstream, result)
+                        (upstream, (result, progress))
                     }),
-                    |result, ctx| match result {
+                    |(result, _), ctx| match result {
                         Ok(aggregated) => openai_drain::document_usage_with_terminal(
                             aggregated.response,
                             ctx,
@@ -6184,17 +6231,37 @@ async fn forward_with_attempt_inner(
                     account_in_flight_guard,
                     share_invocation_guard,
                 ) = leases;
-                result
+                progress = result.1;
+                result.0
             } else {
-                aggregate_openai_responses_upstream(
+                let mut guard = openai_drain::AggregateGuard {
+                    progress: &mut progress,
+                    owner: Some((&state, &stored, &request_context, &adapter_request, started)),
+                };
+                let result = aggregate_openai_responses_upstream(
                     &mut upstream,
                     timeout,
                     stream_first_event_deadline,
                     first,
                     attempt_context.request_memory(),
                     inspector,
+                    guard.progress,
                 )
-                .await
+                .await;
+                guard.owner = None;
+                result
+            };
+            measurement = if progress.usage.has_observation()
+                && result.as_ref().is_ok_and(|aggregate| {
+                    !usage_from_json_with_semantics(
+                        &aggregate.response,
+                        InputTokenSemantics::Inclusive,
+                    )
+                    .has_observation()
+                }) {
+                Default::default()
+            } else {
+                progress.measurement
             };
             let mut aggregation = match result {
                 Ok(aggregation) => aggregation,
@@ -6349,6 +6416,18 @@ async fn forward_with_attempt_inner(
                             }
                         }
                     }
+                    if failure.invalid_response.is_none()
+                        && failure.usage_state != UsageState::ParseError
+                    {
+                        if let Some(estimate) = measurement.estimate(
+                            failure.usage,
+                            failure.error.status.as_u16(),
+                            failure.stream_status,
+                        ) {
+                            failure.usage = estimate;
+                            request_context.usage_estimated = true;
+                        }
+                    }
                     record_openai_responses_aggregation_failure(
                         &state,
                         &stored,
@@ -6418,20 +6497,6 @@ async fn forward_with_attempt_inner(
             response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
 
-        let gemini_action = gemini_path_for_request
-            .as_deref()
-            .and_then(adapters::gemini_action);
-        let generation_request = request_context.request_kind == RequestKind::Text
-            && match route {
-                ProxyRoute::ClaudeMessages
-                | ProxyRoute::CodexChatCompletions
-                | ProxyRoute::CodexResponses => true,
-                ProxyRoute::Gemini => matches!(
-                    gemini_action,
-                    Some("generateContent" | "streamGenerateContent")
-                ),
-                ProxyRoute::ClaudeCountTokens | ProxyRoute::CodexResponsesCompact => false,
-            };
         let public_gemini_generation = route == ProxyRoute::Gemini
             && execution.driver_is("http.gemini_native")
             && stored.provider_type == ProviderType::Gemini
@@ -7566,8 +7631,9 @@ async fn forward_with_attempt_inner(
                 })
                 .transpose()
                 .map_err(|error| error.into_proxy_error())?;
-            let usage =
+            let mut usage =
                 StreamUsageAccumulator::new(adapters::usage_input_semantics_for(&stored, route));
+            usage.measurement = measurement;
             let claude_tool_name_stream_patcher =
                 super::claude_oauth::ClaudeToolNameStreamPatcher::new(std::mem::take(
                     &mut adapter_request.claude_tool_name_map,
@@ -8658,6 +8724,7 @@ async fn forward_with_attempt_inner(
                     started,
                     &request_context,
                     model_metadata(&adapter_request),
+                    None,
                     (
                         value_attempt_guard.take(),
                         account_in_flight_guard.take(),
@@ -9328,6 +9395,9 @@ async fn forward_with_attempt_inner(
             TokenUsage::default()
         } else {
             adapter.parse_usage_observing(&bytes, &stored, route, |value| {
+                if codex_aggregate_terminal.is_none() {
+                    measurement.observe(value, None);
+                }
                 // A recognized Anthropic rejection may already have mapped
                 // the HTTP 200 to an auth, policy or rate-limit status.
                 invalid_response = if check_document && status.is_success() {
@@ -9612,6 +9682,33 @@ async fn forward_with_attempt_inner(
         if route == ProxyRoute::ClaudeCountTokens {
             crate::metrics::record_claude_count_tokens_outcome(count_tokens_metric_outcome(status));
         } else if !is_count_tokens_request {
+            let mut usage = usage;
+            if status.is_success()
+                && invalid_response.is_none()
+                && !request_context.usage_estimated
+                && request_context.failure_kind.is_none()
+                && claude_thread_commit_error.is_none()
+                && request_context
+                    .usage_state
+                    .is_none_or(|s| s == UsageState::Missing)
+            {
+                if let Some(estimate) = measurement.estimate(
+                    usage,
+                    status_code,
+                    request_context
+                        .stream_status
+                        .as_deref()
+                        .unwrap_or("completed"),
+                ) {
+                    request_context.usage_state = Some(if usage.has_observation() {
+                        UsageState::Observed
+                    } else {
+                        UsageState::Missing
+                    });
+                    request_context.usage_estimated = true;
+                    usage = estimate;
+                }
+            }
             let request_id = log_invocation_usage(
                 &state,
                 &stored,
@@ -15680,6 +15777,7 @@ struct ResponsesWebsocketUsageTurn {
     first_token_ms: Option<u128>,
     usage: TokenUsage,
     accumulator: Option<StreamUsageAccumulator>,
+    input_count: Option<tokio::sync::oneshot::Receiver<u64>>,
     sent_model: Option<String>,
     reported_model: ReportedResponseModelObserver,
     retry_count: u32,
@@ -15983,6 +16081,7 @@ impl ResponsesWebsocketUsageTurn {
             accumulator: Some(StreamUsageAccumulator::new(
                 adapters::usage_input_semantics_for(stored, ProxyRoute::CodexResponses),
             )),
+            input_count: None,
             sent_model,
             reported_model: ReportedResponseModelObserver::default(),
             retry_count: 0,
@@ -16074,6 +16173,45 @@ impl ResponsesWebsocketUsageTurn {
             "websocket inference turn accepted"
         );
         Ok(audit_admitted)
+    }
+
+    fn measure_request(&mut self, wire: &[u8]) {
+        self.input_count = None;
+        if let Some(accumulator) = self.accumulator.as_mut() {
+            accumulator.measurement = super::token_estimate::Measurement::new(
+                &self.request_context,
+                self.stored.provider_type,
+                &self.stored.provider.id,
+                self.sent_model.as_deref(),
+                wire,
+            );
+        }
+    }
+
+    /// A fragmented request is counted by the socket writer, one fragment at a
+    /// time, so that this loop keeps serving control frames.
+    fn measure_message(
+        &mut self,
+        message: &TungsteniteMessage,
+    ) -> Option<super::token_estimate::InputCounter> {
+        let wire = websocket_message_payload(message)?;
+        if wire.len() <= RESPONSES_WEBSOCKET_WRITE_CHUNK_BYTES {
+            self.measure_request(wire);
+            return None;
+        }
+        self.input_count = None;
+        let accumulator = self.accumulator.as_mut()?;
+        let measurement = super::token_estimate::Measurement::start(
+            &self.request_context,
+            self.stored.provider_type,
+            &self.stored.provider.id,
+            self.sent_model.as_deref(),
+        );
+        accumulator.measurement = measurement.unwrap_or_default();
+        measurement?;
+        let (counter, counted) = super::token_estimate::InputCounter::new();
+        self.input_count = Some(counted);
+        Some(counter)
     }
 
     async fn admit_generation(&mut self, body: &Value, body_len: usize) -> Result<(), ProxyError> {
@@ -16340,6 +16478,11 @@ impl ResponsesWebsocketUsageTurn {
             self.reported_model.observe_json_bytes(payload);
         }
         if let Some(accumulator) = self.accumulator.as_mut() {
+            // Events are read after the write completes. A request that was
+            // not fully written has no count and is not estimated.
+            if let Some(Ok(input)) = self.input_count.take().map(|mut count| count.try_recv()) {
+                accumulator.measurement = accumulator.measurement.with_input(input);
+            }
             accumulator.push(payload);
             self.usage = accumulator.push(b"\n");
         }
@@ -17132,7 +17275,8 @@ async fn bridge_responses_websocket_inner(
                                         state, &execution, mode, &headers, active_usage_turn.as_ref().unwrap(),
                                         active_response_body.as_ref().unwrap(), id.unwrap(), wire.len(),
                                     )).await {
-                                        Ok(pending) => {
+                                        Ok(mut pending) => {
+                                            pending.turn.measure_request(wire.as_bytes());
                                             native_turn = None;
                                             steered_connection = true;
                                             steer = Some(pending);
@@ -18208,6 +18352,7 @@ async fn bridge_responses_websocket_inner(
                             active_grok_reasoning_retry_message = Some(original);
                             crate::metrics::record_grok_reasoning_replay("binding_reprepared", 1);
                         }
+                        let mut input_counter = None;
                         if starts_response {
                             if let (Some(turn), Some(body)) = (active_usage_turn.as_mut(), active_response_body.as_ref()) {
                                 // Paid tools declared on response.create belong to this turn. Explicit
@@ -18222,6 +18367,7 @@ async fn bridge_responses_websocket_inner(
                                     return terminate_responses_websocket_with_error(&mut downstream,&mut output_patcher,mode,state,&execution,
                                         &mut pending_lifecycle_messages,error,Some("admission"),frame,None,&mut active_usage_turn).await;
                                 }
+                                input_counter = turn.measure_message(&message);
                             }
                         }
                         let send_result = {
@@ -18295,6 +18441,7 @@ async fn bridge_responses_websocket_inner(
                                     .socket,
                                 &mut downstream,
                                 message,
+                                input_counter,
                                 active_attempt.request_memory(),
                                 matches!(mode, ResponsesWebsocketMode::Codex) && request_context.share_id.is_none(),
                                 matches!(mode, ResponsesWebsocketMode::Codex).then(|| {
@@ -19017,6 +19164,7 @@ async fn bridge_responses_websocket_inner(
                                             continue;
                                         }
                                     }
+                                    discard_websocket_measurement(&mut active_usage_turn);
                                     let error_body = websocket_stream_error_body(
                                         error.client_message(),
                                         "upstream_protocol_error",
@@ -19126,6 +19274,7 @@ async fn bridge_responses_websocket_inner(
                                     if (codex_ws_turn::active() && active.socket.completed_response_ids.contains(&id))
                                         || codex_interrupt.observe_response_id(active.created_at, &id).is_err() {
                                         let _failed_entry = entry.take();
+                                        discard_websocket_measurement(&mut active_usage_turn);
                                         let error = ProxyError::bad_gateway("upstream response identity changed during a turn");
                                         let body = websocket_stream_error_body(error.client_message(), "upstream_protocol_error");
                                         return terminate_responses_websocket_with_error(
@@ -19268,8 +19417,10 @@ async fn bridge_responses_websocket_inner(
                                 active_attempt.timing.adopt_websocket_attempt(next.clone());
                                 budget.set_timing(next);
                             }
+                            let mut input_counter = None;
                             if let (Some(turn), Some(body)) = (active_usage_turn.as_mut(), active_response_body.as_ref()) {
                                 turn.admit_generation(body, websocket_message_payload_len(&retry_message)).await?;
+                                input_counter = turn.measure_message(&retry_message);
                             }
                             let retry_send = send_responses_upstream_while_serving_downstream(
                                 &entry
@@ -19278,6 +19429,7 @@ async fn bridge_responses_websocket_inner(
                                     .socket,
                                 &mut downstream,
                                 retry_message,
+                                input_counter,
                                 active_attempt.request_memory(),
                                 false,
                                 None,
@@ -19945,10 +20097,12 @@ enum ResponsesWebsocketSendFailure {
     InterruptAckTimeout,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_responses_upstream_while_serving_downstream(
     upstream: &ResponsesUpstreamWebSocket,
     downstream: &mut ResponsesClient,
     message: TungsteniteMessage,
+    input_counter: Option<super::token_estimate::InputCounter>,
     request_memory: Option<&RequestMemoryBudget>,
     allow_codex_steering: bool,
     mut control: Option<(
@@ -19968,7 +20122,7 @@ async fn send_responses_upstream_while_serving_downstream(
         .transpose()
         .map_err(|error| ResponsesWebsocketSendFailure::Memory(error.into_proxy_error()))?;
     let completion = upstream
-        .start_send(message, write_memory)
+        .start_send(message, write_memory, input_counter)
         .await
         .map_err(ResponsesWebsocketSendFailure::Upstream)?;
     let mut completions = FuturesUnordered::new();
@@ -20783,6 +20937,16 @@ fn run_codex_websocket_http_fallback<'a>(
                     })
                     .transpose()?;
                 let body_len = target.body.len();
+                let measurement = active_usage_turn.as_ref().and_then(|turn| {
+                    super::token_estimate::Measurement::start(
+                        &turn.request_context,
+                        turn.stored.provider_type,
+                        &turn.stored.provider.id,
+                        turn.sent_model.as_deref(),
+                    )
+                });
+                // Shares the upload's bytes, and only until they are counted.
+                let counted_body = measurement.map(|_| target.body.clone());
                 let effective_effort = target.grok_effective_effort.clone();
                 let generation_facts = target.codex_generation_facts.take();
                 if let Some(turn) = active_usage_turn.as_mut() {
@@ -20807,6 +20971,8 @@ fn run_codex_websocket_http_fallback<'a>(
                     request,
                     memory,
                     body_len,
+                    measurement,
+                    counted_body,
                     generation_facts,
                     grok_catalog_hint,
                 ))
@@ -20815,6 +20981,8 @@ fn run_codex_websocket_http_fallback<'a>(
                 (request, rejected_access_token),
                 _fallback_request_memory,
                 fallback_body_len,
+                measurement,
+                counted_body,
                 generation_facts,
                 grok_catalog_hint,
             ) = match prepared_request {
@@ -20862,6 +21030,10 @@ fn run_codex_websocket_http_fallback<'a>(
                     turn.admit_generation(response_body, fallback_body_len)
                         .await
                 };
+                turn.input_count = None;
+                if let Some(a) = turn.accumulator.as_mut() {
+                    a.measurement = measurement.unwrap_or_default();
+                }
                 if let Err(error) = admission {
                     let code = error.error_code();
                     return terminate_codex_http_fallback_with_error(
@@ -20890,12 +21062,27 @@ fn run_codex_websocket_http_fallback<'a>(
                     None => Ok(request.send().await),
                 }
             };
+            let count_future = async move {
+                match counted_body {
+                    Some(body) => super::token_estimate::input_tokens_yielding(&body).await,
+                    None => 0,
+                }
+            };
+            let send_future = futures_util::future::join(send_future, count_future);
             let send_result = match wait_codex_http_fallback(downstream, send_future, |message| {
                 codex_http_fallback_interrupt_error_body(message, codex_interrupts)
             })
             .await
             {
-                Ok(CodexHttpFallbackWait::Ready(result)) => result,
+                Ok(CodexHttpFallbackWait::Ready((result, input))) => {
+                    if let Some(a) = active_usage_turn
+                        .as_mut()
+                        .and_then(|turn| turn.accumulator.as_mut())
+                    {
+                        a.measurement = a.measurement.with_input(input);
+                    }
+                    result
+                }
                 Ok(CodexHttpFallbackWait::DownstreamClosed) => {
                     if let Some(timing) = &timing {
                         timing.finish(TimingResult::Cancelled);
@@ -24226,6 +24413,14 @@ async fn terminate_responses_websocket_without_terminal(
     .await
 }
 
+// Some protocol failures already emitted their semantic metric and reach
+// the terminal writer as "interrupted". Do not infer consumption from them.
+fn discard_websocket_measurement(turn: &mut Option<ResponsesWebsocketUsageTurn>) {
+    if let Some(usage) = turn.as_mut().and_then(|t| t.accumulator.as_mut()) {
+        usage.measurement = Default::default();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn terminate_responses_websocket_with_error<'a>(
     downstream: &'a mut ResponsesClient,
@@ -24251,6 +24446,9 @@ fn terminate_responses_websocket_with_error<'a>(
         }
         if let Some(outcome) = provider_outcome {
             record_provider_outcome(state, &execution.runtime_stored_view(), outcome).await;
+        }
+        if metric_kind == Some("protocol_error") {
+            discard_websocket_measurement(active_usage_turn);
         }
         let stream_status = if error.error_code() == context_length::CODE {
             context_length::CODE
@@ -35464,6 +35662,7 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
         transport.emit(false);
         yield Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(b"\n"));
 
+        let mut image_progress=Default::default();
         let aggregation = aggregate_openai_responses_upstream(
             &mut upstream,
             timeout,
@@ -35471,6 +35670,7 @@ fn responses_image_json_heartbeat_response(args: ResponsesImageJsonHeartbeatArgs
             first_event_timeout,
             request_memory.as_ref(),
             ResponsesSseInspector::default().with_image_output(),
+            &mut image_progress,
         );
         tokio::pin!(aggregation);
         let mut keepalive = tokio::time::interval_at(
@@ -35677,6 +35877,7 @@ impl ResponsesImageJsonLifecycleGuard {
             self.started.elapsed().as_millis(),
             self.first_token_ms,
             super::streaming::StreamUsageResult {
+                measurement: Default::default(),
                 usage,
                 parse_error,
                 usage_estimated: false,
@@ -35988,12 +36189,14 @@ async fn aggregate_openai_responses_upstream(
     first_event_timeout: Option<Duration>,
     request_memory: Option<&RequestMemoryBudget>,
     mut semantics: ResponsesSseInspector,
+    progress: &mut openai_drain::Progress,
 ) -> Result<BudgetedOpenAiResponsesAggregation, OpenAiResponsesAggregationFailure> {
     let overall_deadline = tokio::time::Instant::now() + timeout;
     let mut aggregator = ResponsesSseAggregator::new();
     semantics.check_empty = true;
     semantics.set_timing(request_memory.and_then(RequestMemoryBudget::timing));
     let mut usage = StreamUsageAccumulator::new(InputTokenSemantics::Inclusive);
+    usage.measurement = progress.measurement;
     let transport_memory = request_memory
         .map(|budget| budget.reserve(RequestMemoryComponent::TransportPending, 0))
         .transpose()
@@ -36130,7 +36333,7 @@ async fn aggregate_openai_responses_upstream(
         {
             first_event_deadline = None;
         }
-        usage.push(&batch.normalized);
+        progress.observe(&mut usage, &batch.normalized);
         if let Some(failure) = semantics
             .terminal()
             .and_then(|terminal| match terminal {
@@ -36204,7 +36407,7 @@ async fn aggregate_openai_responses_upstream(
             )
         })?;
     }
-    usage.push(&tail.normalized);
+    progress.observe(&mut usage, &tail.normalized);
     if let Err(error) = aggregator.push(&tail.normalized) {
         return Err(OpenAiResponsesAggregationFailure::from_aggregation_error(
             error,
@@ -38661,9 +38864,10 @@ impl StreamForwardState {
     }
 
     async fn terminate_semantic_error(
-        self: Box<Self>,
+        mut self: Box<Self>,
         error: SemanticProtocolError,
     ) -> Result<Option<(Bytes, Box<Self>)>, std::io::Error> {
+        self.usage.measurement.missing_terminal = error.is_missing_terminal();
         if error.is_capacity() {
             return self
                 .terminate_transform_error(ProxyError::bad_gateway(error))
@@ -38691,6 +38895,9 @@ impl StreamForwardState {
             timing.observe_terminal(TimingResult::Failed);
         }
         let message = error.client_message().to_string();
+        // EOF from a format bridge is an interruption. Keep its wire and
+        // usage status, and distinguish it from malformed frames.
+        self.usage.measurement.missing_terminal |= error.is_early_stream_end();
         let stream_status = if error.is_request_memory_exhausted() {
             "memory_capacity"
         } else if stream_error_code_and_message(&message).0 == "upstream_stream_protocol_error" {
@@ -39643,7 +39850,11 @@ impl StreamForwardState {
                 .spawn(self.state.track_usage_finalizer(async move {
                     let _guards = guards;
                     let model = if let Some(drain) = drain {
-                        drain.collect(&state, &mut usage).await.or(model)
+                        // A receipt can supply real usage. Never count text read after disconnect.
+                        let before = usage.measurement;
+                        let reported = drain.collect(&state, &mut usage).await.or(model);
+                        usage.measurement = before;
+                        reported
                     } else {
                         model
                     };
@@ -40839,6 +41050,111 @@ pub(crate) mod tests {
         assert!(refreshed.auth_refresh_attempted());
         assert_eq!(refreshed.attempt(), 2);
         assert_eq!(refreshed.body_retry_stage, Some(stage));
+    }
+
+    #[tokio::test]
+    async fn websocket_estimates_are_per_turn_and_preserve_terminal_state() {
+        let state = forwarder_test_state("ws-estimated");
+        let stored = stored_provider(
+            AppKind::Codex,
+            ProviderType::CodexOAuth,
+            json!({}),
+            Some("ws-account"),
+        );
+        for (input, status, terminal, expected) in [
+            ("brief", 499, "client_cancelled", UsageState::Interrupted),
+            (
+                "an independent and considerably longer second request",
+                200,
+                "completed",
+                UsageState::Missing,
+            ),
+        ] {
+            let mut turn = ResponsesWebsocketUsageTurn::start(
+                &state,
+                &stored,
+                Default::default(),
+                Default::default(),
+                "one-socket",
+                None,
+            )
+            .await
+            .unwrap();
+            let wire = json!({"type":"response.create","input":input}).to_string();
+            turn.measure_request(wire.as_bytes());
+            turn.observe_payload(
+                br#"{"type":"response.output_text.delta","delta":"hello"}"#,
+                true,
+            );
+            turn.finish(status, terminal, None).await;
+            turn.finish(status, terminal, None).await;
+            let row = state
+                .usage_snapshot()
+                .await
+                .find_request(&turn.request_id)
+                .unwrap()
+                .unwrap();
+            assert!(row.usage_estimated);
+            assert_eq!(row.usage_state, expected);
+            assert_eq!(row.stream_status.as_deref(), Some(terminal));
+            assert_eq!(row.input_tokens.unwrap() > 15, terminal == "completed");
+            assert_eq!(row.output_tokens, Some(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_large_requests_are_counted_by_the_writer() {
+        let state = forwarder_test_state("ws-estimated-large");
+        let stored = stored_provider(
+            AppKind::Codex,
+            ProviderType::CodexOAuth,
+            json!({}),
+            Some("ws-account"),
+        );
+        let text = "large request ".repeat(RESPONSES_WEBSOCKET_WRITE_CHUNK_BYTES / 4);
+        let wire = json!({"type":"response.create","input":text}).to_string();
+        let mut inputs = Vec::new();
+        for (case, estimated) in [("inline", true), ("written", true), ("unwritten", false)] {
+            let mut turn = ResponsesWebsocketUsageTurn::start(
+                &state,
+                &stored,
+                Default::default(),
+                Default::default(),
+                "one-socket",
+                None,
+            )
+            .await
+            .unwrap();
+            let message = TungsteniteMessage::Text(wire.clone());
+            if case == "inline" {
+                turn.measure_request(wire.as_bytes());
+            } else {
+                let counter = turn.measure_message(&message);
+                assert!(counter.is_some());
+                if case == "written" {
+                    let mut sink = futures_util::sink::drain().sink_map_err(|never| match never {});
+                    write_responses_websocket_message(&mut sink, message, counter)
+                        .await
+                        .unwrap();
+                }
+            }
+            turn.observe_payload(
+                br#"{"type":"response.output_text.delta","delta":"hello"}"#,
+                true,
+            );
+            turn.finish(200, "completed", None).await;
+            let row = state
+                .usage_snapshot()
+                .await
+                .find_request(&turn.request_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.usage_estimated, estimated, "{case}");
+            assert_eq!(row.usage_state, UsageState::Missing, "{case}");
+            inputs.push(row.input_tokens);
+        }
+        assert!(inputs[0].unwrap() > 10_000);
+        assert_eq!(inputs, [inputs[0], inputs[0], None]);
     }
 
     #[tokio::test]

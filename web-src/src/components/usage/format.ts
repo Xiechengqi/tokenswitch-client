@@ -156,6 +156,11 @@ export function parseFiniteNumber(value: unknown): number | null {
   return null;
 }
 
+export function requestTokenAmount(t: TFunction, value: number, locale: string, estimated: boolean) {
+  const formatted = fmtInt(value, locale);
+  return estimated ? t("usage.estimatedTokens", { value: formatted }) : formatted;
+}
+
 export function fmtInt(
   value: unknown,
   locale?: string,

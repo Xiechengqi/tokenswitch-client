@@ -639,6 +639,7 @@ async fn openai_buffered_cancellation_finishes_only_the_existing_read() {
         Instant::now(),
         &ctx,
         UsageModelMetadata::default(),
+        None,
         (None, None, None),
         Box::pin(async move {
             let document = wait.await.unwrap();

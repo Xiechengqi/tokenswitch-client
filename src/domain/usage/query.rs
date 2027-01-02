@@ -27,6 +27,7 @@ use super::traffic::{
 #[serde(rename_all = "snake_case")]
 pub enum UsageStateFilter {
     MissingOnSuccess,
+    ReportedTokens,
     #[serde(untagged)]
     Exact(UsageState),
 }
@@ -114,6 +115,15 @@ impl UsageQuery {
             && self.usage_state.is_none_or(|filter| match filter {
                 UsageStateFilter::Exact(state) => log.usage_state == state,
                 UsageStateFilter::MissingOnSuccess => missing_on_success(log),
+                UsageStateFilter::ReportedTokens => {
+                    log.is_user_inference()
+                        && log.usage_state == UsageState::Observed
+                        && !log.usage_estimated
+                        && (log.input_tokens.is_some()
+                            || log.output_tokens.is_some()
+                            || log.cache_read_tokens.is_some()
+                            || log.cache_creation_tokens.is_some())
+                }
             })
             && self.failure.is_none_or(|filter| filter.matches(log))
             && self
@@ -1785,7 +1795,7 @@ mod tests {
     use super::*;
     use crate::domain::usage::store::{TokenUsage, UsageLogContext, UsageModelMetadata};
 
-    fn usage_log(app: AppKind, request_id: &str, started_at_ms: u128) -> UsageLog {
+    pub(super) fn usage_log(app: AppKind, request_id: &str, started_at_ms: u128) -> UsageLog {
         let mut log = UsageLog::new(
             app,
             "surface-provider".to_string(),
@@ -1814,6 +1824,44 @@ mod tests {
             ..UsageLogContext::default()
         });
         log
+    }
+
+    #[test]
+    fn estimated_tokens_count_without_closing_the_usage_gap() {
+        let mut log = usage_log(AppKind::Codex, "estimate", 1000);
+        log.usage_estimated = true;
+        log.usage_state = UsageState::Missing;
+        log.cache_read_tokens = None;
+        log.cache_creation_tokens = None;
+        let mut metrics = MetricsAccumulator::default();
+        metrics.push(&log);
+        let summary = metrics.finish();
+        assert_eq!(
+            (
+                summary.processed_tokens,
+                summary.fresh_input_tokens,
+                summary.output_tokens
+            ),
+            (15, 10, 5)
+        );
+        assert_eq!(
+            (
+                summary.observed_usage_count,
+                summary.missing_usage_on_success_count
+            ),
+            (0, 1)
+        );
+        assert!(missing_on_success(&log));
+        assert_eq!(summary.usage_coverage, 0.0);
+        let reference = UsageQuery {
+            usage_state: Some(UsageStateFilter::ReportedTokens),
+            ..Default::default()
+        };
+        assert!(!reference.matches(&log));
+        log.usage_state = UsageState::Observed;
+        assert!(!reference.matches(&log));
+        log.usage_estimated = false;
+        assert!(reference.matches(&log));
     }
 
     #[test]

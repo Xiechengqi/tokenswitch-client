@@ -5957,6 +5957,37 @@ mod tests {
                 ..Default::default()
             },
         );
+        // A late or replayed content estimate must produce exactly the same
+        // trial and paid receipts as the original token-less interruption.
+        for phase in [ShareMarketPhase::Trial, ShareMarketPhase::Paid] {
+            let settle = |estimated| {
+                let mut copy = share.clone();
+                copy.market_requests.get_mut("trial-request").unwrap().phase = phase;
+                copy.market_entitlements
+                    .get_mut("trial-entitlement")
+                    .unwrap()
+                    .phase = phase;
+                let mut cut = log.clone();
+                cut.request_id = "trial-request".into();
+                cut.share_id = Some(copy.id.clone());
+                cut.user_email = Some("renter@example.com".into());
+                cut.usage_state = crate::domain::usage::store::UsageState::Interrupted;
+                cut.usage_estimated = estimated;
+                cut.raw_input_tokens = estimated.then_some(50_000);
+                cut.input_tokens = cut.raw_input_tokens;
+                cut.output_tokens = estimated.then_some(120);
+                cut.total_tokens = estimated.then_some(50_120);
+                assert!(market_trials::record(&mut copy, &cut).unwrap());
+                assert!(!market_trials::record(&mut copy, &cut).unwrap());
+                assert_eq!(copy.market_requests["trial-request"].tokens, 0);
+                assert_eq!(
+                    copy.market_entitlements["trial-entitlement"].usage_uncertain,
+                    phase == ShareMarketPhase::Trial
+                );
+                serde_json::to_value(copy).unwrap()
+            };
+            assert_eq!(settle(false), settle(true));
+        }
         log.request_id = "trial-request".into();
         log.share_id = Some(share.id.clone());
         log.user_email = Some("renter@example.com".into());

@@ -796,7 +796,7 @@ impl UsageLog {
                 && self.is_streaming
                 && self.status_code == 200
                 && self.attempt_count == 1
-                && !self.usage_estimated
+                && (!self.usage_estimated || self.content_estimate())
                 && self.parent_request_id.is_none()
                 && self.provider_id != "pending-route"
                 && self.provider_id != "unresolved-route"
@@ -813,6 +813,7 @@ impl UsageLog {
             "not a single metered text stream"
         );
         let mut opening = self.clone();
+        opening.usage_estimated = false;
         opening.usage_state = UsageState::Pending;
         opening.stream_status = Some("pending".into());
         opening.reported_model = None;
@@ -882,6 +883,43 @@ impl UsageLog {
 
     pub fn is_user_inference(&self) -> bool {
         self.record_kind == UsageRecordKind::UserInference
+    }
+
+    // Content estimates preserve the missing/interrupted upstream state.
+    // Legacy drivers can mark observed (e.g. partially inferred cache) usage
+    // estimated too. Leave those records on their existing settlement path.
+    pub(crate) fn content_estimate(&self) -> bool {
+        self.usage_estimated
+            && self.request_kind == RequestKind::Text
+            && (matches!(
+                self.usage_state,
+                UsageState::Missing | UsageState::Interrupted
+            ) || self.credit_usage.is_some() && self.usage_state == UsageState::Observed)
+            && self.cache_read_tokens.is_none()
+            && self.cache_creation_tokens.is_none()
+            && self.input_tokens.is_some()
+            && self.input_tokens == self.raw_input_tokens
+            && self.output_tokens.is_some()
+            && self.total_tokens == Some(self.processed_tokens())
+    }
+
+    /// Restore the original token-less observation for USD settlement or a
+    /// later real receipt. Never merge real and locally estimated buckets.
+    pub(crate) fn clear_content_estimate(&mut self) {
+        debug_assert!(self.content_estimate());
+        self.usage_estimated = false;
+        self.input_tokens = None;
+        self.raw_input_tokens = None;
+        self.output_tokens = None;
+        self.total_tokens = None;
+    }
+
+    pub(crate) fn market_tokens(&self) -> u64 {
+        if self.content_estimate() {
+            self.prior_generation_tokens.unwrap_or_default()
+        } else {
+            self.quota_tokens()
+        }
     }
 
     pub fn processed_tokens(&self) -> u64 {
@@ -1148,6 +1186,7 @@ impl ResponseModelEvidence {
 pub struct UsageLogContext {
     /// Count-only requests retain their audit lifecycle but never write Usage.
     pub is_token_count: bool,
+    pub market_managed: bool,
     pub project_share_usage: bool,
     pub image_summary: Option<Box<super::image::ImageSummary>>,
     /// Authenticated ingress App, retained across internal generations.

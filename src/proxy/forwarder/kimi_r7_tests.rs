@@ -689,16 +689,30 @@ async fn kimi_k3_chat_metering_preserves_unknown_zero_and_authoritative_root() {
             }
             let usage = state.usage_snapshot().await;
             let log = usage.logs.last().unwrap();
+            let logged = [
+                log.raw_input_tokens,
+                log.cache_read_tokens,
+                log.output_tokens,
+                log.total_tokens,
+            ];
+            // Only the local row is estimated. The client still sees no usage.
+            let unreported = counts == [None; 4];
+            assert_eq!(log.usage_estimated, unreported, "{label}");
             assert_eq!(
-                [
-                    log.raw_input_tokens,
-                    log.cache_read_tokens,
-                    log.output_tokens,
-                    log.total_tokens
-                ],
-                counts,
-                "{label}"
+                log.usage_state == UsageState::Missing,
+                unreported,
+                "{label}: {:?}",
+                log.usage_state
             );
+            if unreported {
+                let [Some(input), None, Some(output), Some(total)] = logged else {
+                    panic!("{label}: {logged:?}");
+                };
+                assert!(input > 0 && output > 0, "{label}: {logged:?}");
+                assert_eq!(total, input + output, "{label}");
+            } else {
+                assert_eq!(logged, counts, "{label}");
+            }
             assert_eq!(sends.load(Ordering::SeqCst), 1);
             server.abort();
         }

@@ -436,6 +436,7 @@ impl Bridge {
             None,
             memory,
             ResponsesSseInspector::default().with_image_output(),
+            &mut Default::default(),
         )
         .await
         .map_err(|failure| {

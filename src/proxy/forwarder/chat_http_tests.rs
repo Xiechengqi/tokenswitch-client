@@ -62,7 +62,11 @@ mod chat_http_tests {
             profile_id: Some(ProfileId::parse(profile).unwrap()),
             custom_binding: Some(CustomBindingInput {
                 upstream_protocol,
-                auth_scheme: AuthScheme::Bearer,
+                auth_scheme: if upstream_protocol == UpstreamProtocol::GeminiNative {
+                    AuthScheme::ApiKey
+                } else {
+                    AuthScheme::Bearer
+                },
             }),
             expected_revision: None,
             client_request_id: None,
@@ -235,6 +239,358 @@ mod chat_http_tests {
             assert_context_usage(&state, None).await;
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn chat_without_usage_is_estimated_once_before_surface_conversion() {
+        use ProxyRoute::*;
+        for (route, stream) in [
+            (ClaudeMessages, true),
+            (CodexResponses, true),
+            (Gemini, true),
+            (CodexChatCompletions, true),
+            (CodexChatCompletions, false),
+        ] {
+            let (state,seen,server)=protocol_fixture_for_error(route,UpstreamProtocol::OpenAiChat,move |_| {
+                if stream {
+                    reply("no-usage",&json!({}))
+                } else {
+                    axum::Json(json!({"id":"chatcmpl-final","object":"chat.completion","model":"fixture-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]})).into_response()
+                }
+            }).await;
+            let (path, body) = r5_timing_input(route, "fixture-model", stream);
+            let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+            let _ = collect_response_body(response).await;
+            state.drain_usage_finalizers().await;
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            let usage = state.usage_snapshot().await;
+            let log = &usage.logs[0];
+            assert!(log.usage_estimated);
+            assert_eq!(log.usage_state, UsageState::Missing);
+            assert_eq!(log.outcome, UsageOutcome::Success);
+            assert!(log.input_tokens.unwrap() > 0 && log.output_tokens.unwrap() > 0);
+            assert_line_ending_accounting(&state, log.quota_tokens()).await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_eof_after_content_is_distinct_from_a_malformed_frame() {
+        let route = ProxyRoute::CodexChatCompletions;
+        for (tail, estimated) in [("", true), ("data: {invalid}\n\n", false)] {
+            let (state, _, server) = protocol_fixture_for_error(
+                route,
+                UpstreamProtocol::OpenAiChat,
+                move |_| {
+                    let first = json!({"id":"chatcmpl-cut","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]});
+                    ([(CONTENT_TYPE, "text/event-stream")],format!("data: {first}\n\n{tail}")).into_response()
+                },
+            ).await;
+            let (path, body) = r5_timing_input(route, "fixture-model", true);
+            let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+            let _ = collect_response_body(response).await;
+            state.drain_usage_finalizers().await;
+            let usage = state.usage_snapshot().await;
+            assert_eq!(usage.logs[0].usage_estimated, estimated);
+            assert_eq!(usage.logs[0].quota_tokens() > 0, estimated);
+            server.abort();
+        }
+    }
+
+    // Each frame is one upstream SSE event. The body then closes cleanly.
+    async fn cut_stream_log(
+        route: ProxyRoute,
+        protocol: UpstreamProtocol,
+        frames: &[String],
+    ) -> crate::domain::usage::store::UsageLog {
+        let wire = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\n\n"))
+            .collect::<String>();
+        let (state, seen, server) = protocol_fixture_for_error(route, protocol, move |_| {
+            ([(CONTENT_TYPE, "text/event-stream")], wire.clone()).into_response()
+        })
+        .await;
+        let (path, body) = r5_timing_input(route, "fixture-model", true);
+        let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // Some terminal errors also end the downstream body with an error.
+        let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+        state.drain_usage_finalizers().await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let usage = state.usage_snapshot().await;
+        assert_eq!(usage.logs.len(), 1);
+        let log = usage.logs[0].clone();
+        assert_eq!(
+            state.shares.read().await.shares[0].tokens_used,
+            log.quota_tokens()
+        );
+        server.abort();
+        log
+    }
+
+    // A lifecycle event followed by three text deltas, without any usage.
+    fn cut_frames(protocol: UpstreamProtocol) -> Vec<String> {
+        let text = ["hello ", "from the ", "upstream"];
+        let (start, deltas): (Option<Value>, [Value; 3]) = match protocol {
+            UpstreamProtocol::OpenAiChat => (
+                Some(
+                    json!({"id":"chatcmpl-cut","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}),
+                ),
+                text.map(|text| json!({"id":"chatcmpl-cut","object":"chat.completion.chunk","model":"fixture-model","choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})),
+            ),
+            UpstreamProtocol::OpenAiResponses => (
+                Some(
+                    json!({"type":"response.created","response":{"id":"resp_cut","status":"in_progress"}}),
+                ),
+                text.map(|text| json!({"type":"response.output_text.delta","delta":text,"output_index":0,"content_index":0})),
+            ),
+            UpstreamProtocol::AnthropicMessages => (
+                Some(
+                    json!({"type":"message_start","message":{"id":"msg_cut","type":"message","role":"assistant","model":"fixture-model","content":[]}}),
+                ),
+                text.map(|text| json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})),
+            ),
+            UpstreamProtocol::GeminiNative => (
+                None,
+                text.map(|text| json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":text}]}}]})),
+            ),
+            _ => unreachable!(),
+        };
+        let block = (protocol == UpstreamProtocol::AnthropicMessages).then(|| {
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})
+        });
+        start
+            .into_iter()
+            .chain(block)
+            .chain(deltas)
+            .map(|frame| frame.to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bridged_streams_cut_after_content_are_estimated() {
+        use ProxyRoute::*;
+        use UpstreamProtocol::*;
+        for (route, protocol, stream_status, message) in [
+            (
+                ClaudeMessages,
+                OpenAiChat,
+                "transform_error",
+                "upstream stream ended before a terminal event",
+            ),
+            (
+                CodexResponses,
+                OpenAiChat,
+                "provider_failed",
+                "chat_upstream_failed",
+            ),
+            (
+                Gemini,
+                OpenAiChat,
+                "transform_error",
+                "OpenAI Chat stream ended before choices[0].finish_reason",
+            ),
+            (
+                CodexResponses,
+                AnthropicMessages,
+                "transform_error",
+                "upstream stream ended before a terminal event",
+            ),
+            (
+                CodexChatCompletions,
+                AnthropicMessages,
+                "transform_error",
+                "upstream stream ended before a terminal event",
+            ),
+            (
+                Gemini,
+                AnthropicMessages,
+                "transform_error",
+                "Anthropic stream ended before message_stop",
+            ),
+            (
+                ClaudeMessages,
+                OpenAiResponses,
+                "protocol_error",
+                "Responses stream ended before a terminal response event",
+            ),
+            (
+                ClaudeMessages,
+                GeminiNative,
+                "transform_error",
+                "Gemini stream ended before candidate.finishReason",
+            ),
+            (
+                Gemini,
+                GeminiNative,
+                "transform_error",
+                "Gemini stream ended without generated output",
+            ),
+        ] {
+            let case = format!("{protocol:?} -> {route:?}");
+            let log = cut_stream_log(route, protocol, &cut_frames(protocol)).await;
+            assert!(log.usage_estimated, "{case}: {log:?}");
+            assert!(log.input_tokens.unwrap() > 0, "{case}");
+            assert!(log.output_tokens.unwrap() > 0, "{case}");
+            assert_eq!(
+                log.total_tokens,
+                Some(log.input_tokens.unwrap() + log.output_tokens.unwrap()),
+                "{case}"
+            );
+            // The estimate never changes how the interruption is reported.
+            assert_eq!(log.status_code, 502, "{case}");
+            assert_eq!(log.stream_status.as_deref(), Some(stream_status), "{case}");
+            assert_eq!(log.usage_state, UsageState::Missing, "{case}");
+            assert_eq!(log.outcome, UsageOutcome::UpstreamError, "{case}");
+            assert!(
+                log.error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(message)),
+                "{case}: {:?}",
+                log.error_message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_stream_cut_after_content_is_estimated() {
+        let route = ProxyRoute::ClaudeMessages;
+        let (endpoint, calls, server) = ollama_r5_terminal_probe("stop", true).await;
+        let state = forwarder_test_state("ollama-cut-estimate");
+        let id = install_ollama_r5_provider(&state, route.app(), &endpoint).await;
+        install_bound_test_share(
+            &state,
+            "chat-share",
+            route.app(),
+            ProviderType::OllamaCloud,
+            &id,
+        )
+        .await;
+        let mut body = ollama_r5_request(route, json!("low"));
+        body["stream"] = json!(true);
+        let response = send(&state, route, body, None).await;
+        let _ = axum::body::to_bytes(response.into_body(), 1024 * 1024).await;
+        state.drain_usage_finalizers().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let usage = state.usage_snapshot().await;
+        let log = &usage.logs[0];
+        assert!(log.usage_estimated, "{log:?}");
+        assert!(log.output_tokens.unwrap() > 0);
+        assert_eq!(log.status_code, 502);
+        assert_eq!(log.stream_status.as_deref(), Some("transform_error"));
+        assert_eq!(log.usage_state, UsageState::Missing);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bridged_streams_without_content_or_with_protocol_errors_are_not_estimated() {
+        use ProxyRoute::*;
+        use UpstreamProtocol::*;
+        let with = |protocol, tail: Value| {
+            let mut frames = cut_frames(protocol);
+            frames.push(
+                tail.as_str()
+                    .map_or_else(|| tail.to_string(), str::to_owned),
+            );
+            frames
+        };
+        let only_start = |protocol| cut_frames(protocol)[..1].to_vec();
+        for (case, route, protocol, frames, stream_status) in [
+            (
+                "no content",
+                ClaudeMessages,
+                OpenAiChat,
+                only_start(OpenAiChat),
+                "transform_error",
+            ),
+            (
+                "no content",
+                CodexResponses,
+                OpenAiChat,
+                only_start(OpenAiChat),
+                "provider_failed",
+            ),
+            (
+                "no content",
+                CodexResponses,
+                AnthropicMessages,
+                only_start(AnthropicMessages),
+                "transform_error",
+            ),
+            (
+                "response id changed",
+                ClaudeMessages,
+                OpenAiChat,
+                with(
+                    OpenAiChat,
+                    json!({"id":"chatcmpl-other","choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}]}),
+                ),
+                "protocol_error",
+            ),
+            (
+                "malformed JSON",
+                ClaudeMessages,
+                OpenAiChat,
+                with(OpenAiChat, json!("{invalid}")),
+                "transform_error",
+            ),
+            (
+                "duplicate candidate",
+                ClaudeMessages,
+                GeminiNative,
+                with(
+                    GeminiNative,
+                    json!({"candidates":[{"index":0,"content":{"parts":[{"text":"x"}]}},{"index":0,"content":{"parts":[{"text":"y"}]}}]}),
+                ),
+                "transform_error",
+            ),
+        ] {
+            let case = format!("{case}: {protocol:?} -> {route:?}");
+            let log = cut_stream_log(route, protocol, &frames).await;
+            assert!(!log.usage_estimated, "{case}: {log:?}");
+            assert_eq!(log.quota_tokens(), 0, "{case}");
+            assert_eq!(
+                (log.input_tokens, log.output_tokens),
+                (None, None),
+                "{case}"
+            );
+            assert_eq!(log.status_code, 502, "{case}");
+            assert_eq!(log.stream_status.as_deref(), Some(stream_status), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_chat_after_first_event_does_not_wait_for_the_upstream() {
+        let route = ProxyRoute::CodexChatCompletions;
+        let (state,_,server)=protocol_fixture_for_error(route,UpstreamProtocol::OpenAiChat,|_| {
+            let first=Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n");
+            let frames=stream::once(async move {Ok::<_,std::io::Error>(first)}).chain(stream::pending());
+            ([(CONTENT_TYPE,"text/event-stream")],Body::from_stream(frames)).into_response()
+        }).await;
+        let (path, body) = r5_timing_input(route, "fixture-model", true);
+        let response = send(&state, route, serde_json::from_slice(&body).unwrap(), path).await;
+        let mut body = response.into_body().into_data_stream();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(bytes)) = body.next().await {
+                if String::from_utf8_lossy(&bytes).contains("hello") {
+                    return;
+                }
+            }
+            panic!("missing first Chat delta");
+        })
+        .await
+        .unwrap();
+        drop(body);
+        state.drain_usage_finalizers().await;
+        let usage = state.usage_snapshot().await;
+        let log = &usage.logs[0];
+        assert_eq!(log.stream_status.as_deref(), Some("client_cancelled"));
+        assert_eq!(log.usage_state, UsageState::Interrupted);
+        assert_eq!(log.outcome, UsageOutcome::Interrupted);
+        assert!(log.usage_estimated && log.quota_tokens() > 0);
+        assert_line_ending_accounting(&state, log.quota_tokens()).await;
+        server.abort();
     }
 
     #[tokio::test]

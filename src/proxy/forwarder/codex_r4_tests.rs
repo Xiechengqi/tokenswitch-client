@@ -198,6 +198,7 @@ async fn codex_r4_writer_completion_keeps_the_enqueued_attempt_after_retry() {
                     .reserve(RequestMemoryComponent::WebSocketWriteQueue, 128)
                     .unwrap(),
             ),
+            None,
         )
         .await
         .unwrap();

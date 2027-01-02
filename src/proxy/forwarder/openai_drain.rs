@@ -157,6 +157,7 @@ pub(super) struct Buffered<T: Send + 'static> {
     read: Option<OwnedRead<T>>,
     evidence: fn(T, &mut UsageLogContext) -> TokenUsage,
     leases: Option<Leases>,
+    progress: Option<SharedProgress>,
 }
 
 impl<T: Send + 'static> Buffered<T> {
@@ -167,6 +168,7 @@ impl<T: Send + 'static> Buffered<T> {
         started: Instant,
         ctx: &UsageLogContext,
         model: UsageModelMetadata,
+        progress: Option<SharedProgress>,
         leases: Leases,
         read: OwnedRead<T>,
         evidence: fn(T, &mut UsageLogContext) -> TokenUsage,
@@ -180,6 +182,7 @@ impl<T: Send + 'static> Buffered<T> {
             read: Some(read),
             evidence,
             leases: Some(leases),
+            progress,
         });
         let (response, result) = owner.read.as_mut().expect("pending read").await;
         owner.read.take();
@@ -196,9 +199,14 @@ impl<T: Send + 'static> Drop for Buffered<T> {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Ok(slot) = SLOTS.try_acquire() else {
+        let snapshot = self
+            .progress
+            .as_ref()
+            .and_then(|progress| progress.lock().ok().map(|p| *p));
+        let slot = SLOTS.try_acquire().ok();
+        if slot.is_none() && snapshot.is_none() {
             return;
-        };
+        }
         if self.state.is_shutting_down() {
             return;
         }
@@ -217,8 +225,9 @@ impl<T: Send + 'static> Drop for Buffered<T> {
             if *shutdown.borrow() {
                 return;
             }
-            let usage = tokio::select! {
+            let mut usage = tokio::select! {
                 biased;
+                _=std::future::ready(()), if _slot.is_none()=>TokenUsage::default(),
                 _=shutdown.changed()=>TokenUsage::default(),
                 _=tokio::time::sleep_until(deadline)=>TokenUsage::default(),
                 (_,value)=read=>evidence(value,&mut context),
@@ -234,6 +243,14 @@ impl<T: Send + 'static> Drop for Buffered<T> {
             context.is_streaming = false;
             if !usage.has_observation() {
                 context.failure_kind = Some("upstream_outcome_unknown".into());
+                if let Some((measurement, observed)) = snapshot {
+                    if let Some(estimate) = measurement.estimate(observed, 499, "client_cancelled")
+                    {
+                        context.usage_estimated = true;
+                        context.usage_state = Some(UsageState::Missing);
+                        usage = estimate;
+                    }
+                }
             }
             log_invocation_usage(
                 &state,
@@ -274,5 +291,85 @@ mod tests {
         let mut usage = StreamUsageAccumulator::default();
         assert_eq!(limited.read(&mut usage).await, "size_limit");
         assert!(usage.finish_with_status().usage.total_tokens.is_none());
+    }
+}
+
+// The downstream document can be backed by an upstream SSE generation.
+// Snapshot only counters while aggregating. Dropping this guard drops the
+// read immediately; the optional Buffered owner remains the only drain.
+type SharedProgress =
+    std::sync::Arc<std::sync::Mutex<(crate::proxy::token_estimate::Measurement, TokenUsage)>>;
+
+#[derive(Default)]
+pub(super) struct Progress {
+    snapshot: Option<SharedProgress>,
+    pub measurement: crate::proxy::token_estimate::Measurement,
+    pub usage: TokenUsage,
+}
+impl Progress {
+    pub fn new(measurement: crate::proxy::token_estimate::Measurement) -> Self {
+        Self {
+            measurement,
+            ..Default::default()
+        }
+    }
+    pub fn share(&mut self) -> SharedProgress {
+        self.snapshot.get_or_insert_with(Default::default).clone()
+    }
+    pub fn observe(&mut self, usage: &mut StreamUsageAccumulator, bytes: &[u8]) {
+        self.usage = usage.push(bytes);
+        self.measurement = usage.measurement;
+        if let Some(snapshot) = &self.snapshot {
+            if let Ok(mut saved) = snapshot.lock() {
+                *saved = (self.measurement, self.usage);
+            }
+        }
+    }
+}
+pub(super) struct AggregateGuard<'a> {
+    pub progress: &'a mut Progress,
+    pub owner: Option<(
+        &'a ServerState,
+        &'a StoredProvider,
+        &'a UsageLogContext,
+        &'a adapters::AdapterRequest,
+        Instant,
+    )>,
+}
+impl Drop for AggregateGuard<'_> {
+    fn drop(&mut self) {
+        let Some((state, stored, ctx, request, started)) = self.owner.take() else {
+            return;
+        };
+        let Some(estimate) =
+            self.progress
+                .measurement
+                .estimate(self.progress.usage, 499, "client_cancelled")
+        else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut context = ctx.clone();
+        context.usage_estimated = true;
+        context.usage_state = Some(UsageState::Interrupted);
+        context.stream_status = Some("client_cancelled".into());
+        context.is_streaming = false;
+        let model = model_metadata(request);
+        let stored = stored.clone();
+        let owner = state.clone();
+        runtime.spawn(state.track_usage_finalizer(async move {
+            log_invocation_usage(
+                &owner,
+                &stored,
+                499,
+                started.elapsed().as_millis(),
+                model,
+                estimate,
+                context,
+            )
+            .await;
+        }));
     }
 }
