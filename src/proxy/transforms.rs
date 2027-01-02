@@ -3384,7 +3384,7 @@ pub fn anthropic_response_to_gemini(input: &Value) -> Result<Value, TransformErr
             "role": "model",
             "parts": content_blocks
                 .iter()
-                .map(anthropic_block_to_gemini_part)
+                .flat_map(anthropic_block_to_gemini_parts)
                 .collect::<Vec<_>>()
         });
     }
@@ -4207,7 +4207,7 @@ fn anthropic_chat_request(input: &Value, dialect: ChatDialect) -> Result<Value, 
         .ok_or_else(|| TransformError::new("anthropic messages must be an array"))?;
     let mut output_messages = Vec::new();
     let generic = dialect.is_generic();
-    if let Some(system) = anthropic_system_to_openai_chat(input.get("system"), generic) {
+    if let Some(system) = anthropic_system_to_openai_chat(input.get("system"), generic, dialect) {
         output_messages.push(system);
     }
     for message in messages {
@@ -4677,6 +4677,14 @@ fn openai_chat_content_part_to_response_part(
             for key in ["file_id", "file_data", "filename"] {
                 if let Some(value) = file.get(key) {
                     output.insert(key.to_string(), value.clone());
+                }
+            }
+            if !output.contains_key("filename") {
+                if let Some(data) = file.get("file_data").and_then(Value::as_str) {
+                    output.insert(
+                        "filename".to_string(),
+                        json!(super::tool_media::default_file_filename(data, None)),
+                    );
                 }
             }
             (output.len() > 1).then_some(Value::Object(output))
@@ -5315,7 +5323,21 @@ fn response_content_part_to_chat_part(role: &str, part: &Value) -> Option<Value>
                     file.insert(key.to_string(), value.clone());
                 }
             }
-            (!file.is_empty()).then_some(json!({"type": "file", "file": file}))
+            if !file.contains_key("filename") {
+                if let Some(data) = part.get("file_data").and_then(Value::as_str) {
+                    file.insert(
+                        "filename".to_string(),
+                        json!(super::tool_media::default_file_filename(data, None)),
+                    );
+                }
+            }
+            if !file.is_empty() {
+                return Some(json!({"type": "file", "file": file}));
+            }
+            part.get("file_url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.trim().is_empty())
+                .map(|url| json!({"type": "text", "text": format!("[File link: {url}]")}))
         }
         _ => None,
     }
@@ -6532,7 +6554,11 @@ fn gemini_contents_to_anthropic(
         .collect())
 }
 
-fn anthropic_system_to_openai_chat(system: Option<&Value>, filter_billing: bool) -> Option<Value> {
+fn anthropic_system_to_openai_chat(
+    system: Option<&Value>,
+    filter_billing: bool,
+    dialect: ChatDialect,
+) -> Option<Value> {
     let keep = |text: &str| {
         !filter_billing || (!text.is_empty() && !is_anthropic_billing_metadata_block(text))
     };
@@ -6541,8 +6567,11 @@ fn anthropic_system_to_openai_chat(system: Option<&Value>, filter_billing: bool)
         Value::Array(blocks) => {
             let content = blocks
                 .iter()
-                .filter(|block| anthropic_text_from_block(block).is_some_and(keep))
-                .map(anthropic_block_to_openai_chat_content)
+                .filter(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("document")
+                        || anthropic_text_from_block(block).is_some_and(keep)
+                })
+                .flat_map(|block| anthropic_block_to_openai_chat_contents(block, dialect))
                 .collect::<Vec<_>>();
             (!content.is_empty()).then(|| json!({"role": "system", "content": content}))
         }
@@ -6604,7 +6633,7 @@ fn anthropic_system_to_gemini(system: Option<&Value>) -> Option<Value> {
                 anthropic_text_from_block(block)
                     .is_some_and(|text| !is_anthropic_billing_metadata_block(text))
             })
-            .map(anthropic_block_to_gemini_part)
+            .flat_map(anthropic_block_to_gemini_parts)
             .collect(),
         _ => return None,
     };
@@ -6926,6 +6955,13 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
                     .get("content")
                     .cloned()
                     .unwrap_or(Value::String(String::new()));
+                let output = if dialect.is_generic() {
+                    expand_anthropic_tool_documents(&output, false)
+                } else if matches!(dialect, ChatDialect::Product { .. }) {
+                    expand_anthropic_tool_documents(&output, true)
+                } else {
+                    output
+                };
                 let extraction = extract_tool_media(&output, ToolMediaScope::ChatNative);
                 let content = extraction
                     .as_ref()
@@ -6965,7 +7001,7 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
             Some("thinking" | "redacted_thinking") => {}
             _ if !preserved
                 && (block.is_null() || anthropic_text_from_block(block) == Some("")) => {}
-            _ => content_items.push(anthropic_block_to_openai_chat_content(block)),
+            _ => content_items.extend(anthropic_block_to_openai_chat_contents(block, dialect)),
         }
     }
 
@@ -7133,7 +7169,7 @@ fn anthropic_message_to_gemini_content(
             continue;
         }
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-            parts.push(anthropic_block_to_gemini_part(block));
+            parts.extend(anthropic_block_to_gemini_parts(block));
             continue;
         }
         let call_id = block
@@ -7145,6 +7181,7 @@ fn anthropic_message_to_gemini_content(
             .map(String::as_str)
             .unwrap_or(call_id);
         let output = block.get("content").cloned().unwrap_or(Value::Null);
+        let output = expand_anthropic_tool_documents(&output, false);
         let extraction = extract_tool_media(&output, ToolMediaScope::GeminiNative);
         let mut function_response = json!({
             "name": name,
@@ -7209,6 +7246,9 @@ fn openai_content_item_to_anthropic(item: &Value) -> Value {
         Some("input_image") => {
             image_url_to_anthropic(item.get("image_url").or_else(|| item.get("url")))
         }
+        Some("input_file" | "file") => super::tool_media::media_part(item)
+            .and_then(|media| media.to_anthropic_block())
+            .unwrap_or_else(|| item.clone()),
         _ => item.clone(),
     }
 }
@@ -7730,17 +7770,147 @@ fn gemini_function_response_to_anthropic(
     block
 }
 
-fn anthropic_block_to_openai_chat_content(block: &Value) -> Value {
+pub(super) fn anthropic_document_text(block: &Value) -> String {
+    let text = block
+        .pointer("/source/data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match block
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !title.trim().is_empty())
+    {
+        Some(title) => format!("File: {title}\n{text}"),
+        None => text.to_string(),
+    }
+}
+
+fn anthropic_document_link(block: &Value) -> Option<String> {
+    block
+        .pointer("/source/url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| format!("[File link: {url}]"))
+}
+
+fn anthropic_document_note(block: &Value) -> &'static str {
+    super::tool_media::file_not_sent_note(
+        block.pointer("/source/media_type").and_then(Value::as_str),
+        block.get("title").and_then(Value::as_str),
+    )
+}
+
+fn openai_chat_text_part(text: impl Into<String>) -> Option<Value> {
+    let text = text.into();
+    (!text.is_empty()).then(|| json!({"type": "text", "text": text}))
+}
+
+fn copy_cache_control_to_last(input: &Value, outputs: &mut [Value]) {
+    if let Some(last) = outputs.last_mut() {
+        copy_cache_control(input, last);
+    }
+}
+
+fn anthropic_document_to_openai_chat_contents(block: &Value, dialect: ChatDialect) -> Vec<Value> {
+    let mut parts = match block.pointer("/source/type").and_then(Value::as_str) {
+        Some("base64") => {
+            if dialect.is_generic() {
+                super::tool_media::media_part(block)
+                    .and_then(|media| media.to_chat_part())
+                    .into_iter()
+                    .collect()
+            } else if matches!(dialect, ChatDialect::Product { .. }) {
+                openai_chat_text_part(anthropic_document_note(block))
+                    .into_iter()
+                    .collect()
+            } else {
+                // The reviewed Zen history adapter is intentionally outside this repair.
+                vec![
+                    json!({"type": "text", "text": anthropic_text_from_block(block).unwrap_or_default()}),
+                ]
+            }
+        }
+        Some("text") => openai_chat_text_part(anthropic_document_text(block))
+            .into_iter()
+            .collect(),
+        Some("content") => block
+            .pointer("/source/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|nested| anthropic_block_to_openai_chat_contents(nested, dialect))
+            .collect(),
+        Some("url") => anthropic_document_link(block)
+            .and_then(openai_chat_text_part)
+            .into_iter()
+            .collect(),
+        _ => openai_chat_text_part(anthropic_text_from_block(block).unwrap_or_default())
+            .into_iter()
+            .collect(),
+    };
+    copy_cache_control_to_last(block, &mut parts);
+    parts
+}
+
+fn anthropic_block_to_openai_chat_contents(block: &Value, dialect: ChatDialect) -> Vec<Value> {
     match block.get("type").and_then(Value::as_str) {
-        Some("image") => anthropic_image_to_openai_chat(block),
+        Some("image") => vec![anthropic_image_to_openai_chat(block)],
+        Some("document") => anthropic_document_to_openai_chat_contents(block, dialect),
         _ => {
             let mut output = json!({
                 "type": "text",
                 "text": anthropic_text_from_block(block).unwrap_or_default()
             });
             copy_cache_control(block, &mut output);
-            output
+            vec![output]
         }
+    }
+}
+
+// Expand Anthropic document blocks in a tool result into Anthropic-shaped text
+// and native-media blocks before the generic media extractor runs. URL documents
+// have no Chat/Gemini file representation in this bridge, so they become links.
+fn expand_anthropic_tool_document(block: &Value, depth: usize, file_notes: bool) -> Vec<Value> {
+    if depth >= 16 || block.get("type").and_then(Value::as_str) != Some("document") {
+        return vec![block.clone()];
+    }
+    let mut blocks = match block.pointer("/source/type").and_then(Value::as_str) {
+        Some("base64") if file_notes => {
+            vec![json!({"type": "text", "text": anthropic_document_note(block)})]
+        }
+        Some("text") => {
+            let text = anthropic_document_text(block);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "text", "text": text})]
+            }
+        }
+        Some("content") => block
+            .pointer("/source/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|nested| expand_anthropic_tool_document(nested, depth + 1, file_notes))
+            .collect(),
+        Some("url") => anthropic_document_link(block)
+            .map(|text| vec![json!({"type": "text", "text": text})])
+            .unwrap_or_default(),
+        _ => vec![block.clone()],
+    };
+    copy_cache_control_to_last(block, &mut blocks);
+    blocks
+}
+
+fn expand_anthropic_tool_documents(output: &Value, file_notes: bool) -> Value {
+    match output {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .flat_map(|item| expand_anthropic_tool_document(item, 0, file_notes))
+                .collect(),
+        ),
+        _ => output.clone(),
     }
 }
 
@@ -7795,6 +7965,49 @@ fn gemini_server_tool_part(block: &Value) -> bool {
             .get("toolCall")
             .or_else(|| fields.get("toolResponse"))
             .is_some_and(Value::is_object)
+}
+
+fn anthropic_document_to_gemini_parts(block: &Value) -> Vec<Value> {
+    let parts = match block.pointer("/source/type").and_then(Value::as_str) {
+        Some("base64") => super::tool_media::media_part(block)
+            .and_then(|media| media.to_gemini_part())
+            .into_iter()
+            .collect(),
+        Some("text") => {
+            let text = anthropic_document_text(block);
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"text": text})]
+            }
+        }
+        Some("content") => block
+            .pointer("/source/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(anthropic_block_to_gemini_parts)
+            .collect(),
+        Some("url") => anthropic_document_link(block)
+            .map(|text| vec![json!({"text": text})])
+            .unwrap_or_default(),
+        _ => {
+            let text = anthropic_text_from_block(block).unwrap_or_default();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"text": text})]
+            }
+        }
+    };
+    parts
+}
+
+fn anthropic_block_to_gemini_parts(block: &Value) -> Vec<Value> {
+    if block.get("type").and_then(Value::as_str) == Some("document") {
+        return anthropic_document_to_gemini_parts(block);
+    }
+    vec![anthropic_block_to_gemini_part(block)]
 }
 
 fn anthropic_block_to_gemini_part(block: &Value) -> Value {
@@ -14649,5 +14862,170 @@ mod tests {
         .unwrap();
         assert_eq!(restored["output"][0]["type"], "custom_tool_call");
         assert_eq!(restored["output"][0]["input"], "pwd");
+    }
+
+    fn document_input() -> Value {
+        json!({
+            "model":"m","max_tokens":20,
+            "messages":[{"role":"user","content":[
+                {"type":"document","title":"report.pdf","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},
+                {"type":"document","title":"notes.txt","source":{"type":"text","media_type":"text/plain","data":"hello file"}},
+                {"type":"document","source":{"type":"content","content":[
+                    {"type":"text","text":"inside"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}
+                ]}},
+                {"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"},"cache_control":{"type":"ephemeral"}}
+            ]}]
+        })
+    }
+
+    #[test]
+    fn anthropic_documents_keep_content_in_chat_gemini_and_product_chat() {
+        let chat = anthropic_to_openai_chat(&document_input()).unwrap();
+        let parts = chat
+            .pointer("/messages/0/content")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(parts[0]["type"], "file");
+        assert_eq!(parts[0]["file"]["filename"], "report.pdf");
+        assert_eq!(parts[1]["text"], "File: notes.txt\nhello file");
+        assert_eq!(parts[2]["text"], "inside");
+        assert_eq!(parts[3]["type"], "image_url");
+        assert_eq!(parts[4]["text"], "[File link: https://example.com/a.pdf]");
+        assert_eq!(parts[4]["cache_control"]["type"], "ephemeral");
+        assert!(parts.iter().all(|part| part["text"] != ""));
+
+        let gemini = anthropic_to_gemini_native(&document_input()).unwrap();
+        let parts = gemini
+            .pointer("/contents/0/parts")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(parts[0]["inlineData"]["mimeType"], "application/pdf");
+        assert_eq!(parts[1]["text"], "File: notes.txt\nhello file");
+        assert_eq!(parts[4]["text"], "[File link: https://example.com/a.pdf]");
+        assert!(parts[4].get("cache_control").is_none());
+
+        let product = anthropic_to_product_chat(&document_input(), false).unwrap();
+        let parts = product
+            .pointer("/messages/0/content")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(
+            parts[0]["text"],
+            crate::proxy::tool_media::PDF_NOT_SENT_NOTE
+        );
+        assert!(parts.iter().all(|part| part["type"] != "file"));
+    }
+
+    fn tool_document_input() -> Value {
+        json!({
+            "model":"m","max_tokens":20,
+            "messages":[
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Read","input":{"file_path":"a.pdf"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[
+                    {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}},
+                    {"type":"document","title":"notes.txt","source":{"type":"text","data":"tool text"}},
+                    {"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}}
+                ]}]}
+            ]
+        })
+    }
+
+    #[test]
+    fn anthropic_tool_documents_are_native_files_or_text_in_chat_and_gemini() {
+        let input = tool_document_input();
+        let chat = anthropic_to_openai_chat(&input).unwrap();
+        assert!(!chat.to_string().contains("\"type\":\"document\""));
+        assert!(chat.to_string().contains("\"type\":\"file\""));
+        assert!(chat.to_string().contains("document.pdf"));
+        let tool_content = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .and_then(|message| message["content"].as_str())
+            .unwrap();
+        let parts: Vec<Value> = serde_json::from_str(tool_content).unwrap();
+        assert!(parts
+            .iter()
+            .any(|part| part["text"] == "File: notes.txt\ntool text"));
+        assert!(parts
+            .iter()
+            .any(|part| part["text"] == "[File link: https://example.com/a.pdf]"));
+
+        let gemini = anthropic_to_gemini_native(&input).unwrap();
+        assert!(!gemini.to_string().contains("\"type\":\"document\""));
+        assert!(gemini.to_string().contains("application/pdf"));
+        assert!(gemini.to_string().contains("File: notes.txt\\ntool text"));
+    }
+
+    #[test]
+    fn product_chat_tool_documents_become_notes_instead_of_file_parts() {
+        let product = anthropic_to_product_chat(&tool_document_input(), false).unwrap();
+        let content = product
+            .pointer("/messages/1/content")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(
+            content[0]["text"],
+            crate::proxy::tool_media::PDF_NOT_SENT_NOTE
+        );
+        assert_eq!(content[1]["text"], "File: notes.txt\ntool text");
+        assert_eq!(content[2]["text"], "[File link: https://example.com/a.pdf]");
+        let wire = product.to_string();
+        assert!(!wire.contains("\"type\":\"file\""));
+        assert!(!wire.contains("JVBERi0="));
+    }
+
+    #[test]
+    fn preserved_chat_history_keeps_the_reviewed_tool_file_shape() {
+        let preserved =
+            anthropic_to_openai_chat_preserving_history(&tool_document_input(), false).unwrap();
+        let wire = preserved.to_string();
+        assert!(wire.contains("\"type\":\"file\""));
+        assert!(wire.contains("JVBERi0="));
+    }
+
+    #[test]
+    fn openai_files_convert_to_documents_and_get_default_names() {
+        let anthropic = openai_chat_to_anthropic(&json!({
+            "model":"m",
+            "messages":[{"role":"user","content":[
+                {"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0="}}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            anthropic.pointer("/messages/0/content/0/type"),
+            Some(&json!("document"))
+        );
+        assert_eq!(
+            anthropic.pointer("/messages/0/content/0/source/media_type"),
+            Some(&json!("application/pdf"))
+        );
+
+        let responses = openai_chat_to_responses(&json!({
+            "model":"m",
+            "messages":[{"role":"user","content":[
+                {"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0="}}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            responses.pointer("/input/0/content/0/filename"),
+            Some(&json!("document.pdf"))
+        );
+
+        let chat = openai_responses_to_chat(&json!({
+            "model":"m",
+            "input":[{"role":"user","content":[
+                {"type":"input_file","file_url":"https://example.com/a.pdf"}
+            ]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            chat.pointer("/messages/0/content"),
+            Some(&json!("[File link: https://example.com/a.pdf]"))
+        );
     }
 }

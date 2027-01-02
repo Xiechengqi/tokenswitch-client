@@ -1,7 +1,8 @@
 //! Negotiate what a generic HTTP upstream accepts: optional fields on Chat
-//! requests, and image input on Chat, Messages and Responses requests.
+//! requests, and image or file input on Chat, Messages and Responses requests.
 use super::{
-    adapters, image_input, Bytes, ProviderExecution, ProxyError, ProxyRoute, StatusCode, Value,
+    adapters, file_input, image_input, Bytes, ProviderExecution, ProxyError, ProxyRoute,
+    StatusCode, Value,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,14 +16,24 @@ pub(super) enum Field {
     ReasoningEffort,
     CacheControl,
     Image,
+    File,
 }
 pub(super) type Fields = BTreeSet<Field>;
 type Key = [u8; 32];
 #[derive(Clone, Copy)]
 pub(super) struct Scope {
-    key: Key,
-    chat_fields: bool,
+    pub(super) key: Key,
+    pub(super) chat_fields: bool,
+    pub(super) images: bool,
+    pub(super) files: bool,
+    pub(super) kimi_file_errors: bool,
 }
+
+pub(super) struct Refusal {
+    pub fields: Fields,
+    pub deferred_file: bool,
+}
+
 const TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ENTRIES: usize = 512;
 static REJECTED: Mutex<BTreeMap<(Key, Field), Instant>> = Mutex::new(BTreeMap::new());
@@ -33,11 +44,12 @@ pub(super) fn scope(
     model: Option<&str>,
 ) -> Option<Scope> {
     let chat = execution.driver_is("http.openai_chat");
-    if !(chat
+    let generic_driver = chat
         || execution.driver_is("http.anthropic_messages")
-        || execution.driver_is("http.openai_responses"))
-        || !adapters::generic_chat_provider(&execution.stored)
-    {
+        || execution.driver_is("http.openai_responses");
+    let generic = generic_driver && adapters::generic_chat_provider(&execution.stored);
+    let kimi = execution.driver_is("oauth.kimi_code");
+    if !generic && !kimi {
         return None;
     }
     // The runtime fingerprint includes the provider key, driver and endpoint.
@@ -48,6 +60,7 @@ pub(super) fn scope(
     Some(Scope {
         key: digest.finalize().into(),
         chat_fields: chat
+            && generic
             && matches!(
                 route,
                 ProxyRoute::ClaudeMessages
@@ -55,6 +68,9 @@ pub(super) fn scope(
                     | ProxyRoute::CodexChatCompletions
                     | ProxyRoute::Gemini
             ),
+        images: generic,
+        files: true,
+        kimi_file_errors: kimi,
     })
 }
 
@@ -63,7 +79,7 @@ pub(super) fn cached(scope: Scope) -> Fields {
         return Fields::new();
     };
     entries
-        .range((scope.key, Field::StreamOptions)..=(scope.key, Field::Image))
+        .range((scope.key, Field::StreamOptions)..=(scope.key, Field::File))
         .filter_map(|((_, field), at)| (at.elapsed() < TTL).then_some(*field))
         .collect()
 }
@@ -137,42 +153,134 @@ fn plain_error(error: &[u8]) -> Option<Value> {
     }
 }
 
-/// What this upstream just refused and the request actually carried.
-pub(super) fn refused(scope: Scope, status: StatusCode, error: &[u8], wire: &Bytes) -> Fields {
-    if image_rejected(status, error)
-        && image_input::may_contain(wire)
-        && serde_json::from_slice(wire).is_ok_and(|mut body| image_input::replace(&mut body))
-    {
-        return Fields::from([Field::Image]);
+fn image_rank(kind: Option<image_input::Rejection>) -> u8 {
+    match kind {
+        Some(image_input::Rejection::TextOnly) => 2,
+        Some(image_input::Rejection::ImageOnly) => 1,
+        None => 0,
     }
-    if scope.chat_fields
-        && matches!(
-            status,
-            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-        )
-    {
-        return rejected(error, wire);
-    }
-    Fields::new()
 }
 
-pub(super) fn image_rejected(status: StatusCode, error: &[u8]) -> bool {
-    plain_error(error).is_some_and(|error| text_only(status, &error))
+fn file_rank(kind: file_input::Rejection) -> u8 {
+    match kind {
+        file_input::Rejection::TextOnly => 3,
+        file_input::Rejection::File => 2,
+        file_input::Rejection::Ambiguous => 1,
+        file_input::Rejection::None => 0,
+    }
 }
 
-fn text_only(status: StatusCode, error: &Value) -> bool {
+fn image_rejection(status: StatusCode, error: &Value) -> Option<image_input::Rejection> {
     match error {
-        Value::String(message) => image_input::text_only(status, message),
-        Value::Array(items) => items.iter().any(|item| text_only(status, item)),
-        // OpenRouter keeps the upstream body in `error.metadata.raw`.
+        Value::String(message) => image_input::rejection(status, message),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| image_rejection(status, item))
+            .max_by_key(|kind| image_rank(*kind))
+            .flatten(),
         Value::Object(map) => [
             "error", "message", "detail", "msg", "errors", "metadata", "raw",
         ]
         .iter()
         .filter_map(|key| map.get(*key))
-        .any(|value| text_only(status, value)),
-        _ => false,
+        .map(|value| image_rejection(status, value))
+        .max_by_key(|kind| image_rank(*kind))
+        .flatten(),
+        _ => None,
     }
+}
+
+fn file_rejection(status: StatusCode, error: &Value) -> file_input::Rejection {
+    match error {
+        Value::String(message) => file_input::rejection(status, message),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| file_rejection(status, item))
+            .max_by_key(|kind| file_rank(*kind))
+            .unwrap_or(file_input::Rejection::None),
+        Value::Object(map) => [
+            "error", "message", "detail", "msg", "errors", "metadata", "raw",
+        ]
+        .iter()
+        .filter_map(|key| map.get(*key))
+        .map(|value| file_rejection(status, value))
+        .max_by_key(|kind| file_rank(*kind))
+        .unwrap_or(file_input::Rejection::None),
+        _ => file_input::Rejection::None,
+    }
+}
+
+/// What this upstream just refused and the request actually carried.
+pub(super) fn refused(scope: Scope, status: StatusCode, error: &[u8], wire: &Bytes) -> Refusal {
+    let mut fields = Fields::new();
+    let mut deferred_file = false;
+    if let Some(error_value) = plain_error(error) {
+        let image_kind = scope
+            .images
+            .then(|| image_rejection(status, &error_value))
+            .flatten();
+        let mut file_kind = if scope.files {
+            file_rejection(status, &error_value)
+        } else {
+            file_input::Rejection::None
+        };
+        if file_kind == file_input::Rejection::Ambiguous && !scope.kimi_file_errors {
+            file_kind = file_input::Rejection::None;
+        }
+        let has_image_claim = image_kind.is_some();
+        let has_file_claim = file_kind != file_input::Rejection::None;
+        if has_image_claim || has_file_claim {
+            let may_image = scope.images && image_input::may_contain(wire);
+            let may_file = scope.files && file_input::may_contain(wire);
+            if may_image || may_file {
+                if let Ok(mut body) = serde_json::from_slice::<Value>(wire) {
+                    let text_only = image_kind == Some(image_input::Rejection::TextOnly)
+                        || file_kind == file_input::Rejection::TextOnly;
+                    if text_only {
+                        if may_file && file_input::replace(&mut body) {
+                            fields.insert(Field::File);
+                        }
+                        if may_image && image_input::replace(&mut body) {
+                            fields.insert(Field::Image);
+                        }
+                    } else {
+                        if matches!(
+                            file_kind,
+                            file_input::Rejection::File | file_input::Rejection::Ambiguous
+                        ) && may_file
+                            && file_input::replace(&mut body)
+                        {
+                            fields.insert(Field::File);
+                            deferred_file = file_kind == file_input::Rejection::Ambiguous;
+                        }
+                        if image_kind == Some(image_input::Rejection::ImageOnly)
+                            && may_image
+                            && image_input::replace(&mut body)
+                        {
+                            fields.insert(Field::Image);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fields.is_empty()
+        && scope.chat_fields
+        && matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        )
+    {
+        fields = rejected(error, wire);
+    }
+    Refusal {
+        fields,
+        deferred_file,
+    }
+}
+
+pub(super) fn image_rejected(status: StatusCode, error: &[u8]) -> bool {
+    plain_error(error).is_some_and(|error| image_rejection(status, &error).is_some())
 }
 
 pub(super) fn rejected(error: &[u8], wire: &[u8]) -> Fields {
@@ -251,12 +359,16 @@ fn remove_field(body: &mut Value, field: Field) -> bool {
             removed
         }
         Field::Image => image_input::replace(body),
+        Field::File => file_input::replace(body),
     }
 }
 
 pub(super) fn omit(wire: &mut Bytes, mut fields: Fields) -> Result<(), ProxyError> {
     if fields.contains(&Field::Image) && !image_input::may_contain(wire) {
         fields.remove(&Field::Image);
+    }
+    if fields.contains(&Field::File) && !file_input::may_contain(wire) {
+        fields.remove(&Field::File);
     }
     if fields.is_empty() {
         return Ok(());

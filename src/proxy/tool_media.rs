@@ -2,6 +2,8 @@ use serde_json::{json, Map, Value};
 
 pub(crate) const TOOL_MEDIA_MOVED_MARKER: &str =
     "[tokenswitch-client: tool result media moved to native content]";
+pub(crate) const PDF_NOT_SENT_NOTE: &str = "[PDF not sent: this model does not accept PDF files. If the file is on disk, extract its text with a shell command such as pdftotext. Otherwise ask the user to switch to a model that can read PDFs.]";
+pub(crate) const FILE_NOT_SENT_NOTE: &str = "[File not sent: this model does not accept file attachments. If the file is on disk, read it with a shell command. Otherwise ask the user to paste its text.]";
 const WHOLE_DATA_URL_MIN_BYTES: usize = 8 * 1024;
 const MAX_TRAVERSAL_DEPTH: usize = 128;
 const MAX_TRAVERSAL_NODES: usize = 4096;
@@ -111,6 +113,11 @@ impl ToolMediaPart {
                 }
                 if let Some(value) = filename {
                     file.insert("filename".to_string(), json!(value));
+                } else if let Some(data) = file_data {
+                    file.insert(
+                        "filename".to_string(),
+                        json!(default_file_filename(data, media_type.as_deref())),
+                    );
                 }
                 Some(json!({"type": "file", "file": file}))
             }
@@ -156,6 +163,14 @@ impl ToolMediaPart {
                             } else {
                                 json!(value)
                             },
+                        );
+                    }
+                }
+                if filename.is_none() {
+                    if let Some(data) = file_data {
+                        part.insert(
+                            "filename".to_string(),
+                            json!(default_file_filename(data, media_type.as_deref())),
                         );
                     }
                 }
@@ -270,6 +285,51 @@ impl ToolMediaPart {
                 }
             })),
         }
+    }
+}
+
+pub(crate) fn effective_file_media_type(
+    file_data: &str,
+    media_type: Option<&str>,
+) -> Option<String> {
+    parse_data_url(file_data)
+        .map(|(mime, _)| mime.to_string())
+        .or_else(|| media_type.map(str::to_string))
+}
+
+pub(crate) fn default_file_filename(file_data: &str, media_type: Option<&str>) -> &'static str {
+    let mime = effective_file_media_type(file_data, media_type);
+    match mime.as_deref().map(|value| {
+        value
+            .split(';')
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+    }) {
+        Some(value) if value == "application/pdf" || value == "application/x-pdf" => "document.pdf",
+        Some(value) if value == "text/markdown" || value == "text/x-markdown" => "document.md",
+        Some(value) if value == "application/json" || value == "text/json" => "document.json",
+        Some(value) if value == "text/csv" => "document.csv",
+        Some(value) if value == "application/xml" || value == "text/xml" => "document.xml",
+        Some(value) if value == "application/zip" => "archive.zip",
+        Some(value) if value.starts_with("text/") => "document.txt",
+        _ => "file",
+    }
+}
+
+pub(crate) fn file_not_sent_note(media_type: Option<&str>, filename: Option<&str>) -> &'static str {
+    let pdf_type = media_type.is_some_and(|value| {
+        let value = value.split(';').next().unwrap_or(value).trim();
+        value.eq_ignore_ascii_case("application/pdf")
+            || value.eq_ignore_ascii_case("application/x-pdf")
+    });
+    let pdf_name =
+        filename.is_some_and(|value| value.trim_end().to_ascii_lowercase().ends_with(".pdf"));
+    if pdf_type || pdf_name {
+        PDF_NOT_SENT_NOTE
+    } else {
+        FILE_NOT_SENT_NOTE
     }
 }
 
@@ -654,7 +714,7 @@ fn normalize_file_data(data: &str, media_type: Option<&str>) -> Value {
     ))
 }
 
-fn parse_data_url(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn parse_data_url(value: &str) -> Option<(&str, &str)> {
     let value = value.trim();
     let comma = value.find(',')?;
     let header = value.get(..comma)?;

@@ -2,27 +2,45 @@
 use super::{Bytes, StatusCode, Value};
 use crate::proxy::tool_media::replace_part_with_text;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rejection {
+    ImageOnly,
+    TextOnly,
+}
+
 pub(super) const NOTE: &str = "[Image not sent: this model does not accept images. Tell the user to switch to a model that can read images.]";
 
 /// Only a statement about the model itself counts. Size, format, count,
 /// download and moderation errors must keep the image and reach the client.
 /// Sources: docs/provider/protocol-evidence.md, 2027-01-02 image input.
 pub(super) fn text_only(status: StatusCode, message: &str) -> bool {
+    rejection(status, message).is_some()
+}
+
+pub(super) fn rejection(status: StatusCode, message: &str) -> Option<Rejection> {
     let message = message.to_ascii_lowercase();
     match status.as_u16() {
-        404 => ends_claim(&message, "no endpoints found that support image input"),
+        404 => ends_claim(&message, "no endpoints found that support image input")
+            .then_some(Rejection::ImageOnly),
         400 | 415 | 422 | 501 => {
-            unknown_variant(&message)
-                || ends_claim(&message, "does not support image input")
-                || ends_claim(&message, "model only support text input")
+            if unknown_variant_text_only(&message) {
+                return Some(Rejection::TextOnly);
+            }
+            if ends_claim(&message, "model only support text input")
                 || ends_claim(&message, "model only supports text input")
                 || (message.contains("content.type 参数非法")
                     && message.contains("取值范围 ['text']"))
+            {
+                return Some(Rejection::TextOnly);
+            }
+            (unknown_variant(&message)
+                || ends_claim(&message, "does not support image input")
                 || message.contains("image_url is only supported by certain models")
                 || message.contains("is not a multimodal model")
-                || message.contains("at most 0 image(s) may be provided")
+                || message.contains("at most 0 image(s) may be provided"))
+            .then_some(Rejection::ImageOnly)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -35,6 +53,20 @@ fn ends_claim(message: &str, claim: &str) -> bool {
         rest.starts_with("request id")
             || rest.starts_with("for this model")
             || !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '(' | ':' | '-'))
+    })
+}
+
+fn unknown_variant_text_only(message: &str) -> bool {
+    ["image_url", "image", "input_image"].iter().any(|kind| {
+        message
+            .split_once(&format!("unknown variant `{kind}`, expected "))
+            .is_some_and(|(_, expected)| {
+                let names = expected.split('`').skip(1).step_by(2).collect::<Vec<_>>();
+                !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|name| matches!(*name, "text" | "input_text"))
+            })
     })
 }
 

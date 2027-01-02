@@ -1,5 +1,20 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 不收文件的通用上游
+
+本轮核对的是公开报告，没有用真实账号验证。Claude Code 读 PDF 后会把 base64 `document` 块留在历史中；网关转成 Chat `file` 或 Messages `document` 后，若上游不收文件，每一轮都会重复同一个 400。
+
+| 来源 | 证据 |
+| --- | --- |
+| DeepSeek Chat | [LibreChat #13334](https://github.com/danny-avila/LibreChat/issues/13334) 与 [ladrok/bot-dot #2319](https://github.com/ladrok/bot-dot/issues/2319)：``unknown variant `file`, expected `text` `` 或允许 `text`/`image_url`/`video_url`，会话后续全失败 |
+| DeepSeek Messages | [Cherry Studio #26093](https://github.com/CherryHQ/cherry-studio/issues/26093)、[#29777](https://github.com/CherryHQ/cherry-studio/issues/29777)：``only `file` and `text` document sources are supported``；PR [#23745](https://github.com/CherryHQ/cherry-studio/pull/23745) 记录 `ContentBlockParamUnion: document` |
+| 千问 Chat | [QwenLM/qwen-code #2020](https://github.com/QwenLM/qwen-code/issues/2020)：`Invalid value: file. Supported values are: 'text','image_url','video_url' and 'video'.` |
+| Kimi Messages | [QuantumNous/new-api #5126](https://github.com/QuantumNous/new-api/issues/5126) 与 [obukhovaa/opencode PR #86](https://github.com/obukhovaa/opencode/pull/86)：非 Anthropic 上游不支持 `document`，Kimi 只回裸 `400 Invalid request Error`，`count_tokens` 同样受影响 |
+| vLLM | [vLLM PR #62676](https://github.com/vllm-project/vllm/pull/62676)：原先 `Unsupported chat content part type: 'file'`；该 PR 只接受内联文本文件并拒绝 PDF |
+| 文件名 | [openai-node #1389](https://github.com/openai/openai-node/issues/1389) 与 [LiteLLM PR #51113](https://github.com/BerriAI/litellm/pull/51113)：Chat 的 `file_data` 需要 `filename`；缺字段时 OpenAI 的缺 `file_id` 文案具有误导性 |
+
+处理规则见 `src/proxy/forwarder/file_input.rs`：只认 400/415/422/501 和明确文件类型证据；文件太大、页数、损坏或加密、base64、下载、`file_id`、缺参数、审核、限流、普通 404 和其他内容类型都不触发。Kimi 的笼统错误只有在请求确有文件时试一次，成功后才记住。转换规则是不丢正文：文本来源展开为文本，URL 写成链接说明，base64 在支持的协议中保留为原生文件并补默认文件名。已核对 [Provider 覆盖表](coverage.md)，入口不变。
+
 ## 2027-01-02 · 不收图片的通用上游
 
 本轮提供的 Claude Code 2.1.355 与 Codex 0.177.3 对照记录显示两种故障。仅收文字的模型遇到图片会返回 HTTP 错误，图片留在会话历史中，后续每轮都失败。Router 目录把未声明能力的模型写成 `input_modalities: ["text"]` 时，Codex 会在本机丢弃图片。

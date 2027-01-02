@@ -52,6 +52,7 @@ metrics = "0.24"
 metrics-util = { version = "0.20", default-features = false, features = ["storage"] }
 metrics-exporter-prometheus = { version = "0.17", default-features = false }
 md5 = "0.7"
+memchr = "2.8"
 multer = "3"
 p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 rand = "0.8"

@@ -3666,6 +3666,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "md5",
+ "memchr",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",

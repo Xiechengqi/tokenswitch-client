@@ -8,6 +8,7 @@ mod codex_native;
 pub(crate) mod codex_session;
 pub(crate) mod codex_ws_turn;
 mod devin;
+mod file_input;
 mod grok_inline;
 pub(crate) mod grok_resources;
 pub(crate) mod grok_voice;
@@ -1000,6 +1001,8 @@ struct ForwardAttemptContext {
     claude_request_gzip_rejected: bool,
     claude_key_beta_rejected: bool,
     chat_rejected: chat_http::Fields,
+    chat_file_deferred: bool,
+    chat_file_original_error: Option<(StatusCode, Bytes, Option<String>)>,
     execution: Option<ProviderExecution>,
     codex_overflow_compact_attempted: bool,
     codex_body_override: Option<Bytes>,
@@ -1042,6 +1045,8 @@ impl Default for ForwardAttemptContext {
             claude_request_gzip_rejected: false,
             claude_key_beta_rejected: false,
             chat_rejected: Default::default(),
+            chat_file_deferred: false,
+            chat_file_original_error: None,
             execution: None,
             codex_overflow_compact_attempted: false,
             codex_body_override: None,
@@ -5403,6 +5408,11 @@ async fn forward_with_attempt_inner(
                 .await;
         }
         let provider_status = upstream.status();
+        if provider_status.is_success() && attempt_context.chat_file_deferred {
+            if let Some(scope) = chat_scope {
+                chat_http::remember(scope, &chat_http::Fields::from([chat_http::Field::File]));
+            }
+        }
         let mut status = provider_status;
         let muse_evidence = upstream.extensions().get::<super::muse::FailureEvidence>();
         let muse_measured = muse_evidence == Some(&super::muse::FailureEvidence::Usage);
@@ -8930,21 +8940,33 @@ async fn forward_with_attempt_inner(
                 && !context_rejected
                 && !version_gate_rewritten
         }) {
-            let rejected = chat_http::refused(scope, status, &bytes, &adapter_request.body);
+            let refusal = chat_http::refused(scope, status, &bytes, &adapter_request.body);
+            let rejected = refusal.fields;
             if !rejected.is_empty() {
-                chat_http::remember(scope, &rejected);
+                // Kimi's bare Invalid request Error is not model evidence by itself.
+                // Cache it only after the rewritten request actually succeeds.
+                if !refusal.deferred_file {
+                    chat_http::remember(scope, &rejected);
+                }
                 if attempt_context.attempt() < 2 {
                     if let Some(mut next) = attempt_context.next(
                         &execution,
                         claude_body_retry_stage,
                         "body",
-                        if rejected.contains(&chat_http::Field::Image) {
+                        if rejected.contains(&chat_http::Field::File) {
+                            "file_input"
+                        } else if rejected.contains(&chat_http::Field::Image) {
                             "image_input"
                         } else {
                             "chat_optional_fields"
                         },
                     ) {
                         next.chat_rejected.extend(rejected);
+                        next.chat_file_deferred = refusal.deferred_file;
+                        if refusal.deferred_file {
+                            next.chat_file_original_error =
+                                Some((status, bytes.clone(), content_type.clone()));
+                        }
                         settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                         attempt_context = next;
                         drop(account_in_flight_guard);
@@ -9023,6 +9045,27 @@ async fn forward_with_attempt_inner(
                     settle_value_attempt_before_retry(&mut value_attempt_guard).await;
                     continue 'attempt;
                 }
+            }
+        }
+        if !status.is_success()
+            && attempt_context.chat_file_deferred
+            && matches!(
+                status,
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    | StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
+            if let Some((original_status, original_bytes, original_type)) =
+                &attempt_context.chat_file_original_error
+            {
+                status = *original_status;
+                status_code = status.as_u16();
+                bytes = original_bytes.clone();
+                preserve_content_encoding = false;
+                content_type = original_type
+                    .clone()
+                    .or_else(|| Some("application/json".into()));
             }
         }
         let (rewritten, grok_version_gate_rewritten) =
@@ -40534,6 +40577,7 @@ pub(crate) mod tests {
     include!("forwarder/claude_key_tests.rs");
     include!("forwarder/chat_http_tests.rs");
     include!("forwarder/image_input_tests.rs");
+    include!("forwarder/file_input_tests.rs");
     include!("forwarder/context_length_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
