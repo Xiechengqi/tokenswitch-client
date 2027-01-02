@@ -155,7 +155,7 @@ impl InferenceApiError {
                 }
             }
         }
-        if self.code == "provider_requested_model_filtered" {
+        if refused_before_upstream(self.code) {
             details.insert("upstreamSent".into(), Value::Bool(false));
         }
         if let Some(current) = self.current {
@@ -211,7 +211,7 @@ impl InferenceApiError {
                     "retryable".to_string(),
                     Value::String(self.retryable.to_string()),
                 );
-                if self.code == "provider_requested_model_filtered" {
+                if refused_before_upstream(self.code) {
                     metadata.insert("upstreamSent".into(), Value::String("false".into()));
                 }
                 if let Some(scope) = self.scope {
@@ -247,6 +247,12 @@ impl InferenceApiError {
     }
 }
 
+/// The service's own limits rejected the request, so nothing was sent.
+fn refused_before_upstream(code: &str) -> bool {
+    code == "provider_requested_model_filtered"
+        || crate::domain::usage::traffic::server_tool_unsupported(Some(code))
+}
+
 /// Process-local provenance. An upstream response cannot set this extension.
 #[derive(Clone)]
 pub(super) struct LocalInferenceCode(pub &'static str);
@@ -260,7 +266,7 @@ impl IntoResponse for InferenceApiError {
         if let Some(signal) = self.policy {
             response.extensions_mut().insert(signal);
         }
-        if self.code == "provider_requested_model_filtered" {
+        if refused_before_upstream(self.code) {
             response
                 .headers_mut()
                 .insert("x-tokenswitch-upstream-sent", HeaderValue::from_static("0"));

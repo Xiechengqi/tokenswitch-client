@@ -4233,6 +4233,11 @@ fn anthropic_chat_request(input: &Value, dialect: ChatDialect) -> Result<Value, 
             output.insert("reasoning".into(), reasoning);
         }
     }
+    let controls = match dialect {
+        ChatDialect::Preserved { .. } => std::borrow::Cow::Borrowed(input),
+        _ => super::server_tools::chat_controls(input),
+    };
+    let input = controls.as_ref();
     if let Some(tools) = anthropic_tools_to_openai_chat(
         input.get("tools"),
         !matches!(dialect, ChatDialect::Preserved { .. }),
@@ -6952,6 +6957,10 @@ fn anthropic_message_to_openai_chat(message: &Value, dialect: ChatDialect) -> Ve
     let mut thinking = String::new();
 
     for block in anthropic_content_blocks(message) {
+        let history = (!preserved)
+            .then(|| super::server_tools::history_text_block(block))
+            .flatten();
+        let block = history.as_ref().unwrap_or(block);
         match block.get("type").and_then(Value::as_str) {
             Some("tool_use") => tool_calls.push(anthropic_tool_use_to_openai(block)),
             Some("tool_result") => {

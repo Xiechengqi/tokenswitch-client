@@ -16059,7 +16059,9 @@ impl ServerStateInner {
             && matches!(
                 failure_kind.as_deref(),
                 Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
-            );
+            )
+            || status_code == 400
+                && crate::domain::usage::traffic::server_tool_unsupported(failure_kind.as_deref());
         let mut route = route.filter(|_| !interrupted && (status_code >= 500 || filtered));
         let outcome = if interrupted {
             UsageOutcome::Interrupted
@@ -27828,9 +27830,10 @@ pub(crate) async fn share_request_log_entry(
 ) -> Option<ShareRequestLogEntry> {
     // Keep the original settlement identity and actual model. The signed
     // Router DTO already has a requestedModel field for the caller's ID.
-    let filtered_model = (log.failure_kind.as_deref() == Some("provider_requested_model_filtered"))
-        .then_some(log.requested_model.as_ref())
-        .flatten();
+    let filtered_model = (log.failure_kind.as_deref() == Some("provider_requested_model_filtered")
+        || crate::domain::usage::traffic::server_tool_unsupported(log.failure_kind.as_deref()))
+    .then_some(log.requested_model.as_ref())
+    .flatten();
     let log = &*log.settlement_view();
     let share_id = log.share_id.clone()?;
     let share = state

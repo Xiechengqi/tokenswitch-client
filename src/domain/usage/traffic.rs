@@ -83,6 +83,19 @@ pub(crate) fn failure_reason_for_code(code: Option<&str>) -> Option<FailureReaso
     }
 }
 
+/// The upstream lacks a tool it would have to run itself, so nothing was sent.
+/// This says something about the request and the service, not its health.
+pub const SERVER_TOOL_UNSUPPORTED: [&str; 4] = [
+    "web_search_unsupported",
+    "web_fetch_unsupported",
+    "code_execution_unsupported",
+    "server_tool_unsupported",
+];
+
+pub fn server_tool_unsupported(kind: Option<&str>) -> bool {
+    kind.is_some_and(|kind| SERVER_TOOL_UNSUPPORTED.contains(&kind))
+}
+
 pub fn classify(log: &UsageLog) -> Traffic {
     use FailureReason::*;
     use Traffic::*;

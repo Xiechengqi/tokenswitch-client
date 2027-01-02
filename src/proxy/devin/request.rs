@@ -278,6 +278,7 @@ pub(in crate::proxy) fn normalize(
     let mut result = match route {
         ProxyRoute::ClaudeMessages => {
             super::instructions::sanitize_claude_system_messages(source);
+            super::super::server_tools::rewrite_request(source);
             transforms::anthropic_to_openai_responses_with_instructions(source)
         }
         ProxyRoute::CodexChatCompletions => transforms::openai_chat_to_responses(source),

@@ -64,7 +64,15 @@ pub(crate) fn transform_buddy_claude_request(input: &Value) -> Result<Value, Tra
         }
     }
     let mut chat = transforms::anthropic_to_product_chat(input, false)?;
-    if input.get("tool_choice").is_some_and(|v| !v.is_null()) && chat.get("tool_choice").is_none() {
+    // The shared bridge drops the choice together with the last server tool.
+    let no_tools_left = chat.get("tools").is_none()
+        && input["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty());
+    if input.get("tool_choice").is_some_and(|v| !v.is_null())
+        && chat.get("tool_choice").is_none()
+        && !no_tools_left
+    {
         return Err(TransformError::new(
             "Buddy tool_choice requires auto, none, any or a named tool",
         ));

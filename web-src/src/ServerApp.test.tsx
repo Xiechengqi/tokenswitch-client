@@ -1719,6 +1719,21 @@ describe("Usage failure diagnostics", () => {
     expect(detail.textContent).not.toContain(i18n.t("usage.requestAdvice.rejected"));
   });
 
+  it("explains a search the service cannot run in the request detail", async () => {
+    const pages = await open();
+    const { data: [row] } = await pages.mock.results[0].value;
+    vi.spyOn(usageApi, "request").mockResolvedValue({ data: {
+      ...row, supportedApps: ["claude"], outcome: "client_error", statusCode: 400, failureClass: "rejected",
+      failureKind: "web_search_unsupported", serviceFailureReason: null,
+    } } as UsageResponse<UsageRequest>);
+    await act(async () => dialog().querySelector<HTMLTableRowElement>("tbody tr")!.click());
+    await settle();
+    const detail = document.querySelectorAll<HTMLElement>('[role="dialog"]')[1];
+    expect(detail.querySelector("h3")?.textContent).toContain(i18n.t("share.people.noSearch"));
+    expect(detail.textContent).toContain(i18n.t("usage.requestAdvice.serverToolUnsupported"));
+    expect(detail.textContent).not.toContain(i18n.t("usage.requestAdvice.rejected"));
+  });
+
   it.each([
     ["server_restarted", "unknown", "usage.serverRestarted", "usage.requestAdvice.serverRestarted"],
     ["client_cancelled", "stopped", "usage.failureClass.stopped", "usage.requestAdvice.stopped"],

@@ -3641,6 +3641,11 @@
     "tokenTotal": "Total",
     "bundleId": "Service bundle ID",
     "contextLengthExceeded": "This conversation is too long for the model",
+    "serverToolUnsupported": {
+      "web_fetch_unsupported": "Reading web pages isn’t supported",
+      "code_execution_unsupported": "Running code isn’t supported",
+      "server_tool_unsupported": "Tool isn’t supported"
+    },
     "serverRestarted": "Interrupted by a Client restart",
     "resultWithLimit": "{{reason}}: {{limit}}",
     "requestAdvice": {
@@ -3649,6 +3654,7 @@
       "unknown": "Run another check in Diagnostics first. If it still fails, send the request ID and time to the service’s support team.",
       "blocked": "Check the share’s access list, quota and expiration date.",
       "contextLengthExceeded": "Type /compact in Codex or Claude Code to shorten the conversation, or switch to a model that accepts longer inputs.",
+      "serverToolUnsupported": "This service's upstream doesn't have this feature, so the request was not sent. Use a service that supports it.",
       "serverRestarted": "Ask the caller to retry.",
       "timeout": "Try again later, and if timeouts persist, switch models or check the service.",
       "blockAction": "{{action}}."

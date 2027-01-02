@@ -124,6 +124,7 @@ pub(crate) async fn market_capacity(
     Some((load.current, load.max_concurrent?))
 }
 
+mod server_tools;
 mod sse_transport;
 mod stream_transforms;
 mod streaming;
@@ -616,7 +617,7 @@ impl ProxyError {
         if let Some(message) = self.message.strip_prefix(Self::CONTEXT_PREFIX) {
             return message;
         }
-        if let Some((_, message)) = self.model_rejection() {
+        if let Some((_, message)) = self.model_rejection().or(self.server_tool_rejection()) {
             return message;
         }
         if policy::Signal::from_error(self).is_some() {
@@ -873,6 +874,9 @@ impl ProxyError {
         }
         if self.model_rejection().is_some() {
             return "provider_requested_model_filtered";
+        }
+        if let Some((code, _)) = self.server_tool_rejection() {
+            return code;
         }
         if let Some(rejection) = self.devin_rejection() {
             return rejection.code();

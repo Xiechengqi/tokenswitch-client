@@ -123,9 +123,19 @@ export function disabledTools(t: TFunction, operations?: import("@/lib/share-cap
     : t("usage.builtInTools");
 }
 
+const SERVER_TOOL_FAILURES = ["web_search_unsupported", "web_fetch_unsupported", "code_execution_unsupported", "server_tool_unsupported"];
+
+/** The service's upstream lacks a tool it would have to run itself. */
+export function isServerToolFailure(row: Pick<RecentShareRequest, "failureKind">) {
+  return SERVER_TOOL_FAILURES.includes(row.failureKind ?? "");
+}
+
 export function outcomeLabelKey(row: RecentShareRequest) {
   if (row.outcome === "success" || row.outcome === "pending") return `usage.outcomeValue.${row.outcome}`;
   if (row.failureKind === "context_length_exceeded" && row.failureClass !== "stopped") return "usage.contextLengthExceeded";
+  if (isServerToolFailure(row) && row.failureClass !== "stopped") {
+    return row.failureKind === "web_search_unsupported" ? "share.people.noSearch" : `usage.serverToolUnsupported.${row.failureKind}`;
+  }
   if (row.failureKind === "server_restarted") return "usage.serverRestarted";
   if (row.failureKind === "SHARE_CAPABILITY_DISABLED" && !row.shareBlock) return "usage.builtInDisabled";
   if (row.shareBlock?.reason === "model_not_allowed") return "usage.modelNotAllowed";

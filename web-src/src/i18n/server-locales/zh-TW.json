@@ -3624,6 +3624,11 @@
     "tokenTotal": "合計",
     "bundleId": "服務群組 ID",
     "contextLengthExceeded": "對話太長，超過了這個模型能接收的長度",
+    "serverToolUnsupported": {
+      "web_fetch_unsupported": "不支援讀取網頁",
+      "code_execution_unsupported": "不支援執行程式碼",
+      "server_tool_unsupported": "不支援這個工具"
+    },
     "serverRestarted": "因 Client 重新啟動而中斷",
     "resultWithLimit": "{{reason}}：{{limit}}",
     "requestAdvice": {
@@ -3632,6 +3637,7 @@
       "unknown": "先到診斷裡再測一次。如果仍然失敗，請將請求 ID 和時間提供給對方服務的客服。",
       "blocked": "請檢查分享的授權名單、額度和有效期限。",
       "contextLengthExceeded": "在 Codex 或 Claude Code 裡輸入 /compact 壓縮對話，或換一個能接收更長內容的模型",
+      "serverToolUnsupported": "這個服務的上游沒有這項功能，請求沒有送出。請換一個支援的服務",
       "serverRestarted": "請呼叫端重試。",
       "timeout": "請稍後再試，若經常逾時，請換個模型或檢查對方服務。",
       "blockAction": "{{action}}。"

@@ -776,6 +776,64 @@ async fn advertised_operations_follow_the_request_bridge_without_changing_admiss
     }
 }
 
+/// Claude Code sends its search as a separate request. Services that are not
+/// listed here have to refuse it instead of passing on an empty function.
+#[tokio::test]
+async fn only_these_drivers_search_by_themselves() {
+    use crate::domain::providers::{
+        registry::{provider_registry, DriverBinding, DriverId, UpstreamProtocol},
+        share_operations::runs_own_search,
+    };
+    let state = capability_test_state().await;
+    let mut plan = state
+        .providers
+        .read()
+        .await
+        .runtime_plan(AppKind::Codex, "cap-provider")
+        .unwrap()
+        .as_ref()
+        .clone();
+    plan.provider_key.app = AppKind::Claude;
+    plan.upstream_protocol = UpstreamProtocol::Special;
+    let drivers = provider_registry()
+        .profiles
+        .iter()
+        .filter(|profile| profile.app == AppKind::Claude)
+        .filter_map(|profile| match &profile.driver_binding {
+            DriverBinding::Fixed { driver_id } => Some(driver_id.as_str()),
+            _ => None,
+        })
+        .filter(|driver| driver.starts_with("special."));
+    let mut own = std::collections::BTreeSet::new();
+    for driver in drivers {
+        plan.driver_id = DriverId::parse(driver).unwrap();
+        if runs_own_search(&plan) {
+            own.insert(driver);
+        }
+    }
+    assert_eq!(
+        own.into_iter().collect::<Vec<_>>(),
+        [
+            "special.deepseek_account",
+            "special.kiro",
+            "special.perplexity_web_session"
+        ]
+    );
+    // Plain protocols pass the tool on or lose it, but never run it here.
+    for (driver, protocol) in [
+        ("http.openai_chat", UpstreamProtocol::OpenAiChat),
+        (
+            "http.anthropic_messages",
+            UpstreamProtocol::AnthropicMessages,
+        ),
+        ("http.openai_responses", UpstreamProtocol::OpenAiResponses),
+    ] {
+        plan.driver_id = DriverId::parse(driver).unwrap();
+        plan.upstream_protocol = protocol;
+        assert!(!runs_own_search(&plan), "{driver}");
+    }
+}
+
 #[tokio::test]
 async fn hidden_search_keeps_existing_approval_but_cannot_be_newly_selected() {
     use crate::domain::providers::registry::{DriverId, UpstreamProtocol};

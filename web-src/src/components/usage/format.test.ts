@@ -168,3 +168,20 @@ it("explains input overflow in each locale without relabeling old rejections", (
   expect(zh.usage.contextLengthExceeded).toBe("对话太长，超过了这个模型能接收的长度");
   expect(zh.usage.requestAdvice.contextLengthExceeded).toBe("在 Codex 或 Claude Code 里输入 /compact 压缩对话，或换一个能接收更长内容的模型");
 });
+
+it("names the tool a service lacks in each locale", () => {
+  const row = { outcome: "client_error", failureClass: "rejected", statusCode: 400 } as UsageRequest;
+  const kinds = ["web_fetch_unsupported", "code_execution_unsupported", "server_tool_unsupported"] as const;
+  expect(outcomeLabelKey({ ...row, failureKind: "web_search_unsupported" })).toBe("share.people.noSearch");
+  expect(outcomeLabelKey({ ...row, failureKind: "web_search_unsupported", failureClass: "stopped" })).toBe("usage.failureClass.stopped");
+  for (const failureKind of kinds) {
+    expect(outcomeLabelKey({ ...row, failureKind })).toBe(`usage.serverToolUnsupported.${failureKind}`);
+  }
+  for (const { usage } of [zh, tw, en, ja]) {
+    expect(new Set(kinds.map(kind => usage.serverToolUnsupported[kind])).size).toBe(3);
+    expect(usage.requestAdvice.serverToolUnsupported).toBeTruthy();
+  }
+  expect([zh, tw, en, ja].map(({ share }) => share.people.noSearch)).toEqual([
+    "不支持网页搜索", "不支援網頁搜尋", "Web search isn’t supported", "ウェブ検索には対応していません",
+  ]);
+});

@@ -215,6 +215,13 @@ fn declaration_reaches_upstream(plan: &ProviderRuntimePlan, op: ShareOperation) 
     }
 }
 
+/// The driver searches by itself when a request asks for it. Plain HTTP
+/// protocols are not included, since their upstream receives the tool instead.
+pub(crate) fn runs_own_search(plan: &ProviderRuntimePlan) -> bool {
+    plan.upstream_protocol == UpstreamProtocol::Special
+        && upstream_implements(plan, ShareOperation::WebSearch)
+}
+
 pub fn driver_implements(plan: &ProviderRuntimePlan, op: ShareOperation) -> bool {
     upstream_implements(plan, op) && declaration_reaches_upstream(plan, op)
 }

@@ -3401,6 +3401,19 @@ async fn forward_with_attempt_inner(
                 .await;
             return Err(error);
         }
+        // Copilot picks Messages or Chat per model, so it is checked below.
+        if !execution.driver_is("special.copilot") {
+            super::server_tools::admit(
+                &state,
+                &execution,
+                &execution.runtime_stored_view(),
+                route,
+                gemini_path.as_deref(),
+                &body,
+                &mut request_context,
+            )
+            .await?;
+        }
         if execution.driver_is("oauth.grok_responses")
             && matches!(
                 route,
@@ -3854,6 +3867,7 @@ async fn forward_with_attempt_inner(
         let mut copilot_inference_plan = None;
         let adapter_request = if execution.driver_is("special.copilot") {
             use crate::domain::accounts::copilot::CopilotEndpoint;
+            let original = body.clone();
             let prepared = adapter.prepare_copilot_request_for_route(
                 body,
                 &stored,
@@ -3904,6 +3918,16 @@ async fn forward_with_attempt_inner(
                 .meta
                 .get_or_insert_with(Default::default)
                 .api_format = Some(plan.endpoint.api_format().to_string());
+            super::server_tools::admit(
+                &state,
+                &execution,
+                &stored,
+                route,
+                gemini_path_for_request.as_deref(),
+                &original,
+                &mut request_context,
+            )
+            .await?;
             let request = adapter.transform_prepared_copilot_for_route(
                 prepared,
                 &stored,
@@ -40609,6 +40633,7 @@ pub(crate) mod tests {
     include!("forwarder/message_input_tests.rs");
     include!("forwarder/claude_tool_name_wire_tests.rs");
     include!("forwarder/context_length_tests.rs");
+    include!("forwarder/server_tool_tests.rs");
     include!("forwarder/claude_effort_tests.rs");
     include!("forwarder/claude_thinking_history_tests.rs");
     include!("forwarder/grok_r4_tests.rs");

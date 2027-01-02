@@ -1,5 +1,22 @@
 # Protocol evidence policy
 
+## 2027-01-02 · 由上游执行的工具遇到 Chat 上游
+
+Claude Code 的 `WebSearch` 会单独发一次请求，`tools` 里只有 `{"type":"web_search_20250305","name":"web_search","max_uses":8}`，搜索由上游执行。Gemini CLI 的搜索同样是只带 `googleSearch` 的单独请求。通用 Chat Completions 没有这类工具，把它转成没有参数的普通函数后，不会有人执行，客户端却把这次搜索当作成功，模型可能自己编出处。
+
+同类问题的公开反馈有 [ericc-ch/copilot-api #169](https://github.com/ericc-ch/copilot-api/issues/169)、[Pukujan/claude-code-launcher #77](https://github.com/Pukujan/claude-code-launcher/issues/77)、[jimspurgeon/claude-lumo #153](https://github.com/jimspurgeon/claude-lumo/issues/153)、[peonist-ai/halogen-flash-server #270](https://github.com/peonist-ai/halogen-flash-server/issues/270)。本轮只按编号引用，没有逐条重新打开核对。
+
+规则在 `src/proxy/server_tools.rs`。是否由上游执行只看 `type` 且没有 `input_schema`，不看名字，客户端自带的 `web_search` 函数照常转发。
+
+- 请求只有这类工具，或 `tool_choice` 点名其中一个：不发上游，返回 HTTP 400 和各自的原因码 `web_search_unsupported`、`web_fetch_unsupported`、`code_execution_unsupported`、`server_tool_unsupported`。这类记录归为请求被拒，不算服务异常。
+- 与普通工具混用：只去掉这类工具，其余照常。历史里的搜索和结果改写成文字。
+- Gemini 入口接到 Chat、Messages、Responses 上游时，只带 `googleSearch`、`urlContext` 或 `codeExecution` 的请求同样返回 400。
+- DeepSeek 网页账号、Perplexity 网页会话和 Kiro 自己会搜索，OpenCode Zen 有单独规则，都不在此列。
+
+`bash_*` 与 `text_editor_20250728` 由客户端执行但不带参数说明，转换时补上 Anthropic 文档里的参数。旧版 `text_editor_*`、`memory_*`、`computer_*` 的参数没有核实，保持原样。
+
+以上来自公开反馈和模拟上游，没有用真实账号验证。已核对 [Provider 覆盖表](coverage.md)，入口不变。
+
 ## 2027-01-02 · Claude 工具搜索、OpenAI 工具名上限与空 object schema
 
 本轮记录 Claude 入口转发到标准 Chat / Responses 上游时的兼容证据。依据为公开问题报告、公开 PR 和本地模拟上游验证；没有用真实账号验证。

@@ -19,8 +19,8 @@ pub enum OutcomeFilter {
 
 use super::store::{UsageLog, UsageOutcome, UsageRecordKind, UsageState, UsageStore};
 use super::traffic::{
-    classify, failure_class, is_failure, share_block, BlockReason, FailureClass, FailureFilter,
-    FailureReason, Traffic,
+    classify, failure_class, is_failure, server_tool_unsupported, share_block, BlockReason,
+    FailureClass, FailureFilter, FailureReason, Traffic,
 };
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
@@ -1300,10 +1300,11 @@ impl UsageReport for ProviderBundlesReport {
         if matches!(
             log.failure_kind.as_deref(),
             Some("provider_requested_model_filtered" | "SHARE_CAPABILITY_DISABLED")
-        ) || log
-            .share_block
-            .as_ref()
-            .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
+        ) || server_tool_unsupported(log.failure_kind.as_deref())
+            || log
+                .share_block
+                .as_ref()
+                .is_some_and(|b| b.reason == BlockReason::CapabilityDisabled)
         {
             return Ok(());
         }

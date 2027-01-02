@@ -1525,6 +1525,102 @@ mod route_failures {
     }
 
     #[tokio::test]
+    async fn unsupported_server_tools_are_refused_without_service_failures() {
+        use crate::domain::usage::traffic::{failure_class, FailureClass};
+        // Nothing listens on the upstream port, so a request sent there would
+        // end as a service failure instead of a 400.
+        let (state, _socket) = fixture_with_chat(true).await;
+        let search = json!({"type":"web_search_20250305","name":"web_search","max_uses":8});
+        let cases = [
+            (
+                AppKind::Claude,
+                json!({"model":"text-a","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[search]}),
+                "web_search_unsupported",
+                "This service can't search the web",
+                "这个服务不能搜索网页",
+            ),
+            (
+                AppKind::Claude,
+                json!({"model":"text-a","max_tokens":32,"messages":[{"role":"user","content":"hi"}],
+                    "tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]}),
+                "web_fetch_unsupported",
+                "This service can't open web pages",
+                "这个服务不能在服务端读取网页",
+            ),
+            (
+                AppKind::Gemini,
+                json!({"contents":[{"parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}}]}),
+                "web_search_unsupported",
+                "This service can't search the web",
+                "这个服务不能搜索网页",
+            ),
+        ];
+        for (app, payload, code, english, chinese) in &cases {
+            for stream in [false, true] {
+                let mut req = inference(*app, stream);
+                let mut payload = payload.clone();
+                if *app == AppKind::Claude {
+                    payload["stream"] = json!(stream);
+                }
+                *req.body_mut() = Body::from(payload.to_string());
+                let (status, headers, body, log) = invoke(&state, req, app.as_str(), OWNER).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                assert_eq!(headers["x-tokenswitch-error-code"], *code);
+                assert_eq!(headers["x-tokenswitch-upstream-sent"], "0");
+                assert!(headers
+                    .get("x-should-retry")
+                    .is_none_or(|value| value != "true"));
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.starts_with(english), "{message}");
+                assert!(message.contains(chinese), "{message}");
+                if *app == AppKind::Claude {
+                    assert_eq!(body["error"]["type"], "invalid_request_error");
+                } else {
+                    assert_eq!(body["error"]["status"], "INVALID_ARGUMENT");
+                }
+
+                assert_eq!(log.status_code, 400);
+                assert_eq!(log.failure_kind.as_deref(), Some(*code));
+                assert_eq!(log.requested_model.as_deref(), Some("text-a"));
+                assert_eq!(log.bundle_id, BUNDLE);
+                assert_eq!(log.app, *app);
+                assert_eq!(log.is_streaming, stream);
+                assert_eq!(classify(&log), Traffic::Ignore);
+                assert_eq!(failure_class(&log), Some(FailureClass::Rejected));
+                assert_eq!(log.quota_tokens(), 0);
+                assert_eq!(log.share_counter_tokens, None);
+                assert!(!state.share_in_flight.has_in_flight(app.as_str()));
+            }
+        }
+        state
+            .query_usage(|usage| {
+                for app in [AppKind::Claude, AppKind::Gemini] {
+                    assert_eq!(usage.provider_statistics(app, BUNDLE)?.requests, 0);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let bundles =
+            usage_page(&state, "/web-api/usage/provider-bundles?bundleId=test-http").await;
+        assert!(bundles["data"].as_array().unwrap().is_empty());
+        let overview = usage_page(&state, "/web-api/usage/overview").await;
+        let metrics = &overview["data"]["metrics"];
+        assert_eq!(metrics["rejectedCount"], 6);
+        assert_eq!(metrics["blockedCount"], 0);
+        assert_eq!(metrics["serviceFailureCount"], 0);
+        let statuses = crate::api::service_alerts::service_statuses(&state)
+            .await
+            .unwrap();
+        assert!(statuses
+            .iter()
+            .find(|s| s.id == BUNDLE)
+            .unwrap()
+            .failing
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn model_blocks_check_omitted_models_and_unknown_history_before_marking_resolved() {
         use crate::domain::usage::{query::UsageQuery, store::UsageStore};
         let (state, _socket) =

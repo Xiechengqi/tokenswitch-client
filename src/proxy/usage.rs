@@ -134,9 +134,20 @@ pub(crate) async fn record_model_block(
     error: &super::ProxyError,
     socket_turn: bool,
 ) {
-    let Some((model, _)) = error.model_rejection() else {
-        return;
-    };
+    if let Some((model, _)) = error.model_rejection() {
+        record_local_block(state, stored, context, error, model, socket_turn).await;
+    }
+}
+
+/// A request refused before any upstream attempt, with the model it named.
+pub(super) async fn record_local_block(
+    state: &ServerState,
+    stored: &StoredProvider,
+    context: &UsageLogContext,
+    error: &super::ProxyError,
+    model: &str,
+    socket_turn: bool,
+) {
     if context.is_health_check {
         return;
     }

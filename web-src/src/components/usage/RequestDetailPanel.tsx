@@ -10,7 +10,7 @@ import { agentClientLabel, UNRECORDED_CLIENT } from "@/lib/agentClients";
 import { copyText } from "@/lib/clipboard";
 import { useUsageRequest } from "@/lib/query/usage";
 import { requestProcessedTokens, type UsageRequest } from "@/types/usage";
-import { requestTokenAmount, formatDurationMs, getLocaleFromLanguage, isFailedRequest, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
+import { requestTokenAmount, formatDurationMs, getLocaleFromLanguage, isFailedRequest, isServerToolFailure, requestDurationMs, requestServiceReason, usageModel, usageService } from "./format";
 import { RequestOutcome } from "./RequestLogRow";
 import { RequestMeteringEvidencePanel } from "./RequestMeteringEvidencePanel";
 import { useFailureServices } from "./useFailureServices";
@@ -60,6 +60,8 @@ export function FailureAction({ request, onClose }: { request: UsageRequest; onC
     advice = action ? t("usage.requestAdvice.blockAction", { action }) : t("usage.requestAdvice.blocked");
   } else if (request.failureKind === "context_length_exceeded") {
     advice = t("usage.requestAdvice.contextLengthExceeded");
+  } else if (isServerToolFailure(request)) {
+    advice = t("usage.requestAdvice.serverToolUnsupported");
   } else if (reason === "timeout") {
     advice = t("usage.requestAdvice.timeout");
   } else if (reason) {
