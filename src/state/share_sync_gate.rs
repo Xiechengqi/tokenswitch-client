@@ -783,6 +783,15 @@ mod tests {
         serde_json::to_value(d).unwrap()
     }
 
+    fn account_quota_cycle() -> Value {
+        json!({
+            "streamIncarnation": "stream", "sourceRef": "source", "sourceEpoch": 1,
+            "bucketId": "shared_weekly", "cycleId": "one", "cycleSequence": 1,
+            "cycleRevision": 1, "startsAtMs": 0, "endsAtMs": 604_800_000,
+            "basis": "upstreamWindow", "observedAtMs": 1, "eventId": "event"
+        })
+    }
+
     fn sig(v: &Value) -> Signature {
         summarize(v.clone(), 0).unwrap()
     }
@@ -885,12 +894,11 @@ mod tests {
             .unwrap()
             .remove("buyer")
             .unwrap();
-        for grant in [
-            grant.clone(),
-            json!({"active":true, "role":"buyer"}),
-            json!({"active":false}),
-            Value::Null,
-        ] {
+        let mut edited = grant.clone();
+        edited["role"] = json!("buyer");
+        let mut disabled = edited.clone();
+        disabled["active"] = json!(false);
+        for grant in [grant, edited, disabled, Value::Null] {
             let gate = Gate::default();
             let target = Target::default();
             let now = Instant::now();
@@ -928,13 +936,14 @@ mod tests {
             assert_urgent(&d, &next);
         }
         let mut next = d.clone();
-        next["userGrants"]["buyer"]["accountQuotaCycle"] = json!({"cycleId":"one"});
+        next["userGrants"]["buyer"]["accountQuotaCycle"] = account_quota_cycle();
         let mut cycle = next.clone();
         cycle["userGrants"]["buyer"]["accountQuotaCycle"]["cycleId"] = json!("two");
         assert_urgent(&next, &cycle);
         let mut next = cycle.clone();
-        next["userGrants"]["buyer"]["accountResetCapability"] =
-            json!({"syncStatus":"needs_attention"});
+        let mut capability = provider_capability(ProviderType::CodexOAuth);
+        capability.sync_status = "needs_attention".into();
+        next["userGrants"]["buyer"]["accountResetCapability"] = json!(capability);
         assert_urgent(&cycle, &next);
     }
 
@@ -962,10 +971,30 @@ mod tests {
     fn trials_and_packs_distinguish_usage_from_spent_or_uncertain() {
         let mut d = descriptor();
         d["marketEntitlements"] = json!({
-            "a":{"trialScopeId":"s","trialTokenAllowance":10,"trialTokensUsed":4,"usageRevision":3,
-                 "addons":[{"amount":"50","used":"3","settled":false}]},
-            "b":{"trialScopeId":"s","trialTokensUsed":4,"trialTokenLimit":8},
-            "usd":{"trialScopeId":"u","trialValueLimitUsdMicros":"1","trialValueUsedPicos":"10"}
+            "a": {
+                "rentalV2": true, "trialScopeId": "s", "email": "buyer@example.com",
+                "phase": "paid", "active": true, "appliedAtMs": 2, "paidStartedAtMs": 2,
+                "trialTokenAllowance": 10, "trialTokenLimit": 10, "trialTokensUsed": 4,
+                "usageRevision": 3, "usageUncertain": false,
+                "addons": [{
+                    "base": "50", "period": "day", "id": "pack", "unit": "tokens",
+                    "amount": "50", "periodStartMs": 2, "endMs": 86_400_002,
+                    "appliedMs": 3, "used": "3", "settled": false
+                }]
+            },
+            "b": {
+                "trialScopeId": "s", "email": "buyer@example.com",
+                "phase": "trial", "active": false, "appliedAtMs": 1,
+                "trialTokenAllowance": 10, "trialTokenLimit": 8, "trialTokensUsed": 4,
+                "usageRevision": 1, "usageUncertain": false
+            },
+            "usd": {
+                "trialScopeId": "u", "email": "usd@example.com",
+                "phase": "trial", "active": true, "appliedAtMs": 1,
+                "trialTokensUsed": 0, "usageRevision": 1, "usageUncertain": false,
+                "trialValueAllowanceUsdMicros": "2", "trialValueLimitUsdMicros": "1",
+                "trialValueUsedPicos": "10"
+            }
         });
         for (path, low, full) in [
             ("/marketEntitlements/a/trialTokensUsed", json!(5), json!(6)),
@@ -1014,8 +1043,12 @@ mod tests {
     #[test]
     fn recent_failures_change_availability_even_when_last_status_is_unchanged() {
         let mut d = descriptor();
-        d["modelHealth"]["codex"] =
-            json!([{"status":"failed","recentResults":["failed","success"]}]);
+        d["modelHealth"]["codex"] = json!([{
+            "appType": "codex", "requestedModel": "gpt-5", "actualModel": "gpt-5",
+            "status": "failed", "recentResults": ["failed", "success"],
+            "latencyMs": 30, "checkedAt": 1, "source": "tokenswitch-scheduled",
+            "providerId": "p1", "providerName": "Codex"
+        }]);
         let mut next = d.clone();
         next["modelHealth"]["codex"][0]["recentResults"] = json!(["failed", "failed", "success"]);
         assert_eq!(sig(&d).important, sig(&next).important);
@@ -1129,9 +1162,11 @@ mod tests {
     #[test]
     fn countdown_compares_absolute_expiry_and_clocks_do_not_trigger() {
         let mut d = descriptor();
-        d["upstreamProvider"] = json!({"subscriptionRemainingMs":600_000});
-        d["appRuntimes"]["codex"] = json!({"subscriptionRemainingMs":600_000});
-        d["userGrants"]["buyer"]["accountQuotaCycle"] = json!({"observedAtMs":1});
+        let provider =
+            json!({"kind": "codex_oauth", "app": "codex", "subscriptionRemainingMs": 600_000});
+        d["upstreamProvider"] = provider.clone();
+        d["appRuntimes"]["codex"] = provider;
+        d["userGrants"]["buyer"]["accountQuotaCycle"] = account_quota_cycle();
         let gate = Gate::default();
         let target = Target::default();
         let now = Instant::now();
@@ -1199,8 +1234,17 @@ mod tests {
             }
         }
         let mut d = descriptor();
-        d["appProviders"]["codex"][0]["modelProbe"] =
-            json!({"body":{"tokensUsed":1,"updatedAtMs":2}});
+        let mut probe = crate::domain::providers::runtime::build_provider_model_probe(
+            AppKind::Codex,
+            ProviderType::Codex,
+            "gpt-5",
+            "ping",
+            true,
+            "fp",
+        );
+        probe.body["tokensUsed"] = json!(1);
+        probe.body["updatedAtMs"] = json!(2);
+        d["appProviders"]["codex"][0]["modelProbe"] = json!(probe);
         walk(&d, String::new(), &d);
     }
 
